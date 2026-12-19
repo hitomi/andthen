@@ -48,7 +48,6 @@ struct RecordingWarningView: View {
             }
         }
         .padding(.vertical, 10).padding(.horizontal, 16)
-        .background(.background)
-        .overlay(alignment: .bottom) { Divider() }
+        .feedbackSurface()
     }
 }

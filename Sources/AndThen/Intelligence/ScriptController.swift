@@ -575,17 +575,6 @@ struct ScriptEditorView: View {
                 }.frame(minWidth: embedded ? 105 : 210).padding(.leading, 8)
             }.frame(minHeight: 105)
                 .onChange(of: resultID) { showingFullOutput = false }
-            if let error = controller.error ?? model.error ?? validation {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    let message = Text(verbatim: error).font(.callout).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ViewThatFits(in: .vertical) {
-                        message.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { message }.scrollBounceBehavior(.basedOnSize).id(error)
-                    }.frame(maxHeight: 30)
-                }
-            }
             HStack {
                 if model.output?.isEmpty == false {
                     if embedded {
@@ -626,6 +615,8 @@ struct ScriptEditorView: View {
                 }
             }.frame(height: 34)
         }.padding(embedded ? 14 : 18)
+            .floatingFeedback((embedded ? nil : controller.error) ?? model.error ?? validation,
+                              alignment: .center, persistent: true)
             .alert(
                 "是否保存修改的脚本？",
                 isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),

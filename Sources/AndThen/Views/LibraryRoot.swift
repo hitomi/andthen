@@ -81,10 +81,13 @@ struct LibraryRoot: View {
                         beforeBackup: { try w.pins.flushSafely() })
                 } else {
                     content
-                        .safeAreaInset(edge: .top, spacing: 0) {
+                        .overlay(alignment: .top) {
                             if model.section == .recordings {
                                 RecordingWarningBar(recorder: w.recorder)
+                                    .frame(maxWidth: 510).padding(12)
                             }
+                        }
+                        .overlay(alignment: .bottom) {
                             if let draft = model.detachedNoteDraft {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Label("有一份笔记草稿未保存", systemImage: "exclamationmark.triangle")
@@ -94,9 +97,8 @@ struct LibraryRoot: View {
                                         Button("另存为新笔记") { model.saveNoteCopy(draft.id) }
                                     }.controlSize(.small)
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                                .background(.bar)
+                                .padding(12).frame(maxWidth: 420)
+                                .feedbackSurface().padding(12)
                             }
                         }
                         .onChange(of: model.state.filter) { _, _ in model.filterChanged() }

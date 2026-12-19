@@ -133,9 +133,7 @@ struct MarkupToolbar: View {
             } label: {
                 Group {
                     if canvas.activeTool.usesInk {
-                        Circle().fill(canvas.style.color.swatch).frame(width: 13, height: 13)
-                            .padding(2.5)
-                            .overlay(Circle().strokeBorder(.primary.opacity(0.72), lineWidth: 1.25))
+                        MarkupSwatch(color: canvas.style.color.swatch, selected: true, diameter: 18)
                     } else {
                         Image(systemName: "slider.horizontal.3").font(.system(size: 16))
                     }
@@ -223,7 +221,7 @@ struct MarkupToolPicker: View {
             if let shape = canvas.correction {
                 Button("将笔迹修正为" + shape.rawValue) { canvas.acceptCorrection() }
             }
-            Text("用选择工具拖动标注或调整端点。双击文字或序号可修改。")
+            Text("在图片上滚动鼠标滚轮调节大小。用选择工具拖动标注或调整端点。双击文字或序号可修改。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12).frame(width: 288)
@@ -234,6 +232,24 @@ extension CaptureTool {
     fileprivate var usesInk: Bool { ![.mosaic, .blur, .spotlight, .watermark].contains(self) }
     fileprivate var usesStroke: Bool {
         [.select, .pen, .line, .arrow, .measure, .rectangle, .oval, .lens].contains(self)
+    }
+}
+
+// Both circles use one coordinate space. Padding an odd-sized dot inside
+// an even-sized ring rounds their centers differently on 1× displays.
+struct MarkupSwatch: View {
+    let color: Color
+    let selected: Bool
+    let diameter: CGFloat
+
+    var body: some View {
+        ZStack {
+            Circle().inset(by: 3).fill(color)
+            Circle().inset(by: 3).stroke(.primary.opacity(0.14), lineWidth: 0.75)
+            if selected { Circle().strokeBorder(.primary.opacity(0.72), lineWidth: 1.3) }
+        }
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
     }
 }
 
@@ -269,6 +285,9 @@ struct CaptureStylePanel: View {
             ).frame(width: 40)
         }
     }
+    private func slider(_ size: MarkupSize) -> some View {
+        slider(size.title, size.property, size.range)
+    }
     private var ink: some View {
         HStack(spacing: 5) {
             ForEach(Self.swatches, id: \.name) { item in
@@ -276,11 +295,7 @@ struct CaptureStylePanel: View {
                 Button {
                     binding(\.color).wrappedValue = item.color
                 } label: {
-                    Circle().fill(item.color.swatch).frame(width: 18, height: 18)
-                        .overlay(Circle().stroke(.primary.opacity(0.14)))
-                        .frame(width: 24, height: 24)
-                        .overlay(Circle().stroke(.primary.opacity(selected ? 0.72 : 0), lineWidth: 1.5))
-                        .contentShape(Circle())
+                    MarkupSwatch(color: item.color.swatch, selected: selected, diameter: 24)
                 }.buttonStyle(.plain).help(item.name).accessibilityLabel(item.name)
                     .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -306,10 +321,10 @@ struct CaptureStylePanel: View {
                 }
             }
             if tool.usesInk { ink }
-            if tool.usesStroke { slider("线宽", \.width, 1...26) }
-            if [.select, .text, .number, .measure].contains(tool) { slider("字号", \.fontSize, 8...180) }
+            if tool.usesStroke { slider(.stroke) }
+            if [.select, .text, .number, .measure].contains(tool) { slider(.font) }
             if tool == .lens {
-                slider("镜面大小", \.strength, 2...60)
+                slider(.lens)
                 slider("放大倍率", \.magnification, 1.1...8)
             }
             if tool == .number {
@@ -321,13 +336,9 @@ struct CaptureStylePanel: View {
                     if tool == .arrow { Toggle("双向箭头", isOn: binding(\.doubleArrow)) }
                 }
             }
-            if tool == .blur || tool == .mosaic { slider("强度", \.strength, 2...60) }
+            if tool == .blur || tool == .mosaic { slider(.filter) }
             if tool == .spotlight || tool == .watermark { slider("不透明度", \.opacity, 0.05...1) }
             if tool == .watermark { Button("选取水印图片…") { canvas.chooseWatermark() } }
-            if tool.isMask {
-                Text("本地可编辑原图会保留遮挡前的内容。")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
         }
         .padding(16).frame(width: 284)
         .onDisappear { canvas.setStyleEditing(false) }
@@ -402,6 +413,10 @@ struct CaptureEditorView: View {
                     canvas.base.captureSize.width / canvas.base.captureSize.height, contentMode: .fit
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                .onReceive(canvas.$revision.map { _ in canvas.hasMasks }.removeDuplicates().dropFirst()) { masked in
+                    if masked { warning = CaptureController.maskNotice }
+                    else if warning == CaptureController.maskNotice { warning = nil }
+                }
                 GeometryReader { geo in
                     HStack(spacing: 3) {
                         CaptureIconButton("取消", "xmark", action: onCancel)
@@ -422,9 +437,9 @@ struct CaptureEditorView: View {
                 Spacer()
                 Button("取消", action: onCancel)
             }
-            if let warning { Text(warning).font(.caption).foregroundStyle(.orange) }
         }
         .padding(8)
+        .floatingFeedback(warning, persistent: canvas == nil) { warning = nil }
         .onAppear {
             do {
                 let editor = try MarkupCanvas(document: document)
@@ -437,6 +452,7 @@ struct CaptureEditorView: View {
             } catch { warning = error.localizedDescription }
         }
         .onDisappear {
+            canvas?.dismissSizeHint()
             canvas?.finishText(commit: false)
             canvas?.onError = nil
             canvas?.onConfirm = nil

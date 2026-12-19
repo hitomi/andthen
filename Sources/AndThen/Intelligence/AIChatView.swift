@@ -48,16 +48,26 @@ struct AISessionView: View {
     private var isDraft: Bool { session.conversation == nil }
 
     var body: some View {
+        let problem = controller.blockingReason(session)
         ZStack {
             VStack(spacing: 0) {
                 header
                 Divider()
-                if isDraft {
-                    AIInputView(controller: controller, session: session).disabled(session.busy)
-                } else {
-                    thread
+                Group {
+                    if isDraft {
+                        AIInputView(controller: controller, session: session).disabled(session.busy)
+                    } else {
+                        thread
+                    }
                 }
-                composer
+                .overlay(alignment: .top) {
+                    if session.unsaved {
+                        FloatingFeedback(text: session.error ?? "回答尚未写入资料库。", action: "重试保存",
+                                         perform: { controller.checkpoint(session) }).padding(12)
+                    }
+                }
+                .floatingFeedback(feedback(problem), progress: preparing)
+                composer(problem)
             }.disabled(session.review != nil || details)
             if let plan = session.review {
                 AIReviewView(
@@ -193,24 +203,17 @@ struct AISessionView: View {
         following = true
         controller.request(session)
     }
-    private var composer: some View {
-        let problem = controller.blockingReason(session)
+    private var preparing: Bool { session.busy && session.history.last?.status != .running }
+
+    private func feedback(_ problem: String?) -> String? {
+        if session.unsaved { return nil }
+        if preparing { return "正在处理本地输入" }
         let issue = ["请输入追问。", "缺少问题，请补充后再发送。"].contains(problem ?? "") ? nil : problem
-        return VStack(spacing: 7) {
-            if session.unsaved {
-                HStack {
-                    Text(session.error ?? "回答尚未写入资料库。")
-                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    Button("重试保存") { controller.checkpoint(session) }.fixedSize()
-                }
-            } else if session.busy && session.history.last?.status != .running {
-                HStack(spacing: 7) {
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("正在处理本地输入").font(.caption)
-                }
-            } else if let message = session.error ?? controller.issue ?? issue {
-                Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-            }
+        return session.error ?? controller.issue ?? issue
+    }
+
+    private func composer(_ problem: String?) -> some View {
+        VStack(spacing: 7) {
             if !session.excluded.isEmpty {
                 Button("已排除 \(session.excluded.count) 轮上下文 · 调整") { details = true }
                     .buttonStyle(.link).font(.caption)

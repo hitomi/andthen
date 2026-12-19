@@ -66,7 +66,8 @@ import SwiftUI
     @Published private(set) var includePins = true
     @Published private(set) var picking = false
     @Published private(set) var busy = false
-    @Published private(set) var status = ""
+    let feedback = CaptureFeedback()
+    private(set) var status = ""
     @Published private(set) var canExportOnly = false
     var retryAvailable: Bool { retry != nil && retry?.revision == canvas?.revision }
 
@@ -243,6 +244,7 @@ import SwiftUI
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
         }
+        child.presentFeedback()
     }
 
     func updateEditorFrame(_ frame: CGRect, on display: NSScreen?) {
@@ -309,6 +311,7 @@ import SwiftUI
             MainActor.assumeIsolated { self?.layoutChanged() }
         }
         refreshBar()
+        presentFeedback()
     }
 
     private func observeKeys() {
@@ -338,6 +341,8 @@ import SwiftUI
     }
 
     private func dismissPanels(pinnedRegion: CGRect? = nil) {
+        feedback.hide()
+        canvas?.dismissSizeHint()
         canvas?.finishText(commit: false)
         editorWindow?.delegate = nil
         editorWindow?.close()
@@ -469,6 +474,7 @@ import SwiftUI
         editor.preferences = preferences
         canvas = editor
         var last = editor.revision
+        var masked = editor.hasMasks
         editor.onChange = { [weak self, weak editor] in
             guard let self, let editor, self.canvas === editor else { return }
             if editor.hasUnfinishedEdit { cancelPendingRecognition() }
@@ -477,11 +483,10 @@ import SwiftUI
                 invalidateRecognition()
                 retry = nil
                 canExportOnly = false
-                let nextStatus = editor.hasMasks ? "本地可编辑原图仍保留遮挡前的内容。" : ""
-                if nextStatus != status {
-                    status = nextStatus
-                    refreshBar()
-                }
+                let previouslyMasked = masked
+                masked = editor.hasMasks
+                if masked && !previouslyMasked { message(Self.maskNotice) }
+                else if !masked || status != Self.maskNotice { clearMessage() }
             }
             if let selection {
                 editorWindow?.redraw()
@@ -526,7 +531,7 @@ import SwiftUI
         }
         hovered = nil
         preview = nil
-        status = canvas?.hasMasks == true ? "本地可编辑原图仍保留遮挡前的内容。" : ""
+        if status != Self.maskNotice || canvas?.hasMasks != true { clearMessage() }
         refreshBar()
         redraw()
     }
@@ -622,6 +627,14 @@ import SwiftUI
                 avoiding: controls, dimensionsOnly: selection != nil)
         }
     }
+    func adjustSize(_ event: NSEvent, host: NSView) -> Bool {
+        guard !busy, !suspended, !picking, gesture == nil, beauty == nil,
+              let selection, let canvas else { return false }
+        let position = point(event)
+        guard selection.contains(position) else { return false }
+        return canvas.adjustSize(event, at: local(position), pixelsPerPoint: scale, host: host)
+    }
+
     func hover(_ event: NSEvent) {
         guard !busy else { return }
         updateMode(event.modifierFlags)
@@ -629,9 +642,9 @@ import SwiftUI
         if picking { showLoupe(at: position) }
         else { updateHover(position, option: event.modifierFlags.contains(.option)) }
     }
-    func begin(_ event: NSEvent) {
+    func begin(_ event: NSEvent, host: NSView? = nil) {
         begin(at: point(event), clicks: event.clickCount, option: event.modifierFlags.contains(.option),
-              host: event.window?.contentView)
+              host: host ?? event.window?.contentView)
     }
     func begin(at p: CGPoint, clicks: Int = 1, option: Bool = false,
                host: NSView? = nil) {
@@ -786,12 +799,12 @@ import SwiftUI
         guard let onSave else { message("未连接资料库。"); return }
         capturingWindow = true
         busy = true
-        status = ""
+        clearMessage()
         palette?.orderOut(nil)
         work = Task { [weak self, windowCapture] in
             let progress = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                if self?.capturingWindow == true { self?.message("正在截取实时窗口… 按 Esc 取消") }
+                if self?.capturingWindow == true { self?.message("正在截取实时窗口… 按 Esc 取消", progress: true) }
             }
             defer { progress.cancel() }
             do {
@@ -964,6 +977,7 @@ import SwiftUI
             gesture == nil, canvas?.finishText() != false
         else { return }
         cancelPendingRecognition()
+        canvas?.dismissSizeHint()
         picking.toggle()
         updateMode(NSEvent.modifierFlags)
         if picking {
@@ -1037,21 +1051,46 @@ import SwiftUI
         } catch { message("未能写入剪贴板。颜色为 " + color.hex) }
     }
 
-    private func message(_ value: String) {
+    static let maskNotice = "本地可编辑原图仍保留遮挡前的内容。"
+
+    private func message(_ value: String, progress: Bool = false) {
         status = value
-        refreshBar()
+        presentFeedback(progress: progress)
     }
+
+    private func presentFeedback(progress: Bool = false) {
+        guard !status.isEmpty else { return }
+        let host = editorWindow?.contentView ?? panels.compactMap { $0.contentView as? CaptureBackdrop }
+            .first { $0.display.screen.id == activeScreen?.id }
+        guard let host, let window = host.window else { return }
+        var content = FloatingFeedback(text: status, progress: progress)
+        if !progress && !picking && (retryAvailable || canExportOnly) {
+            content.dismiss = { [weak self] in self?.clearMessage() }
+            if retryAvailable {
+                content.action = "重试复制"
+                content.perform = { [weak self] in self?.commit(.retryCopy) }
+            } else {
+                content.action = "仅导出 PNG"
+                content.perform = { [weak self] in self?.exportOnly() }
+            }
+        }
+        let toolbar = palette.flatMap { $0.isVisible ? host.convert(window.convertFromScreen($0.frame), from: nil) : nil }
+        feedback.show(content, in: host, avoiding: toolbar) { [weak self] in
+            self?.status = ""
+        }
+    }
+
     func clearMessage() {
+        feedback.hide()
         status = ""
         canExportOnly = false
-        refreshBar()
     }
 
     private func refreshBar() {
         guard !panels.isEmpty, !suspended, !rendering, let display = activeScreen, session != nil else {
             return
         }
-        if liveWindowMode, status.isEmpty {
+        if liveWindowMode {
             palette?.orderOut(nil)
             return
         }
@@ -1104,7 +1143,7 @@ import SwiftUI
         let token = UUID()
         recognitionID = token
         let revision = canvas.revision
-        message(qr ? "正在识别二维码…" : "正在识别文字…")
+        message(qr ? "正在识别二维码…" : "正在识别文字…", progress: true)
         recognition = Task { [weak self] in
             guard let self else { return }
             defer {

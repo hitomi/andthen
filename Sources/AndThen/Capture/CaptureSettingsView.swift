@@ -142,7 +142,6 @@ struct CaptureEditKeysView: View {
                     }.labelsHidden().frame(width: 100)
                 }
             }
-            if let warning { Text(warning).font(.caption).foregroundStyle(.orange) }
             HStack {
                 Text("「上次选区」只在截图框选前生效，选中后可继续调整。").font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -152,6 +151,7 @@ struct CaptureEditKeysView: View {
                 }
             }
         }
+        .floatingFeedback(warning) { warning = nil }
     }
 }
 

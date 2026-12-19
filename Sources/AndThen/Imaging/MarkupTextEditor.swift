@@ -112,11 +112,12 @@ private final class MarkupInputView: NSTextView {
     func layout(in rect: CGRect) {
         guard !rect.isEmpty, imageSize.width > 0, imageSize.height > 0 else { return }
         guard rect != imageRect else { return }
+        let initial = imageRect.isEmpty
         imageRect = rect
-        updateAppearance()
+        updateAppearance(fitLabel: initial)
     }
 
-    private func updateAppearance() {
+    private func updateAppearance(fitLabel: Bool = true) {
         let rect = imageRect
         let size = max(1, mark.style.fontSize * rect.height / imageSize.height)
         let font = NSFont(name: "HelveticaNeue-Medium", size: size) ?? .systemFont(ofSize: size, weight: .medium)
@@ -131,14 +132,14 @@ private final class MarkupInputView: NSTextView {
         let light = ink.red * 0.299 + ink.green * 0.587 + ink.blue * 0.114 > 0.58
         scroll.layer?.backgroundColor = NSColor(white: light ? 0 : 1, alpha: 0.38).cgColor
         field.insertionPointColor = light ? .white : .black
-        resize()
+        resize(fitLabel: fitLabel)
     }
 
     func textDidChange(_ notification: Notification) { resize() }
 
-    private func resize() {
+    private func resize(fitLabel: Bool = true) {
         guard let host = scroll.superview, let manager = field.layoutManager, let container = field.textContainer else { return }
-        let area = imageRect.intersection(host.bounds)
+        let area = host.clipsToBounds ? imageRect : imageRect.intersection(host.bounds)
         guard !area.isEmpty else { return }
         manager.ensureLayout(for: container)
         let used = manager.usedRect(for: container)
@@ -151,8 +152,11 @@ private final class MarkupInputView: NSTextView {
         let height = ceil(max(line, used.maxY, manager.extraLineFragmentRect.maxY) + 2 * inset)
         let sx = imageRect.width / imageSize.width
         let sy = imageRect.height / imageSize.height
-        var point = CGPoint(x: imageRect.minX + anchor.x * sx, y: imageRect.minY + anchor.y * sy)
-        if existing == nil {
+        // A zoom or pan only changes presentation. Refit the anchor on edits,
+        // never round-trip a stored image coordinate through view points.
+        let origin = fitLabel ? anchor : mark.start
+        var point = CGPoint(x: imageRect.minX + origin.x * sx, y: imageRect.minY + origin.y * sy)
+        if existing == nil && fitLabel {
             // A new label can grow back into the image from the bottom/right.
             // Persist the same anchor we display, even on a scaled second screen.
             let inkWidth = max(size, textWidth)

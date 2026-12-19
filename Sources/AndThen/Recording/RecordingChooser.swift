@@ -607,8 +607,6 @@ struct RecordingChooser: View {
             if loading {
                 ProgressView().controlSize(.small)
                 Text("正在检查保存位置…")
-            } else if let error = draft.folderError {
-                Text(error).foregroundStyle(.orange).layoutPriority(1)
             }
         }
     }
@@ -686,6 +684,15 @@ struct RecordingChooser: View {
                 .allowsHitTesting(!loading)
                 .background(.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)).clipShape(
                     RoundedRectangle(cornerRadius: 10))
+                .floatingFeedback(draft.folderError, persistent: true)
+                .overlay(alignment: .bottom) {
+                    if draft.denied {
+                        FloatingFeedback(text: RecordingIssue.mic.localizedDescription, action: "打开麦克风设置…",
+                                         perform: { _ = AccessKind.microphone.settings() }).padding(10)
+                    }
+                }
+                .floatingFeedback(!desktop.pinsAvailable && !draft.include && !draft.denied
+                                  ? "预览无法单独移除贴窗。录制时会排除当前及新开的贴窗。" : nil, alignment: .bottom)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 rangeControl
                 if let plan {
@@ -697,18 +704,8 @@ struct RecordingChooser: View {
                         .foregroundStyle(.orange).fixedSize()
                 }
                 Spacer(minLength: 0)
-                if draft.folderError == nil { destinationPicker.frame(maxWidth: 171, alignment: .trailing) }
+                destinationPicker.frame(maxWidth: 171, alignment: .trailing)
             }.font(.callout)
-            if draft.folderError != nil { destinationPicker.font(.callout) }
-            if draft.denied {
-                HStack {
-                    Text(RecordingIssue.mic.localizedDescription).foregroundStyle(.orange)
-                    Button("打开麦克风设置…") { _ = AccessKind.microphone.settings() }.controlSize(.small)
-                }.font(.caption)
-            }
-            if !desktop.pinsAvailable && !draft.include {
-                Text("预览无法单独移除贴窗。录制时会排除当前及新开的贴窗。").font(.caption).foregroundStyle(.secondary)
-            }
             if kind == .window {
                 Text(choices.isEmpty
                      ? "请切换显示器，或将目标窗口完整移入一块屏幕后重新打开录屏。"

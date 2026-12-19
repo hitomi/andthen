@@ -110,10 +110,9 @@ struct AISettingsView: View {
                     Label("管理提示词模板…", systemImage: "text.badge.star")
                 }
             }
-            if let issue = controller.issue { Text(issue).foregroundStyle(.red) }
-            if !message.isEmpty { Text(message).foregroundStyle(.red) }
         }
         .formStyle(.grouped)
+        .floatingFeedback(message.isEmpty ? controller.issue : message, persistent: true) { message = "" }
         .onAppear { language = settings.language }
         .sheet(item: $editing) { service in AIServiceEditor(controller: controller, service: service) }
         .alert(
@@ -296,10 +295,6 @@ struct AIServiceEditor: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.formStyle(.grouped)
             Divider()
-            if !error.isEmpty {
-                Text(error).foregroundStyle(.red).font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 10)
-            }
             HStack {
                 Button {
                     let model = AIModel()
@@ -315,6 +310,7 @@ struct AIServiceEditor: View {
                 Button("保存") { save() }.keyboardShortcut(.defaultAction)
             }.padding(16)
         }.frame(width: 530, height: 570)
+        .floatingFeedback(error, persistent: true) { error = "" }
         .interactiveDismissDisabled(dirty)
         .alert("放弃对服务的修改？", isPresented: $discard) {
             Button("放弃修改", role: .destructive) { dismiss() }
@@ -423,16 +419,9 @@ struct TemplateEditor: View {
                                  canSave: dirty && problem == nil) { _ = draft.save(in: controller) }
                 .disabled(composing).padding([.top, .horizontal], 14)
             ScrollView { editor.padding(.horizontal, 14).padding(.vertical, 11) }
-            let error = draft.message.isEmpty ? problem : draft.message
-            if let error, !composing {
-                Divider()
-                Label {
-                    Text(error).lineLimit(2).help(error)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            }
         }
+        .floatingFeedback(composing ? nil : (draft.message.isEmpty ? problem : draft.message),
+                          alignment: .bottom, persistent: true)
     }
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {

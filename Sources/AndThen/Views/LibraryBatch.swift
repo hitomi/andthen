@@ -256,9 +256,7 @@ struct LibraryBatch: View {
                     .frame(height: 118).background(.background, in: RoundedRectangle(cornerRadius: 8))
                 }
             }
-            if !message.isEmpty {
-                Text(message).textSelection(.enabled).font(.callout)
-            } else if pending.count < items.count && results.isEmpty {
+            if pending.count < items.count && results.isEmpty {
                 Text(ordered ? "请先移除不适用的条目。" : "将跳过不适用的记录，结果逐条显示。").foregroundStyle(.secondary)
             }
             HStack {
@@ -267,6 +265,7 @@ struct LibraryBatch: View {
                 actions
             }
         }.padding(20).frame(width: 558, height: mode == .merge ? 555 : 450)
+            .floatingFeedback(message, progress: busy) { message = "" }
             .task { await inspect() }.interactiveDismissDisabled(busy)
             .onChange(of: separator) { updatePreview() }
     }

@@ -172,9 +172,7 @@ extension NSPanel {
     private let panel = ToolPanel()
     private var expiry: Task<Void, Never>?
     static func content(_ message: String) -> some View {
-        Text(message).font(.callout).lineLimit(4).multilineTextAlignment(.center)
-            .frame(maxWidth: 360).fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 18).padding(.vertical, 12).floatingGlass(interactive: false)
+        FloatingFeedback(text: message, maximumWidth: 396)
     }
 
     func show(_ message: String) {

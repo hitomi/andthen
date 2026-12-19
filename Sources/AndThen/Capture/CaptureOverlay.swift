@@ -58,6 +58,7 @@ import SwiftUI
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseMoved(with e: NSEvent) { controller?.hover(e) }
+    override func scrollWheel(with event: NSEvent) { _ = controller?.adjustSize(event, host: self) }
     override func mouseDown(with e: NSEvent) { controller?.begin(e) }
     override func mouseDragged(with e: NSEvent) { controller?.drag(e) }
     override func mouseUp(with e: NSEvent) { controller?.end(e) }
@@ -394,13 +395,8 @@ struct CaptureFloatingBar: View {
         }
         return hint
     }
-    private var statusWidth: CGFloat {
-        let action = !owner.picking && (owner.canExportOnly || owner.retryAvailable)
-        return compact ? (action ? 144 : 216) : 390
-    }
     var body: some View {
-        // Keep the two rows farther apart than the container's merge distance.
-        GlassEffectContainer(spacing: 4) { controls }
+        controls
             .task(id: owner.busy) {
                 showProgress = false
                 guard owner.busy else { return }
@@ -410,100 +406,81 @@ struct CaptureFloatingBar: View {
             }
     }
     private var controls: some View {
-        VStack(spacing: 6) {
-            if !owner.status.isEmpty {
-                HStack(spacing: 6) {
-                    Text(owner.status).font(.callout).lineLimit(3)
-                        .frame(maxWidth: statusWidth).fixedSize().help(owner.status)
-                    if owner.retryAvailable && !owner.picking {
-                        Button("重试复制") { owner.commit(.retryCopy) }
-                            .buttonStyle(.plain).foregroundStyle(Color.accentColor).fontWeight(.medium)
-                    } else if owner.canExportOnly && !owner.picking {
-                        Button("仅导出 PNG") { owner.exportOnly() }
-                            .buttonStyle(.plain).foregroundStyle(Color.accentColor).fontWeight(.medium)
-                    }
-                    CaptureIconButton("关闭提示", "xmark") { owner.clearMessage() }
+        HStack(spacing: compact ? 1 : 2) {
+            if !windowed || owner.picking {
+                CaptureIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
+                    owner.escape(cancel: !owner.picking)
                 }
-                .padding(.leading, 12).padding(.trailing, 3).padding(.vertical, 2)
-                .floatingGlass(radius: 17)
-                .disabled(owner.busy)
             }
-            HStack(spacing: compact ? 1 : 2) {
-                if !windowed || owner.picking {
-                    CaptureIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
-                        owner.escape(cancel: !owner.picking)
+            if let canvas = owner.canvas, !owner.picking {
+                if !windowed { Divider().frame(height: 20) }
+                MarkupToolbar(canvas: canvas, compact: compact, useCaptureLayout: true,
+                              reserveCorrection: true, prefs: owner.preferences)
+                Divider().frame(height: 20)
+                if !compact {
+                    CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) {
+                        owner.togglePicker()
+                    }
+                    CaptureIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
+                    CaptureIconButton("贴屏", "pin") { owner.commit(.pin) }
+                    CaptureIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                }
+                if !windowed && (!compact || !owner.historical) {
+                    CaptureIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
+                }
+                if !owner.historical {
+                    CaptureIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "record.circle") {
+                        owner.chooseRecording()
                     }
                 }
-                if let canvas = owner.canvas, !owner.picking {
-                    if !windowed { Divider().frame(height: 20) }
-                    MarkupToolbar(canvas: canvas, compact: compact, useCaptureLayout: true,
-                                  reserveCorrection: true, prefs: owner.preferences)
-                    Divider().frame(height: 20)
-                    if !compact {
-                        CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) {
-                            owner.togglePicker()
-                        }
-                        CaptureIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
-                        CaptureIconButton("贴屏", "pin") { owner.commit(.pin) }
-                        CaptureIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                Menu {
+                    if !windowed && compact && owner.historical {
+                        Button("在窗口中编辑") { owner.detachSelection() }
                     }
-                    if !windowed && (!compact || !owner.historical) {
-                        CaptureIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
-                    }
+                    Button("复制识别文字") { owner.recognize(qr: false) }
+                    Button("识别二维码") { owner.recognize(qr: true) }
+                    Button(pickerTitle) { owner.togglePicker() }
+                    Button("AI 模板…") { owner.commit(.ai) }
                     if !owner.historical {
-                        CaptureIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "record.circle") {
-                            owner.chooseRecording()
-                        }
+                        Button(owner.includePins ? "排除贴窗" : "包含贴窗") { owner.togglePins() }
                     }
-                    Menu {
-                        if !windowed && compact && owner.historical {
-                            Button("在窗口中编辑") { owner.detachSelection() }
-                        }
-                        Button("复制识别文字") { owner.recognize(qr: false) }
-                        Button("识别二维码") { owner.recognize(qr: true) }
-                        Button(pickerTitle) { owner.togglePicker() }
-                        Button("AI 模板…") { owner.commit(.ai) }
-                        if !owner.historical {
-                            Button(owner.includePins ? "排除贴窗" : "包含贴窗") { owner.togglePins() }
-                        }
-                        Divider()
-                        Button("贴屏") { owner.commit(.pin) }
-                        Button("收入资料库") { owner.commit(.save) }
-                        Button("另存为 PNG…") { owner.commit(.export) }
-                        Button("美化截图…") { owner.openBeauty() }
-                    } label: {
-                        CaptureMenuLabel()
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
-                    .accessibilityLabel("更多操作")
-                    if showProgress {
-                        ProgressView().controlSize(.small).frame(width: 30, height: 30)
-                            .accessibilityLabel("正在处理截图")
-                    } else {
-                        Button {
-                            owner.commit(.copy)
-                        } label: {
-                            Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(.white).frame(
-                                    width: 30, height: 30
-                                ).background(Color.accentColor, in: Circle())
-                        }
-                        .buttonStyle(.plain).help("复制并保存 ↵").accessibilityLabel("复制并保存")
-                    }
+                    Divider()
+                    Button("贴屏") { owner.commit(.pin) }
+                    Button("收入资料库") { owner.commit(.save) }
+                    Button("另存为 PNG…") { owner.commit(.export) }
+                    Button("美化截图…") { owner.openBeauty() }
+                } label: {
+                    CaptureMenuLabel()
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
+                .accessibilityLabel("更多操作")
+                if showProgress {
+                    ProgressView().controlSize(.small).frame(width: 30, height: 30)
+                        .accessibilityLabel("正在处理截图")
                 } else {
-                    Text(selectionHint)
-                        .font(.callout).padding(.horizontal, 5)
-                    CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) { owner.togglePicker() }
-                    if !owner.historical {
-                        CaptureIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
+                    Button {
+                        owner.commit(.copy)
+                    } label: {
+                        Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white).frame(
+                                width: 30, height: 30
+                            ).background(Color.accentColor, in: Circle())
                     }
+                    .buttonStyle(.plain).help("复制并保存 ↵").accessibilityLabel("复制并保存")
+                }
+            } else {
+                Text(selectionHint)
+                    .font(.callout).padding(.horizontal, 5)
+                CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) { owner.togglePicker() }
+                if !owner.historical {
+                    CaptureIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
                 }
             }
-            // Clear glass needs light glyphs, but native menus and popovers
-            // draw their own backgrounds and must use the window's appearance.
-            .environment(\.colorScheme, hostScheme)
-            .padding(4).floatingGlass(radius: 19, backdrop: backdrop).disabled(owner.busy)
         }
+        // Clear glass needs light glyphs, but native menus and popovers
+        // draw their own backgrounds and must use the window's appearance.
+        .environment(\.colorScheme, hostScheme)
+        .padding(4).floatingGlass(radius: 19, backdrop: backdrop).disabled(owner.busy)
         .padding(7)
     }
 }

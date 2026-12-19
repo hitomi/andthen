@@ -7,6 +7,7 @@ import Combine
     @Published var tool: CaptureTool = .select {
         didSet {
             if editingText, !finishText() { tool = oldValue; return }
+            dismissSizeHint()
             setStyleEditing(false)
             selected = nil
             gesture = nil
@@ -40,6 +41,9 @@ import Combine
     private var past = [[CaptureMark]](), future = [[CaptureMark]]()
     private var watermark: Data?
     private var styleOrigin: [CaptureMark]?
+    private var wheelEdit: (id: UUID, revision: Int, time: TimeInterval)?
+    private var wheelHint: MarkupWheelHint?
+    private var numberPreview: CaptureMark?
     private enum Handle { case start, end }
     private struct Gesture {
         var down: CGPoint
@@ -161,6 +165,7 @@ import Combine
 
     func reframe(image: CGImage, scale: CGFloat, offset: CGPoint,
                  remapMask: (CaptureMark, inout CaptureMark) -> Void = { _, _ in }) {
+        dismissSizeHint()
         setStyleEditing(false)
         func transform(_ value: [CaptureMark]) -> [CaptureMark] {
             value.map { old in
@@ -219,6 +224,7 @@ import Combine
         changed()
     }
     private func finishInteraction() {
+        dismissSizeHint()
         setStyleEditing(false)
         if gesture != nil {
             gesture = nil
@@ -285,6 +291,72 @@ import Combine
             redraw()
         }
     }
+    func dismissSizeHint() {
+        wheelEdit = nil
+        wheelHint?.hide()
+        wheelHint = nil
+        if numberPreview != nil {
+            numberPreview = nil
+            redraw()
+        }
+    }
+
+    @discardableResult func adjustSize(_ event: NSEvent, at point: CGPoint,
+                                       pixelsPerPoint: CGFloat, host: NSView) -> Bool {
+        guard let steps = MarkupSize.steps(for: event), let size = MarkupSize(activeTool),
+              !hasUnfinishedEdit, pixelsPerPoint > 0 else { return false }
+        var target = selected
+        // A freshly placed number does not require a trip to the select tool.
+        if tool == .number, let index = hit(point, scale: pixelsPerPoint),
+           markup.marks[index].tool == .number {
+            target = index
+        }
+        let key = size.property
+        let old = target.map { markup.marks[$0].style[keyPath: key] } ?? style[keyPath: key]
+        let value = size.adjusted(old, steps: steps)
+        if style[keyPath: key] != value { style[keyPath: key] = value }
+        if let target {
+            let hadPreview = numberPreview != nil
+            numberPreview = nil
+            if value != old {
+                let id = markup.marks[target].id
+                let time = event.timestamp
+                // Commit immediately so Copy/Save also works during a burst.
+                // Only the first tick in the burst needs a new undo snapshot.
+                let continuing = wheelEdit.map {
+                    $0.id == id && $0.revision == revision && (0...0.4).contains(time - $0.time)
+                } ?? false
+                if !continuing {
+                    past.append(markup.marks)
+                    future.removeAll()
+                }
+                markup.marks[target].style[keyPath: key] = value
+                // Rolling back to the original size must not leave a no-op undo.
+                let restored = continuing && past.last?[target].style[keyPath: key] == value
+                if restored { past.removeLast() }
+                changed()
+                wheelEdit = restored ? nil : (id, revision, time)
+            } else if hadPreview {
+                redraw()
+            }
+        } else {
+            wheelEdit = nil
+            if tool == .number {
+                numberPreview = CaptureMark(tool: .number, start: point, end: point, text: String(nextNumber), style: style)
+                redraw()
+            }
+        }
+        let hint = wheelHint ?? MarkupWheelHint(rootView: FloatingFeedback(text: ""))
+        wheelHint = hint
+        let label = size.title + " " + Double(value).formatted(.number.precision(.fractionLength(0...1)))
+        let clearance = activeTool == .number ? max(28, value * 0.9 / pixelsPerPoint + 8) : 28
+        hint.show(label, in: host, near: host.convert(event.locationInWindow, from: nil),
+                  clearance: clearance) { [weak self] in
+            self?.dismissSizeHint()
+        }
+        return true
+    }
+
     func acceptCorrection() {
         guard finishText() else { return }
         guard let corrected = markup.marks.last?.corrected() else { return }
@@ -594,6 +666,12 @@ import Combine
                 image = try textBackdrop ?? rendered()
             }
             context.draw(image, in: CGRect(origin: .zero, size: size))
+            if let numberPreview {
+                context.saveGState()
+                context.setAlpha(0.75)
+                try MarkupRenderer.draw(numberPreview, in: context, source: base)
+                context.restoreGState()
+            }
             if let overlay {
                 try MarkupRenderer.draw(overlay, in: context, source: base)
                 for mark in markup.marks where mark.tool == .mask {
@@ -628,6 +706,12 @@ import Combine
             x: p.x * base.captureSize.width / bounds.width,
             y: p.y * base.captureSize.height / bounds.height)
     }
+    override func scrollWheel(with event: NSEvent) {
+        if !bounds.isEmpty, adjustSize(event, at: local(event),
+                                       pixelsPerPoint: base.captureSize.width / bounds.width, host: self) { return }
+        super.scrollWheel(with: event)
+    }
+
     override func mouseDown(with e: NSEvent) {
         if editingText { finishText(); return }
         window?.makeFirstResponder(self)

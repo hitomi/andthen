@@ -157,9 +157,6 @@ struct FollowUpLibrary: View {
 
     @ViewBuilder private var detail: some View {
         VStack(spacing: 0) {
-            if let issue = catalog.issue ?? editor.ai.issue ?? editor.scripts.error {
-                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).padding(10)
-            }
             switch editor.draft {
             case .ai(let draft):
                 TemplateEditor(controller: editor.ai, draft: draft).id(ObjectIdentifier(draft))
@@ -171,6 +168,7 @@ struct FollowUpLibrary: View {
                                        description: Text("点右上角的加号新建 AI 模板或本地脚本。"))
             }
         }
+        .floatingFeedback(catalog.issue ?? editor.ai.issue ?? editor.scripts.error, alignment: .bottom, persistent: true)
     }
 }
 

@@ -343,11 +343,6 @@ struct StorageManagementView: View {
 
     var body: some View {
         Form {
-            if !activity.status.isEmpty {
-                Section {
-                    Text(activity.status).font(.callout).textSelection(.enabled)
-                }
-            }
             if !summary.issues.isEmpty {
                 Section("需要核对") {
                     ForEach(Array(summary.issues.enumerated()), id: \.offset) { _, issue in
@@ -370,6 +365,7 @@ struct StorageManagementView: View {
             }
         }
         .formStyle(.grouped).disabled(activity.busy)
+        .floatingFeedback(activity.status, progress: activity.busy) { activity.status = "" }
         // A confirmation can be launched from the bottom of a long, scrolled list.
         // Start at the report when its verified result becomes available.
         .id(activity.section == 0 ? activity.transfer?.id.uuidString ?? "volumes"

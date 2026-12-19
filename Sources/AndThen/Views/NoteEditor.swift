@@ -21,24 +21,27 @@ struct NoteEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let message = model.noteErrors[item.id] {
-                Text(message).foregroundStyle(.secondary).lineLimit(3).help(message)
-                HStack {
-                    Button("重试保存") { model.flush(item.id) }
-                    Button("另存为新笔记") { model.saveNoteCopy(item.id) }
-                }.controlSize(.small).disabled(composing)
-            }
-            editor.focused($editing)
-                .overlay(alignment: .topLeading) {
-                    if content.wrappedValue.isEmpty && !composing {
-                        Text("标题").font(.system(size: 23, weight: .semibold))
-                            .foregroundStyle(.tertiary).padding(9).allowsHitTesting(false)
-                    }
+        editor.focused($editing)
+            .overlay(alignment: .topLeading) {
+                if content.wrappedValue.isEmpty && !composing {
+                    Text("标题").font(.system(size: 23, weight: .semibold))
+                        .foregroundStyle(.tertiary).padding(9).allowsHitTesting(false)
                 }
-        }
-        .onAppear { if content.wrappedValue.isEmpty { editing = true } }
-        .onDisappear { model.flush(item.id) }
+            }
+            .overlay(alignment: .bottom) {
+                if let message = model.noteErrors[item.id] {
+                    VStack(spacing: 8) {
+                        Text(message).font(.callout).lineLimit(3).help(message)
+                        HStack {
+                            Button("重试保存") { model.flush(item.id) }
+                            Button("另存为新笔记") { model.saveNoteCopy(item.id) }
+                        }.controlSize(.small).disabled(composing)
+                    }
+                    .padding(12).feedbackSurface().padding(8)
+                }
+            }
+            .onAppear { if content.wrappedValue.isEmpty { editing = true } }
+            .onDisappear { model.flush(item.id) }
     }
 
     private static func style(_ editor: NSTextView, initial: Bool) {

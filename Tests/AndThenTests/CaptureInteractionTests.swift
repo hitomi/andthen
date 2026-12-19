@@ -154,6 +154,31 @@ import XCTest
         }
     }
 
+    func testWheelRequiresPointerInsideSelectionOnPortraitScreen() async throws {
+        try await isolated { owner, _ in
+            _ = NSApplication.shared
+            let desktop = try scene()
+            let start = CGPoint(x: -80, y: 20)
+            try owner.prepareSelection(desktop, repeatLast: false, pointer: start, includingPins: false)
+            owner.begin(at: start)
+            owner.end(at: CGPoint(x: -20, y: 110))
+            let canvas = try XCTUnwrap(owner.canvas)
+            canvas.tool = .number
+            let panel = CapturePanel(frame: left.frame, level: 2)
+            defer { panel.close() }
+            let backdrop = CaptureBackdrop(display: desktop.displays[1], controller: owner)
+            panel.contentView = backdrop
+            let wheel = MarkupTestWheel()
+            wheel.hostWindow = panel
+            wheel.point = panel.convertPoint(fromScreen: CGPoint(x: -10, y: 15))
+            backdrop.scrollWheel(with: wheel)
+            XCTAssertEqual(canvas.style.fontSize, 30)
+            wheel.point = panel.convertPoint(fromScreen: CGPoint(x: -50, y: 65))
+            backdrop.scrollWheel(with: wheel)
+            XCTAssertEqual(canvas.style.fontSize, 28)
+        }
+    }
+
     func testCameraHoverRevealsLiveDesktopAndReleaseRestoresFreeze() async throws {
         try await isolated { owner, _ in
             _ = NSApplication.shared
