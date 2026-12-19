@@ -56,20 +56,12 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         return c
     }
 
-    private func until(_ condition: () async -> Bool) async throws {
-        for _ in 0..<200 {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        throw AIError("等待模拟请求超时")
-    }
-
     private func begin(_ c: AIController) async throws -> AISession {
         let s = c.makeSession(AIInput())
         s.question = "第一次"
         c.request(s)
         c.confirm(s)
-        try await until { await self.service.waiting(1) }
+        try await waitUntil { await self.service.waiting(1) }
         return s
     }
 
@@ -84,15 +76,15 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         guard !s.busy else { return }
         s.question = "第二次"
         c.request(s)
-        try await until { await self.service.waiting(2) }
+        try await waitUntil { await self.service.waiting(2) }
         await service.finish(1)
-        try await until { await self.service.returned.contains(1) }
+        try await waitUntil { await self.service.returned.contains(1) }
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(c.isRunning(s.id))
         XCTAssertTrue(s.busy)
         XCTAssertEqual(s.history.last?.status, .running)
         await service.finish(2)
-        try await until { !s.busy }
+        try await waitUntil { !s.busy }
         let saved = try AIConversation.decode(XCTUnwrap(c.store.item(id: s.id)))
         XCTAssertEqual(saved.turns.map(\.status), [.stopped, .complete])
         XCTAssertEqual(saved.turns.map(\.answer), ["开头1中段1", "开头2中段2结尾2"])
@@ -103,7 +95,7 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         let c = try controller()
         let old = try await begin(c)
         await service.finish(1)
-        try await until { !old.busy }
+        try await waitUntil { !old.busy }
         let row = try XCTUnwrap(c.store.item(id: old.id))
         XCTAssertTrue(c.session(item: row, draftID: nil) === old)
         var other = try AIConversation.decode(row)
@@ -114,10 +106,10 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         XCTAssertFalse(active === old)
         active.question = "重开后继续"
         c.request(active)
-        try await until { await self.service.waiting(2) }
+        try await waitUntil { await self.service.waiting(2) }
         c.stop(old)
         await service.finish(2)
-        try await until { !active.busy }
+        try await waitUntil { !active.busy }
         XCTAssertEqual(active.history.last?.status, .complete)
         XCTAssertEqual(active.history.last?.answer, "开头2中段2结尾2")
     }
@@ -127,7 +119,7 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         let s = try await begin(c)
         try c.store.db.run("PRAGMA query_only=ON")
         await service.finish(1)
-        try await until { !s.busy }
+        try await waitUntil { !s.busy }
         XCTAssertTrue(s.unsaved)
         XCTAssertNotNil(s.error)
         s.question = "草稿"
@@ -156,7 +148,7 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         XCTAssertFalse(s.busy)
         XCTAssertFalse(c.hasRunningTasks)
         await service.finish(1)
-        try await until { await self.service.returned.contains(1) }
+        try await waitUntil { await self.service.returned.contains(1) }
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(s.history.last?.answer, oldText)
         XCTAssertNil(c.session(item: row, draftID: nil))
@@ -175,12 +167,12 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         s.question = "解释"
         c.request(s)
         c.confirm(s)
-        try await until { release != nil }
+        try await waitUntil { release != nil }
         c.stop(s)
         c.request(s)
         c.confirm(s)
         release?.resume()
-        try await until { !s.busy }
+        try await waitUntil { !s.busy }
         XCTAssertEqual(s.question, "解释")
         XCTAssertNil(s.input.beforeSend)
         XCTAssertFalse(c.hasRunningTasks)
@@ -189,9 +181,9 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         XCTAssertEqual(calls, 0)
         c.request(s)
         c.confirm(s)
-        try await until { await self.service.waiting(1) }
+        try await waitUntil { await self.service.waiting(1) }
         await service.finish(1)
-        try await until { !s.busy }
+        try await waitUntil { !s.busy }
         XCTAssertEqual(saves, 1)
         XCTAssertEqual(s.history.map(\.status), [.complete])
     }
@@ -211,7 +203,7 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         XCTAssertTrue(c.flushHistoryForExit())
         XCTAssertFalse(s.unsaved)
         await service.finish(1)
-        try await until { await self.service.returned.contains(1) }
+        try await waitUntil { await self.service.returned.contains(1) }
         let stored = try AIConversation.decode(XCTUnwrap(c.store.item(id: s.id)))
         XCTAssertEqual(stored.turns.map(\.status), [.stopped])
         XCTAssertEqual(stored.turns.last?.answer, "开头1中段1")

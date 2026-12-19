@@ -19,13 +19,8 @@ private actor DirectAnswerProbe: AITransport {
     }
 }
 
-@MainActor final class AIDirectAnswerTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+@MainActor final class AIDirectAnswerTests: TemporaryRootTestCase {
     private let transport = DirectAnswerProbe()
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     private func open() throws -> AIController {
         try AIController(store: LibraryStore(root: root), credentials: DirectAnswerVault(), transport: transport)
@@ -44,7 +39,7 @@ private actor DirectAnswerProbe: AITransport {
 
     private func complete(_ session: AISession, _ controller: AIController) async throws -> AITurn {
         if session.review != nil { controller.confirm(session) }
-        for _ in 0..<300 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         XCTAssertNil(session.error)
         let turn = try XCTUnwrap(session.history.last)
@@ -152,7 +147,7 @@ private actor DirectAnswerProbe: AITransport {
         await transport.reply([" ", "\r\n", "　", "\t"])
         controller.request(s)
         controller.confirm(s)
-        for _ in 0..<300 where s.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !s.busy }
         XCTAssertFalse(s.busy)
         let first = try XCTUnwrap(s.history.first)
         XCTAssertEqual(first.status, .failed)

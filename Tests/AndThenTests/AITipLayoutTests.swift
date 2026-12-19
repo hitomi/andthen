@@ -3,32 +3,7 @@ import XCTest
 
 @testable import AndThen
 
-private struct TipLayoutStub: AITransport, AICredentials {
-    func key(serviceID: UUID, endpoint: URL) throws -> String? { throw AIError("不访问凭据") }
-    func write(_ key: String?, serviceID: UUID, endpoint: URL) throws { throw AIError("不访问凭据") }
-    func complete(
-        _ request: AIRequest, credentials: any AICredentials, receive: @escaping @Sendable (String) async -> Void
-    ) async throws { throw AIError("不发送请求") }
-}
-
 @MainActor final class AITipLayoutTests: XCTestCase {
-    private let cjk = String(repeating: "海面刚亮，桅杆在潮声里轻轻晃动。岸上的渔民收起渔网，等第一艘渡轮靠岸。\n", count: 28)
-    private let address = "https://harbor.invalid/" + String(repeating: "MnBv42pz", count: 68) + "/coast"
-    private func controller() throws -> AIController {
-        _ = NSApplication.shared
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
-        let controller = AIController(
-            store: try LibraryStore(root: dir), credentials: TipLayoutStub(), transport: TipLayoutStub())
-        var settings = controller.settings
-        settings.services = [
-            AIService(name: "海岸工作室", address: address, models: [AIModel(name: "Harbor Translation")])
-        ]
-        settings.defaultModelID = settings.targets.first?.id
-        try controller.saveSettings(settings)
-        return controller
-    }
-
     private func measure(_ panel: AITextPanel, _ name: String) async throws -> CGSize {
         let view = try XCTUnwrap(panel.contentView)
         for _ in 0..<4 {
@@ -56,13 +31,13 @@ private struct TipLayoutStub: AITransport, AICredentials {
     }
 
     func testLongAddressCJKAndLongUnbrokenResultStayInsideTip() async throws {
-        let ai = try controller()
-        let input = AIInput(text: cjk, origin: "划词")
+        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
+        let input = AIInput(text: AILayoutFixture.cjk, origin: "划词")
         let session = ai.makeSession(input, templateID: ai.templates[0].id)
         let panel = ai.makeTextPanel(for: session, near: CGRect(x: 440, y: 460, width: 110, height: 15))
         defer { panel.close() }
         let review = try XCTUnwrap(session.review)
-        XCTAssertTrue(review.target.address.hasPrefix(address))
+        XCTAssertTrue(review.target.address.hasPrefix(AILayoutFixture.address))
         let preview = try await measure(panel, "review")
         XCTAssertEqual(preview.width, 316)
         XCTAssertLessThanOrEqual(preview.height, 385)
@@ -85,7 +60,7 @@ private struct TipLayoutStub: AITransport, AICredentials {
         XCTAssertLessThan(short.width, 250)
         XCTAssertEqual(short.height, 38)
         XCTAssertTrue(try scrollingAreas(panel).isEmpty)
-        for (name, text) in [("cjk", cjk), ("url", address)] {
+        for (name, text) in [("cjk", AILayoutFixture.cjk), ("url", AILayoutFixture.address)] {
             session.conversation?.turns[0].answer = text
             let size = try await measure(panel, name)
             XCTAssertEqual(size.width, 316)
@@ -99,7 +74,7 @@ private struct TipLayoutStub: AITransport, AICredentials {
         panel.appearance = NSAppearance(named: .darkAqua)
         session.conversation?.turns[0].answer = ""
         _ = try await measure(panel, "dark-failure")
-        session.conversation?.turns[0].failure = cjk
+        session.conversation?.turns[0].failure = AILayoutFixture.cjk
         _ = try await measure(panel, "detail")
         XCTAssertEqual(try scrollingAreas(panel).count, 1)
         session.conversation?.turns[0].status = .running
@@ -121,17 +96,17 @@ private struct TipLayoutStub: AITransport, AICredentials {
     }
 
     func testFocusedPanelOnlyShortcutsNeverSendOrOverwriteSelectedText() async throws {
-        let ai = try controller()
+        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         var copied = [String]()
         var opened = [UUID]()
         ai.onCopy = { copied.append($0) }
         ai.onOpen = { if let id = $0 { opened.append(id) } }
-        let input = AIInput(text: cjk, origin: "划词")
+        let input = AIInput(text: AILayoutFixture.cjk, origin: "划词")
         let session = ai.makeSession(input, templateID: ai.templates[1].id)
         let target = try XCTUnwrap(ai.settings.targets.first)
         let turn = AITurn(
-            target: target, prompt: AIPrompt(before: cjk), context: [], status: .failed,
-            answer: address, failure: "连接中断")
+            target: target, prompt: AIPrompt(before: AILayoutFixture.cjk), context: [], status: .failed,
+            answer: AILayoutFixture.address, failure: "连接中断")
         session.conversation = AIConversation(
             id: session.id, origin: "划词", template: session.template, turns: [turn])
         let panel = ai.makeTextPanel(for: session, near: .zero)
@@ -150,7 +125,7 @@ private struct TipLayoutStub: AITransport, AICredentials {
         XCTAssertFalse(panel.handleKey(retry))
         session.busy = false
         XCTAssertTrue(panel.handleKey(copy))
-        XCTAssertEqual(copied, [address])
+        XCTAssertEqual(copied, [AILayoutFixture.address])
         XCTAssertTrue(panel.handleKey(retry))
         XCTAssertEqual(session.review?.prompt, turn.prompt)
         XCTAssertEqual(session.review?.retryOf, turn.id)
@@ -167,7 +142,7 @@ private struct TipLayoutStub: AITransport, AICredentials {
     }
 
     func testEscapeClosesOnlyTheAddressedTipWithoutSubmittingAReview() async throws {
-        let ai = try controller()
+        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let session = ai.makeSession(AIInput(text: "first light"), templateID: ai.templates[0].id)
         let panel = ai.makeTextPanel(for: session, near: .zero)
         defer { panel.close() }

@@ -1,14 +1,9 @@
 import XCTest
 @testable import AndThen
 
-final class PinPlacementIntegrityTests: XCTestCase {
+final class PinPlacementIntegrityTests: TemporaryRootTestCase {
     private let main = PinScreen(id: "main", area: CGRect(x: 0, y: 0, width: 3840, height: 2160))
     private let lower = PinScreen(id: "lower", area: CGRect(x: 0, y: -1600, width: 2560, height: 1600))
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testFoldedDropUsesPhysicalOverlapBeforeAvoidingTheDock() throws {
         let left = PinScreen(id: "left", area: CGRect(x: -2154, y: -1674, width: 2148, height: 3800),

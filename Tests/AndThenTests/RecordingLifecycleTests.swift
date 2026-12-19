@@ -88,17 +88,6 @@ import XCTest
         return try RecordingLocation.nextFile(in: folder)
     }
 
-    private func until(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !condition() {
-            guard ContinuousClock.now < deadline else {
-                XCTFail("未收到预期的录屏事件", file: file, line: line)
-                throw RecordingIssue.stream
-            }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-    }
-
     func testWriterStartupDeadlineStillAppliesAfterStreamStarts() async throws {
         let fixture = RecordingFixture()
         fixture.stream.sendsWriterStart = false
@@ -107,12 +96,12 @@ import XCTest
         fixture.timing.finish = .milliseconds(60)
         let url = try destination()
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 1 }
+        try await waitUntil { fixture.stream.checks > 1 }
         XCTAssertFalse(fixture.status.contains("00:15 · 静音"))
         // Even a playable file cannot take the place of a missing writer callback.
         try await writeSilentRecording(to: url)
         let before = try Data(contentsOf: url)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertFalse(fixture.controller.isActive)
         XCTAssertEqual(fixture.stream.stops, 1)
         XCTAssertTrue(fixture.controller.warning?.fullMessage.contains("写入超时") == true)
@@ -131,16 +120,16 @@ import XCTest
         let url = try destination()
         try await writeSilentRecording(to: url)
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 2 }
+        try await waitUntil { fixture.stream.checks > 2 }
         XCTAssertEqual(fixture.status.last, "准备录制…")
         fixture.stream.writer?.writerStarted()
-        try await until { fixture.status.contains("00:07 · 静音") }
+        try await waitUntil { fixture.status.contains("00:07 · 静音") }
         try await Task.sleep(for: .milliseconds(320))
         XCTAssertEqual(fixture.stream.stops, 0)
         XCTAssertEqual(fixture.status.filter { $0 == "00:07 · 静音" }.count, 1)
         fixture.controller.stop()
         fixture.events.first?(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertEqual(fixture.saved, [url])
         XCTAssertNil(fixture.controller.warning)
     }
@@ -154,15 +143,15 @@ import XCTest
         fixture.stream.startGate = gate
         let first = fixture.stream
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         let late = try XCTUnwrap(fixture.events.first)
         late(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         fixture.stream = TestRecordingStream()
         let next = try destination()
         try await writeSilentRecording(to: next)
         fixture.controller.begin(fixture.target, url: next)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         late(.streamStopped("前一段系统已停止"))
         gate.release()
         try await Task.sleep(for: .milliseconds(50))
@@ -171,7 +160,7 @@ import XCTest
         XCTAssertFalse(fixture.controller.isSaving)
         fixture.controller.stop()
         fixture.events.last?(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertEqual(fixture.saved, [url, next])
         XCTAssertEqual(fixture.stream.stops, 1)
     }
@@ -187,7 +176,7 @@ import XCTest
         try manager.moveItem(at: folder, to: url.deletingLastPathComponent().appendingPathComponent("旧盘"))
         try manager.createDirectory(at: folder, withIntermediateDirectories: false)
         fixture.controller.begin(fixture.target, url: output)
-        try await until { !fixture.controller.isActive || !fixture.events.isEmpty }
+        try await waitUntil { !fixture.controller.isActive || !fixture.events.isEmpty }
         XCTAssertTrue(fixture.events.isEmpty)
         XCTAssertEqual(fixture.stream.starts, 0)
         XCTAssertFalse(fixture.controller.isActive)
@@ -253,7 +242,7 @@ import XCTest
         fixture.stream.startGate = gate
         let recorder = fixture.controller
         recorder.begin(fixture.target, url: first)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         let old = try XCTUnwrap(fixture.events.first)
         let oldStop = recorder.stopAction
         recorder.stop()
@@ -261,26 +250,26 @@ import XCTest
         XCTAssertTrue(recorder.isSaving)
         XCTAssertEqual(fixture.stream.stops, 0)
         gate.release()
-        try await until { fixture.stream.stops == 1 }
+        try await waitUntil { fixture.stream.stops == 1 }
         old(.writerFinished)
         old(.writerFinished)
-        try await until { !recorder.isActive }
+        try await waitUntil { !recorder.isActive }
         XCTAssertEqual(fixture.stream.stops, 1)
         XCTAssertEqual(fixture.saved, [first])
         XCTAssertNil(fixture.status.last ?? nil)
 
         fixture.stream = TestRecordingStream()
         recorder.begin(fixture.target, url: second)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         oldStop()
         old(.streamStopped("上一段已停止"))
         old(.writerFailed("上一段写入失败"))
         XCTAssertFalse(recorder.isSaving)
         XCTAssertEqual(fixture.messages.count, 1)
         recorder.stop()
-        try await until { fixture.stream.stops == 1 }
+        try await waitUntil { fixture.stream.stops == 1 }
         fixture.events.last?(.writerFinished)
-        try await until { !recorder.isActive }
+        try await waitUntil { !recorder.isActive }
         XCTAssertEqual(fixture.saved, [first, second])
         XCTAssertNil(recorder.warning)
         XCTAssertEqual(fixture.messages.count, 2)
@@ -294,11 +283,11 @@ import XCTest
         defer { gate.release() }
         fixture.stream.startGate = gate
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         fixture.events.first?(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         gate.release()
-        try await until { fixture.stream.stops == 1 }
+        try await waitUntil { fixture.stream.stops == 1 }
         XCTAssertEqual(fixture.stream.checks, 0)
         XCTAssertEqual(fixture.saved, [url])
         XCTAssertTrue(fixture.messages.first?.contains("意外中断") == true)
@@ -312,11 +301,11 @@ import XCTest
         defer { gate.release() }
         fixture.stream.startGate = gate
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         let event = try XCTUnwrap(fixture.events.first)
         event(.streamStopped("目标关闭"))
         event(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         gate.release()
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(fixture.stream.stops, 0)
@@ -329,11 +318,11 @@ import XCTest
         let url = try destination()
         try await writeSilentRecording(to: url)
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         let event = try XCTUnwrap(fixture.events.first)
         event(.writerFailed("空间不足"))
         event(.writerFinished)
-        try await until { !fixture.controller.isActive && fixture.stream.stops == 1 }
+        try await waitUntil { !fixture.controller.isActive && fixture.stream.stops == 1 }
         XCTAssertEqual(fixture.saved, [url])
         XCTAssertEqual(fixture.messages.count, 1)
         XCTAssertTrue(fixture.messages.first?.contains("空间不足") == true)
@@ -347,13 +336,13 @@ import XCTest
         fixture.target.audio.system = true
         fixture.controller.onFinish = { _, _, _ in throw LibraryError.conflict("目录已更改") }
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         let event = try XCTUnwrap(fixture.events.first)
         event(.streamStopped("显示器断开"))
         XCTAssertTrue(fixture.controller.isSaving)
         XCTAssertTrue(fixture.messages.isEmpty)
         event(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertEqual(fixture.stream.stops, 0)
         let report = try XCTUnwrap(fixture.messages.first)
         for part in ["显示器断开", "保留", "音轨", "目录已更改", url.path] {
@@ -379,19 +368,19 @@ import XCTest
         stream.refreshGate = gate
         stream.elapsed = .nan
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         XCTAssertEqual(fixture.status.last, "00:00 · 静音")
         stream.elapsed = 61.8
         let before = stream.checks
-        try await until { stream.checks >= before + 3 }
+        try await waitUntil { stream.checks >= before + 3 }
         XCTAssertEqual(fixture.status.filter { $0 == "01:01 · 静音" }.count, 1)
         stream.elapsed = .infinity
         stream.moved = true
-        try await until { stream.stops == 1 }
+        try await waitUntil { stream.stops == 1 }
         XCTAssertEqual(stream.refreshes, 1)
         gate.release()
         fixture.events.last?(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertEqual(fixture.saved, [url])
         XCTAssertTrue(fixture.messages.first?.contains("移出") == true)
     }
@@ -402,9 +391,9 @@ import XCTest
         let url = try destination()
         try await writeSilentRecording(to: url)
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         fixture.controller.stop()
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         fixture.events.last?(.writerFailed("迟到"))
         XCTAssertEqual(fixture.stream.stops, 1)
         XCTAssertEqual(fixture.saved, [url])
@@ -421,8 +410,8 @@ import XCTest
         let url = try destination()
         try await writeSilentRecording(to: url)
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { gate.waiting }
+        try await waitUntil { !fixture.controller.isActive }
         gate.release()
         await Task.yield()
         XCTAssertEqual(fixture.stream.starts, 0)
@@ -451,10 +440,10 @@ import XCTest
             try await LibraryMedia.register(output, cover: cover, store: store)
         }
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         fixture.controller.stop()
         fixture.events.first?(.writerFinished)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         XCTAssertTrue(fixture.controller.isActive)
         XCTAssertTrue(fixture.controller.isSaving)
         fixture.controller.begin(fixture.target, url: try destination())
@@ -465,7 +454,7 @@ import XCTest
         try handle.write(contentsOf: Data([0]))
         try handle.close()
         gate.release()
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertTrue(try store.items(kind: .recording).isEmpty)
         XCTAssertTrue(fixture.controller.warning?.title.contains("已变化") == true)
         XCTAssertEqual(fixture.stream.stops, 1)
@@ -487,8 +476,8 @@ import XCTest
             await gate.wait()
             return first
         }) { _, url in submitted.append(url) }
-        try await until { gate.waiting }
-        try await until { draft.checking == nil }
+        try await waitUntil { gate.waiting }
+        try await waitUntil { draft.checking == nil }
         XCTAssertTrue(draft.folderError?.contains("超时") == true)
         XCTAssertTrue(submitted.isEmpty)
         XCTAssertEqual(draft.region, plan.bounds)
@@ -511,11 +500,11 @@ import XCTest
         var rejected = false
         fixture.controller.onSetupFailure = { _ in rejected = true }
         fixture.controller.begin(fixture.target, url: url)
-        try await until { gate.waiting }
+        try await waitUntil { gate.waiting }
         try await writeSilentRecording(to: url)
         let other = try Data(contentsOf: url)
         gate.release()
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertTrue(rejected)
         XCTAssertTrue(fixture.saved.isEmpty)
         XCTAssertFalse(fixture.messages.contains { $0.contains("已保存") })
@@ -530,13 +519,13 @@ import XCTest
         let url = try RecordingLocation.nextFile(in: folder)
         try await writeSilentRecording(to: url)
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         try FileManager.default.moveItem(at: folder, to: root.appendingPathComponent("原目录"))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try await writeSilentRecording(to: url)
         fixture.controller.stop()
         fixture.events.first?(.writerFinished)
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         XCTAssertTrue(fixture.saved.isEmpty)
         XCTAssertFalse(fixture.messages.contains { $0.contains("已保存") })
         XCTAssertTrue(fixture.messages.first?.contains(url.path) == true)
@@ -549,10 +538,10 @@ import XCTest
         fixture.timing.finish = .milliseconds(40)
         let url = try destination()
         fixture.controller.begin(fixture.target, url: url)
-        try await until { fixture.stream.checks > 0 }
+        try await waitUntil { fixture.stream.checks > 0 }
         try await writeSilentRecording(to: url)
         fixture.controller.stopAction()
-        try await until { !fixture.controller.isActive }
+        try await waitUntil { !fixture.controller.isActive }
         fixture.events.first?(.writerFinished)
         XCTAssertEqual(fixture.stream.stops, 1)
         XCTAssertTrue(fixture.saved.isEmpty)

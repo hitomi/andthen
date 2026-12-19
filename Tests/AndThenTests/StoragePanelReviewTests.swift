@@ -5,19 +5,12 @@ import XCTest
 @testable import AndThen
 
 final class StoragePanelReviewTests: XCTestCase {
-    private func folder() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return root
-    }
-
     @discardableResult private func save(_ byte: UInt8, to store: LibraryStore) throws -> UUID {
         try store.saveWithImages(.init(kind: .capture), image: Data(repeating: byte, count: 32000)).id
     }
 
     func testRestoredRowsDescribeTheVerifiedCopyAndDistinguishChangedOriginal() throws {
-        let root = try folder()
+        let root = try makeTestDirectory()
         let store = try LibraryStore(root: root.appendingPathComponent("当前资料库"))
         let first = try save(3, to: store)
         try save(8, to: store)
@@ -39,7 +32,7 @@ final class StoragePanelReviewTests: XCTestCase {
 
 extension StoragePanelReviewTests {
     func testReconnectTargetsOnlyNewLibraryAndRequiresTheSelectedVolume() throws {
-        let root = try folder()
+        let root = try makeTestDirectory()
         let store = try LibraryStore(root: root.appendingPathComponent("当前资料库"))
         try save(2, to: store)
         let sealed = try XCTUnwrap(store.sealVolume())
@@ -66,7 +59,7 @@ extension StoragePanelReviewTests {
 
     @MainActor func testSmallWindowWithRestoredMissingVolumeAndPendingMigration() async throws {
         _ = NSApplication.shared
-        let root = try folder()
+        let root = try makeTestDirectory()
         let store = try LibraryStore(root: root.appendingPathComponent("旅行手记"))
         let id = try save(2, to: store)
         try save(5, to: store)
@@ -81,7 +74,7 @@ extension StoragePanelReviewTests {
                                                   confirmed: report.rows[0].volume)
         let plan = StorageTransfer(volume: sealed, folder: destination)
         activity.startTransfer(plan, store: store)
-        for _ in 0..<250 where activity.busy || activity.refreshing { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !activity.busy && !activity.refreshing }
         XCTAssertEqual(activity.transfer?.id, plan.id)
         let host = WindowHost()
         let view = StorageManagementView(store: store, activity: activity,

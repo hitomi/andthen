@@ -1,15 +1,10 @@
 import XCTest
 @testable import AndThen
 
-final class PinLayoutRecoveryTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class PinLayoutRecoveryTests: TemporaryRootTestCase {
     private let main = PinScreen(id: "main", area: CGRect(x: 0, y: 0, width: 1920, height: 1080))
     private let portrait = PinScreen(id: "portrait", area: CGRect(x: -720, y: -420, width: 720, height: 1280))
     private let lower = PinScreen(id: "lower", area: CGRect(x: 0, y: -700, width: 900, height: 700))
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testComparisonUsesFreeCornerInsteadOfStackingOverSourceAndInspector() {
         let source = CGRect(x: 150, y: -600, width: 420, height: 280)

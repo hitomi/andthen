@@ -18,13 +18,7 @@ import XCTest
     }
 }
 
-final class ClipboardIntegrityTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class ClipboardIntegrityTests: TemporaryRootTestCase {
     @MainActor private func text(_ text: String, source: String? = nil, html: String? = nil) -> NSPasteboardItem {
         let item = NSPasteboardItem()
         XCTAssertTrue(item.setString(text, forType: .string))
@@ -86,21 +80,37 @@ final class ClipboardIntegrityTests: XCTestCase {
     }
 
     @MainActor func testDeleteDuringTargetValidationCannotWriteStaleHistoryContent() throws {
+        try verifyDeletionDuringValidation(afterWrite: false)
+    }
+
+    @MainActor func testDeleteDuringFinalTargetCheckCannotDispatchToTarget() throws {
+        try verifyDeletionDuringValidation(afterWrite: true)
+    }
+
+    @MainActor private func verifyDeletionDuringValidation(afterWrite: Bool) throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let access = SystemPasteboard(board)
         let store = try LibraryStore(root: root)
         let engine = ClipboardEngine(store: store, board: access)
         defer { engine.stop() }
-        let item = try store.addClipboard(LibraryItem(kind: .clipboard, text: "旧记录"))
+        let item = try store.addClipboard(LibraryItem(kind: .clipboard, text: "候选文字"))
         let target = ClipboardVerificationTarget()
         let count = access.count
         target.onValidate = {
-            if try store.item(id: item.id) != nil { try store.delete(id: item.id) }
+            let written = access.count != count
+            if written == afterWrite { try store.delete(id: item.id) }
         }
-        XCTAssertThrowsError(try engine.send(PasteContent(text: item.text), from: item, to: target))
+        XCTAssertThrowsError(try engine.send(PasteContent(text: item.text), from: item, to: target)) {
+            XCTAssertEqual($0 as? InputFailure, .deleted)
+        }
         XCTAssertEqual(target.issued, 0)
-        XCTAssertEqual(access.count, count)
+        XCTAssertNil(try store.item(id: item.id))
+        if afterWrite {
+            XCTAssertEqual(try access.read().text, item.text)
+        } else {
+            XCTAssertEqual(access.count, count)
+        }
     }
 
     @MainActor func testSpecialCopyEventFollowsExactVersionDespitePinAndDeduplication() async throws {
@@ -154,25 +164,6 @@ final class ClipboardIntegrityTests: XCTestCase {
         let before = board.changeCount
         XCTAssertThrowsError(try engine.send(PasteContent(text: item.text), from: item, to: nil))
         XCTAssertEqual(before, board.changeCount)
-    }
-
-    @MainActor func testDeleteDuringFinalTargetCheckCannotDispatchToTarget() throws {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let access = SystemPasteboard(board)
-        let store = try LibraryStore(root: root)
-        let engine = ClipboardEngine(store: store, board: access)
-        defer { engine.stop() }
-        let item = try store.addClipboard(LibraryItem(kind: .clipboard, text: "候选文字"))
-        let target = ClipboardVerificationTarget()
-        let count = access.count
-        target.onValidate = {
-            if access.count != count { try store.delete(id: item.id) }
-        }
-        XCTAssertThrowsError(try engine.send(PasteContent(text: item.text), from: item, to: target))
-        XCTAssertEqual(target.issued, 0)
-        XCTAssertEqual(try access.read().text, item.text)
-        XCTAssertNil(try store.item(id: item.id))
     }
 
     @MainActor func testRepeatedTextRetainsPerCopyHTMLAndSourceAfterReopening() throws {

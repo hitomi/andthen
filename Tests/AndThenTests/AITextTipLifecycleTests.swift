@@ -61,7 +61,7 @@ private actor TipProbe: AITransport {
     }
 
     private func wait(_ session: AISession) async throws {
-        for _ in 0..<150 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
     }
 
@@ -94,9 +94,7 @@ private actor TipProbe: AITransport {
             let (session, first) = panel(ai, template: ai.templates[0])
             defer { first.close() }
             ai.confirm(session)
-            for _ in 0..<150 where session.history.last?.answer != "第一段" {
-                try await Task.sleep(for: .milliseconds(5))
-            }
+            try await waitUntil { session.history.last?.answer == "第一段" }
             let pending = try XCTUnwrap(ai.store.item(id: session.id))
             XCTAssertEqual(try AIConversation.decode(pending).turns.last?.status, .running)
             let (current, next) = panel(ai)

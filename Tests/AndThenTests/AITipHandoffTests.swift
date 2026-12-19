@@ -23,7 +23,7 @@ private actor TipHandoffTransport: AITransport {
     private let screen = CGRect(x: -1440, y: 20, width: 1440, height: 900)
 
     private func waitForCompletion(_ session: AISession) async throws {
-        for _ in 0..<150 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         XCTAssertEqual(session.history.last?.status, .complete)
     }

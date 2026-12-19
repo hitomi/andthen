@@ -5,38 +5,6 @@ import XCTest
 @testable import AndThen
 
 @MainActor final class PinSurfaceTests: XCTestCase {
-    private func withPin(_ check: (PinSession) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let owner = try PinController(store: LibraryStore(root: root))
-        let screen = PinScreen(id: "portrait", area: CGRect(x: -920, y: -320, width: 920, height: 1440))
-        let placement = PinPlacement(CGRect(x: -800, y: -80, width: 360, height: 240), screens: [screen])
-        let ctx = try CaptureBitmap.context(CGSize(width: 180, height: 120))
-        for (index, rgb) in [[240, 247, 255], [251, 164, 90], [168, 208, 210], [34, 106, 128], [18, 45, 68]]
-            .enumerated()
-        {
-            ctx.setFillColor(
-                CGColor(
-                    red: CGFloat(rgb[0]) / 255, green: CGFloat(rgb[1]) / 255, blue: CGFloat(rgb[2]) / 255, alpha: 1
-                ))
-            ctx.fill(CGRect(x: 0, y: 96 - 24 * index, width: 180, height: 24))
-        }
-        let data = try CaptureBitmap.png(XCTUnwrap(ctx.makeImage()))
-        let document = CaptureDocument(original: data, composite: data)
-        let session = PinSession(
-            controller: owner, state: PinState(placement: placement, hidden: true), document: document)
-        defer {
-            XCTAssertFalse(session.panel.isVisible || session.tools.isVisible)
-            owner.stopSampling()
-            session.shutdown()
-            owner.flush()
-        }
-        owner.selectSamplingSource(session)
-        await session.waitForPreview()
-        try await check(session)
-    }
-
     private func render<V: View>(_ view: V, _ name: String, width: CGFloat, height: CGFloat, dark: Bool = false)
         async throws
     {
@@ -63,7 +31,7 @@ import XCTest
     }
 
     func testNarrowToolbarLargeTypeAndManualPalette() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let points = (0..<115).map { PinSample(x: $0, y: $0 % 5 == 0 ? 10 : $0 % 120) }
             pin.state.sampling.points = points
             pin.state.sampling.format = .rgb
@@ -89,7 +57,7 @@ import XCTest
     }
 
     func testFoldedGlassControlsKeepTheSameTargetAndRestoreTheirContent() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let note = PinSession(controller: try XCTUnwrap(pin.owner),
                                   state: PinState(text: "今日参考", placement: pin.state.placement, hidden: true),
                                   document: nil)
@@ -111,7 +79,7 @@ import XCTest
     }
 
     func testLongReferenceTextKeepsUnicodeAndSelectionAcrossSizeChanges() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let body = String(repeating: "🧭 e\u{301} 原文 -- “设计”\n", count: 5000)
             XCTAssertEqual(PinController.textSize(body), CGSize(width: 350, height: 420))
             XCTAssertEqual(PinController.textSize("贴文"), CGSize(width: 200, height: 84))
@@ -152,7 +120,7 @@ import XCTest
     }
 
     func testReturningFromAutoPaletteRevealsSelectedManualSwatch() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             pin.state.sampling.points = (0..<48).map { PinSample(x: $0, y: $0 == 39 ? 32 : 80) }
             pin.select(39)
             pin.state.sampling.automatic = true
@@ -202,7 +170,7 @@ import XCTest
     }
 
     func testResizableToolbarRetainsNaturalHeightAndWidthAfterCompactLayout() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let host = NSHostingView(rootView: PinTools(session: pin))
             host.sizingOptions = [.intrinsicContentSize]
             pin.tools.contentView = host
@@ -259,7 +227,7 @@ import XCTest
     }
 
     func testSurroundedMarkerKeepsAllFiveCentersVisibleWhenSelected() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let points = [PinSample(x: 80, y: 58), PinSample(x: 88, y: 52), PinSample(x: 72, y: 52),
                           PinSample(x: 88, y: 64), PinSample(x: 72, y: 64)]
             pin.state.sampling.points = points
@@ -276,7 +244,7 @@ import XCTest
     }
 
     func testNumberBadgeLeavesAdjacentSampleCentersClear() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let a = PinSample(x: 60, y: 52)
             let b = PinSample(x: 68, y: 46)
             pin.state.sampling.points = [
@@ -298,7 +266,7 @@ import XCTest
     }
 
     func testReleasePositionWinsAndDeletedPointCannotMoveItsSuccessor() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let a = PinSample(x: 30, y: 32)
             let b = PinSample(x: 115, y: 72)
             pin.state.sampling.points = [a, b]
@@ -327,7 +295,7 @@ import XCTest
     }
 
     func testKeyNudgeAndHiddenSamplesDoNotResumeAnOldDrag() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let initial = PinSample(x: 35, y: 30)
             let nudged = PinSample(x: 36, y: 30)
             pin.add(initial)

@@ -5,15 +5,7 @@ import XCTest
 
 @testable import AndThen
 
-final class LibraryWriteEvidenceTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) {
-            try FileManager.default.removeItem(at: root)
-        }
-    }
-
+final class LibraryWriteEvidenceTests: TemporaryRootTestCase {
     // Kernel accounting for this process only, including any concurrent test
     // harness work. Neither this nor page deltas describe writes to flash.
     private func writtenBytes() throws -> UInt64 {

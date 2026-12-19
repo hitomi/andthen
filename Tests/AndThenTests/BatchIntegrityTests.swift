@@ -110,12 +110,12 @@ final class BatchIntegrityTests: XCTestCase {
         let before = await runner.inputs
         XCTAssertTrue(before.isEmpty)
         editor.run()
-        for _ in 0..<100 where editor.running { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !editor.running }
         let actual = await runner.inputs
         XCTAssertEqual(actual, [Data(text.utf8)])
         XCTAssertNotNil(editor.output)
         editor.run()
-        for _ in 0..<100 where editor.running { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !editor.running }
         XCTAssertNil(editor.output)
         XCTAssertNotNil(editor.error)
         XCTAssertEqual(Data(editor.input.utf8), Data(text.utf8))
@@ -218,7 +218,7 @@ extension BatchIntegrityTests {
         let away = root.appendingPathComponent("移走")
         try FileManager.default.moveItem(at: volume.file, to: away)
         controller.confirm(session)
-        for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         let partial = await transport.requests
         XCTAssertTrue(partial.isEmpty)
         XCTAssertTrue(session.history.isEmpty)
@@ -228,7 +228,7 @@ extension BatchIntegrityTests {
         try FileManager.default.moveItem(at: away, to: volume.file)
         controller.request(session)
         controller.confirm(session)
-        for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         let sent = await transport.requests
         XCTAssertEqual(sent.count, 1)

@@ -94,7 +94,7 @@ private struct WorkspaceTestTransport: AITransport {
     }
 
     func testLibraryPresenceTracksOpenCloseAndReopen() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { w, _ in
             var states = [Bool]()
             w.libraryOpenChanged = { states.append($0) }
@@ -112,7 +112,7 @@ private struct WorkspaceTestTransport: AITransport {
     }
 
     func testRecordingChooserClosesBackToCaptureWithoutSaving() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { w, board in
             let count = board.changeCount
             let screen = CaptureScreen(id: 1, frame: CGRect(x: 0, y: 0, width: 500, height: 350), scale: 1)
@@ -229,7 +229,7 @@ private struct WorkspaceTestTransport: AITransport {
             ai.confirm(session)
             @MainActor func check(_ s: AISession, count: Int) async throws {
                 XCTAssertNil(s.review?.reason)
-                for _ in 0..<200 where s.busy { try await Task.sleep(for: .milliseconds(10)) }
+                try await waitUntil { !s.busy }
                 XCTAssertFalse(s.busy)
                 XCTAssertNil(s.review?.reason)
                 XCTAssertNil(s.error)
@@ -453,7 +453,7 @@ private struct WorkspaceTestTransport: AITransport {
             }
             for section in [LibrarySection.all, .notes, .clipboard, .conversations, .storage, .all] {
                 model.navigate(section)
-                for _ in 0..<120 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
+                try await waitUntil { !model.loading }
                 XCTAssertFalse(model.loading)
                 if section == .notes {
                     XCTAssertEqual(model.active?.id, entry.id)
@@ -592,7 +592,7 @@ extension WorkspaceTests {
 
 extension WorkspaceTests {
     func loaded(_ model: LibraryModel) async throws {
-        for _ in 0..<220 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !model.loading }
         XCTAssertFalse(model.loading)
         XCTAssertNil(model.error)
     }
@@ -879,7 +879,7 @@ extension WorkspaceTests {
             XCTAssertNotNil(w.scanHost.window)
             item.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 30, y: 30, width: 80, height: 80)]).encoded()
             _ = try w.store.saveWithImages(item, image: doc.composite)
-            for _ in 0..<40 where w.scanHost.window != nil { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { w.scanHost.window == nil }
             XCTAssertEqual(closed, 3)
             XCTAssertNil(w.scanHost.window)
             XCTAssertNil(board.string(forType: .string))
@@ -906,7 +906,7 @@ extension WorkspaceTests {
             session.question = "请概括"
             ai.request(session)
             ai.confirm(session)
-            for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !session.busy }
             XCTAssertTrue(session.unsaved)
             XCTAssertEqual(session.history.last?.answer, "已回答")
             XCTAssertEqual(session.history.last?.status, .complete)
@@ -941,12 +941,12 @@ extension WorkspaceTests {
             ai.confirm(s)
             let next = ai.newDraft()
             w.library.navigate(.conversations, id: next)
-            for _ in 0..<200 where s.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !s.busy }
             XCTAssertTrue(opened.isEmpty)
             XCTAssertEqual(w.library.draft, next)
             XCTAssertEqual(ai.activeDraftID, next)
             w.library.navigate(.conversations, id: id)
-            for _ in 0..<150 where w.library.loading { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !w.library.loading }
             let row = try XCTUnwrap(w.library.active)
             XCTAssertEqual(row.id, id)
             XCTAssertEqual(ai.session(item: row, draftID: nil)?.history.last?.answer, "已回答")

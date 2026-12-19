@@ -63,7 +63,7 @@ final class QRScanInteractionTests: XCTestCase {
         let old = QRScanRequest(try scene())
         let session = QRScanSession()
         let pending = Task { await session.read(old, with: reader) }
-        for _ in 0..<250 where !(await reader.waiting) { try await Task.sleep(for: .milliseconds(4)) }
+        try await waitUntil { await reader.waiting }
         let waiting = await reader.waiting
         guard waiting else { pending.cancel(); await reader.complete(); return XCTFail("旧任务没有进入识别阶段") }
         let fresh = QRScanRequest(try scene(), supplied: [

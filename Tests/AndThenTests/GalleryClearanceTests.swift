@@ -5,36 +5,8 @@ import XCTest
 @testable import struct AndThen.LibraryItem
 
 @MainActor final class GalleryClearanceTests: XCTestCase {
-    @MainActor private final class Board: PasteboardAccess {
-        let count = 0
-        let denied = true
-        let sourceMarker: String? = nil
-        func read() throws -> PasteContent { XCTFail(); throw InputFailure.clipboard }
-        func write(_ content: PasteContent) throws { XCTFail() }
-    }
-
-    private func isolated(_ work: (LibraryModel) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let suite = UUID().uuidString
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: root)
-        }
-        let workspace = Workspace(store: try LibraryStore(root: root), prefs: Preferences(defaults),
-                                  board: Board(), trial: true)
-        defer { workspace.shutdown() }
-        try await work(workspace.library)
-    }
-
-    private func loaded(_ model: LibraryModel) async throws {
-        for _ in 0..<150 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertFalse(model.loading)
-    }
-
     func testActionBarLeavesAnUnobstructedViewportWhenSelectingAndResizing() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(9 * 3600)
             let coast = try SampleImages.portraitJPEG()
             let image = try model.store.saveWithImages(
@@ -52,7 +24,7 @@ import XCTest
             let end = try model.store.save(LibraryItem(kind: .clipboard, text: "#D17045", created: now - 8000,
                                                        source: "调色板"))
             model.navigate(.all, id: image.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             model.pick(link.id, modifiers: .command)
             let size = NSSize(width: 356, height: 592)
             let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,

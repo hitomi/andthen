@@ -5,50 +5,22 @@ import XCTest
 @testable import struct AndThen.LibraryItem
 
 @MainActor final class NoteEditorTests: XCTestCase {
-    @MainActor private final class Board: PasteboardAccess {
-        let count = 0
-        let denied = true
-        let sourceMarker: String? = nil
-        func read() throws -> PasteContent { XCTFail(); throw InputFailure.clipboard }
-        func write(_ content: PasteContent) throws { XCTFail() }
-    }
-
-    private func isolated(_ work: (LibraryModel) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let suite = UUID().uuidString
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: root)
-        }
-        let workspace = Workspace(store: try LibraryStore(root: root), prefs: Preferences(defaults),
-                                  board: Board(), trial: true)
-        defer { workspace.shutdown() }
-        try await work(workspace.library)
-    }
-
-    private func loaded(_ model: LibraryModel) async throws {
-        for _ in 0..<150 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertFalse(model.loading)
-    }
-
     func testSwitchNeverOverwritesNewerNoteOrDropsLocalDraft() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let note = try model.store.save(LibraryItem(kind: .note, text: "方向\n海边"))
             model.navigate(.notes, id: note.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             model.edit(note.id, text: "本地\n草稿")
             var newer = note
             newer.text = "已在别处更新"
             try model.store.save(newer)
             model.navigate(.all)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             XCTAssertEqual(try model.store.item(id: note.id)?.text, newer.text)
             XCTAssertEqual(model.draftNotes[note.id], "本地\n草稿")
             XCTAssertNotNil(model.noteErrors[note.id])
             model.saveNoteCopy(note.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             XCTAssertEqual(model.active?.text, "本地\n草稿")
             XCTAssertNotEqual(model.active?.id, note.id)
             XCTAssertEqual(try model.store.item(id: note.id)?.text, newer.text)
@@ -58,19 +30,19 @@ import XCTest
     }
 
     func testDraftCanBeRescuedWhenSourceDisappearsBeforeSaving() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let item = try model.store.save(LibraryItem(kind: .note, text: "源笔记"))
             model.navigate(.notes, id: item.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             model.edit(item.id, text: "尚未保存的修改", base: item.text)
             try model.store.delete(id: item.id)
             model.navigate(.notes, id: item.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let draft = try XCTUnwrap(model.detachedNoteDraft)
             XCTAssertEqual(draft.id, item.id)
             XCTAssertEqual(draft.text, "尚未保存的修改")
             model.saveNoteCopy(draft.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             XCTAssertNil(model.detachedNoteDraft)
             XCTAssertEqual(model.active?.text, draft.text)
             XCTAssertNotEqual(model.active?.id, item.id)
@@ -79,7 +51,7 @@ import XCTest
     }
 
     func testDelayedEditorCallbackNeverConvertsAnotherRecord() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let other = try model.store.save(LibraryItem(kind: .clipboard, text: "保持原文"))
             model.edit(other.id, text: "旧笔记", base: other.text)
             model.flush()
@@ -92,7 +64,7 @@ import XCTest
     }
 
     func testEditingPreservesMetadataAndDoesNotRewriteAnUndoneDraft() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let original = "封面\r\n\n拍摄地点"
             let note = try model.store.save(LibraryItem(kind: .note, text: original))
             let before = model.store.recordRevision
@@ -113,7 +85,7 @@ import XCTest
     }
 
     func testNarrowNoteWrapsLongFirstLineAndPreservesLineBreaks() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let content = String(repeating: "潮水退去，礁石上留着白色的泡沫。", count: 15) + "\r\n\n‘原文’ -- 🏖️"
             let item = try model.store.save(LibraryItem(kind: .note, text: content))
             let size = NSSize(width: 304, height: 440)

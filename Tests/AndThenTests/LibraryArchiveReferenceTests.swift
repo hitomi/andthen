@@ -1,15 +1,10 @@
 import XCTest
 @testable import AndThen
 
-final class LibraryArchiveReferenceTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class LibraryArchiveReferenceTests: TemporaryRootTestCase {
     private let original = Data(repeating: 0x41, count: 4000)
     private let composite = Data(repeating: 0x42, count: 4000)
     private let attachment = Data(repeating: 0x43, count: 4000)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     private func damagedIndex() throws -> (LibraryStore, LibraryVolume, UUID) {
         let store = try LibraryStore(root: root.appendingPathComponent("live"))

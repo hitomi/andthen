@@ -108,7 +108,7 @@ extension StorageManagementTests {
     }
 
     @MainActor private func settle(_ activity: StorageActivity) async throws {
-        for _ in 0..<250 where activity.busy || activity.refreshing { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !activity.busy && !activity.refreshing }
         XCTAssertFalse(activity.busy)
         XCTAssertFalse(activity.refreshing)
     }

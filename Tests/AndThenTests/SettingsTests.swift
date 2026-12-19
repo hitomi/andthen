@@ -175,9 +175,9 @@ extension SettingsTests {
         let view = try XCTUnwrap(window.contentView)
         for tab in SettingsTab.allCases {
             route.tab = tab
-            for _ in 0..<50 where window.title != tab.rawValue {
+            try await waitUntil {
                 view.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(10))
+                return window.title == tab.rawValue
             }
             let toolbar = try XCTUnwrap(window.toolbar)
             XCTAssertFalse(window.isVisible)
@@ -231,12 +231,7 @@ func checkSettingsLayout<V: View>(
     }
     checkScrollWidth(content)
     if verifyScroll { XCTAssertTrue(didScroll, name) }
-    if let directory = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-        let rep = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-        content.cacheDisplay(in: content.bounds, to: rep)
-        let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-        try image.write(to: URL(fileURLWithPath: directory).appendingPathComponent("settings-" + name + ".png"))
-    }
+    try saveSnapshot(content, name: "settings-" + name, fillBackground: false)
 }
 
 extension SettingsTests {

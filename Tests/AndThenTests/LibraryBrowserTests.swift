@@ -6,7 +6,7 @@ import XCTest
 
 extension WorkspaceTests {
     func testGalleryKeysAfterClickingBlankSpace() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { workspace, _ in
             let image = try SampleImages.portraitJPEG()
             for i in 0..<2 {
@@ -260,7 +260,7 @@ extension WorkspaceTests {
 
 extension WorkspaceTests {
     func testGalleryFirstClickSelectsWithoutWaitingForDoubleClick() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { workspace, _ in
             let frame = try CaptureBitmap.context(CGSize(width: 200, height: 100))
             frame.setFillColor(CGColor(gray: 0.7, alpha: 1))
@@ -290,7 +290,7 @@ extension WorkspaceTests {
             }
             let start = ContinuousClock.now
             try click(1)
-            for _ in 0..<240 where model.active == nil { try await Task.sleep(for: .milliseconds(5)) }
+            try await waitUntil { model.active != nil }
             let delay = start.duration(to: .now)
             print("Gallery selection time", delay, "system double-click interval", NSEvent.doubleClickInterval)
             XCTAssertEqual(model.active?.id, row.id)
@@ -299,7 +299,7 @@ extension WorkspaceTests {
             try await Task.sleep(for: .milliseconds(55))
             try saveSnapshot(view, name: "gallery-first-click")
             try click(2)
-            try await Task.sleep(for: .milliseconds(100))
+            try await waitUntil { model.preview == row.id }
             XCTAssertEqual(model.preview, row.id)
         }
     }

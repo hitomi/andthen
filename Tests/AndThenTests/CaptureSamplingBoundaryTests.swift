@@ -21,10 +21,7 @@ import XCTest
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         view.draw(view.bounds)
         let result = try XCTUnwrap(context.makeImage())
-        if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-            let url = URL(fileURLWithPath: dir).appendingPathComponent("capture-lens-\(name).png")
-            try CaptureBitmap.png(result).write(to: url)
-        }
+        try VisualTest.writePNG(CaptureBitmap.png(result), name: "capture-lens-\(name)")
         return result
     }
 

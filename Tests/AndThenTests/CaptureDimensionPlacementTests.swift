@@ -98,8 +98,6 @@ import XCTest
         snap.layer.render(in: context)
         let visible = try XCTUnwrap(context.makeImage())
         XCTAssertNotEqual(CaptureBitmap.pixel(visible, x: x, yFromTop: y), CaptureBitmap.pixel(exported, x: x, yFromTop: y))
-        if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-            try CaptureBitmap.png(visible).write(to: URL(fileURLWithPath: dir).appendingPathComponent("capture-label.png"))
-        }
+        try VisualTest.writePNG(CaptureBitmap.png(visible), name: "capture-label")
     }
 }

@@ -2,13 +2,7 @@ import AppKit
 import XCTest
 @testable import AndThen
 
-final class PinSessionIntegrityTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class PinSessionIntegrityTests: TemporaryRootTestCase {
     @MainActor private func hiddenEditor() throws -> (PinController, PinSession, MarkupCanvas) {
         _ = NSApplication.shared
         let store = try LibraryStore(root: root)

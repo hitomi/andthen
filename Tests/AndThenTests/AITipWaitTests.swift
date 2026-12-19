@@ -96,15 +96,11 @@ private struct TipWaitStub: AITransport, AICredentials {
         let initial = try XCTUnwrap(session.review)
         ai.confirm(session)
         defer { if session.busy { ai.stop(session) } }
-        for _ in 0..<150 where session.history.last?.answer.isEmpty != false {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await waitUntil { session.history.last?.answer.isEmpty == false }
         XCTAssertEqual(session.history.last?.answer, "  \n")
         XCTAssertTrue(session.busy)
         ai.stop(session)
-        for _ in 0..<100 where session.busy {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         XCTAssertEqual(session.history.last?.status, .stopped)
         func key(_ code: UInt16, _ text: String, _ modifiers: NSEvent.ModifierFlags) throws -> NSEvent {

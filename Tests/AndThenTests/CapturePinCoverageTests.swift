@@ -52,7 +52,7 @@ private actor PinSwitchReader: CaptureImageReading {
     }
 
     private func finish(_ owner: CaptureController) async throws {
-        for _ in 0..<300 where owner.busy { try await Task.sleep(for: .milliseconds(3)) }
+        try await waitUntil { !owner.busy }
         XCTAssertFalse(owner.busy)
     }
 
@@ -93,14 +93,12 @@ private actor PinSwitchReader: CaptureImageReading {
             var copies = [String]()
             owner.onCopyText = { copies.append($0) }
             owner.recognize(qr: false)
-            for _ in 0..<400 where !(await reader.waiting) { try await Task.sleep(for: .milliseconds(3)) }
+            try await waitUntil { await reader.waiting }
             let waiting = await reader.waiting
             XCTAssertTrue(waiting)
             owner.togglePins()
             await reader.finish()
-            for _ in 0..<400 where await reader.cancelled == nil || owner.status.contains("正在识别") {
-                try await Task.sleep(for: .milliseconds(3))
-            }
+            try await waitUntil { await reader.cancelled != nil && !owner.status.contains("正在识别") }
             let cancelled = await reader.cancelled
             XCTAssertEqual(cancelled, top > pin.minY)
             XCTAssertEqual(copies, top > pin.minY ? [] : ["识别结果"])

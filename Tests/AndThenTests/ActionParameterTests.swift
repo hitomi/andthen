@@ -99,7 +99,7 @@ extension WorkspaceTests {
             w.ai.request(s)
             XCTAssertEqual(s.review?.prompt.text, "轻松 再见 正文")
             w.ai.confirm(s)
-            for _ in 0..<100 where s.busy { try await Task.sleep(for: .milliseconds(20)) }
+            try await waitUntil { !s.busy }
             XCTAssertEqual(s.history.first?.prompt.text, "轻松 再见 正文")
             XCTAssertTrue(s.arguments.isEmpty)
             XCTAssertEqual(board.changeCount, before)
@@ -141,7 +141,7 @@ extension WorkspaceTests {
             let raw = "';throw Error(1);//\n{{text}} 🌊"
             model.arguments = ["prefix": raw, "include": "true"]
             model.run()
-            for _ in 0..<200 where model.running { try await Task.sleep(for: .milliseconds(20)) }
+            try await waitUntil(timeout: .seconds(4)) { !model.running }
             XCTAssertNil(model.error)
             XCTAssertEqual(model.output, raw + "正式原文")
             model.arguments["tone"] = "轻松"
@@ -194,7 +194,7 @@ extension WorkspaceTests {
             let panel = controller.makeTip("风", script: script.name, near: .zero, arguments: ["tone": "轻松"])
             defer { panel.close() }
             let model = try XCTUnwrap(controller.tip?.editor)
-            for _ in 0..<200 where model.running { try await Task.sleep(for: .milliseconds(20)) }
+            try await waitUntil(timeout: .seconds(4)) { !model.running }
             XCTAssertEqual(model.output, "轻松风")
             model.useOutput(next: script)
             XCTAssertFalse(model.running)

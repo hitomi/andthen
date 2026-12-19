@@ -58,7 +58,7 @@ import XCTest
             output = document
         }
         controller.commit(.pin)
-        for _ in 0..<200 where controller.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !controller.busy }
         let document = try XCTUnwrap(output)
         let rect = try XCTUnwrap(document.screenRect)
         let image = try CaptureBitmap.image(document.composite)

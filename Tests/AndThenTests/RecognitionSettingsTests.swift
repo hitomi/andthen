@@ -146,9 +146,7 @@ final class RecognitionSettingsTests: XCTestCase {
 
         let second = try QRArtwork(text: "新图片", side: 256)
         let added = try await catalog.save(second.document)
-        for _ in 0..<200 where catalog.recognitionStatus(for: added) == .recognizing {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil { catalog.recognitionStatus(for: added) != .recognizing }
         guard case .failed = catalog.recognitionStatus(for: added) else { return XCTFail("未保留失败状态") }
         XCTAssertNotNil(try store.item(id: added.id))
         XCTAssertNil(try store.item(id: added.id)?.ocr)

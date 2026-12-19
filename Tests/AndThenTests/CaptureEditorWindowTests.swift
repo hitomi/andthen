@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor final class CaptureEditorWindowTests: XCTestCase {
     func testThumbnailWindowKeepsOriginalPixelsAcrossScreensAndRetry() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let name = "AndThen.thumbnail." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -29,10 +29,10 @@ import XCTest
             owner.thumbnail.show(image, from: source, on: screen) {
                 owner.edit(doc, on: screen)
             }
-            try await Task.sleep(for: .milliseconds(450))
+            try await waitUntil { owner.thumbnail.panel?.ignoresMouseEvents == false }
             let button = try XCTUnwrap(owner.thumbnail.panel?.contentView as? NSButton)
             button.performClick(nil)
-            try await Task.sleep(for: .milliseconds(180))
+            try await waitUntil { owner.editors.first?.editorWindow?.isVisible == true }
             XCTAssertFalse(owner.isActive)
             let child = try XCTUnwrap(owner.editors.first)
             let window = try XCTUnwrap(child.editorWindow)
@@ -51,16 +51,17 @@ import XCTest
                 continue
             }
 
-            if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                let target = CaptureWindow(id: CGWindowID(window.windowNumber), frame: window.frame,
-                                           isPin: false, ownerPID: getpid())
-                let captured = try await ScreenKitWindowCapture().capture(target)
-                try CaptureBitmap.png(captured).write(to: URL(fileURLWithPath: dir)
-                    .appendingPathComponent("window-editor-native.png"))
-            }
+            try await VisualTest.saveWindow(window, name: "window-editor-native")
             window.setContentSize(CGSize(width: 480, height: 350))
             window.setFrameOrigin(CGPoint(x: area.midX - 240, y: area.midY - 185))
-            try await Task.sleep(for: .milliseconds(130))
+            // Moving the window can publish the old inspector width before
+            // Auto Layout makes the compact editor's canvas fill the space.
+            let content = try XCTUnwrap(window.contentView)
+            try await waitUntil {
+                content.layoutSubtreeIfNeeded()
+                guard let rect = child.selection else { return false }
+                return rect.width > content.bounds.width / 2 && window.frame.contains(rect)
+            }
             let rect = try XCTUnwrap(child.selection)
             XCTAssertNotEqual(before, rect)
             XCTAssertTrue(window.frame.contains(rect))
@@ -98,7 +99,7 @@ import XCTest
             }
             for action in [CaptureAction.export, .save] {
                 child.commit(action)
-                for _ in 0..<120 where child.busy { try await Task.sleep(for: .milliseconds(10)) }
+                try await waitUntil { !child.busy }
                 XCTAssertFalse(child.busy)
                 if action == .export {
                     XCTAssertTrue(window.isVisible)
@@ -115,7 +116,20 @@ import XCTest
             XCTAssertTrue(owner.editors.isEmpty)
         }
         owner.edit(doc, on: try XCTUnwrap(screens.first))
-        let reopened = try XCTUnwrap(owner.editors.first?.editorWindow)
+        let editor = try XCTUnwrap(owner.editors.first)
+        let reopened = try XCTUnwrap(editor.editorWindow)
+        if let other = NSScreen.screens.first(where: { $0.frame != screens.first?.frame }) {
+            // Moving an existing editor must update both the display and the canvas coordinates.
+            let area = other.visibleFrame
+            reopened.setContentSize(CGSize(width: 480, height: 350))
+            reopened.setFrameOrigin(CGPoint(x: area.midX - reopened.frame.width / 2,
+                                            y: area.midY - reopened.frame.height / 2))
+            try await waitUntil {
+                guard let selection = editor.selection else { return false }
+                return editor.activeScreen?.frame == other.frame && reopened.frame.contains(selection)
+            }
+            XCTAssertEqual(reopened.screen?.frame, other.frame)
+        }
         reopened.performClose(nil)
         XCTAssertTrue(owner.editors.isEmpty)
         XCTAssertFalse(owner.isActive)
@@ -129,7 +143,7 @@ private struct EditorTestDesktop: DesktopFreezing {
 
 extension CaptureEditorWindowTests {
     func testSpaceAndLastRegionThroughLocalCaptureMonitor() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let frame = try XCTUnwrap(NSScreen.main).visibleFrame
         let rect = CGRect(x: frame.midX - 320, y: frame.midY - 160, width: 640, height: 320)
@@ -145,7 +159,7 @@ extension CaptureEditorWindowTests {
         owner.onSave = { _, _ in XCTFail("恢复选区和输入文字不应提交截图") }
         defer { owner.cancel() }
         owner.start()
-        for _ in 0..<100 where owner.activeScreen == nil { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { owner.activeScreen != nil }
         let panel = try XCTUnwrap(NSApp.windows.first { ($0.contentView as? CaptureBackdrop)?.controller === owner })
         @MainActor func send(_ type: NSEvent.EventType, key: UInt16 = 49, text: String = " ") throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(
@@ -228,7 +242,7 @@ extension CaptureEditorWindowTests {
         owner.sourceApplication = "Another"
         owner.start(repeatLast: true)
         XCTAssertTrue(owner.isActive)
-        for _ in 0..<200 where owner.isActive { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !owner.isActive }
         XCTAssertFalse(owner.isActive)
         XCTAssertEqual(saves.count, 1)
         XCTAssertEqual(saves.first?.screenRect, previous)
@@ -236,7 +250,7 @@ extension CaptureEditorWindowTests {
         XCTAssertTrue(other.isActive)
 
         child.commit(.save)
-        for _ in 0..<200 where child.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !child.busy }
         XCTAssertEqual(saves.count, 2)
         let detached = try XCTUnwrap(saves.last)
         guard case .application("Original") = detached.source else { return XCTFail("应当保留原选区的来源") }
@@ -258,15 +272,13 @@ extension WorkspaceTests {
             let png = try CaptureBitmap.png(XCTUnwrap(CaptureBitmap.context(CGSize(width: 440, height: 310)).makeImage()))
             let shot = try w.store.saveWithImages(.init(kind: .capture, source: "Camera"), image: png)
             let clip = try w.store.saveWithImages(.init(kind: .clipboard, source: "Browser"), image: png)
-            let visible = ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1"
+            let visible = VisualTest.visiblePanels
             w.capture.sourceApplication = "Desktop"
 
             @MainActor func open(_ item: LibraryItem) async throws -> CaptureController {
                 let index = w.capture.editors.count
                 w.library.imageAction(item, .edit, presentEditor: visible)
-                for _ in 0..<150 where w.capture.editors.count == index {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
+                try await waitUntil { w.capture.editors.count != index }
                 XCTAssertEqual(w.capture.editors.count, index + 1)
                 XCTAssertFalse(w.capture.isActive)
                 XCTAssertNil(w.capture.canvas)
@@ -287,13 +299,13 @@ extension WorkspaceTests {
             canvas.end(at: CGPoint(x: 120, y: 135), shift: false)
             XCTAssertTrue(try XCTUnwrap(second.canvas).editableMarks.isEmpty)
             first.commit(.copy)
-            for _ in 0..<200 where first.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !first.busy }
             XCTAssertFalse(first.isActive)
             let saved = try XCTUnwrap(w.store.item(id: shot.id))
             XCTAssertEqual(saved.version, shot.version + 1)
             XCTAssertEqual(try CaptureMarkup.decode(saved.markup).marks, canvas.editableMarks)
             second.commit(.copy)
-            for _ in 0..<200 where second.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !second.busy }
             XCTAssertTrue(second.isActive)
             XCTAssertTrue(second.canExportOnly)
             XCTAssertEqual(try w.store.item(id: shot.id)?.markup, saved.markup)
@@ -303,7 +315,7 @@ extension WorkspaceTests {
             XCTAssertNotEqual(fresh.id, clip.id)
             XCTAssertNil(fresh.editOrigin)
             copy.commit(.copy)
-            for _ in 0..<200 where copy.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !copy.busy }
             let independent = try XCTUnwrap(w.store.item(id: fresh.id))
             XCTAssertEqual(independent.kind, .capture)
             XCTAssertEqual(independent.source, clip.source)

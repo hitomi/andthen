@@ -62,7 +62,7 @@ import XCTest
     }
 
     private func settle(_ owner: CaptureController) async throws {
-        for _ in 0..<100 where owner.busy { try await Task.sleep(for: .milliseconds(3)) }
+        try await waitUntil { !owner.busy }
         XCTAssertFalse(owner.busy)
     }
 
@@ -234,7 +234,7 @@ import XCTest
     }
 
     func testWindowShadowAndNonactivatingThumbnail() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let target = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 410, height: 215),
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -274,7 +274,7 @@ import XCTest
             let frame = try XCTUnwrap(NSScreen.screens.first { $0.frame == screen.frame }).visibleFrame
             let source = CGRect(x: frame.midX - 205, y: frame.midY - 109, width: 410, height: 218)
             thumbnail.show(image, from: source, on: screen) { clicks += 1 }
-            try await Task.sleep(for: .milliseconds(450))
+            try await waitUntil { thumbnail.panel?.ignoresMouseEvents == false }
             let panel = try XCTUnwrap(thumbnail.panel)
             XCTAssertFalse(panel.isKeyWindow)
             XCTAssertFalse(panel.ignoresMouseEvents)
@@ -289,12 +289,12 @@ import XCTest
         thumbnail.show(image, from: display.frame, on: display, duration: .milliseconds(50)) {
             XCTFail("超时不应打开编辑器")
         }
-        try await Task.sleep(for: .milliseconds(820))
+        try await waitUntil { thumbnail.panel == nil }
         XCTAssertNil(thumbnail.panel)
     }
 
     func testWindowAPIExcludesCoverAndReadsNewFrame() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let target = ToolPanel(), cover = ToolPanel()
         defer { cover.close(); target.close() }

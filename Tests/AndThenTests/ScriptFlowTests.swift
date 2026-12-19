@@ -47,7 +47,7 @@ final class ScriptFlowTests: XCTestCase {
         try controller.commit([script])
         editor.select(script)
         editor.run()
-        try await Task.sleep(for: .milliseconds(120))
+        try await waitUntil { !editor.running }
         XCTAssertEqual(editor.output, "返回值")
         XCTAssertThrowsError(try controller.commit([script, UserScript(id: script.id, name: "另一项")]))
         try controller.commit([])
@@ -83,7 +83,7 @@ extension ScriptFlowTests {
         let original = String(repeating: "沿海的松林👋🏽\r\ne\u{301}", count: 4000)
         let editor = controller.editor(original, script: "Base64 编码")
         func waitForResult() async throws -> String {
-            for _ in 0..<400 where editor.running { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil(timeout: .seconds(4)) { !editor.running }
             return try XCTUnwrap(editor.output, editor.error ?? "")
         }
         var sent: [String] = []
@@ -113,7 +113,7 @@ extension ScriptFlowTests {
         XCTAssertTrue(result.utf8.elementsEqual(original.utf8))
         XCTAssertEqual(editor.input, encoded)
         editor.useOutput(next: decoder)
-        for _ in 0..<400 where editor.running { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil(timeout: .seconds(4)) { !editor.running }
         XCTAssertNotNil(editor.error)
         XCTAssertNil(editor.output)
         XCTAssertTrue(editor.input.utf8.elementsEqual(original.utf8))

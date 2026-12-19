@@ -1,17 +1,12 @@
 import XCTest
 @testable import AndThen
 
-final class PinRestorationTests: XCTestCase {
+final class PinRestorationTests: TemporaryRootTestCase {
     private let screens = [
         PinScreen(id: "top", area: CGRect(x: 0, y: 0, width: 3840, height: 2160)),
         PinScreen(id: "portrait", area: CGRect(x: -2160, y: -1680, width: 2160, height: 3840)),
         PinScreen(id: "lower", area: CGRect(x: 0, y: -1600, width: 2560, height: 1600))
     ]
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     private func folded(width: CGFloat, height: CGFloat) -> PinState {
         let original = CGRect(x: 88, y: 200, width: width, height: height)

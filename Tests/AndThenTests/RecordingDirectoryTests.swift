@@ -13,13 +13,6 @@ import XCTest
 @MainActor final class RecordingDirectoryTests: XCTestCase {
     private let screen = CaptureScreen(id: 1, frame: CGRect(x: -500, y: 0, width: 500, height: 320), scale: 2)
 
-    private func folder() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        return root
-    }
-
     private func isolated() throws -> UserDefaults {
         let suite = "AndThen.Recording.Tests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -37,7 +30,7 @@ import XCTest
 
     func testControllerUsesTrialPreferencesWithoutOverridingOtherLibraries() async throws {
         let defaults = try isolated(), other = try isolated()
-        let root = try folder(), custom = try folder(), elsewhere = try folder()
+        let root = try makeTestDirectory(), custom = try makeTestDirectory(), elsewhere = try makeTestDirectory()
         other.set(elsewhere.path, forKey: RecordingLocation.key)
         let controller = RecordingController(
             freezer: NoScreenRecordingFreezer(), defaults: defaults, defaultFolder: root)
@@ -72,9 +65,9 @@ import XCTest
     }
 
     func testOnlyExplicitTrialRestartRetainsSelectedDirectory() async throws {
-        let root = try folder().appendingPathComponent("AndThen-Trial-" + UUID().uuidString, isDirectory: true)
+        let root = try makeTestDirectory().appendingPathComponent("AndThen-Trial-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        let custom = try folder()
+        let custom = try makeTestDirectory()
         let defaults = try XCTUnwrap(TrialSettings.open(root: root))
         defer { TrialSettings.finish(root: root, resuming: nil) }
         let settings = RecordingDirectorySettings(defaults: defaults, defaultFolder: root)
@@ -90,7 +83,7 @@ import XCTest
 
     func testUnavailableDestinationNeverRecreatedOrRedirected() async throws {
         let defaults = try isolated()
-        let root = try folder(), custom = try folder()
+        let root = try makeTestDirectory(), custom = try makeTestDirectory()
         let controller = RecordingController(
             freezer: NoScreenRecordingFreezer(), defaults: defaults, defaultFolder: root)
         let settings = RecordingDirectorySettings(defaults: defaults, defaultFolder: root)
@@ -124,7 +117,7 @@ import XCTest
 
     func testTrialRootReplacedByLinkCannotRedirectOutput() async throws {
         let defaults = try isolated()
-        let root = try folder(), replacement = try folder()
+        let root = try makeTestDirectory(), replacement = try makeTestDirectory()
         let controller = RecordingController(
             freezer: NoScreenRecordingFreezer(), defaults: defaults, defaultFolder: root)
         let draft = try controller.makeDraft(for: screen)
@@ -140,7 +133,7 @@ import XCTest
 
     func testCancellationTimeoutAndMalformedPathsCannotChangeDestination() async throws {
         let defaults = try isolated()
-        let root = try folder(), custom = try folder()
+        let root = try makeTestDirectory(), custom = try makeTestDirectory()
         let settings = RecordingDirectorySettings(defaults: defaults, defaultFolder: root)
         settings.choose(custom, deadline: .zero)
         await settings.checking?.value

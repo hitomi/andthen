@@ -30,12 +30,8 @@ private final class ArchiveFaultAdapter: ImageVolumeAdapter {
     func verify(_ file: URL, volume: UUID) throws { try base.verify(file, volume: volume) }
 }
 
-final class LibraryArchiveFaultTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class LibraryArchiveFaultTests: TemporaryRootTestCase {
     private let bytes = Data(repeating: 0x37, count: 24_000)
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testVerifyingSealedVolumeLetsOtherCapturesCommitAndBlocksItsOwnPurge() throws {
         let adapter = ArchiveFaultAdapter()

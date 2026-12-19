@@ -31,12 +31,8 @@ private final class GalleryReads: ImageVolumeAdapter {
     func verify(_ file: URL, volume: UUID) throws { try base.verify(file, volume: volume) }
 }
 
-final class LibraryGalleryLoadTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class LibraryGalleryLoadTests: TemporaryRootTestCase {
     private let disk = GalleryReads()
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
     private func image(_ gray: CGFloat, size: CGSize = CGSize(width: 480, height: 144)) throws -> Data {
         let context = try CaptureBitmap.context(size)
         context.setFillColor(CGColor(gray: gray, alpha: 1))

@@ -5,40 +5,12 @@ import XCTest
 @testable import struct AndThen.LibraryItem
 
 @MainActor final class LibraryCopySelectionTests: XCTestCase {
-    @MainActor private final class Board: PasteboardAccess {
-        let count = 0
-        let denied = true
-        let sourceMarker: String? = nil
-        func read() throws -> PasteContent { XCTFail(); throw InputFailure.clipboard }
-        func write(_ content: PasteContent) throws { XCTFail() }
-    }
-
-    private func isolated(_ work: (LibraryModel) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let suite = UUID().uuidString
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: root)
-        }
-        let workspace = Workspace(store: try LibraryStore(root: root), prefs: Preferences(defaults),
-                                  board: Board(), trial: true)
-        defer { workspace.shutdown() }
-        try await work(workspace.library)
-    }
-
-    private func loaded(_ model: LibraryModel) async throws {
-        for _ in 0..<150 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertFalse(model.loading)
-    }
-
     func testDelayedOCRActionCannotUsePreviousSelectionOrOldText() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let row = try model.store.saveWithImages(LibraryItem(kind: .capture, ocr: "原文"), image: Data([1, 2]))
             let other = try model.store.save(LibraryItem(kind: .note, text: "另一条"))
             model.navigate(.all, id: row.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let selected = try XCTUnwrap(model.active)
             var count = 0
             model.withOCR(selected, "原文") { count += 1 }
@@ -51,7 +23,7 @@ import XCTest
             model.withOCR(selected, "原文") { count += 1 }
             XCTAssertEqual(count, 1)
             model.navigate(.all, id: row.id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let refreshed = try XCTUnwrap(model.active)
             model.withOCR(refreshed, "更新") { count += 1 }
             XCTAssertEqual(count, 2)
@@ -73,7 +45,7 @@ import XCTest
     }
 
     func testGalleryDateAndSourceFollowSameCopyToCategoryDetail() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (id, first, latest) = try copies(model)
             model.navigate(.all)
             model.state.filter.byDate = true
@@ -81,11 +53,11 @@ import XCTest
             model.state.filter.end = first.date
             model.state.filter.source = "浏览器"
             model.filterChanged()
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let hit = try XCTUnwrap(model.page.items.first)
             XCTAssertEqual(model.event(hit)?.id, first.id)
             model.open(hit)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let detail = try XCTUnwrap(model.active)
             XCTAssertEqual(detail.id, id)
             XCTAssertEqual(model.event(detail)?.id, first.id)
@@ -100,23 +72,23 @@ import XCTest
             XCTAssertEqual(history.event(displayed)?.payload, first.payload)
             history.close()
             model.navigate(.clipboard, id: id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             XCTAssertEqual(model.event(try XCTUnwrap(model.active))?.id, latest.id)
         }
     }
 
     func testFavoritesChoiceWinsOverPriorCategoryChoiceAndDoesNotInheritURL() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (id, first, latest) = try copies(model)
             model.navigate(.clipboard, id: id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             model.state.selectedCopies[id] = first
             model.navigate(.favorites)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let hit = try XCTUnwrap(model.page.items.first)
             XCTAssertEqual(model.event(hit)?.id, latest.id)
             model.open(hit)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let detail = try XCTUnwrap(model.active)
             XCTAssertEqual(model.event(detail)?.id, latest.id)
             XCTAssertNil(model.ocrInput(detail, text: "原文").url)
@@ -125,14 +97,14 @@ import XCTest
     }
 
     func testExplicitOlderSelectionSurvivesGalleryHandoff() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (id, first, _) = try copies(model)
             model.navigate(.all)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let hit = try XCTUnwrap(model.page.items.first)
             model.state.selectedCopies[id] = first
             model.open(hit)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let detail = try XCTUnwrap(model.active)
             XCTAssertEqual(model.event(detail)?.id, first.id)
             XCTAssertNil(model.state.selectedCopies[id]?.payload)
@@ -140,30 +112,30 @@ import XCTest
     }
 
     func testOpeningVisibleFilteredResultWhileSearchClearsKeepsItsSource() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (_, first, _) = try copies(model)
             model.navigate(.all)
             model.state.filter.source = "浏览器"
             model.filterChanged()
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let visible = try XCTUnwrap(model.page.items.first)
             model.state.filter.source = ""
             model.filterChanged()
             XCTAssertTrue(model.loading)
             model.open(visible)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let detail = try XCTUnwrap(model.active)
             XCTAssertEqual(model.event(detail)?.id, first.id)
         }
     }
 
     func testUnknownAppAndKnownURLNeverBorrowEarlierApp() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (id, _, latest) = try copies(model)
             let unknown = UsageEvent(action: .copy, date: latest.date + 2, url: "https://example.org/current")
             try model.store.appendUsage(id: id, event: unknown)
             model.navigate(.clipboard, id: id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let row = try XCTUnwrap(model.active)
             let input = try model.workspace.aiMaterial(row.librarySource(PasteContent(text: row.text)))
             XCTAssertNil(input.app)
@@ -180,10 +152,10 @@ import XCTest
     }
 
     func testTemplateReceivesOnlyChosenSourceAcrossAsyncReadAndManualReset() async throws {
-        try await isolated { model in
+        try await withLibraryModel { model in
             let (id, first, latest) = try copies(model)
             model.navigate(.clipboard, id: id)
-            try await loaded(model)
+            try await waitUntil { !model.loading }
             let row = try XCTUnwrap(model.active)
             model.selectCopy(first, for: id)
             model.selectCopy(UsageEvent(action: .paste, app: "邮件"), for: id)
@@ -195,7 +167,7 @@ import XCTest
             }
             model.selectCopy(nil, for: id)
             XCTAssertEqual(model.event(row)?.id, latest.id)
-            for _ in 0..<100 where source == nil { try await Task.sleep(for: .milliseconds(5)) }
+            try await waitUntil { source != nil }
             let frozen = try XCTUnwrap(source)
             XCTAssertEqual(frozen.copyEventID, first.id)
             XCTAssertEqual(frozen.value.formats["public.html"], Data("<b>原文</b>".utf8))

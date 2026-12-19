@@ -47,14 +47,6 @@ private actor DeferredTextReader: CaptureImageReading {
         return try CaptureBitmap.png(XCTUnwrap(context.makeImage()))
     }
 
-    private func waitFor(_ predicate: () async throws -> Bool) async throws {
-        for _ in 0..<200 {
-            if try await predicate() { return }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        XCTFail("识别请求未按期完成")
-    }
-
     func testRejectedPreferenceDoesNotBecomeStartupMode() throws {
         let prefs = try defaults()
         let settings = Preferences(prefs) { fast in fast ? ["de-DE"] : ["zh-Hans"] }
@@ -77,14 +69,14 @@ private actor DeferredTextReader: CaptureImageReading {
                 if case .failure(is CancellationError) = result { cancelled += 1 } else { XCTFail("旧请求被替换，应明确取消") }
             }
         }
-        try await waitFor { await reader.waiting }
+        try await waitUntil { await reader.waiting }
         var updated: String?
         catalog.recognize(row, force: true) { updated = try? $0.get() }
-        try await waitFor { updated != nil }
+        try await waitUntil { updated != nil }
         XCTAssertEqual(cancelled, 2)
         XCTAssertEqual(updated, "第二轮识别结果")
         await reader.resume()
-        try await waitFor { await reader.cancelledOnReturn != nil }
+        try await waitUntil { await reader.cancelledOnReturn != nil }
         let interrupted = await reader.cancelledOnReturn
         XCTAssertEqual(interrupted, true)
         XCTAssertEqual(try store.item(id: row.id)?.ocr, updated)
@@ -100,14 +92,14 @@ private actor DeferredTextReader: CaptureImageReading {
         let row = try store.saveWithImages(LibraryItem(kind: .capture), image: sample())
         var cancelled = 0
         old?.recognize(row) { if case .failure(is CancellationError) = $0 { cancelled += 1 } }
-        try await waitFor { await reader.waiting }
+        try await waitUntil { await reader.waiting }
         old = nil
         let active = ImageCatalog(store: store, reader: reader)
         var latest: String?
         active.recognize(row, force: true) { latest = try? $0.get() }
-        try await waitFor { latest != nil }
+        try await waitUntil { latest != nil }
         await reader.resume()
-        try await waitFor { await reader.cancelledOnReturn != nil }
+        try await waitUntil { await reader.cancelledOnReturn != nil }
         let interrupted = await reader.cancelledOnReturn
         XCTAssertEqual(interrupted, true)
         XCTAssertEqual(cancelled, 1)
@@ -122,13 +114,13 @@ private actor DeferredTextReader: CaptureImageReading {
         let row = try store.saveWithImages(LibraryItem(kind: .capture, ocr: "原有文字"), image: Data([0, 1]))
         var cached: String?
         catalog.recognize(row) { cached = try? $0.get() }
-        try await waitFor { cached != nil }
+        try await waitUntil { cached != nil }
         XCTAssertEqual(cached, "原有文字")
         var error: String?
         catalog.recognize(row, force: true) {
             if case .failure(let reason) = $0 { error = reason.localizedDescription }
         }
-        try await waitFor { error != nil }
+        try await waitUntil { error != nil }
         XCTAssertTrue(try XCTUnwrap(error).contains("OCR"))
         XCTAssertEqual(try store.item(id: row.id)?.ocr, "原有文字")
     }
@@ -144,14 +136,14 @@ private actor DeferredTextReader: CaptureImageReading {
         try store.save(protected)
         var result: String?
         catalog.recognize(protected) { result = try? $0.get() }
-        try await waitFor { await reader.waiting }
+        try await waitUntil { await reader.waiting }
         XCTAssertEqual(catalog.recognitionStatus(for: stale), .pending)
         var rejected = false
         catalog.recognize(stale, force: true) { if case .failure = $0 { rejected = true } }
-        try await waitFor { rejected }
+        try await waitUntil { rejected }
         XCTAssertEqual(catalog.recognitionStatus(for: protected), .recognizing)
         await reader.resume()
-        try await waitFor { catalog.recognitionStatus(for: protected) != .recognizing }
+        try await waitUntil { catalog.recognitionStatus(for: protected) != .recognizing }
         XCTAssertEqual(result, "首轮识别结果")
         XCTAssertEqual(try store.item(id: protected.id)?.ocr, "首轮识别结果")
     }

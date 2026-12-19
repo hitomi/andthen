@@ -5,38 +5,6 @@ import XCTest
 @testable import AndThen
 
 @MainActor final class PinInspectorListTests: XCTestCase {
-    private func withPin(_ check: (PinSession) async throws -> Void) async throws {
-        _ = NSApplication.shared
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let owner = try PinController(store: LibraryStore(root: root))
-        let screen = PinScreen(id: "portrait", area: CGRect(x: -920, y: -320, width: 920, height: 1440))
-        let placement = PinPlacement(CGRect(x: -800, y: -80, width: 360, height: 240), screens: [screen])
-        let ctx = try CaptureBitmap.context(CGSize(width: 180, height: 120))
-        for (index, rgb) in [[240, 247, 255], [251, 164, 90], [168, 208, 210], [34, 106, 128], [18, 45, 68]]
-            .enumerated()
-        {
-            ctx.setFillColor(
-                CGColor(
-                    red: CGFloat(rgb[0]) / 255, green: CGFloat(rgb[1]) / 255, blue: CGFloat(rgb[2]) / 255, alpha: 1
-                ))
-            ctx.fill(CGRect(x: 0, y: 96 - 24 * index, width: 180, height: 24))
-        }
-        let data = try CaptureBitmap.png(XCTUnwrap(ctx.makeImage()))
-        let document = CaptureDocument(original: data, composite: data)
-        let session = PinSession(
-            controller: owner, state: PinState(placement: placement, hidden: true), document: document)
-        defer {
-            XCTAssertFalse(session.panel.isVisible || session.tools.isVisible)
-            owner.stopSampling()
-            session.shutdown()
-            owner.flush()
-        }
-        owner.selectSamplingSource(session)
-        await session.waitForPreview()
-        try await check(session)
-    }
-
     private func render(_ panel: PinPanel, name: String) async throws -> [NSScrollView] {
         let view = try XCTUnwrap(panel.contentViewController?.view)
         for _ in 0..<6 {
@@ -53,7 +21,7 @@ import XCTest
     }
 
     func testNarrowingInspectorKeepsTheLastSwatchVisible() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let panel = PinPanel()
             defer {
                 panel.contentViewController = nil
@@ -75,7 +43,7 @@ import XCTest
     }
 
     func testHiddenLoupeShowsTheSamePixelAsManualPNGAndSkipsUnavailablePoints() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let pixel = PinSample(x: 0, y: 0)
             let missing = PinSample(x: 180, y: 0)
             pin.state.sampling.points = [missing, pixel, missing]
@@ -115,7 +83,7 @@ import XCTest
     }
 
     func testNudgeAndDeletionRevealCurrentIndexAfterBothListsWereScrolledAway() async throws {
-        try await withPin { pin in
+        try await withSamplingPin { pin in
             let panel = PinPanel()
             defer {
                 panel.contentViewController = nil

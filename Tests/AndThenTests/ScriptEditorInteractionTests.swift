@@ -127,7 +127,7 @@ private struct EchoEditorRunner: ScriptExecuting {
         model.controller.onCopy = { sent.append($0) }
         func run() async throws {
             model.run()
-            for _ in 0..<100 where model.running { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !model.running }
             XCTAssertEqual(model.output, model.input)
         }
         try await run()

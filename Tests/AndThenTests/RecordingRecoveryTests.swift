@@ -12,19 +12,27 @@ final class RecordingRecoveryTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
+
+    private func windowMetadata(for plan: RecordingPlan, bounds: CGRect) throws -> [String: Any] {
+        [
+            kCGWindowNumber as String: NSNumber(value: try XCTUnwrap(plan.windowID)),
+            kCGWindowOwnerPID as String: NSNumber(value: try XCTUnwrap(plan.windowOwner)),
+            kCGWindowIsOnscreen as String: true,
+            kCGWindowBounds as String: bounds.dictionaryRepresentation,
+        ]
+    }
+
     func testDetachedWindowCannotStartWithCollapsedOrUnverifiedGeometry() throws {
         let screen = CaptureScreen(id: 8, frame: CGRect(x: -540, y: -200, width: 540, height: 960), scale: 2)
         let target = RecordingPlan(
             screen: screen, kind: .window, bounds: CGRect(x: -360, y: 0, width: 160, height: 210),
             windowID: 42, includePins: false, windowOwner: 180)
-        let metadata: [String: Any] = [
-            kCGWindowNumber as String: NSNumber(value: 42),
-            kCGWindowOwnerPID as String: NSNumber(value: 180),
-            kCGWindowIsOnscreen as String: true,
-            kCGWindowBounds as String: CGRect(x: -360, y: 842, width: 1, height: 1).dictionaryRepresentation,
-        ]
-        XCTAssertThrowsError(try target.validateWindow(metadata, primaryTop: 960))
+        let metadata = try windowMetadata(for: target, bounds: CGRect(x: -360, y: 842, width: 1, height: 1))
+        XCTAssertThrowsError(try target.validateWindow(metadata, primaryTop: 960)) {
+            XCTAssertEqual($0 as? RecordingIssue, .moved)
+        }
     }
+
     func testRecordingRejectsNonFileLocationsBeforeOpeningMedia() throws {
         let dir = try folder()
         let remote = try XCTUnwrap(URL(string: "https://example.invalid" + dir.path))
@@ -39,14 +47,11 @@ extension RecordingRecoveryTests {
             screen: screen, kind: .window,
             bounds: CGRect(x: -560, y: 0, width: 140, height: 120), windowID: 12, includePins: false,
             windowOwner: 178)
-        let metadata: [String: Any] = [
-            kCGWindowNumber as String: NSNumber(value: 12), kCGWindowOwnerPID as String: NSNumber(value: 178),
-            kCGWindowIsOnscreen as String: true,
-            kCGWindowBounds as String: CGRect(x: -550, y: 840, width: 180, height: 120)
-                .dictionaryRepresentation,
-        ]
-        XCTAssertThrowsError(try plan.validateWindow(metadata, primaryTop: 960, beforeStart: true))
-        try plan.validateWindow(metadata, primaryTop: 960)
+        let metadata = try windowMetadata(for: plan, bounds: CGRect(x: -550, y: 840, width: 180, height: 120))
+        XCTAssertThrowsError(try plan.validateWindow(metadata, primaryTop: 960, beforeStart: true)) {
+            XCTAssertEqual($0 as? RecordingIssue, .moved)
+        }
+        XCTAssertEqual(try plan.validateWindow(metadata, primaryTop: 960), CGRect(x: -550, y: 0, width: 180, height: 120))
     }
 
     func testReviewDistinguishesOfflineMissingAndPartialVideoAndDoesNotEraseBytes() async throws {
@@ -119,13 +124,13 @@ extension RecordingRecoveryTests {
         review.start(url, deadline: .milliseconds(30), delays: [.seconds(1)]) { result in
             if case .timedOut = result { replies.append("timeout") } else { XCTFail("Expected timeout") }
         }
-        for _ in 0..<100 where replies.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !replies.isEmpty }
         XCTAssertEqual(replies, ["timeout"])
         review.start(url, deadline: .milliseconds(20)) { _ in XCTFail("Replaced request was published") }
         review.start(url, delays: []) { result in
             if case .missing = result { replies.append("missing") } else { XCTFail("Expected missing") }
         }
-        for _ in 0..<100 where replies.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { replies.count >= 2 }
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(replies, ["timeout", "missing"])
     }
@@ -193,7 +198,7 @@ extension RecordingRecoveryTests {
         controller.onFinish = { _, _, _ in XCTFail("No recording was started") }
         controller.start(previous: nil, previewTimeout: .milliseconds(20))
         XCTAssertTrue(controller.isActive)
-        for _ in 0..<100 where controller.isActive { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !controller.isActive }
         XCTAssertFalse(controller.isActive)
         XCTAssertFalse(controller.isSaving)
         XCTAssertFalse(controller.isRecording)

@@ -2,14 +2,9 @@ import AppKit
 import XCTest
 @testable import AndThen
 
-final class PinWindowLifecycleTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class PinWindowLifecycleTests: TemporaryRootTestCase {
     private let wide = PinScreen(id: "wide", area: CGRect(x: 0, y: 0, width: 1920, height: 1080))
     private let narrow = PinScreen(id: "portrait", area: CGRect(x: -600, y: -300, width: 600, height: 1600))
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testMovingTheFittedPreviewDoesNotOverwritePreferredSize() throws {
         let source = CGRect(x: 400, y: 200, width: 1200, height: 800)
@@ -135,7 +130,7 @@ final class PinWindowLifecycleTests: XCTestCase {
     }
 
     @MainActor func testCloseAccessoryFollowsVisibilityAndClosesOnlyItsPin() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let owner = try PinController(store: LibraryStore(root: root))
         defer {
@@ -175,7 +170,7 @@ final class PinWindowLifecycleTests: XCTestCase {
         XCTAssertFalse(control.isVisible)
         pin.hide(false)
         pin.hover(true)
-        try await Task.sleep(for: .milliseconds(180))
+        try await waitUntil { control.isVisible }
         @MainActor func click(_ type: NSEvent.EventType) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(with: type, location: CGPoint(x: 13, y: 13),
                 modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: control.windowNumber,
@@ -184,7 +179,7 @@ final class PinWindowLifecycleTests: XCTestCase {
         XCTAssertTrue(control.isVisible)
         control.sendEvent(try click(.leftMouseDown))
         control.sendEvent(try click(.leftMouseUp))
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil { !control.isVisible && !pin.panel.isVisible && !pin.tools.isVisible }
         XCTAssertFalse(control.isVisible || pin.panel.isVisible || pin.tools.isVisible)
         XCTAssertEqual(owner.sessions.map(\.id), [other.id])
     }
@@ -209,7 +204,7 @@ final class PinWindowLifecycleTests: XCTestCase {
 
 extension WorkspaceTests {
     func testPinOutsideMouseDownHidesAccessoriesWithoutChangingTheKeyWindow() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { workspace, _ in
             let owner = workspace.pins
             owner.pin(text: "桌面参考")
@@ -242,7 +237,7 @@ extension WorkspaceTests {
     }
 
     func testPinOutsideLocalClickStillReachesTheOtherWindowAndPreservesSampling() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { workspace, _ in
             let owner = workspace.pins
             let context = try CaptureBitmap.context(CGSize(width: 220, height: 160))

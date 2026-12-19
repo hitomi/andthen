@@ -16,19 +16,11 @@ import XCTest
         }
     }
 
-    private func pixels(_ gray: CGFloat) throws -> Data {
-        let size = CGSize(width: 68, height: 40)
-        let context = try CaptureBitmap.context(size)
-        context.setFillColor(CGColor(gray: gray, alpha: 1))
-        context.fill(CGRect(origin: .zero, size: size))
-        return try CaptureBitmap.png(XCTUnwrap(context.makeImage()))
-    }
-
     private func isolated(_ work: (ImageCatalog, CaptureDocument, LibraryItem) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let catalog = ImageCatalog(store: try LibraryStore(root: root), reader: UnavailableTextReader())
-        let original = try pixels(0.9)
+        let original = try SampleImages.grayPNG(0.9)
         let doc = CaptureDocument(original: original, composite: original)
         let item = try await catalog.save(doc)
         try await work(catalog, doc, item)
@@ -39,7 +31,7 @@ import XCTest
             var old = try item.document(in: catalog.store)
             old.editOrigin = CaptureEditRevision(item)
             var protected = doc
-            protected.composite = try pixels(0)
+            protected.composite = try SampleImages.grayPNG(0)
             protected.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 1, height: 1)]).encoded()
             let saved = try await catalog.save(protected)
             XCTAssertTrue(try catalog.store.updateOCR(id: item.id, version: saved.version, text: "保留摘要"))
@@ -80,7 +72,7 @@ import XCTest
     func testStaleHistoryAtExportConfirmationDoesNotOverwritePNG() async throws {
         try await isolated { catalog, doc, item in
             let url = catalog.store.root.appendingPathComponent("existing.png")
-            let previous = try pixels(0.2)
+            let previous = try SampleImages.grayPNG(0.2)
             try previous.write(to: url)
             let canvas = try MarkupCanvas(document: doc)
             canvas.editOrigin = CaptureEditRevision(item)
@@ -141,7 +133,7 @@ import XCTest
                 presentAI: { _, _ in XCTFail() }, notice: { _ in })
             var edit = doc
             edit.editOrigin = CaptureEditRevision(item)
-            edit.composite = try pixels(0.4)
+            edit.composite = try SampleImages.grayPNG(0.4)
             edit.receipt = CaptureSaveReceipt()
             XCTAssertTrue(try catalog.store.updateOCR(id: item.id, version: item.version, text: "晚到的文字"))
             do {
@@ -164,7 +156,7 @@ import XCTest
             let request = LibraryPictureRequest(same)
             XCTAssertThrowsError(try request.checkRevision(in: catalog.store, ocr: "晚到的文字"))
             XCTAssertNoThrow(try request.checkRevision(in: catalog.store, ocr: "当前文字"))
-            next.composite = try pixels(0)
+            next.composite = try SampleImages.grayPNG(0)
             let changed = try await catalog.save(next)
             XCTAssertEqual(changed.version, saved.version + 1)
             do {

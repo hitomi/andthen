@@ -67,7 +67,7 @@ import XCTest
         host.layoutSubtreeIfNeeded()
         try saveSnapshot(host, name: "inline-frozen")
         owner.commit(.copy)
-        for _ in 0..<150 where owner.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !owner.busy }
         let restored = try MarkupCanvas(document: XCTUnwrap(saved))
         let mark = try XCTUnwrap(restored.editableMarks.first)
         XCTAssertEqual(mark.text, "海边\n2026")

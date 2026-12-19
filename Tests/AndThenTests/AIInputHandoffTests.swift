@@ -17,15 +17,10 @@ private actor HandoffTransport: AITransport {
     }
 }
 
-final class AIInputHandoffTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class AIInputHandoffTests: TemporaryRootTestCase {
     private let service = HandoffTransport()
     private let template = AITemplate(
         name: "核对来源", body: "{{text}} | {{app}} | {{url}} | {{clipboard}} | {{input}}")
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     @MainActor private func makeDraft() throws -> (AIController, AISession) {
         let c = AIController(store: try LibraryStore(root: root), credentials: HandoffVault(), transport: service)
@@ -85,7 +80,7 @@ final class AIInputHandoffTests: XCTestCase {
         XCTAssertEqual(s.review?.prompt.text, "选文 {{image}} | 程序甲 | https://a.invalid/page | 另一个事件 | 甲")
         s.question = "乙"
         c.confirm(s)
-        for _ in 0..<200 where s.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !s.busy }
         XCTAssertNil(s.conversation)
         XCTAssertEqual(s.question, "乙")
         XCTAssertNotNil(s.error)
@@ -160,7 +155,7 @@ extension AIInputHandoffTests {
             return (nil, nil)
         }
         c.confirm(s)
-        for _ in 0..<200 where s.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !s.busy }
         let sent = await service.requests
         XCTAssertEqual(sent.map(\.prompt), [plan.prompt])
         XCTAssertEqual(sent.map(\.target), [plan.target])

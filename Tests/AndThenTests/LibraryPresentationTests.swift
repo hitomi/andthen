@@ -27,7 +27,7 @@ extension WorkspaceTests {
                     if section != .favorites {
                         XCTAssertEqual(model.page.items.map(\.id), [kind == .note ? note.id : movie.id])
                     }
-                    if !gallery, ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] != nil {
+                    if !gallery, VisualTest.savesSnapshots {
                         let view = NSHostingView(rootView: LibraryFilters(model: model))
                         view.frame.size = view.fittingSize
                         view.layoutSubtreeIfNeeded()
@@ -62,7 +62,7 @@ extension WorkspaceTests {
                 try await loaded(model)
                 XCTAssertTrue(model.noMatchingConversations)
                 XCTAssertNil(model.draft)
-                if !filter.query.isEmpty, ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] != nil {
+                if !filter.query.isEmpty, VisualTest.savesSnapshots {
                     let host = WindowHost()
                     host.show(LibraryRoot(model: model, ai: w.ai), title: "资料库",
                               size: NSSize(width: 700, height: 480), present: false)

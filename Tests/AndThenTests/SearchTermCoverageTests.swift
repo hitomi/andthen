@@ -3,13 +3,7 @@ import XCTest
 
 @testable import AndThen
 
-final class SearchTermCoverageTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class SearchTermCoverageTests: TemporaryRootTestCase {
     func testLongSharedPrefixStillNarrowsCandidatesBeforeReadingBlobs() throws {
         let store = try LibraryStore(root: root)
         let header = String(repeating: "用户登录超时，重试", count: 7)

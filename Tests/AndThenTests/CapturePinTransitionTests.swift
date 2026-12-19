@@ -37,9 +37,7 @@ import XCTest
             XCTAssertTrue(path.contains(CGPoint(x: screen.width - 3, y: 3), using: .evenOdd))
         }
         XCTAssertEqual(starts.count, 1)
-        for _ in 0..<100 where panels.first?.contentView != nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil { panels.first?.contentView == nil }
         XCTAssertTrue(panels.allSatisfy { $0.contentView == nil })
     }
 

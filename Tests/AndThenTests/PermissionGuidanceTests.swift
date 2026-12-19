@@ -184,9 +184,7 @@ import XCTest
         XCTAssertEqual(guide.state[.accessibility], .unavailable)
         XCTAssertNotNil(guide.message)
         probe.allowed.insert("app.next")
-        for _ in 0..<60 where guide.state[.accessibility] != .allowed {
-            try await Task.sleep(for: .milliseconds(40))
-        }
+        try await waitUntil { guide.state[.accessibility] == .allowed }
         XCTAssertEqual(guide.state[.accessibility], .allowed)
         XCTAssertNil(guide.message)
         XCTAssertEqual(probe.requests.map(\.0), [.accessibility, .accessibility])

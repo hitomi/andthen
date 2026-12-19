@@ -3,33 +3,43 @@ import SwiftUI
 import XCTest
 @testable import AndThen
 
-final class QRCodeOutputTests: XCTestCase {
-    private let sizes = [256, 512, 1024, 2048]
-    private let dense = String(repeating: "🌊", count: 582) + "ABC"
+enum QRRoundTrip {
+    static let exportSizes = [256, 512, 1024, 2048]
+    // Exercise the smallest modules of every full-capacity code at every size.
+    // For short byte-encoding cases, one size suffices for the default run.
+    static let shortSizes = ProcessInfo.processInfo.environment["ANDTHEN_TEST_QR_MATRIX"] == "1" ? exportSizes : [512]
 
-    private func roundTrip(_ text: String, size: Int) async throws {
-        let art = try QRArtwork(text: text, side: size)
-        let file = try CaptureBitmap.image(art.png)
-        XCTAssertEqual(file.width, size)
-        XCTAssertEqual(file.height, size)
-        let results = try await VisionImageReader().detectQR(art.document)
-        XCTAssertEqual(results.count, 1, "\(size) px, \(text.utf8.count) bytes")
-        XCTAssertTrue(results.first?.payload.utf8.elementsEqual(text.utf8) == true,
-                      "\(size) px, \(text.utf8.count) bytes, \(text.prefix(6).debugDescription)")
+    static func check(_ text: String, sizes: [Int], file: StaticString = #filePath, line: UInt = #line) async throws {
+        for size in sizes {
+            let sample = "\(size) px, \(text.utf8.count) bytes, \(text.prefix(6).debugDescription)"
+            let art = try QRArtwork(text: text, side: size)
+            let image = try CaptureBitmap.image(art.png)
+            XCTAssertEqual(image.width, size, sample, file: file, line: line)
+            XCTAssertEqual(image.height, size, sample, file: file, line: line)
+            let results = try await VisionImageReader().detectQR(art.document)
+            XCTAssertEqual(results.count, 1, sample, file: file, line: line)
+            XCTAssertTrue(results.first?.payload.utf8.elementsEqual(text.utf8) == true, sample, file: file, line: line)
+        }
     }
+}
+
+final class QRCodeOutputTests: XCTestCase {
+    private let dense = String(repeating: "🌊", count: 582) + "ABC"
 
     func testMixedScriptsAndVersionFortyRoundTripAtEveryExportSize() async throws {
         XCTAssertEqual(dense.utf8.count, QRRequest.byteLimit)
-        for text in [dense, "https://example.invalid/海岸?tag=e\u{301}&id=01%20A#🌊", "אבג हिन्दी 日本語\r\n--“海” 👨‍👩‍👧‍👦"] {
-            for size in sizes { try await roundTrip(text, size: size) }
+        try await QRRoundTrip.check(dense, sizes: QRRoundTrip.exportSizes)
+        for text in ["https://example.invalid/海岸?tag=e\u{301}&id=01%20A#🌊", "אבג हिन्दी 日本語\r\n--“海” 👨‍👩‍👧‍👦"] {
+            try await QRRoundTrip.check(text, sizes: QRRoundTrip.shortSizes)
         }
     }
 
     func testLiteralBOMAndInteriorNULSurviveByteModeRoundTrip() async throws {
         let long = "\u{FEFF}" + String(repeating: "山", count: 775) + "\u{0}ab"
         XCTAssertEqual(long.utf8.count, QRRequest.byteLimit)
-        for text in ["\u{FEFF}海岸", "a\u{0}b", long] {
-            for size in sizes { try await roundTrip(text, size: size) }
+        try await QRRoundTrip.check(long, sizes: QRRoundTrip.exportSizes)
+        for text in ["\u{FEFF}海岸", "a\u{0}b"] {
+            try await QRRoundTrip.check(text, sizes: QRRoundTrip.shortSizes)
         }
     }
 
@@ -83,7 +93,7 @@ final class QRCodeOutputTests: XCTestCase {
             panel.setContentSize(frame)
             model.input = QRRequest(text: text, side: size)
             view.layoutSubtreeIfNeeded()
-            for _ in 0..<150 where model.current == nil { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { model.current != nil }
             XCTAssertEqual(model.current?.request.side, size)
             XCTAssertFalse(panel.isVisible)
             view.layoutSubtreeIfNeeded()
@@ -93,9 +103,7 @@ final class QRCodeOutputTests: XCTestCase {
             bitmap.size = frame
             view.cacheDisplay(in: view.bounds, to: bitmap)
             let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            if let directory = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent("dense-\(size)-\(scale)x.png"))
-            }
+            try VisualTest.writePNG(data, name: "dense-\(size)-\(scale)x")
             let codes = try await VisionImageReader().detectQR(CaptureDocument(original: data, composite: data))
             XCTAssertTrue(codes.first?.payload.utf8.elementsEqual(text.utf8) == true, "\(size) px @\(scale)x")
             try measure(bitmap, modules: text == dense ? 177 : 21, scale: scale)

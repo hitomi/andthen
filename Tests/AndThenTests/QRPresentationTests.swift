@@ -34,7 +34,7 @@ final class QRPresentationTests: XCTestCase {
 
     func testOutputIsPlainGrayscaleWithQuietZoneAndRoundTrips() async throws {
         let value = second + "\n" + coast
-        for side in [256, 512, 1024, 2048] {
+        for side in QRRoundTrip.exportSizes {
             let code = try QRArtwork(text: value, side: side)
             XCTAssertEqual(code.document.composite, code.png)
             XCTAssertEqual(code.document.original, code.png)
@@ -96,7 +96,7 @@ final class QRPresentationTests: XCTestCase {
         let request = QRScanRequest(try pair())
         let reader = DeferredQRReader()
         let job = Task { try await request.load(with: reader) }
-        for _ in 0..<300 where !(await reader.started) { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { await reader.started }
         let started = await reader.started
         XCTAssertTrue(started)
         job.cancel()

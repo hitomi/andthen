@@ -5,24 +5,14 @@ import XCTest
 @testable import AndThen
 
 @MainActor final class CapturePresentationTests: XCTestCase {
-    private var visible: Bool { ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" }
-
     private func open(_ owner: CaptureController) throws -> CaptureController {
         _ = NSApplication.shared
         let bitmap = try CaptureBitmap.context(CGSize(width: 920, height: 540))
         bitmap.setFillColor(CGColor(red: 0.15, green: 0.45, blue: 0.72, alpha: 1))
         bitmap.fill(CGRect(x: 0, y: 0, width: 920, height: 540))
         let png = try CaptureBitmap.png(XCTUnwrap(bitmap.makeImage()))
-        owner.edit(CaptureDocument(original: png, composite: png), present: visible)
+        owner.edit(CaptureDocument(original: png, composite: png), present: VisualTest.visiblePanels)
         return try XCTUnwrap(owner.editors.last)
-    }
-
-    private func capture(_ window: NSWindow, name: String) async throws {
-        guard visible, let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] else { return }
-        let target = CaptureWindow(id: CGWindowID(window.windowNumber), frame: window.frame,
-                                   isPin: false, ownerPID: getpid())
-        let image = try await ScreenKitWindowCapture().capture(target)
-        try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
     }
 
     func testScaledImagePreservesPixelCoordinatesAndWindowIsolation() async throws {
@@ -103,7 +93,7 @@ import XCTest
         XCTAssertTrue(surface.hitTest(CGPoint(x: hint.frame.midX, y: hint.frame.midY)) === surface)
         XCTAssertEqual(owner.selection, original)
         XCTAssertEqual(canvas.style.fontSize, 28)
-        try await capture(window, name: "wheel-preview")
+        try await VisualTest.saveWindow(window, name: "wheel-preview")
         owner.begin(at: center)
         owner.end(at: center)
         XCTAssertNil(hint.superview)
@@ -159,7 +149,7 @@ import XCTest
         canvas.tool = .mask
         owner.begin(at: point)
         owner.end(at: CGPoint(x: point.x + 65, y: point.y + 25))
-        try await Task.sleep(for: .milliseconds(200))
+        try await waitUntil { owner.feedback.frame != nil }
         content.layoutSubtreeIfNeeded()
         XCTAssertEqual(owner.status, CaptureController.maskNotice)
         let toast = try XCTUnwrap(owner.feedback.frame)
@@ -171,9 +161,9 @@ import XCTest
         XCTAssertTrue(hit === content.subviews.first)
         XCTAssertEqual(bar.frame, frame)
         XCTAssertEqual(owner.selection, original)
-        try await capture(window, name: "feedback-mask")
-        if visible {
-            for _ in 0..<40 where owner.feedback.frame != nil { try await Task.sleep(for: .milliseconds(100)) }
+        try await VisualTest.saveWindow(window, name: "feedback-mask")
+        if VisualTest.visiblePanels {
+            try await waitUntil(timeout: .seconds(4)) { owner.feedback.frame == nil }
             XCTAssertNil(owner.feedback.frame)
             XCTAssertTrue(owner.status.isEmpty)
             XCTAssertEqual(bar.frame, frame)
@@ -181,14 +171,14 @@ import XCTest
         }
         owner.onSave = { _, _ in throw CaptureError.copyFailed }
         owner.commit(.copy)
-        for _ in 0..<200 where owner.busy { try await Task.sleep(for: .milliseconds(10)) }
-        try await Task.sleep(for: .milliseconds(140))
+        try await waitUntil { !owner.busy }
+        try await waitUntil { owner.retryAvailable && owner.feedback.frame != nil }
         content.layoutSubtreeIfNeeded()
         XCTAssertTrue(owner.retryAvailable)
         XCTAssertNotNil(owner.feedback.frame)
         XCTAssertEqual(bar.frame, frame)
         XCTAssertEqual(owner.selection, original)
-        try await capture(window, name: "feedback-retry")
+        try await VisualTest.saveWindow(window, name: "feedback-retry")
         owner.clearMessage()
         XCTAssertNil(owner.feedback.frame)
         XCTAssertEqual(owner.selection, original)

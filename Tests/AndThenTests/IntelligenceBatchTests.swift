@@ -3,13 +3,7 @@ import XCTest
 
 @testable import AndThen
 
-final class IntelligenceBatchTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "AndThen-Batch-" + UUID().uuidString)
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class IntelligenceBatchTests: TemporaryRootTestCase {
     func testMergePreservesOrderEventsAndWhitespace() throws {
         let store = try LibraryStore(root: root)
         let first = try store.addClipboard(LibraryItem(kind: .clipboard, text: " 甲 \n乙\n", source: "旧来源"))

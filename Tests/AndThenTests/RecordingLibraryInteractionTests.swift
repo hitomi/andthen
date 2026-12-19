@@ -235,7 +235,7 @@ final class RecordingLibraryInteractionTests: XCTestCase {
             board: RecordingTestBoard())
         defer { workspace.shutdown() }
         workspace.library.navigate(.recordings, id: row.id)
-        for _ in 0..<120 where workspace.library.loading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !workspace.library.loading }
         XCTAssertTrue(LibraryMedia.matches(row, workspace.library.active))
         let panel = NSPanel(
             contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless],

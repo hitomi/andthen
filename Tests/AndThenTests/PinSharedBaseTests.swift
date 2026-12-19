@@ -1,15 +1,10 @@
 import XCTest
 @testable import AndThen
 
-final class PinSharedBaseTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class PinSharedBaseTests: TemporaryRootTestCase {
     private let placement = PinPlacement(CGRect(x: 40, y: 30, width: 320, height: 180), screens: [
         PinScreen(id: "test", area: CGRect(x: 0, y: 0, width: 1280, height: 720))
     ])
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     private func image() throws -> Data {
         let context = try CaptureBitmap.context(placement.frame.size)

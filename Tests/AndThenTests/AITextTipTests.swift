@@ -43,7 +43,7 @@ private struct TipTransport: AITransport {
             XCTAssertFalse(panel.isVisible)
             if session.review != nil { controller.confirm(session) }
             if mode == "生成中收起" { panel.close() }
-            for _ in 0..<100 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !session.busy }
             let saved = try XCTUnwrap(controller.store.item(id: session.id))
             if mode == "在资料库追问" {
                 let editing = try XCTUnwrap(controller.session(item: saved, draftID: nil))
@@ -98,7 +98,7 @@ private struct TipTransport: AITransport {
         XCTAssertLessThanOrEqual(preview.height, 386)
         XCTAssertEqual(preview.width, 316)
         controller.confirm(session)
-        for _ in 0..<100 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !session.busy }
         XCTAssertEqual(session.history.last?.answer, "晨曦")
         let short = try await measure("短译文")
         XCTAssertTrue((36...48).contains(short.height), "实际高度 \(short.height)")
@@ -121,25 +121,8 @@ private struct TipTransport: AITransport {
         next.quick = true
         controller.runTextAction(templates[1], in: next)
         XCTAssertNil(next.review)
-        for _ in 0..<100 where next.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !next.busy }
         XCTAssertEqual(next.history.last?.status, .complete)
         XCTAssertEqual(opened, [session.id])
     }
-}
-
-@MainActor func saveSnapshot(_ view: NSView, name: String) throws {
-    guard let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"],
-        let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-    else { return }
-    view.cacheDisplay(in: view.bounds, to: rep)
-    guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = context
-    let color: NSColor = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        ? .init(white: 0.15, alpha: 1) : .init(white: 0.96, alpha: 1)
-    color.setFill()
-    view.bounds.fill(using: .destinationOver)
-    NSGraphicsContext.restoreGraphicsState()
-    try rep.representation(using: .png, properties: [:])?.write(
-        to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
 }

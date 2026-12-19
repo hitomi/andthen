@@ -42,7 +42,7 @@ extension WorkspaceTests {
     }
 
     private func awaitCapture(_ owner: CaptureController) async throws {
-        for _ in 0..<500 where owner.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !owner.busy }
         XCTAssertFalse(owner.busy)
     }
 
@@ -121,7 +121,7 @@ extension WorkspaceTests {
                 proposal = nil
                 owner.commit(action)
                 if action == .ai {
-                    for _ in 0..<300 where proposal == nil { try await Task.sleep(for: .milliseconds(5)) }
+                    try await waitUntil { proposal != nil }
                     let input = try XCTUnwrap(proposal)
                     defer { input.onAbandon?() }
                     XCTAssertNil(try w.store.item(id: expected.id))

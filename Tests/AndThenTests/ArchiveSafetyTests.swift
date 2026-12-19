@@ -2,14 +2,10 @@ import XCTest
 
 @testable import AndThen
 
-final class ArchiveSafetyTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class ArchiveSafetyTests: TemporaryRootTestCase {
     private let image = Data(repeating: 0x81, count: 128)
     private var folder: URL { root.appendingPathComponent("backup") }
     private var destination: URL { root.appendingPathComponent("restore") }
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testCompleteBackupCannotSilentlySkipAZeroCountVolumeWithRegisteredImages() throws {
         let store = try LibraryStore(root: root)

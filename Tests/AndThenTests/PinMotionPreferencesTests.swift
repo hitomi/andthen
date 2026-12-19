@@ -113,7 +113,7 @@ import XCTest
     }
 
     func testManagerOpensSpeedControlsAtMinimumWidth() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await isolated { controller, _ in
             controller.pin(text: "分镜参考")
             let pin = controller.sessions[0]
@@ -148,12 +148,12 @@ import XCTest
             let content = try XCTUnwrap(controls.contentView)
             try saveSnapshot(content, name: "pin-manager-controls")
             try click(controls, CGPoint(x: content.bounds.width - 37, y: content.bounds.height - 72))
-            try await Task.sleep(for: .milliseconds(80))
+            try await waitUntil { pin.customMotionSpeed == nil }
             XCTAssertNil(pin.customMotionSpeed)
             XCTAssertEqual(pin.motionSpeed, 2)
             controls.orderOut(nil)
             try click(panel, CGPoint(x: 450, y: 21))
-            try await Task.sleep(for: .milliseconds(80))
+            try await waitUntil { controller.motionPreferences.speed == 1 }
             XCTAssertEqual(controller.motionPreferences.speed, 1)
             XCTAssertEqual(pin.motionSpeed, 1)
         }

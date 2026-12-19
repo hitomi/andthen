@@ -11,14 +11,10 @@ import XCTest
     func write(_ content: PasteContent) throws { XCTFail("删除不得改写剪贴板") }
 }
 
-final class PinRetentionBoundaryTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class PinRetentionBoundaryTests: TemporaryRootTestCase {
     private let placement = PinPlacement(CGRect(x: 30, y: 50, width: 300, height: 200), screens: [
         PinScreen(id: "virtual", area: CGRect(x: 0, y: 0, width: 1024, height: 768))
     ])
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     @MainActor func testDeleteRetriesOnlyLinkedPinsAndPreservesSourceWhenOneCopyIsUnwritable() throws {
         _ = NSApplication.shared

@@ -44,7 +44,7 @@ private actor PausedCaptureReader: CaptureImageReading {
     }
 
     private func waitForOutput(_ owner: CaptureController) async throws {
-        for _ in 0..<500 where owner.busy { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { !owner.busy }
         XCTAssertFalse(owner.busy)
     }
 
@@ -114,13 +114,13 @@ private actor PausedCaptureReader: CaptureImageReading {
         var copied = [String]()
         owner.onCopyText = { copied.append($0) }
         owner.recognize(qr: false)
-        for _ in 0..<500 where !(await reader.entered) { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { await reader.entered }
         let started = await reader.entered
         XCTAssertTrue(started)
         editor.setStyleEditing(true)
         XCTAssertTrue(editor.hasUnfinishedEdit)
         await reader.release()
-        for _ in 0..<500 where await reader.cancelled == nil { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { await reader.cancelled != nil }
         let cancelled = await reader.cancelled
         XCTAssertEqual(cancelled, true)
         XCTAssertTrue(copied.isEmpty)

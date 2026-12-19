@@ -1,5 +1,4 @@
 import AppKit
-import ScreenCaptureKit
 import SwiftUI
 import XCTest
 @testable import AndThen
@@ -106,33 +105,9 @@ import XCTest
         XCTAssertThrowsError(try other.validateOutput(other.file))
     }
 
-    private func click(_ window: ToolPanel, at point: CGPoint) throws {
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-            window.sendEvent(event)
-        }
-    }
-
-    private func snapshot(_ panel: ToolPanel, _ name: String) async throws {
-        guard let folder = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] else { return }
-        let windows = try await SCShareableContent.currentProcess.windows
-        let window = try XCTUnwrap(windows.first { Int($0.windowID) == panel.windowNumber })
-        let config = SCStreamConfiguration()
-        config.width = Int(panel.frame.width * panel.backingScaleFactor)
-        config.height = Int(panel.frame.height * panel.backingScaleFactor)
-        config.ignoreShadowsSingleWindow = true
-        config.showsCursor = false
-        config.shouldBeOpaque = false
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
-        try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
-    }
-
     // Real ScreenCaptureKit, restricted to one synthetic window in this process.
     func testSilentWindowRecordingFromSelectionReachesLibrary() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -177,15 +152,15 @@ import XCTest
         try recorder.chooseFromCapture(scene, region: panel.frame, window: window) { accepted = $0 }
         try await Task.sleep(for: .milliseconds(230))
         let setup = try XCTUnwrap(NSApp.keyWindow as? ToolPanel)
-        try await snapshot(setup, "recording-inline")
+        try await VisualTest.saveWindow(setup, name: "recording-inline", includeShadow: false)
         // Turn off pins so the stream can only ever see this process's test window.
         let width = setup.frame.width
-        try click(setup, at: CGPoint(x: width - 219, y: 20))
-        try click(setup, at: CGPoint(x: width - 186, y: 20))
+        try sendTestClick(setup, at: CGPoint(x: width - 219, y: 20))
+        try sendTestClick(setup, at: CGPoint(x: width - 186, y: 20))
         try await Task.sleep(for: .milliseconds(110))
-        try await snapshot(setup, "recording-inline-follow")
-        try click(setup, at: CGPoint(x: width - 46, y: 20))
-        for _ in 0..<100 where !accepted { try await Task.sleep(for: .milliseconds(25)) }
+        try await VisualTest.saveWindow(setup, name: "recording-inline-follow", includeShadow: false)
+        try sendTestClick(setup, at: CGPoint(x: width - 46, y: 20))
+        try await waitUntil { accepted }
         XCTAssertTrue(accepted)
         for i in 0..<22 where recorder.isActive {
             label.stringValue = "AndThen · 录屏测试  \(i)"
@@ -196,10 +171,10 @@ import XCTest
         let active = try XCTUnwrap(NSApp.window(withWindowNumber: number) as? ToolPanel)
         XCTAssertTrue(active.isVisible)
         XCTAssertFalse(active.canBecomeKey)
-        try await snapshot(active, "recording-stop")
-        try click(active, at: CGPoint(x: active.frame.width - 37, y: 20))
+        try await VisualTest.saveWindow(active, name: "recording-stop", includeShadow: false)
+        try sendTestClick(active, at: CGPoint(x: active.frame.width - 37, y: 20))
         XCTAssertTrue(recorder.isSaving || !recorder.isActive)
-        for _ in 0..<150 where recorder.isActive { try await Task.sleep(for: .milliseconds(100)) }
+        try await waitUntil(timeout: .seconds(15)) { !recorder.isActive }
         XCTAssertFalse(recorder.isActive)
         XCTAssertNil(recorder.warning)
         let item = try XCTUnwrap(store.items(kind: .recording).first, messages.joined())

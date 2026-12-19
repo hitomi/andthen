@@ -25,12 +25,8 @@ private actor TestAITransport: AITransport {
     }
 }
 
-final class IntelligenceTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent("AndThen-AI-" + UUID().uuidString)
+final class IntelligenceTests: TemporaryRootTestCase {
     private let transport = TestAITransport()
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
     @MainActor private func configured() throws -> AIController {
         let controller = AIController(
             store: try LibraryStore(root: root), credentials: EmptyVault(), transport: transport)
@@ -44,7 +40,7 @@ final class IntelligenceTests: XCTestCase {
         return controller
     }
     @MainActor private func wait(_ session: AISession) async throws {
-        for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
     }
     func testTemplatesAndRequests() throws {
@@ -190,7 +186,7 @@ final class IntelligenceTests: XCTestCase {
         await transport.configure(.slow)
         c.request(s)
         c.confirm(s)
-        for _ in 0..<100 where s.history.last?.answer.isEmpty != false { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { s.history.last?.answer.isEmpty == false }
         let item = try XCTUnwrap(c.store.item(id: s.id))
         XCTAssertEqual(try AIConversation.decode(item).turns.first?.status, .running)
         c.stop(s)
@@ -470,7 +466,7 @@ extension IntelligenceTests {
         await transport.configure(.slow)
         s.question = "第二轮"
         c.request(s)
-        for _ in 0..<200 where s.history.last?.answer != "第一段" { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { s.history.last?.answer == "第一段" }
         let loaded = try XCTUnwrap(c.session(item: c.store.item(id: s.id), draftID: nil))
         XCTAssertTrue(loaded === s)
         XCTAssertEqual(loaded.history.count, 2)
@@ -725,7 +721,7 @@ extension IntelligenceTests {
         s.question = "停止"
         c.request(s)
         c.confirm(s)
-        for _ in 0..<200 where s.history.last?.answer != "哈喽" { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { s.history.last?.answer == "哈喽" }
         XCTAssertEqual(s.history.last?.answer, "哈喽")
         c.stop(s)
         try await wait(s)

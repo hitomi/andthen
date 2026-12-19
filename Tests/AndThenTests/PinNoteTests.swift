@@ -21,7 +21,7 @@ final class PinNoteTests: XCTestCase {
 
 extension WorkspaceTests {
     func testPinnedNoteConvertsAndSynchronizesWithoutChangingClipboardRecord() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { w, _ in
             let text = "# 周末计划\n- [ ] 整理**参考图片**\n- [x] 选一张封面\n> 日落前出发"
             let source = try w.store.addClipboard(LibraryItem(kind: .clipboard, text: text))
@@ -60,13 +60,13 @@ extension WorkspaceTests {
                     context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
                 first.panel.sendEvent(event)
             }
-            try await Task.sleep(for: .milliseconds(120))
+            try await waitUntil { first.state.text == done && second.state.text == done }
             XCTAssertEqual(first.state.text, done)
             XCTAssertEqual(second.state.text, done)
             w.library.flush(id)
             try w.pins.flushSafely(forSources: [id])
             try w.store.delete(id: id)
-            try await Task.sleep(for: .milliseconds(120))
+            try await waitUntil { first.noteID == nil && second.noteID == nil }
             XCTAssertNil(first.noteID)
             XCTAssertNil(second.noteID)
             XCTAssertEqual(first.state.text, done)

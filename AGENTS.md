@@ -54,7 +54,11 @@ swift test --filter PinWindowLifecycleTests
 swift test --filter ArchivePreviewTests
 ```
 
-测试使用临时资料库、独立剪贴板和合成数据。图片样本由 `Tests/AndThenTests/SampleImages.swift` 生成。归档回归要实际覆盖多卷、重复图片、分页、离线检索和重新接回。无需保存验收截图。
+测试使用临时资料库、独立剪贴板和合成数据。图片样本由 `Tests/AndThenTests/SampleImages.swift` 生成。归档回归要实际覆盖多卷、重复图片、分页、离线检索和重新接回。
+
+- 临时根目录可用 `TemporaryRootTestCase`，需要已建好的独立目录时用 `makeTestDirectory()`。资料库、剪贴板和贴窗的公共准备逻辑见 `Tests/AndThenTests/TestFixtures.swift`。
+- 等待异步状态时用 `try await waitUntil { ... }`，默认超时 5 秒。验证超时、动画或延迟回调时保留必要的时间窗口。每个边界场景保留可单独执行的测试入口。
+- 默认二维码测试在全部四种导出尺寸验证满载数据，部分短文本只在 512 像素验证。改动二维码生成、识别或导出时，运行 `ANDTHEN_TEST_QR_MATRIX=1 swift test --filter 'QRCodeOutputTests|QRGenerationTests|QRPresentationTests'` 复查全部尺寸组合。
 
 下列测试需要额外环境。仅在允许显示测试窗口、录制测试内容或访问本机模型时开启对应开关。默认测试通过不能代替这些验证。
 
@@ -62,10 +66,12 @@ swift test --filter ArchivePreviewTests
 ANDTHEN_TEST_OLLAMA=1 swift test --filter OllamaTests
 ANDTHEN_TEST_VISIBLE_PANELS=1 swift test --filter FloatingGlassTests
 # 集中验收时按需运行带额外环境的全量测试
-ANDTHEN_TEST_VISIBLE_PANELS=1 ANDTHEN_TEST_OLLAMA=1 swift test -c release -j 6
+ANDTHEN_TEST_VISIBLE_PANELS=1 ANDTHEN_TEST_OLLAMA=1 ANDTHEN_TEST_QR_MATRIX=1 swift test -c release -j 6
 ```
 
-Ollama 测试使用本机 `127.0.0.1:11434` 已安装的 `qwen3.5:0.8b`，无需真实服务密钥。可见窗口测试需要图形会话，实际录制测试还需要屏幕录制许可。报告中区分自动测试、实机验证和未覆盖的情形。
+Ollama 测试使用本机 `127.0.0.1:11434` 已安装的 `qwen3.5:0.8b`，无需真实服务密钥。可见窗口测试需要图形会话，实际录制测试还需要屏幕录制许可。未开启对应开关时，依赖这些环境的用例会报告跳过。报告中区分自动测试、实机验证和未覆盖的情形。
+
+视觉验收辅助方法集中在 `Tests/AndThenTests/VisualTestSupport.swift`。默认不保存截图，像素和布局断言仍会执行。需要查看渲染结果时，将 `ANDTHEN_SNAPSHOT_DIR` 指向已创建的临时目录。
 
 ### 手工回归
 

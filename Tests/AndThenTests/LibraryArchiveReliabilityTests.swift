@@ -1,13 +1,8 @@
 import XCTest
 @testable import AndThen
 
-final class LibraryArchiveReliabilityTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class LibraryArchiveReliabilityTests: TemporaryRootTestCase {
     private let bytes = Data([48, 77, 22, 31, 44])
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testMigrationCannotAdoptAnIndependentBackupAsLiveStorage() throws {
         let store = try LibraryStore(root: root)

@@ -4,32 +4,7 @@ import XCTest
 
 @testable import AndThen
 
-private struct ChatReaderStub: AITransport, AICredentials {
-    func key(serviceID: UUID, endpoint: URL) throws -> String? { throw AIError("不访问凭据") }
-    func write(_ key: String?, serviceID: UUID, endpoint: URL) throws { throw AIError("不访问凭据") }
-    func complete(
-        _ request: AIRequest, credentials: any AICredentials, receive: @escaping @Sendable (String) async -> Void
-    ) async throws { throw AIError("不发送请求") }
-}
-
 @MainActor final class AIChatReaderTests: XCTestCase {
-    private let cjk = String(repeating: "海面刚亮，桅杆在潮声里轻轻晃动。岸上的渔民收起渔网，等第一艘渡轮靠岸。\n", count: 28)
-    private let address = "https://harbor.invalid/" + String(repeating: "MnBv42pz", count: 68) + "/coast"
-    private func controller() throws -> AIController {
-        _ = NSApplication.shared
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
-        let controller = AIController(
-            store: try LibraryStore(root: dir), credentials: ChatReaderStub(), transport: ChatReaderStub())
-        var settings = controller.settings
-        settings.services = [
-            AIService(name: "海岸工作室", address: address, models: [AIModel(name: "Harbor Translation")])
-        ]
-        settings.defaultModelID = settings.targets.first?.id
-        try controller.saveSettings(settings)
-        return controller
-    }
-
     private func layout(_ root: NSView, _ name: String) async throws {
         for _ in 0..<5 {
             root.layoutSubtreeIfNeeded()
@@ -78,13 +53,13 @@ private struct ChatReaderStub: AITransport, AICredentials {
     }
 
     func testExpandedThreadProtectsReadingPositionAndRetryInNarrowColumn() async throws {
-        let ai = try controller()
+        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let s = ai.makeSession(AIInput(text: "First light"), templateID: ai.templates[1].id)
         let bubble = ai.makeTextPanel(for: s, near: .zero)
         defer { bubble.close() }
         let plan = try XCTUnwrap(s.review)
         s.review = nil
-        let turn = AITurn(target: plan.target, prompt: plan.prompt, context: [], status: .running, answer: cjk)
+        let turn = AITurn(target: plan.target, prompt: plan.prompt, context: [], status: .running, answer: AILayoutFixture.cjk)
         s.conversation = AIConversation(id: s.id, origin: "划词", template: s.template, turns: [turn])
         s.busy = true
         ai.expand(s)
@@ -109,7 +84,7 @@ private struct ChatReaderStub: AITransport, AICredentials {
         area.contentView.scroll(to: CGPoint(x: 0, y: 60))
         area.reflectScrolledClipView(area.contentView)
         try await layout(host.view, "before")
-        s.conversation?.turns[0].answer += cjk
+        s.conversation?.turns[0].answer += AILayoutFixture.cjk
         try await layout(host.view, "after")
         XCTAssertEqual(area.documentVisibleRect.minY, 60, accuracy: 1)
         s.busy = false
@@ -121,7 +96,7 @@ private struct ChatReaderStub: AITransport, AICredentials {
     }
 
     func testSwitchingHistoryClearsSelectionAndLeavesDraftInOriginalConversation() async throws {
-        let ai = try controller()
+        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let target = try XCTUnwrap(ai.settings.targets.first)
         let forward: (String) -> Void = { _ in XCTFail("查看记录时不应复用内容") }
         ai.onCopy = forward

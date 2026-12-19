@@ -10,13 +10,7 @@ import XCTest
     func write(_ content: PasteContent) throws { XCTFail("检索不能写入剪贴板") }
 }
 
-final class SearchIntegrityTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class SearchIntegrityTests: TemporaryRootTestCase {
     func testReopenAfterLosingBothSearchCachesRestoresShortAndLongFieldsOffline() throws {
         let long = String(repeating: "附录", count: 44_000) + "尾部{{image}}\0💡"
         var shotID = UUID(), clipID = UUID()

@@ -58,9 +58,7 @@ final class RecordingOutputIdentityTests: XCTestCase {
             if status?.hasPrefix("00:01") == true { clockShown = true }
         }
         controller.begin(RecordingPlan(screen: screen, kind: .display, bounds: screen.frame), url: output.file)
-        for _ in 0..<600 where stream.stops == 0 && !clockShown {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil { stream.stops != 0 || clockShown }
         XCTAssertFalse(clockShown)
         XCTAssertEqual(stream.stops, 1)
         XCTAssertTrue(controller.isSaving)

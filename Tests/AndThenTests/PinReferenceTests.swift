@@ -46,12 +46,7 @@ final class PinReferenceTests: XCTestCase {
             XCTAssertLessThanOrEqual(fitting.width, size.width + 1, name)
             XCTAssertLessThanOrEqual(fitting.height, size.height + 1, name)
             XCTAssertFalse(panel.isVisible)
-            if let directory = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                let rep = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
-                host.view.cacheDisplay(in: host.view.bounds, to: rep)
-                let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                try image.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
-            }
+            try saveSnapshot(host.view, name: name, fillBackground: false)
         }
         try await render(PinInspector(session: session), "pin-empty", CGSize(width: 300, height: 410))
         for y in stride(from: 10, through: 110, by: 20) { session.add(PinSample(x: 40, y: y)) }
@@ -123,7 +118,7 @@ final class PinReferenceTests: XCTestCase {
             newID = copy.id
         }
         controller.saveAsNew(try XCTUnwrap(right.document))
-        for _ in 0..<80 where newID == nil { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { newID != nil }
         let saved = try XCTUnwrap(store.item(id: XCTUnwrap(newID)))
         XCTAssertNotEqual(saved.id, base.id)
         XCTAssertEqual(saved.originalID, base.originalID)
@@ -162,9 +157,7 @@ final class PinReferenceTests: XCTestCase {
         XCTAssertEqual(session.state.sampling.effect, .proof)
         XCTAssertNotEqual(session.palette.first?.hex, "#FF0000")
         try FileManager.default.removeItem(at: proof)
-        for _ in 0..<100 where session.state.sampling.effect == .proof {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await waitUntil { session.state.sampling.effect != .proof }
         XCTAssertEqual(session.state.sampling.effect, .original)
         XCTAssertNil(session.state.sampling.profile)
         XCTAssertEqual(session.palette.map(\.hex), ["#FF0000"])

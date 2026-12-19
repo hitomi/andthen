@@ -87,7 +87,7 @@ final class LibraryMediaTests: XCTestCase {
         XCTAssertEqual(item.text, url.path)
         let model = workspace.library
         model.navigate(.recordings, id: item.id)
-        for _ in 0..<120 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !model.loading }
         XCTAssertFalse(model.loading)
         XCTAssertTrue(LibraryMedia.matches(item, model.active))
         let host = WindowHost()
@@ -98,16 +98,16 @@ final class LibraryMediaTests: XCTestCase {
         func containsPlayer(_ view: NSView) -> Bool {
             view.isKind(of: playerClass) || view.subviews.contains(where: containsPlayer)
         }
-        for _ in 0..<100 where !containsPlayer(view) {
+        try await waitUntil {
             view.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
+            return containsPlayer(view)
         }
         XCTAssertTrue(containsPlayer(view))
         XCTAssertFalse(try XCTUnwrap(host.window).isVisible)
         model.navigate(.notes)
-        for _ in 0..<100 where containsPlayer(view) {
+        try await waitUntil {
             view.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(20))
+            return !containsPlayer(view)
         }
         XCTAssertFalse(containsPlayer(view))
     }
@@ -153,7 +153,7 @@ extension WorkspaceTests {
             try w.clipboard.copy(PasteContent(text: url.path, files: [url.path]))
             let before = board.changeCount
             w.fire(GlobalAction.pin.rawValue)
-            for _ in 0..<160 where w.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { !w.pins.sessions.isEmpty }
             let pin = try XCTUnwrap(w.pins.sessions.first)
             XCTAssertEqual(pin.state.video?.path, url.path)
             XCTAssertNotNil(pin.playback)
@@ -179,34 +179,29 @@ extension LibraryMediaTests {
         defer { session.shutdown() }
         XCTAssertEqual(session.title, url.lastPathComponent)
         let playback = try XCTUnwrap(session.playback)
-        for _ in 0..<160 where playback.duration == 0 { try await Task.sleep(for: .milliseconds(15)) }
+        try await waitUntil { playback.duration != 0 }
         XCTAssertEqual(playback.duration, 1, accuracy: 0.05)
         XCTAssertEqual(playback.player.rate, 0)
         playback.toggleMute()
         XCTAssertFalse(playback.looping)
         playback.looping = true
         playback.toggle()
-        for _ in 0..<100 where playback.player.currentTime().seconds < 0.1 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { playback.player.currentTime().seconds >= 0.1 }
         XCTAssertGreaterThan(playback.player.currentTime().seconds, 0)
+        playback.toggle()
+        XCTAssertEqual(playback.player.rate, 0)
+        playback.toggle()
+        try await waitUntil { playback.player.rate > 0 }
         session.fold()
         XCTAssertEqual(playback.player.rate, 0)
         session.fold()
         playback.seek(0.5)
-        try await Task.sleep(for: .milliseconds(150))
+        try await waitUntil { abs(playback.player.currentTime().seconds - 0.5) < 0.04 }
         session.hover(true)
-        try await Task.sleep(for: .milliseconds(100))
+        try await waitUntil { session.tools.isVisible }
         XCTAssertTrue(session.tools.isVisible)
-        if ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1",
-           let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-            for (panel, name) in [(session.panel, "pin-video"), (session.tools, "pin-video-controls")] {
-                let window = CaptureWindow(id: CGWindowID(panel.windowNumber), frame: panel.frame,
-                                           isPin: false, ownerPID: getpid())
-                let frame = try await ScreenKitWindowCapture().capture(window)
-                try CaptureBitmap.png(frame).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
-            }
-        }
+        try await VisualTest.saveWindow(session.panel, name: "pin-video")
+        try await VisualTest.saveWindow(session.tools, name: "pin-video-controls")
         session.hide(true)
         XCTAssertEqual(playback.player.rate, 0)
         session.hide(false)
@@ -219,9 +214,7 @@ extension LibraryMediaTests {
         restored.restore()
         let pin = try XCTUnwrap(restored.sessions.first)
         let movie = try XCTUnwrap(pin.playback)
-        for _ in 0..<180 where movie.duration == 0 || movie.player.currentTime().seconds < 0.48 {
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        try await waitUntil { movie.duration != 0 && movie.player.currentTime().seconds >= 0.48 }
         XCTAssertNil(movie.issue)
         XCTAssertEqual(movie.player.currentTime().seconds, 0.5, accuracy: 0.03)
         XCTAssertEqual(movie.player.rate, 0)
@@ -264,16 +257,16 @@ extension LibraryMediaTests {
         let window = try XCTUnwrap(restored.sessions.first)
         defer { restored.close(window) }
         let player = try XCTUnwrap(window.playback)
-        for _ in 0..<160 where player.issue == nil { try await Task.sleep(for: .milliseconds(15)) }
+        try await waitUntil { player.issue != nil }
         XCTAssertEqual(player.issue, LibraryMediaError.recordingChanged.localizedDescription)
         XCTAssertNil(player.player.currentItem)
         try FileManager.default.removeItem(at: url)
         player.restore(reference)
-        for _ in 0..<160 where player.issue == nil { try await Task.sleep(for: .milliseconds(15)) }
+        try await waitUntil { player.issue != nil }
         XCTAssertEqual(player.issue, LibraryMediaError.missingRecording.localizedDescription)
         try FileManager.default.moveItem(at: away, to: url)
         player.restore(reference)
-        for _ in 0..<160 where player.duration == 0 { try await Task.sleep(for: .milliseconds(15)) }
+        try await waitUntil { player.duration != 0 }
         XCTAssertNil(player.issue)
         XCTAssertEqual(player.duration, 1, accuracy: 0.05)
         XCTAssertEqual(player.player.rate, 0)
@@ -307,9 +300,9 @@ extension WorkspaceTests {
                 }
                 return nil
             }
-            for _ in 0..<150 where findPlayer(view)?.currentItem?.status != .readyToPlay {
+            try await waitUntil {
                 view.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(15))
+                return findPlayer(view)?.currentItem?.status == .readyToPlay
             }
             let player = try XCTUnwrap(findPlayer(view))
             XCTAssertEqual(player.currentItem?.status, .readyToPlay)
@@ -320,7 +313,7 @@ extension WorkspaceTests {
             // Right-clicking another row, even one pointing at the same URL,
             // must not borrow the selected item's progress or audio settings.
             model.perform(.pin, other)
-            for _ in 0..<150 where workspace.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { !workspace.pins.sessions.isEmpty }
             let independent = try XCTUnwrap(workspace.pins.sessions.first)
             XCTAssertEqual(independent.state.sourceID, other.id)
             XCTAssertEqual(independent.state.video?.seconds, 0)
@@ -331,7 +324,7 @@ extension WorkspaceTests {
             player.play()
             XCTAssertGreaterThan(player.rate, 0)
             model.perform(.pin, row)
-            for _ in 0..<150 where workspace.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { !workspace.pins.sessions.isEmpty }
             let pin = try XCTUnwrap(workspace.pins.sessions.first)
             let movie = try XCTUnwrap(pin.state.video)
             XCTAssertEqual(pin.state.sourceID, row.id)
@@ -345,9 +338,9 @@ extension WorkspaceTests {
             try FileManager.default.moveItem(at: url, to: url.appendingPathExtension("previous"))
             try await LibraryMediaTests.writeMovie(url)
             model.perform(.pin, row)
-            for _ in 0..<150 where findPlayer(view) != nil && workspace.pins.sessions.isEmpty {
+            try await waitUntil {
                 view.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(15))
+                return findPlayer(view) == nil || !workspace.pins.sessions.isEmpty
             }
             XCTAssertNil(findPlayer(view))
             XCTAssertTrue(workspace.pins.sessions.isEmpty)
@@ -392,7 +385,7 @@ extension WorkspaceTests {
             try await loaded(model)
             let before = board.changeCount
             model.perform(.pin, row)
-            for _ in 0..<150 where w.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { !w.pins.sessions.isEmpty }
             let first = try XCTUnwrap(w.pins.sessions.first)
             XCTAssertEqual(first.state.sourceID, row.id)
             XCTAssertEqual(first.state.video?.path, url.path)
@@ -400,7 +393,7 @@ extension WorkspaceTests {
             w.pins.close(first)
             model.playVideo(row)
             let playback = try XCTUnwrap(model.quickVideo?.playback)
-            for _ in 0..<150 where playback.duration == 0 { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { playback.duration != 0 }
             XCTAssertEqual(playback.duration, 1, accuracy: 0.05)
             XCTAssertGreaterThan(playback.player.rate, 0)
             playback.looping = true
@@ -411,7 +404,7 @@ extension WorkspaceTests {
             XCTAssertLessThan(playback.player.currentTime().seconds, 0.8)
             XCTAssertGreaterThan(playback.player.currentTime().seconds, 0)
             model.perform(.pin, row)
-            for _ in 0..<150 where w.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { !w.pins.sessions.isEmpty }
             let pinned = try XCTUnwrap(w.pins.sessions.first?.state.video)
             XCTAssertTrue(pinned.muted)
             XCTAssertEqual(pinned.looping, true)
@@ -420,13 +413,13 @@ extension WorkspaceTests {
             playback.looping = false
             playback.seek(0.85)
             playback.toggle()
-            try await Task.sleep(for: .milliseconds(420))
+            try await waitUntil { playback.player.rate == 0 }
             XCTAssertEqual(playback.player.rate, 0)
             XCTAssertEqual(playback.player.currentTime().seconds, 1, accuracy: 0.05)
             model.playVideo(file)
             XCTAssertNil(playback.player.currentItem)
             let next = try XCTUnwrap(model.quickVideo?.playback)
-            for _ in 0..<150 where next.duration == 0 { try await Task.sleep(for: .milliseconds(15)) }
+            try await waitUntil { next.duration != 0 }
             XCTAssertGreaterThan(next.player.rate, 0)
             model.select(nil)
             XCTAssertEqual(next.player.rate, 0)
@@ -441,7 +434,7 @@ extension WorkspaceTests {
     }
 
     func testQuickVideoPlayFromListAndGallery() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         try await withWorkspace { w, _ in
             let url = w.store.root.appendingPathComponent("演示.mov")
             try await LibraryMediaTests.writeMovie(url)
@@ -470,27 +463,22 @@ extension WorkspaceTests {
                     }
                 }
                 try click(gallery ? CGPoint(x: 149, y: 345) : CGPoint(x: 36, y: 395))
-                try await Task.sleep(for: .milliseconds(260))
-                if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                    let window = CaptureWindow(id: CGWindowID(panel.windowNumber), frame: panel.frame,
-                                               isPin: false, ownerPID: getpid())
-                    let frame = try await ScreenKitWindowCapture().capture(window)
-                    try CaptureBitmap.png(frame).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + "-playing.png"))
-                }
+                try await waitUntil { (model.quickVideo?.playback.player.rate ?? 0) > 0 }
+                try await VisualTest.saveWindow(panel, name: name + "-playing")
                 XCTAssertEqual(model.section, .all)
                 XCTAssertEqual(model.active?.id, row.id)
                 let video = try XCTUnwrap(model.quickVideo)
                 XCTAssertGreaterThan(video.playback.player.rate, 0)
                 try click(gallery ? CGPoint(x: 149, y: 345) : CGPoint(x: 200, y: 260))
-                try await Task.sleep(for: .milliseconds(80))
+                try await waitUntil { video.playback.player.rate == 0 }
                 XCTAssertEqual(video.playback.player.rate, 0)
                 XCTAssertEqual(model.section, .all)
                 XCTAssertTrue(model.quickVideo === video)
                 try click(CGPoint(x: 367, y: 35))
-                try await Task.sleep(for: .milliseconds(60))
+                try await waitUntil { video.playback.looping }
                 XCTAssertTrue(video.playback.looping)
                 try click(CGPoint(x: 407, y: 35))
-                for _ in 0..<150 where w.pins.sessions.isEmpty { try await Task.sleep(for: .milliseconds(15)) }
+                try await waitUntil { !w.pins.sessions.isEmpty }
                 let pin = try XCTUnwrap(w.pins.sessions.first)
                 XCTAssertEqual(pin.state.video?.looping, true)
                 XCTAssertEqual(pin.state.sourceID, row.id)

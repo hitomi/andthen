@@ -80,7 +80,7 @@ final class PinAutomaticMotionTests: XCTestCase {
         try owner.flushSafely()
         try store.db.run("PRAGMA query_only=ON")
         defer { try? store.db.run("PRAGMA query_only=OFF") }
-        for _ in 0..<50 where pin.panel.frame == anchor { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitUntil { pin.panel.frame != anchor }
         XCTAssertNotEqual(pin.panel.frame, anchor)
         let frozen = pin.panel.frame
         let cursor = CGPoint(x: frozen.midX, y: frozen.midY)
@@ -172,7 +172,7 @@ final class PinAutomaticMotionTests: XCTestCase {
     }
 
     @MainActor func testMotionPickerOptionsOpenInFloatingToolbar() async throws {
-        guard ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

@@ -1,17 +1,12 @@
 import XCTest
 @testable import AndThen
 
-final class PinRecoveryBoundaryTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+final class PinRecoveryBoundaryTests: TemporaryRootTestCase {
     private let screens = [
         PinScreen(id: "portrait", area: CGRect(x: -900, y: -640, width: 900, height: 1600)),
         PinScreen(id: "upper", area: CGRect(x: 0, y: 0, width: 1600, height: 960)),
         PinScreen(id: "lower", area: CGRect(x: 0, y: -720, width: 1280, height: 720))
     ]
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     func testSameLengthSubstitutionAndMissingLegacyCompositeStayQuarantined() throws {
         let store = try LibraryStore(root: root)

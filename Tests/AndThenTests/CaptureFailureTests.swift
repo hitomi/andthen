@@ -25,7 +25,7 @@ final class CaptureFailureTests: XCTestCase {
     }
 
     @MainActor private func waitForSave(_ owner: CaptureController) async throws {
-        for _ in 0..<500 where owner.busy { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { !owner.busy }
         XCTAssertFalse(owner.busy)
     }
 
@@ -96,7 +96,7 @@ final class CaptureFailureTests: XCTestCase {
         var copied = false
         owner.onCopyText = { _ in copied = true }
         owner.recognize(qr: false)
-        for _ in 0..<300 where !(await gate.entered) { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { await gate.entered }
         let started = await gate.entered
         XCTAssertTrue(started)
         owner.canvas?.tool = .mask
@@ -201,9 +201,7 @@ extension CaptureFailureTests {
             owner.onSave = { _, _ in XCTFail("临时识别不可自动保存图片") }
             owner.recognize(qr: false)
             if text == "取消" { owner.cancel() }
-            for _ in 0..<500 where owner.status.hasPrefix("正在") {
-                try await Task.sleep(for: .milliseconds(2))
-            }
+            try await waitUntil { !owner.status.hasPrefix("正在") }
             if text != "取消" {
                 XCTAssertEqual(owner.selection, previous)
                 XCTAssertTrue(owner.canvas === editor)
@@ -274,7 +272,7 @@ extension CaptureFailureTests {
         var copied = [String]()
         owner.onCopyText = { copied.append($0) }
         owner.recognize(qr: false)
-        for _ in 0..<300 where !(await gate.entered) { try await Task.sleep(for: .milliseconds(2)) }
+        try await waitUntil { await gate.entered }
         let entered = await gate.entered
         XCTAssertTrue(entered)
         canvas.tool = .mask

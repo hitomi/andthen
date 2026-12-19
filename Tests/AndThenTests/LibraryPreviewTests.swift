@@ -12,13 +12,7 @@ import XCTest
     func write(_ content: PasteContent) throws { XCTFail("预览不能写入剪贴板") }
 }
 
-final class LibraryPreviewTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
-
+final class LibraryPreviewTests: TemporaryRootTestCase {
     private func picture(marked: Bool) throws -> Data {
         let context = try CaptureBitmap.context(CGSize(width: 1600, height: 960))
         let colors: [CGColor] = [
@@ -134,7 +128,7 @@ final class LibraryPreviewTests: XCTestCase {
         let model = workspace.library
         model.state.filter.query = "灯塔"
         model.reload()
-        for _ in 0..<150 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !model.loading }
         XCTAssertNotNil(model.offlineText(item.id))
         XCTAssertNil(model.offlineText(copy.id))
         model.open(item)
@@ -148,7 +142,7 @@ final class LibraryPreviewTests: XCTestCase {
         func snapshot(_ name: String) async throws {
             view.layoutSubtreeIfNeeded()
             XCTAssertFalse(panel.isVisible)
-            if ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] != nil {
+            if VisualTest.savesSnapshots {
                 try await Task.sleep(for: .milliseconds(200))
                 try saveSnapshot(view, name: name)
             }
@@ -161,7 +155,7 @@ final class LibraryPreviewTests: XCTestCase {
         XCTAssertEqual(model.preview, item.id)
         try FileManager.default.moveItem(at: moved, to: file)
         model.reload()
-        for _ in 0..<150 where model.loading { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { !model.loading }
         XCTAssertNil(model.offlineText(item.id))
         XCTAssertEqual(model.preview, item.id)
         XCTAssertEqual(model.state.filter.query, "灯塔")

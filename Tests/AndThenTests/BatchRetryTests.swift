@@ -59,7 +59,7 @@ final class BatchRetryTests: XCTestCase {
         controller.request(session, retry: retry)
         XCTAssertNotNil(session.review)
         controller.confirm(session)
-        for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
     }
 
@@ -125,7 +125,7 @@ final class BatchRetryTests: XCTestCase {
         second.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 0.25, height: 1)]).encoded()
         try store.save(second)
         controller.confirm(session)
-        for _ in 0..<200 where session.busy { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !session.busy }
         XCTAssertTrue(session.history.isEmpty)
         XCTAssertEqual(session.input.images, images)
         let calls = await transport.calls

@@ -135,10 +135,10 @@ extension WorkspaceTests {
             guard case .script(let model) = editor.draft else { return XCTFail() }
             model.input = "Hello"
             model.run()
-            for _ in 0..<300 where model.running { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !model.running }
             XCTAssertEqual(model.output, "SGVsbG8=")
             model.useOutput(next: scripts.scripts[1])
-            for _ in 0..<300 where model.running { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !model.running }
             XCTAssertEqual(model.output, "Hello")
             XCTAssertEqual(editor.saved, .script(scripts.scripts[1]))
             for size in [CGSize(width: 900, height: 635), CGSize(width: 480, height: 410)] {

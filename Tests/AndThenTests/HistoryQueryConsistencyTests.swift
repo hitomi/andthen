@@ -1,18 +1,13 @@
 import XCTest
 @testable import AndThen
 
-final class HistoryQueryConsistencyTests: XCTestCase {
+final class HistoryQueryConsistencyTests: TemporaryRootTestCase {
     @MainActor private final class Board: PasteboardAccess {
         let count = 0
         let denied = true
         let sourceMarker: String? = nil
         func read() throws -> PasteContent { XCTFail(); throw InputFailure.clipboard }
         func write(_ content: PasteContent) throws { XCTFail() }
-    }
-
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
     }
 
     func testPastedChineseQueryMatchesOneFieldInAllHistoryViews() throws {
@@ -71,7 +66,7 @@ final class HistoryQueryConsistencyTests: XCTestCase {
         workspace.ai.activateDraft(session.id)
         let model = workspace.library
         model.navigate(.conversations)
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { !model.loading }
         XCTAssertFalse(model.loading)
         let raw = "\u{3000}超时 c++ 50%_\n"
         model.state.filter.query = raw

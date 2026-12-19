@@ -78,9 +78,7 @@ extension WorkspaceTests {
         let host = try XCTUnwrap(panel.contentViewController as? NSHostingController<GenerateCodeView>)
         host.view.layoutSubtreeIfNeeded()
         let view = host.rootView
-        for _ in 0..<150 where view.model.current == nil {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { view.model.current != nil }
         XCTAssertTrue(view.isCurrent(view.model))
         XCTAssertTrue(view.model.current?.request.text.utf8.elementsEqual(source.utf8) == true)
         return view

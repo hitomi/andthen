@@ -80,27 +80,24 @@ import XCTest
     }
 
     func testQueuedPickerActionsCannotModifyPreviousPinAfterHandoff() async throws {
+        try await verifyStalePickerActions(returnToFirstPin: false)
+    }
+
+    func testReturningToPinCannotReactivateOldPickerActions() async throws {
+        try await verifyStalePickerActions(returnToFirstPin: true)
+    }
+
+    private func verifyStalePickerActions(returnToFirstPin: Bool) async throws {
         try await withPictures { owner, a, b, panel in
             let deliver = try queuedActions(panel)
             switchTo(b, owner: owner, in: panel)
+            if returnToFirstPin { switchTo(a, owner: owner, in: panel) }
             deliver()
-            try await Task.sleep(for: .milliseconds(80))
+            try await settle(panel)
             XCTAssertFalse(a.state.sampling.original)
             XCTAssertFalse(a.state.sampling.automatic)
             XCTAssertFalse(b.state.sampling.original)
             XCTAssertFalse(b.state.sampling.automatic)
-        }
-    }
-
-    func testReturningToPinCannotReactivateOldPickerActions() async throws {
-        try await withPictures { owner, a, b, panel in
-            let deliver = try queuedActions(panel)
-            switchTo(b, owner: owner, in: panel)
-            switchTo(a, owner: owner, in: panel)
-            deliver()
-            try await Task.sleep(for: .milliseconds(80))
-            XCTAssertFalse(a.state.sampling.original)
-            XCTAssertFalse(a.state.sampling.automatic)
         }
     }
 

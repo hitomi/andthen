@@ -1,16 +1,11 @@
 import XCTest
 @testable import AndThen
 
-final class PinConstrainedPlacementTests: XCTestCase {
+final class PinConstrainedPlacementTests: TemporaryRootTestCase {
     private let wide = PinScreen(id: "main", area: CGRect(x: 0, y: 0, width: 1920, height: 1080))
     private let tall = PinScreen(id: "side", area: CGRect(x: -320, y: -180, width: 320, height: 800))
     private let rotated = PinScreen(id: "side", area: CGRect(x: -800, y: 120, width: 800, height: 320))
 
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     private func reopen(_ state: PinState, document: CaptureDocument? = nil) throws -> PinState {
         try PinRecovery(store: LibraryStore(root: root)).save(state, document: document)

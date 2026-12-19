@@ -45,7 +45,10 @@ import XCTest
         defer { window.close() }
         window.setContentSize(size)
         let host = try XCTUnwrap(window.contentView)
-        try await Task.sleep(for: .milliseconds(210))
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return self.editor(in: host)?.string == template.body
+        }
         host.layoutSubtreeIfNeeded()
         XCTAssertFalse(window.isVisible)
         XCTAssertEqual(host.frame.size, size)
@@ -131,8 +134,10 @@ import XCTest
         let session = templateTestEditor(controller)
         let window = hiddenFollowUpWindow(session)
         let host = try XCTUnwrap(window.contentView)
-        try await Task.sleep(for: .milliseconds(180))
-        host.layoutSubtreeIfNeeded()
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return self.editor(in: host)?.string == controller.templates[0].body
+        }
         XCTAssertFalse(window.isVisible)
         let initial = try XCTUnwrap(editor(in: host))
         XCTAssertEqual(initial.string, controller.templates[0].body)
@@ -147,8 +152,10 @@ import XCTest
         let table = try XCTUnwrap(list(host))
         let initialRow = try XCTUnwrap(table.selectedRowIndexes.first)
         table.selectRowIndexes(IndexSet(integer: initialRow + 1), byExtendingSelection: false)
-        try await Task.sleep(for: .milliseconds(180))
-        host.layoutSubtreeIfNeeded()
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return self.editor(in: host)?.string == controller.templates[1].body
+        }
         let next = try XCTUnwrap(editor(in: host))
         XCTAssertEqual(next.string, controller.templates[1].body)
         XCTAssertFalse(next === initial)
@@ -159,8 +166,10 @@ import XCTest
         let reopened = hiddenFollowUpWindow(session)
         defer { reopened.close() }
         let restored = try XCTUnwrap(reopened.contentView)
-        try await Task.sleep(for: .milliseconds(100))
-        restored.layoutSubtreeIfNeeded()
+        try await waitUntil {
+            restored.layoutSubtreeIfNeeded()
+            return self.editor(in: restored) != nil
+        }
         XCTAssertEqual(try XCTUnwrap(editor(in: restored)).string, "补充" + controller.templates[1].body)
         XCTAssertFalse(reopened.isVisible)
     }

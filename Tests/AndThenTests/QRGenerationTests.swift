@@ -6,9 +6,7 @@ import XCTest
 final class QRGenerationTests: XCTestCase {
     func testByteExactRoundTripThroughPNG() async throws {
         for text in ["é", "e\u{301}", "中文", " \t\r\n海🌊--\"' \n ", String(repeating: "👋", count: 148)] {
-            let code = try QRArtwork(text: text, side: 512)
-            let results = try await VisionImageReader().detectQR(code.document)
-            XCTAssertEqual(results.map { Data($0.payload.utf8) }, [Data(text.utf8)])
+            try await QRRoundTrip.check(text, sizes: [512])
         }
     }
 
@@ -16,12 +14,7 @@ final class QRGenerationTests: XCTestCase {
         for text in [String(repeating: "海", count: 777), String(repeating: "a", count: 2331)] {
             XCTAssertEqual(text.utf8.count, QRRequest.byteLimit)
             XCTAssertThrowsError(try QRArtwork(text: text + "a", side: 2048))
-            for size in [256, 512, 1024, 2048] {
-                let art = try QRArtwork(text: text, side: size)
-                let results = try await VisionImageReader().detectQR(art.document)
-                XCTAssertEqual(results.count, 1, "\(size)")
-                XCTAssertTrue(results.first?.payload.utf8.elementsEqual(text.utf8) == true, "\(size)")
-            }
+            try await QRRoundTrip.check(text, sizes: QRRoundTrip.exportSizes)
         }
     }
 
@@ -68,7 +61,7 @@ final class QRGenerationTests: XCTestCase {
         XCTAssertFalse(field.isAutomaticQuoteSubstitutionEnabled || field.isAutomaticDashSubstitutionEnabled)
         XCTAssertFalse(field.isAutomaticTextReplacementEnabled || field.isAutomaticTextCompletionEnabled)
         func waitForOutput() async throws {
-            for _ in 0..<120 where model.current == nil { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { model.current != nil }
             XCTAssertNotNil(model.current)
         }
         try await waitForOutput()

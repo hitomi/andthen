@@ -20,22 +20,8 @@ import XCTest
 }
 
 @MainActor final class ClipboardPayloadIntegrityTests: XCTestCase {
-    private func fixture(_ body: (NSPasteboard, SystemPasteboard, ClipboardEngine) async throws -> Void) async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let board = NSPasteboard.withUniqueName()
-        defer {
-            board.releaseGlobally()
-            try? FileManager.default.removeItem(at: root)
-        }
-        let access = SystemPasteboard(board)
-        let engine = try ClipboardEngine(store: LibraryStore(root: root), board: access)
-        engine.allowed = { _ in true }
-        defer { engine.stop() }
-        try await body(board, access, engine)
-    }
-
     func testInvalidInnerRepresentationCannotReplaceBoardOrAppendUse() async throws {
-        try await fixture { board, access, engine in
+        try await withTestClipboard { board, access, engine in
             try access.write(PasteContent(text: "保留"))
             let generation = board.changeCount
             for (format, data) in [
@@ -63,7 +49,7 @@ import XCTest
     }
 
     func testRTFPasteTwiceThenCopyPreservesStyleAndDistinctEvents() async throws {
-        try await fixture { board, _, engine in
+        try await withTestClipboard { board, _, engine in
             let rtf = Data(#"{\rtf1\ansi {\b Test} \{a\}}"#.utf8)
             let value = PasteContent(text: "Test {a}", formats: ["public.rtf": rtf])
             let copy = UsageEvent(action: .copy, app: "源应用", format: value.format, payload: value.serialized)
@@ -94,7 +80,7 @@ import XCTest
     }
 
     func testValidHTMLSurvivesBrokenRTFWithoutPublishingBrokenType() async throws {
-        try await fixture { board, access, engine in
+        try await withTestClipboard { board, access, engine in
             for encoding: String.Encoding in [.utf8, .utf16] {
                 let html = try XCTUnwrap("<strong>原文</strong>".data(using: encoding))
                 let source = PasteContent(text: "原文", formats: ["public.rtf": Data([1, 2]), "public.html": html])
@@ -110,7 +96,7 @@ import XCTest
     }
 
     func testRTFOnlyAndMixedMultipleItemsKeepEveryParagraphWithoutFirstStyle() async throws {
-        try await fixture { board, access, _ in
+        try await withTestClipboard { board, access, _ in
             for plainSecond in [false, true] {
                 let first = NSPasteboardItem()
                 let next = NSPasteboardItem()
@@ -130,7 +116,7 @@ import XCTest
     }
 
     func testFileDisappearingAfterWriteCancelsFinalDispatchAndRecordsCopyOnly() async throws {
-        try await fixture { _, _, engine in
+        try await withTestClipboard { _, _, engine in
             let file = engine.store.root.appendingPathComponent("测试文件")
             try Data([0xff]).write(to: file)
             let item = try engine.store.addClipboard(.init(kind: .clipboard, filePaths: [file.path]))
@@ -148,7 +134,7 @@ import XCTest
     }
 
     func testSpecialCopyUsesFilePayloadEvenWhenSelectionIsText() async throws {
-        try await fixture { _, access, engine in
+        try await withTestClipboard { _, access, engine in
             let file = engine.store.root.appendingPathComponent("复制的文件")
             try Data([0x77]).write(to: file)
             let target = PayloadTarget()

@@ -3,14 +3,6 @@ import XCTest
 
 @testable import AndThen
 
-private func syntheticImage(_ gray: CGFloat) throws -> Data {
-    let size = CGSize(width: 68, height: 40)
-    let context = try CaptureBitmap.context(size)
-    context.setFillColor(CGColor(gray: gray, alpha: 1))
-    context.fill(CGRect(origin: .zero, size: size))
-    return try CaptureBitmap.png(XCTUnwrap(context.makeImage()))
-}
-
 final class ImageWriteRecoveryTests: XCTestCase {
     private var root: URL!
     override func setUp() {
@@ -30,8 +22,8 @@ final class ImageWriteRecoveryTests: XCTestCase {
     }
 
     func testTwoCommittedImagesReplayExactlyOnceWithBothOriginalsReadable() throws {
-        let final = try syntheticImage(0.3)
-        let base = try syntheticImage(0.8)
+        let final = try SampleImages.grayPNG(0.3)
+        let base = try SampleImages.grayPNG(0.8)
         let item = LibraryItem(kind: .capture, title: "中断时的可编辑截图")
         do {
             let store = try LibraryStore(root: root)
@@ -54,7 +46,7 @@ final class ImageWriteRecoveryTests: XCTestCase {
 
     func testCorruptIntentKeyOrMissingImageCannotRegisterOrRepeatClipboardEvents() throws {
         let store = try LibraryStore(root: root)
-        let imageID = try store.putImage(syntheticImage(0.6))
+        let imageID = try store.putImage(SampleImages.grayPNG(0.6))
         let duplicate = LibraryItem(kind: .clipboard, imageID: imageID)
         let incomplete = LibraryItem(kind: .capture, title: "没有图片引用")
         let valid = LibraryItem(kind: .capture, imageID: imageID)
@@ -76,13 +68,13 @@ final class ImageWriteRecoveryTests: XCTestCase {
 
     func testOfflineReferencedOriginalCannotBecomeACompleteNewRecord() throws {
         let store = try LibraryStore(root: root)
-        let base = try syntheticImage(0.7)
+        let base = try SampleImages.grayPNG(0.7)
         let id = try store.putImage(base)
         let volume = try XCTUnwrap(store.sealVolume())
         let offline = root.appendingPathComponent("offline")
         try FileManager.default.moveItem(at: volume.file, to: offline)
         let item = LibraryItem(kind: .capture, originalID: id)
-        let image = try syntheticImage(0.4)
+        let image = try SampleImages.grayPNG(0.4)
         XCTAssertThrowsError(try store.saveWithImages(item, image: image))
         XCTAssertNil(try store.item(id: item.id))
         try FileManager.default.moveItem(at: offline, to: volume.file)
@@ -92,9 +84,9 @@ final class ImageWriteRecoveryTests: XCTestCase {
 
     func testInterruptedEditPreservesNewerInspectorChangesDuringRecovery() throws {
         let store = try LibraryStore(root: root)
-        var edited = try store.saveWithImages(LibraryItem(kind: .capture), image: syntheticImage(0.2))
+        var edited = try store.saveWithImages(LibraryItem(kind: .capture), image: SampleImages.grayPNG(0.2))
         edited.version += 1
-        let new = try syntheticImage(0.7)
+        let new = try SampleImages.grayPNG(0.7)
         try stopBeforeCommit(store)
         XCTAssertThrowsError(try store.saveWithImages(edited, image: new))
         try store.updateDetails(id: edited.id) { item in
@@ -112,13 +104,13 @@ final class ImageWriteRecoveryTests: XCTestCase {
 
     func testCleanupProtectsPendingAttachmentsAndFailsClosedOnDecodeError() throws {
         let store = try LibraryStore(root: root)
-        let attachment = try store.saveWithImages(LibraryItem(kind: .capture), image: syntheticImage(0.2))
+        let attachment = try store.saveWithImages(LibraryItem(kind: .capture), image: SampleImages.grayPNG(0.2))
         let digest = try XCTUnwrap(attachment.imageID)
         let volume = try XCTUnwrap(store.volumes().first)
         try store.delete(id: attachment.id)
         let pending = LibraryItem(kind: .capture, attachments: [digest])
-        let photo = try syntheticImage(0.4)
-        let original = try syntheticImage(0.9)
+        let photo = try SampleImages.grayPNG(0.4)
+        let original = try SampleImages.grayPNG(0.9)
         try stopBeforeCommit(store)
         XCTAssertThrowsError(try store.saveWithImages(pending, image: photo, original: original))
         XCTAssertEqual(
@@ -136,7 +128,7 @@ final class ImageWriteRecoveryTests: XCTestCase {
         let event = UsageEvent(action: .copy, app: "测试", payload: Data([42]))
         let item = LibraryItem(kind: .clipboard)
         try stopBeforeCommit(store)
-        XCTAssertThrowsError(try store.saveWithImages(item, image: syntheticImage(0.4), event: event))
+        XCTAssertThrowsError(try store.saveWithImages(item, image: SampleImages.grayPNG(0.4), event: event))
         for _ in 0..<2 {
             let restored = try LibraryStore(root: root)
             XCTAssertEqual(try restored.item(id: item.id)?.events.map(\.id), [event.id])
@@ -193,7 +185,7 @@ private actor CatalogReader: CaptureImageReading {
     func testCorruptEditableSourceRejectedBeforeAnyCatalogWrite() async throws {
         try await isolated { catalog, reader in
             await reader.resume()
-            let doc = CaptureDocument(original: Data([1, 2]), composite: try syntheticImage(0.4))
+            let doc = CaptureDocument(original: Data([1, 2]), composite: try SampleImages.grayPNG(0.4))
             do {
                 _ = try await catalog.save(doc)
                 XCTFail("损坏的原件不能登记为可编辑截图")
@@ -206,7 +198,7 @@ private actor CatalogReader: CaptureImageReading {
 
     func testDuplicateSaveAndCopyReuseOneOCRJobAndPreserveRecognizedText() async throws {
         try await isolated { catalog, reader in
-            let image = try syntheticImage(0.8)
+            let image = try SampleImages.grayPNG(0.8)
             let doc = CaptureDocument(original: image, composite: image)
             let first = try await catalog.save(doc)
             try await wait { await reader.calls > 0 }
@@ -228,11 +220,11 @@ private actor CatalogReader: CaptureImageReading {
 
     func testStaleItemCannotCancelNewOCRorSubmitOutdatedMasks() async throws {
         try await isolated { catalog, reader in
-            let first = try syntheticImage(0.4)
+            let first = try SampleImages.grayPNG(0.4)
             let old = try catalog.store.saveWithImages(LibraryItem(kind: .capture), image: first)
             let markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 0.5, height: 0.5)]).encoded()
             let doc = CaptureDocument(
-                id: old.id, original: first, composite: try syntheticImage(0.7), markup: markup)
+                id: old.id, original: first, composite: try SampleImages.grayPNG(0.7), markup: markup)
             let edited = try await catalog.save(doc)
             try await wait { await reader.calls == 1 }
             var rejected = false
@@ -250,13 +242,13 @@ private actor CatalogReader: CaptureImageReading {
 
     func testOldImageWithSameVersionCannotOverwriteOCR() async throws {
         try await isolated { catalog, reader in
-            let stale = try catalog.store.saveWithImages(LibraryItem(kind: .capture), image: syntheticImage(0.3))
+            let stale = try catalog.store.saveWithImages(LibraryItem(kind: .capture), image: SampleImages.grayPNG(0.3))
             var rejected = 0
             catalog.recognize(stale) { if case .failure = $0 { rejected += 1 } }
             try await wait { await reader.calls == 1 }
             var current = stale
             current.ocr = "当前图像"
-            try catalog.store.saveWithImages(current, image: syntheticImage(0.8))
+            try catalog.store.saveWithImages(current, image: SampleImages.grayPNG(0.8))
             await reader.resume()
             try await wait { rejected == 1 }
             catalog.recognize(stale, force: true) { if case .failure = $0 { rejected += 1 } }
@@ -269,9 +261,9 @@ private actor CatalogReader: CaptureImageReading {
 
     func testFailedRecognitionRemainsRetryableAndRemovesPriorIndex() async throws {
         try await isolated { catalog, reader in
-            let original = try syntheticImage(0.4)
+            let original = try SampleImages.grayPNG(0.4)
             let prior = try catalog.store.saveWithImages(LibraryItem(kind: .capture, ocr: "遮挡前"), image: original)
-            let doc = CaptureDocument(id: prior.id, original: original, composite: try syntheticImage(0.6))
+            let doc = CaptureDocument(id: prior.id, original: original, composite: try SampleImages.grayPNG(0.6))
             await reader.failOnce()
             let changed = try await catalog.save(doc)
             XCTAssertEqual(catalog.recognitionStatus(for: changed), .recognizing)
@@ -298,7 +290,7 @@ private actor CatalogReader: CaptureImageReading {
 
     func testNoTextIsStoredAsCompletedNotPendingOrFailed() async throws {
         try await isolated { catalog, reader in
-            let pending = try catalog.store.saveWithImages(LibraryItem(kind: .capture), image: syntheticImage(0.5))
+            let pending = try catalog.store.saveWithImages(LibraryItem(kind: .capture), image: SampleImages.grayPNG(0.5))
             XCTAssertEqual(catalog.recognitionStatus(for: pending), .pending)
             await reader.returnNoText()
             await reader.resume()

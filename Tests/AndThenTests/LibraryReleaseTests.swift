@@ -22,7 +22,7 @@ extension WorkspaceTests {
             XCTAssertEqual(snapshot.clipboard?.favorites, 1)
             XCTAssertEqual(snapshot.clipboard?.pinned, 1)
             XCTAssertEqual(snapshot.title, "清空全部 1 条剪贴板历史？")
-            if ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] != nil {
+            if VisualTest.savesSnapshots {
                 let panel = ToolPanel()
                 let host = NSHostingView(rootView: RemovalView(model: model, request: snapshot))
                 panel.contentView = host

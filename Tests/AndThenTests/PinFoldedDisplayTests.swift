@@ -3,15 +3,10 @@ import XCTest
 
 @testable import AndThen
 
-final class PinFoldedDisplayTests: XCTestCase {
+final class PinFoldedDisplayTests: TemporaryRootTestCase {
     private let main = PinScreen(id: "main", area: CGRect(x: 0, y: 0, width: 3840, height: 2160))
     private let portrait = PinScreen(id: "portrait", area: CGRect(x: -2160, y: -1680, width: 2160, height: 3840))
     private let lower = PinScreen(id: "lower", area: CGRect(x: 0, y: -1600, width: 2560, height: 1600))
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
-    }
 
     @MainActor private func reopen(_ state: PinState, check: (PinSession) throws -> Void) throws {
         _ = NSApplication.shared

@@ -55,17 +55,25 @@ import XCTest
         XCTAssertEqual(warnings.count, 1)
     }
 
+    func testClosingDuringInitialScanValidationCannotStartARead() async throws {
+        try await verifyClosingScan(onCheck: 1)
+    }
+
     func testClosingDuringFinalScanValidationDoesNotRepublishClearedPayload() async throws {
+        try await verifyClosingScan(onCheck: 2)
+    }
+
+    private func verifyClosingScan(onCheck closingCheck: Int) async throws {
         let doc = try QRArtwork(text: "海岸", side: 256).document
         let key = QRScanRequest(doc, supplied: [CaptureQR(payload: "海岸", bounds: .zero)])
         let session = QRScanSession()
         var checks = 0
         await session.read(key, with: VisionImageReader()) {
             checks += 1
-            if checks == 2 { session.clear() }
+            if checks == closingCheck { session.clear() }
             return true
         }
-        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(checks, closingCheck)
         XCTAssertNil(session.response)
         XCTAssertNil(session.text(for: key, at: 0))
     }
@@ -100,19 +108,5 @@ import XCTest
         currentCopy()
         currentPin()
         XCTAssertEqual(delivered.count, 2)
-    }
-
-    func testClosingDuringInitialScanValidationCannotStartARead() async throws {
-        let doc = try QRArtwork(text: "海岸", side: 256).document
-        let key = QRScanRequest(doc, supplied: [CaptureQR(payload: "海岸", bounds: .zero)])
-        let session = QRScanSession()
-        var checks = 0
-        await session.read(key, with: VisionImageReader()) {
-            checks += 1
-            if checks == 1 { session.clear() }
-            return true
-        }
-        XCTAssertEqual(checks, 1)
-        XCTAssertNil(session.response)
     }
 }

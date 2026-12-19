@@ -16,22 +16,8 @@ import XCTest
 }
 
 @MainActor final class ClipboardSourceResolutionTests: XCTestCase {
-    private func isolated(_ body: (NSPasteboard, SystemPasteboard, ClipboardEngine) async throws -> Void) async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let board = NSPasteboard.withUniqueName()
-        defer {
-            board.releaseGlobally()
-            try? FileManager.default.removeItem(at: root)
-        }
-        let access = SystemPasteboard(board)
-        let engine = try ClipboardEngine(store: LibraryStore(root: root), board: access)
-        engine.allowed = { _ in true }
-        defer { engine.stop() }
-        try await body(board, access, engine)
-    }
-
     func testLeavingAndReturningBeforeRetryInvalidatesEmptyBoardObservation() async throws {
-        try await isolated { board, _, engine in
+        try await withTestClipboard { board, _, engine in
             let target = DeferredCopyTarget()
             @MainActor func observe() {
                 engine.poll { (target.bundle, target.name, false, { _ in (true, target.documentURL) }) }
@@ -52,7 +38,7 @@ import XCTest
     }
 
     func testSpecialDoesNotClaimSecondOwnerAfterWaitingForEmptyFirstOwner() async throws {
-        try await isolated { board, _, engine in
+        try await withTestClipboard { board, _, engine in
             let target = DeferredCopyTarget()
             var checks = 0
             target.copy = { board.clearContents() }
@@ -75,7 +61,7 @@ import XCTest
     }
 
     func testRTFCanRecoverSingleMissingOrMalformedTextWithoutLosingValidHTML() async throws {
-        try await isolated { board, access, _ in
+        try await withTestClipboard { board, access, _ in
             let rtf = Data(#"{\rtf1\ansi\b Coast}"#.utf8)
             let html = Data("<b>Coast</b>".utf8)
             for plain in [nil, Data(), Data([0xff, 0xfe, 0xff])] as [Data?] {
@@ -96,7 +82,7 @@ import XCTest
     }
 
     func testValidRTFWithDifferentBodyCannotReplaceSelectedTextOnRestoreOrWrite() async throws {
-        try await isolated { board, access, engine in
+        try await withTestClipboard { board, access, engine in
             let item = NSPasteboardItem()
             XCTAssertTrue(item.setString("Coast", forType: .string))
             XCTAssertTrue(item.setData(Data(#"{\rtf1\ansi\b Wrong}"#.utf8), forType: .rtf))
@@ -125,7 +111,7 @@ import XCTest
     }
 
     func testRTFWithConvertedNewlinesStillWorksButCannotFollowAChangedBody() async throws {
-        try await isolated { board, access, engine in
+        try await withTestClipboard { board, access, engine in
             let rtf = Data(#"{\rtf1\ansi\b First\par Second}"#.utf8)
             let content = PasteContent(text: "First\r\nSecond", formats: ["public.rtf": rtf])
             let event = UsageEvent(action: .copy, format: content.format, payload: content.serialized)

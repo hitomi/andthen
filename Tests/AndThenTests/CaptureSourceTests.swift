@@ -58,7 +58,7 @@ extension WorkspaceTests {
             @MainActor func sendToAI(_ doc: CaptureDocument) async throws {
                 proposal = nil
                 let send = Task { try await output.save(doc, action: .ai, source: "前台") }
-                for _ in 0..<200 where proposal == nil { try await Task.sleep(for: .milliseconds(5)) }
+                try await waitUntil { proposal != nil }
                 let input = try XCTUnwrap(proposal)
                 defer { input.onAbandon?() }
                 XCTAssertEqual(input.app, "窗口乙")

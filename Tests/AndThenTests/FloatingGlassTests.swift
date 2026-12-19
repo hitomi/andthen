@@ -1,40 +1,10 @@
 import AppKit
-import ScreenCaptureKit
 import SwiftUI
 import XCTest
 
 @testable import AndThen
 
 @MainActor final class FloatingGlassTests: XCTestCase {
-    // cacheDisplay renders the contents before WindowServer composites the
-    // effect. Opt into checking that last step on a real desktop. Only test
-    // panels belonging to this process are ever requested.
-    private var visible: Bool { ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" }
-
-    private func snapshot(_ panel: NSWindow) async throws -> CGImage {
-        let view = try XCTUnwrap(panel.contentView)
-        view.layoutSubtreeIfNeeded()
-        if !visible {
-            XCTAssertFalse(panel.isVisible)
-            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: rep)
-            return try XCTUnwrap(rep.cgImage)
-        }
-        let windows = try await SCShareableContent.currentProcess.windows
-        let window = try XCTUnwrap(windows.first {
-            Int($0.windowID) == panel.windowNumber
-                && $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
-        })
-        let config = SCStreamConfiguration()
-        config.width = Int(panel.frame.width * panel.backingScaleFactor)
-        config.height = Int(panel.frame.height * panel.backingScaleFactor)
-        config.ignoreShadowsSingleWindow = true
-        config.showsCursor = false
-        config.shouldBeOpaque = false
-        return try await SCScreenshotManager.captureImage(
-            contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
-    }
-
     // Look for sharp strokes inside the row. A glass silhouette or a blurred
     // wash from a hidden selection dot should not pass as a rendered label.
     private func assertInk(_ image: CGImage, region: Range<Double>, _ label: String) throws {
@@ -56,17 +26,8 @@ import XCTest
         XCTAssertGreaterThan(strokes, 12, label)
     }
 
-    private func click(_ window: NSWindow, at point: CGPoint) throws {
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-            window.sendEvent(event)
-        }
-    }
-
     func testTypingOnFrozenImageAndOpeningAnIndependentWindow() async throws {
-        guard visible else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let suite = UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -100,17 +61,14 @@ import XCTest
         bar.setFrameOrigin(CGPoint(x: frame.minX, y: frame.minY - 55))
         bar.orderFrontRegardless()
         try await Task.sleep(for: .milliseconds(200))
-        try click(bar, at: CGPoint(x: 216, y: host.bounds.midY))
+        try sendTestClick(bar, at: CGPoint(x: 216, y: host.bounds.midY))
         XCTAssertEqual(canvas.tool, .text)
-        try click(desktop, at: CGPoint(x: 90, y: 195))
+        try sendTestClick(desktop, at: CGPoint(x: 90, y: 195))
         let field = try XCTUnwrap(desktop.firstResponder as? NSTextView)
         field.insertText("直接输入 · AndThen", replacementRange: field.selectedRange())
         try await Task.sleep(for: .milliseconds(160))
-        if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-            let image = try await snapshot(desktop)
-            try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: dir).appendingPathComponent("typing-native.png"))
-        }
-        try click(bar, at: CGPoint(x: host.bounds.maxX - 111, y: host.bounds.midY))
+        try await VisualTest.saveWindow(desktop, name: "typing-native", includeShadow: false)
+        try sendTestClick(bar, at: CGPoint(x: host.bounds.maxX - 111, y: host.bounds.midY))
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertNil(owner.canvas)
         let child = try XCTUnwrap(owner.editors.first)
@@ -120,7 +78,7 @@ import XCTest
     }
 
     func testCapturePopoversOnClearGlass() async throws {
-        guard visible else { return }
+        try VisualTest.requireVisiblePanels()
         _ = NSApplication.shared
         let suite = UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -143,16 +101,14 @@ import XCTest
                 try await Task.sleep(for: .milliseconds(180))
                 let existing = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
                 let point = CGPoint(x: style ? 280 : 249, y: host.bounds.midY)
-                try click(panel, at: point)
+                try sendTestClick(panel, at: point)
                 try await Task.sleep(for: .milliseconds(360))
                 let popup = try XCTUnwrap(NSApp.windows.first {
                     $0.isVisible && !existing.contains(ObjectIdentifier($0)) && $0.frame.width > 240
                 })
-                let image = try await snapshot(popup)
+                let image = try await VisualTest.panelImage(popup)
                 let name = "markup-" + (style ? "style" : "tools") + (dark ? "-dark" : "-light")
-                if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                    try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
-                }
+                try VisualTest.writePNG(CaptureBitmap.png(image), name: name)
                 try assertInk(image, region: 0.04..<0.96, name)
             }
         }
@@ -202,14 +158,13 @@ import XCTest
             panel.setContentSize(host.fittingSize)
             if let original { XCTAssertEqual(host.fittingSize, original) }
             original = host.fittingSize
-            if visible { panel.center(); panel.orderFrontRegardless() }
+            if VisualTest.visiblePanels { panel.center(); panel.orderFrontRegardless() }
             try await Task.sleep(for: .milliseconds(190))
-            let image = try await snapshot(panel)
+            let image = try await VisualTest.panelImage(panel)
             try assertInk(image, region: 0.12..<0.34, "标注 \(sample)")
             try assertInk(image, region: 0.61..<0.83, "操作 \(sample)")
-            if visible, let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
-                let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
-                try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("glass-\(sample).png"))
+            if VisualTest.visiblePanels {
+                try VisualTest.writePNG(CaptureBitmap.png(image), name: "glass-\(sample)")
             }
         }
     }
@@ -234,7 +189,7 @@ import XCTest
         panel.contentView = host
         let size = CGSize(width: 320, height: 220)
         let editor = MarkupCanvas(image: try XCTUnwrap(CaptureBitmap.context(size).makeImage()))
-        let areas = visible ? NSScreen.screens.map(\.visibleFrame) : [CGRect(x: 0, y: 0, width: 1000, height: 700)]
+        let areas = VisualTest.visiblePanels ? NSScreen.screens.map(\.visibleFrame) : [CGRect(x: 0, y: 0, width: 1000, height: 700)]
         XCTAssertFalse(areas.isEmpty)
         for editing in [false, true] {
             if editing {
@@ -244,7 +199,7 @@ import XCTest
                 host.rootView = CaptureFloatingBar(owner: owner, compact: false)
                 panel.setFrame(CaptureBarPlacement.fit(host, in: area, avoiding: nil), display: true)
                 let tip = MessageBar.content("已复制 · AndThen")
-                if visible {
+                if VisualTest.visiblePanels {
                     panel.presentFloatingControls()
                     let anchor = CGRect(x: area.midX, y: area.maxY - 130, width: 0, height: 0)
                     message.show(tip, near: anchor, centered: true)
@@ -254,8 +209,8 @@ import XCTest
                     message.setContentSize(textHost.fittingSize)
                 }
                 try await Task.sleep(for: .milliseconds(180))
-                let bar = try await snapshot(panel)
-                let text = try await snapshot(message)
+                let bar = try await VisualTest.panelImage(panel)
+                let text = try await VisualTest.panelImage(message)
                 try assertInk(text, region: 0.15..<0.85, "顶部提示文字")
                 try assertInk(bar, region: 0.19..<0.46, editing ? "标注工具" : "选窗提示")
                 try assertInk(bar, region: 0.60..<0.83, editing ? "输出工具" : "取色与选窗")

@@ -3,15 +3,7 @@ import XCTest
 
 @testable import AndThen
 
-final class LibraryOpeningBoundaryTests: XCTestCase {
-    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-
-    override func tearDownWithError() throws {
-        if FileManager.default.fileExists(atPath: root.path) {
-            try FileManager.default.removeItem(at: root)
-        }
-    }
-
+final class LibraryOpeningBoundaryTests: TemporaryRootTestCase {
     func testNewVolumeCapacityStaysWithEachCatalogAcrossRestartAndRestore() throws {
         let dailyURL = root.appendingPathComponent("日常")
         let trialURL = root.appendingPathComponent("试用")

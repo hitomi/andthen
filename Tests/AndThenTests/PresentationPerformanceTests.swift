@@ -28,7 +28,7 @@ final class PresentationPerformanceTests: XCTestCase {
             session.question = "测试尾部"
             ai.request(session)
             ai.confirm(session)
-            for _ in 0..<100 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !session.busy }
             XCTAssertFalse(session.busy)
             let record = try AIConversation.decode(XCTUnwrap(ai.store.item(id: session.id)))
             XCTAssertEqual(record.turns.last?.status, status)
@@ -50,7 +50,7 @@ final class PresentationPerformanceTests: XCTestCase {
         session.question = "测试"
         ai.request(session)
         ai.confirm(session)
-        for _ in 0..<600 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil(timeout: .seconds(6)) { !session.busy }
         XCTAssertFalse(session.busy)
         let record = try AIConversation.decode(XCTUnwrap(ai.store.item(id: session.id)))
         let answer = String(repeating: "杭州⚓️", count: count)

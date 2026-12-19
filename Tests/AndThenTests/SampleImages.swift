@@ -4,6 +4,14 @@ import XCTest
 @testable import AndThen
 
 enum SampleImages {
+    static func grayPNG(_ gray: CGFloat) throws -> Data {
+        let size = CGSize(width: 68, height: 40)
+        let context = try CaptureBitmap.context(size)
+        context.setFillColor(CGColor(gray: gray, alpha: 1))
+        context.fill(CGRect(origin: .zero, size: size))
+        return try CaptureBitmap.png(XCTUnwrap(context.makeImage()))
+    }
+
     // Both light and dark regions under the toolbar, with the portrait aspect
     // ratio used by the gallery and mixed-display recording tests.
     static func portraitJPEG() throws -> Data {

@@ -17,7 +17,7 @@ import XCTest
 
     private func settle(_ controller: ScriptController) async throws -> ScriptEditor {
         let (panel, editor) = try XCTUnwrap(controller.tip)
-        for _ in 0..<400 where editor.running { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil(timeout: .seconds(4)) { !editor.running }
         XCTAssertFalse(editor.running)
         for _ in 0..<4 {
             panel.contentView?.layoutSubtreeIfNeeded()

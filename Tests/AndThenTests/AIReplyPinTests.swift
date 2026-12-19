@@ -22,7 +22,7 @@ extension WorkspaceTests {
             let panel = ai.makeTextPanel(for: session, near: .zero)
             defer { panel.close() }
             ai.confirm(session)
-            for _ in 0..<150 where session.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { !session.busy }
             let row = try XCTUnwrap(w.store.item(id: session.id))
             let answer = try XCTUnwrap(session.history.last?.answer)
             w.pins.onMessage = { _ in }
