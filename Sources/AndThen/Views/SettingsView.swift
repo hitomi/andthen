@@ -193,10 +193,9 @@ struct SettingsView: View {
                         if workspace.permissions.check(.accessibility) == .unavailable {
                             workspace.openPermissions(.accessibility)
                         }
-                    }, manageTemplates: ai.openTemplates,
-                    manageScripts: { workspace.scripts.open() })
+                    }, manageFollowUps: { workspace.openLibrary(.followUps) })
             case .shortcuts:
-                ShortcutSettings(route: route, keys: keys, ai: ai, capture: workspace.capture.preferences,
+                ShortcutSettings(route: route, keys: keys, catalog: workspace.followUps, capture: workspace.capture.preferences,
                                  motion: workspace.pins.motionPreferences)
             case .capture:
                 Form {
@@ -228,8 +227,7 @@ struct GeneralSettings: View {
     @ObservedObject var prefs: Preferences
     let enableHistory: () -> Void
     let checkAccess: () -> Void
-    let manageTemplates: () -> Void
-    let manageScripts: () -> Void
+    let manageFollowUps: () -> Void
     @AppStorage(SettingsNotifications.enabled) private var notify = false
     @State private var notificationIssue = ""
     @State private var requesting = false
@@ -264,9 +262,8 @@ struct GeneralSettings: View {
                 }
             }
             Section {
-                LabeledContent("内容处理") {
-                    Button("提示词模板…", action: manageTemplates)
-                    Button("管理脚本…", action: manageScripts)
+                LabeledContent("后续操作") {
+                    Button("在资料库中管理…", action: manageFollowUps)
                 }
                 Toggle("后台录屏或 AI 回答完成时通知我", isOn: Binding(get: { notify }, set: setNotifications))
                     .disabled(requesting)
@@ -364,7 +361,7 @@ private struct ApplicationList: View {
 private struct ShortcutSettings: View {
     @ObservedObject var route: SettingsRoute
     @ObservedObject var keys: ShortcutRegistry
-    @ObservedObject var ai: AIController
+    @ObservedObject var catalog: FollowUpCatalog
     let capture: CapturePreferences
     let motion: PinMotionPreferences
     @State private var showReset = false
@@ -415,10 +412,10 @@ private struct ShortcutSettings: View {
                 Section("截图与贴图标注") {
                     CaptureEditKeysView(prefs: capture).id("editKeys")
                 }
-                if !ai.templates.isEmpty {
-                    Section("AI 模板") {
-                        ForEach(ai.templates) { template in
-                            row(template.name, GlobalAction.template(template.id))
+                if !catalog.list.all.isEmpty {
+                    Section("后续操作") {
+                        ForEach(catalog.list.all.filter(\.enabled)) { action in
+                            row(action.name, action.id, symbol: action.symbol)
                         }
                     }
                 }
@@ -435,13 +432,14 @@ private struct ShortcutSettings: View {
                     Button("取消", role: .cancel) {}
                     Button("恢复默认") { keys.reset() }
                 } message: {
-                    Text("恢复截图、专用复制和快速粘贴的默认组合，清除额外操作和 AI 模板的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。")
+                    Text("恢复截图、专用复制和快速粘贴的默认组合，清除额外操作和后续操作的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。")
                 }
         }
     }
-    private func row(_ title: String, _ id: String) -> some View {
+    private func row(_ title: String, _ id: String, symbol: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
+                if let symbol { Image(systemName: symbol).foregroundStyle(.secondary) }
                 Text(title).lineLimit(1).help(title)
                 Spacer()
                 ShortcutPicker(registry: keys, id: id).frame(width: 120).accessibilityLabel(title + "快捷键")

@@ -13,6 +13,8 @@ import SwiftUI
     let capture: CaptureController
     let pins: PinController
     let scripts: ScriptController
+    let followUps: FollowUpCatalog
+    lazy var followUpEditor = FollowUpEditor(catalog: followUps, ai: ai, scripts: scripts)
     let ai: AIController
     let recorder: RecordingController
     let libraryHost = WindowHost(), settingsHost = WindowHost(), codeHost = WindowHost(), scanHost = WindowHost()
@@ -25,7 +27,7 @@ import SwiftUI
     private var listener: NSObjectProtocol?
     private weak var generator: QRGeneration?
     private var scanSourceIsCurrent: (() -> Bool)?
-    private var templateBindings: AnyCancellable?
+    private var actionBindings: AnyCancellable?
     var captureSource: String?
     var status: ((String?) -> Void)?
     var libraryOpenChanged: ((Bool) -> Void)?
@@ -51,7 +53,7 @@ import SwiftUI
         guard !pins.sessions.contains(where: { $0.composingNote }),
               (libraryHost.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
               scripts.confirmTermination(decide: scriptChoice, remainingEditors: {
-                  ai.confirmTemplateExit(decide: templateChoice)
+                  confirmFollowUpExit(scriptChoice: scriptChoice, templateChoice: templateChoice)
               }), !busy else { return false }
         library.flush()
         if !library.draftNotes.isEmpty {
@@ -75,6 +77,21 @@ import SwiftUI
             }
         }
         return true
+    }
+
+    private func confirmFollowUpExit(
+        scriptChoice: ((ScriptEditor) -> EditorCloseChoice)?, templateChoice: ((AITemplate) -> EditorCloseChoice)?
+    ) -> Bool {
+        let editor = followUpEditor
+        guard editor.dirty else { return !editor.composing }
+        let decide: (() -> EditorCloseChoice)?
+        switch editor.draft {
+        case .ai(let draft): decide = templateChoice.map { choose in { choose(draft.current) } }
+        case .script(let model): decide = scriptChoice.map { choose in { choose(model) } }
+        case nil: return true
+        }
+        if decide == nil { openLibrary(.followUps) }
+        return editor.confirm(decide: decide)
     }
 
     // Only the application's termination callback may launch a replacement.
@@ -108,11 +125,12 @@ import SwiftUI
             freezer: freezer, defaults: prefs.defaults, defaultFolder: trial ? store.root : nil)
         ai = AIController(store: store, transport: aiTransport)
         scripts = ScriptController(store: store)
+        followUps = FollowUpCatalog(store: store, ai: ai, scripts: scripts)
         connect()
     }
     private func connect() {
-        templateBindings = ai.$templates.map { Set($0.map(\.id)) }.removeDuplicates().sink { [weak keys] ids in
-            keys?.pruneTemplateBindings(keeping: ids)
+        actionBindings = followUps.$list.map { Set($0.all.filter(\.enabled).map(\.id)) }.removeDuplicates().sink { [weak keys] ids in
+            keys?.pruneFollowUpBindings(keeping: ids)
         }
         let tell: (String) -> Void = { [weak self] in self?.notice.show($0) }
         let copyText: (String) -> Void = { [weak self] text in
@@ -147,23 +165,19 @@ import SwiftUI
         input.onPointerDown = { [weak pins] window in pins?.pointerDown(in: window) }
         input.pinCount = { [weak self] in self?.pins.count(for: $0) ?? 0 }
         input.preservePins = { [weak self] in try self?.pins.flushSafely(forSources: $0) }
-        scripts.$scripts.map { Set($0.filter(\.enabled).map(\.name)) }
-            .removeDuplicates().assign(to: &input.$enabledScriptNames)
+        followUps.$list.assign(to: &input.$followUps)
+        input.manageFollowUps = { [weak self] in
+            self?.input.close()
+            self?.openLibrary(.followUps)
+        }
+        input.targetLanguage = { [weak ai] in ai?.settings.language }
         input.templateDestination = { [weak ai] id in
             guard let ai, let template = ai.templates.first(where: { $0.id == id }) else { return nil }
             return ai.settings.destinationLabel(for: template)
         }
-        input.templates = { [weak self] in
-            guard let self, let content = self.input.current?.value, content.files.isEmpty else { return [] }
-            let material = AIInput(
-                text: content.isText ? content.text : nil,
-                images: content.image.map { [AIImage(data: $0)] } ?? [])
-            return self.ai.applicable(material).filter {
-                $0.pinned && (content.isText || $0.fields.contains(.image))
-            }.map { ($0.id, $0.name) }
-        }
         input.onAction = { [weak self] in self?.process($0, source: $1) }
-        input.onWillShowBubble = { [weak self] in self?.ai.dismissTextPanels() }
+        input.onWillShowBubble = { [weak self] in self?.dismissTextTips() }
+        scripts.onWillShowTip = { [weak ai] in ai?.dismissTextPanels() }
         capture.onMessage = tell
         capture.onFreezeFailure = { [weak self] error, previous in
             self?.handleCaptureFailure(error, action: previous ? .previous : .capture)
@@ -233,6 +247,13 @@ import SwiftUI
         ai.onCompleted = { [prefs] in SettingsNotifications.post("AI 回答已完成", defaults: prefs.defaults) }
         ai.onOpen = { [weak self] in self?.openLibrary(.conversations, id: $0) }
         ai.onSettings = { [weak self] in self?.openSettings(.ai) }
+        ai.onManageTemplates = { [weak self] in
+            guard let self else { return }
+            openLibrary(.followUps)
+            if case .ai = followUpEditor.draft { return }
+            if let first = ai.templates.first { followUpEditor.select(.ai(first)) }
+            else { followUpEditor.create(.ai(AITemplate())) }
+        }
         ai.onScript = { [weak self] in self?.scripts.open($0) }
         ai.onCopy = copyText
         ai.onNote = note
@@ -285,11 +306,12 @@ import SwiftUI
         library.cancelReload()
         library.quickVideo = nil
         input.stop()
-        templateBindings = nil
+        actionBindings = nil
         keys.stop()
         clipboard.stop()
         catalog.shutdown()
         pins.flush()
+        followUpEditor.close()
         ai.cancelAll()
         scripts.cancelAll()
         if let listener { NotificationCenter.default.removeObserver(listener) }
@@ -443,7 +465,7 @@ import SwiftUI
             return false
         }
         let view = ScanCodeView(
-            doc: doc, reader: catalog.reader, results: codes, isCurrent: isCurrent, canAct: canAct
+            doc: doc, reader: catalog.reader, results: codes, input: input, isCurrent: isCurrent, canAct: canAct
         ) { [weak self] action, text in
             guard let self, active else { return }
             process(action, source: ContentSource(value: PasteContent(text: text), origin: "二维码"))
@@ -474,6 +496,10 @@ import SwiftUI
             notice.show("已存入笔记")
         }
     }
+    private func dismissTextTips() {
+        scripts.dismissTip()
+        ai.dismissTextPanels()
+    }
     func process(_ action: ContentAction, source: ContentSource) {
         let payload = source.value
         let text = payload.text
@@ -491,7 +517,18 @@ import SwiftUI
                 if !NSWorkspace.shared.open(address) { notice.show("未能打开地址") }
             case .note: note(text)
             case .history: input.history(source.item?.id)
-            case .script(let initial): scripts.open(text, script: initial)
+            case .followUp(let item, let arguments):
+                guard item.enabled, followUps.list.all.contains(item) else {
+                    notice.show("后续操作已更改，请重新选择。")
+                    return
+                }
+                switch item {
+                case .ai(let template): try runAI(template.id, source: source, arguments: arguments)
+                case .script(let script):
+                    guard payload.isText, source.item?.imageID == nil else { return }
+                    scripts.open(text, script: script.name, near: source.anchor, arguments: arguments)
+                }
+            case .script(let initial): scripts.open(text, script: initial, near: source.anchor)
             case .qr: if let doc { scan(doc, item: source.item) } else { generate(text) }
             case .pin:
                 if let doc {
@@ -501,20 +538,24 @@ import SwiftUI
                 } else {
                     pins.pin(text: text, sourceID: source.item?.id, near: source.anchor)
                 }
-            case .ai(let id):
-                let material = try aiMaterial(source)
-                if let doc {
-                    startImageAI(material, doc: doc, templateID: id)
-                } else {
-                    ai.start(material, templateID: id, near: source.anchor, offerActions: true)
-                }
+            case .ai(let id): try runAI(id, source: source)
             }
+        }
+    }
+
+    private func runAI(_ id: UUID?, source: ContentSource, arguments: [String: String]? = nil) throws {
+        scripts.dismissTip()
+        let material = try aiMaterial(source)
+        if let doc = source.value.imageDocument {
+            startImageAI(material, doc: doc, templateID: id, arguments: arguments)
+        } else {
+            ai.start(material, templateID: id, near: source.anchor, offerActions: true, arguments: arguments)
         }
     }
     // Keep the image reference separate from OCR. An OCR-only template can
     // run with the media volume disconnected and must never send its thumbnail.
     func aiMaterial(_ source: ContentSource) throws -> AIInput {
-        var material = AIInput(origin: source.origin, app: source.app, url: source.url)
+        var material = AIInput(origin: source.origin, app: source.app, url: source.url, sourceApps: source.sourceApps)
         if let item = source.item, item.imageID != nil {
             guard let latest = try store.item(id: item.id, withEvents: false), latest.version == item.version,
                 let id = latest.imageID, id == item.imageID, latest.markup == item.markup
@@ -531,8 +572,9 @@ import SwiftUI
         }
         return material
     }
-    private func startImageAI(_ input: AIInput, doc: CaptureDocument, templateID: UUID? = nil) {
-        let session = ai.start(input, templateID: templateID)
+    private func startImageAI(_ input: AIInput, doc: CaptureDocument, templateID: UUID? = nil,
+                              arguments: [String: String]? = nil) {
+        let session = ai.start(input, templateID: templateID, arguments: arguments)
         guard input.ocr == nil, ai.templates.contains(where: { $0.fields.contains(.ocr) }) else { return }
         Task { [weak session, reader = catalog.reader] in
             guard let text = try? await reader.recognizeText(doc), !text.isEmpty,
@@ -560,12 +602,22 @@ import SwiftUI
     }
     func fire(_ id: String, binding: Shortcut? = nil) {
         guard let action = GlobalAction(rawValue: id) else {
-            guard id.hasPrefix("template."), let uuid = UUID(uuidString: String(id.dropFirst(9))),
-                ai.templates.contains(where: { $0.id == uuid })
-            else { return }
-            let t = InputTarget.current(trackPosition: true)
-            let anchor = t?.anchor
-            ai.start(templateShortcutInput(from: t), templateID: uuid, near: anchor)
+            guard let action = followUps.list.all.first(where: { $0.id == id && $0.enabled }) else { return }
+            let target = InputTarget.current(trackPosition: true)
+            let anchor = target?.anchor
+            let material = templateShortcutInput(from: target)
+            guard followUps.list.all.contains(action) else { return }
+            dismissTextTips()
+            switch action {
+            case .ai(let template):
+                ai.start(material, templateID: template.id, near: anchor)
+            case .script(let script):
+                guard let text = material.text, !text.isEmpty else {
+                    notice.show("请先选择要处理的文字。")
+                    return
+                }
+                scripts.open(text, script: script.name, near: anchor)
+            }
             return
         }
         if [.record, .capture, .previous].contains(action) {
@@ -590,7 +642,7 @@ import SwiftUI
             }
             captureSource = NSWorkspace.shared.frontmostApplication?.localizedName
             input.close()
-            ai.dismissTextPanels()
+            dismissTextTips()
             capture.start(repeatLast: action == .previous)
         case .paste: input.quick()
         case .cycle: input.quick(cycle: binding)
@@ -604,7 +656,7 @@ import SwiftUI
             capture.pinTransition.finish()
             capture.thumbnail.dismiss()
             input.close()
-            ai.dismissTextPanels()
+            dismissTextTips()
             recorder.start()
         case .pin: perform { try pinClipboard() }
         }

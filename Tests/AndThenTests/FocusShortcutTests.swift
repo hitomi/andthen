@@ -72,6 +72,24 @@ extension FocusShortcutTests {
         try body(registry, system)
     }
 
+    @MainActor func testFollowUpShortcutReleasesOnlyRemovedTypeWithSharedUUID() throws {
+        try isolated { registry, system in
+            let id = UUID()
+            let template = GlobalAction.template(id)
+            let script = GlobalAction.script(id)
+            let aiKey = Shortcut(kVK_ANSI_M, optionKey | controlKey)
+            let scriptKey = Shortcut(kVK_ANSI_K, optionKey | controlKey)
+            registry.pruneFollowUpBindings(keeping: [template, script])
+            registry.assign(template, aiKey)
+            registry.assign(script, scriptKey)
+            XCTAssertNotNil(system.registered[scriptKey])
+            registry.pruneFollowUpBindings(keeping: [template])
+            XCTAssertNil(system.registered[scriptKey])
+            XCTAssertEqual(registry.bindings[template], aiKey)
+            XCTAssertNotNil(system.registered[aiKey])
+        }
+    }
+
     @MainActor func testFailedDefaultResetNeverReleasesExistingKeysOrCycle() throws {
         try isolated { registry, system in
             let cycle = GlobalAction.cycle.rawValue
@@ -268,7 +286,7 @@ extension FocusShortcutTests {
             registry.assign(GlobalAction.template(original.id), allocated)
             registry.assign(GlobalAction.template(draft.id), pending)
             let subscription = model.$templates.map { Set($0.map(\.id)) }.removeDuplicates().sink { ids in
-                registry.pruneTemplateBindings(keeping: ids)
+                registry.pruneFollowUpBindings(keeping: Set(ids.map(GlobalAction.template)))
             }
             defer { subscription.cancel() }
             var changed = model.settings
@@ -301,8 +319,8 @@ extension FocusShortcutTests {
             let model = AIController(store: store, credentials: offline, transport: offline)
             XCTAssertNotNil(model.issue)
             let fallback = Set(model.templates.map(\.id))
-            registry.pruneTemplateBindings(keeping: fallback)
-            registry.pruneTemplateBindings(keeping: fallback.union([UUID()]))
+            registry.pruneFollowUpBindings(keeping: Set(fallback.map(GlobalAction.template)))
+            registry.pruneFollowUpBindings(keeping: Set(fallback.union([UUID()]).map(GlobalAction.template)))
             XCTAssertEqual(registry.bindings[saved], shortcut)
             XCTAssertNotNil(system.registered[shortcut])
         }

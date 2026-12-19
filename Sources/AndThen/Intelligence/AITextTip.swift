@@ -2,165 +2,16 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class AITextPanel: NSPanel {
-    private let anchor: CGRect
-    private var visibleFrame: CGRect
-    private static func screenFrame(near anchor: CGRect) -> CGRect {
-        let point = CGPoint(x: anchor.maxX - min(0.5, anchor.width), y: anchor.midY)
-        return Placement.screen(near: point)?.visibleFrame
-            ?? CGRect(origin: point, size: CGSize(width: Self.standardWidth, height: 480))
-    }
-    private var monitors: [Any] = []
-    private var shortcut: ((NSEvent) -> Bool)?
-    fileprivate static let standardWidth: CGFloat = 316
-    fileprivate static let reviewHeight: CGFloat = 205
-    fileprivate static let compactHeight: CGFloat = 160
-    var onDismiss: (() -> Void)?
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    init(anchor: CGRect, visibleFrame: CGRect? = nil) {
-        self.anchor = anchor
-        self.visibleFrame = visibleFrame ?? Self.screenFrame(near: anchor)
-        super.init(
-            contentRect: CGRect(x: 0, y: 0, width: Self.standardWidth, height: 44),
-            styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        isReleasedWhenClosed = false
-        becomesKeyOnlyIfNeeded = true
-        level = .popUpMenu
-        hidesOnDeactivate = false
-        collectionBehavior = [.transient, .fullScreenAuxiliary, .moveToActiveSpace]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        animationBehavior = .none
-        if visibleFrame == nil {
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(screensChanged),
-                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        }
-    }
-
-    // Keep the same side while the bubble changes between review, wait and
-    // answer. Only move sideways if a normal review cannot fit vertically.
-    private func layout(in screen: CGRect, width: CGFloat) -> (sideX: CGFloat?, height: CGFloat) {
-        let area = screen.insetBy(dx: 6, dy: 6)
-        // The old anchor can be outside the new screen after disconnection.
-        let span = max(anchor.minY - area.minY, area.maxY - anchor.maxY) - 8
-        let available = floor(min(area.height, span))
-        if available < Self.reviewHeight,
-            let x = Placement.sideX(width: width, anchor: anchor, in: area, minimum: Self.standardWidth)
-        {
-            return (x, area.height)
-        }
-        // The compact review puts the destination in the header, reserving
-        // two prompt lines and full-size confirmation buttons at 160 pt.
-        return (nil, min(area.height, max(Self.compactHeight, available)))
-    }
-
+final class AITextPanel: TextTipPanel {
     func install(controller: AIController, session: AISession) {
-        let tip = AITextTip(
-            controller: controller, session: session,
-            heightLimit: layout(in: visibleFrame, width: Self.standardWidth).height,
-            widthLimit: max(1, floor(visibleFrame.width - 12)),
-            active: { [weak self] in self?.onDismiss != nil }, dismiss: { [weak self] in self?.close() },
-            resize: { [weak self] size in self?.resize(to: size) })
-        shortcut = tip.handleShortcut
-        let host = NSHostingView(rootView: tip)
-        host.sizingOptions = []
-        contentView = host
-        resize(to: host.fittingSize)
-    }
-
-    @objc private func screensChanged() {
-        relayout(in: Self.screenFrame(near: anchor))
-    }
-
-    func relayout(in screen: CGRect) {
-        guard let host = contentView as? NSHostingView<AITextTip>, !screen.isEmpty else { return }
-        visibleFrame = screen
-        // A display change need not change the text's intrinsic size. Refresh
-        // both the scrolling content's constraints and the panel's origin.
-        var tip = host.rootView
-        tip.heightLimit = layout(in: screen, width: Self.standardWidth).height
-        tip.widthLimit = max(1, floor(screen.width - 12))
-        host.rootView = tip
-        resize(to: host.fittingSize)
-    }
-
-    private func resize(to size: CGSize) {
-        guard size.width > 0, size.height > 0 else { return }
-        let desired = CGSize(width: ceil(size.width), height: ceil(size.height))
-        let screen = visibleFrame
-        let next: CGRect
-        if let x = layout(in: screen, width: desired.width).sideX {
-            let origin = CGPoint(x: x, y: anchor.midY - desired.height / 2)
-            next = Placement.fit(CGRect(origin: origin, size: desired), in: screen.insetBy(dx: 6, dy: 6))
-        } else {
-            next = Placement.floating(desired, anchor: anchor, centered: true, in: screen, preferMoreRoom: true)
-        }
-        guard frame != next else { return }
-        setFrame(next, display: true)
-        invalidateShadow()
-    }
-
-    // Only handle keys already routed to this non-activating panel. In
-    // particular, leave ordinary Command-C to the text selection responder.
-    func handleKey(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, event.window === self, onDismiss != nil,
-            (firstResponder as? NSTextInputClient)?.hasMarkedText() != true
-        else { return false }
-        if event.keyCode == 53 {
-            close()
-            return true
-        }
-        return shortcut?(event) == true
-    }
-
-    func present() {
-        guard onDismiss != nil, monitors.isEmpty else { return }
-        presentFloatingControls()
-        let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let local = NSEvent.addLocalMonitorForEvents(
-            matching: buttons.union(.keyDown),
-            handler: { [weak self] event in
-                guard let self else { return event }
-                if event.type == .keyDown {
-                    if self.handleKey(event) { return nil }
-                } else if event.window !== self {
-                    self.close()
-                }
-                return event
-            })
-        {
-            monitors.append(local)
-        }
-        if let outside = NSEvent.addGlobalMonitorForEvents(
-            matching: buttons,
-            handler: { [weak self] _ in
-                self?.close()
-            })
-        {
-            monitors.append(outside)
-        }
-    }
-
-    override func close() {
-        NotificationCenter.default.removeObserver(
-            self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        for monitor in monitors { NSEvent.removeMonitor(monitor) }
-        monitors.removeAll()
-        let done = onDismiss
-        onDismiss = nil
-        shortcut = nil
-        super.close()
-        contentView = nil
-        done?()
+        install(AITextTip(
+            controller: controller, session: session, heightLimit: .infinity,
+            active: { [weak self] in self?.onDismiss != nil }, dismiss: { [weak self] in self?.close() }))
     }
 }
 
 @MainActor
-struct AITextTip: View {
+struct AITextTip: TextTipContent {
     @ObservedObject var controller: AIController
     @ObservedObject var session: AISession
     var heightLimit: CGFloat
@@ -193,7 +44,7 @@ struct AITextTip: View {
         return turn
     }
 
-    fileprivate func handleShortcut(_ event: NSEvent) -> Bool {
+    func handleShortcut(_ event: NSEvent) -> Bool {
         guard active(), !session.template.isFree, !event.isARepeat else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
         let key = event.charactersIgnoringModifiers?.lowercased()
@@ -235,6 +86,17 @@ struct AITextTip: View {
                     header
                     if let plan = session.review {
                         review(plan)
+                    } else if session.awaitingParameters && !controller.settings.targets.isEmpty {
+                        ParameterPrompt(definitions: session.template.inputs(language: controller.settings.language),
+                                        values: $session.arguments, limit: heightLimit, error: session.error, title: "发送") {
+                            if active(), session.awaitingParameters { controller.request(session) }
+                        }
+                    } else if session.awaitingParameters {
+                        Button("设置 AI 服务…") {
+                            guard active() else { return }
+                            dismiss()
+                            controller.onSettings?()
+                        }.foregroundStyle(.tint)
                     } else {
                         result
                     }
@@ -254,9 +116,7 @@ struct AITextTip: View {
     private var shortAnswer: String? {
         guard !session.busy, session.review == nil, session.error == nil,
             let turn = actionableTurn, turn.status == .complete,
-            turn.answer.utf8.count <= 54, !turn.answer.contains(where: { $0.isNewline || $0 == "\t" }),
-            (turn.answer as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium)])
-                .width < min(148, widthLimit - 170)
+            fitsInline(turn.answer)
         else { return nil }
         return turn.answer
     }
@@ -282,7 +142,7 @@ struct AITextTip: View {
             ForEach(controller.textActions(session.input).prefix(2)) { template in
                 Button {
                     guard active() else { return }
-                    controller.runTextAction(template, in: session)
+                    controller.runTextAction(template, in: session, askForParameters: true)
                 } label: {
                     Text(template.name).lineLimit(1).frame(maxWidth: labelWidth).fixedSize()
                         .padding(.horizontal, 8).frame(height: 30).contentShape(Rectangle())
@@ -349,20 +209,6 @@ struct AITextTip: View {
             expand
             icon("关闭", "xmark", action: dismiss)
         }
-    }
-
-    private func icon(_ title: String, _ symbol: String, shortcut: String = "", action: @escaping () -> Void)
-        -> some View
-    {
-        Button {
-            if active() { action() }
-        } label: {
-            Image(systemName: symbol).font(.system(size: 15, weight: .regular)).frame(width: 30, height: 30)
-        }
-        .buttonStyle(FloatingActionStyle())
-        .help(shortcut.isEmpty ? title : title + "  " + shortcut)
-        .accessibilityLabel(title)
-        .accessibilityHint(shortcut)
     }
 
     @ViewBuilder private var result: some View {
@@ -464,38 +310,5 @@ private struct TipWaitLabel: View {
             let seconds = max(0, Int(context.date.timeIntervalSince(start)))
             Text(seconds < 3 ? "等待回复" : "已等待 \(seconds) 秒")
         }
-    }
-}
-
-private struct TipText: View {
-    let text: String
-    var font: Font = .system(size: 14)
-    var minimumHeight: CGFloat = 30
-    var maximumHeight: CGFloat = 198
-    var followTail = false
-    @State private var height: CGFloat = 20
-    @State private var position = ScrollPosition()
-
-    var body: some View {
-        ScrollView {
-            Text(verbatim: text).font(font).lineSpacing(3).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { h in
-                    height = min(maximumHeight, max(20, h))
-                }
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .scrollPosition($position)
-        .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { old, new in
-            // A reader who scrolled to the tail wants new tokens. Leave an
-            // earlier passage undisturbed, including the initial reading position.
-            guard followTail, old.visibleRect.minY > 0,
-                old.visibleRect.maxY >= old.contentSize.height - 1,
-                new.contentSize.height > old.contentSize.height,
-                new.visibleRect.maxY < new.contentSize.height - 1
-            else { return }
-            position.scrollTo(edge: .bottom)
-        }
-        .frame(minHeight: min(minimumHeight, height), idealHeight: height, maxHeight: height)
     }
 }

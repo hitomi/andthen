@@ -284,6 +284,7 @@ private struct HistoryRecommendations: View {
     @State private var suggestion: ContentSuggestion?
 
     var body: some View {
+        FollowUpStrip(input: input, text: item.text, suggestion: suggestion) { input.historyCommand($0, for: item) }
         HStack {
             if let color = ContentSuggestion.hexColor(item.text) {
                 Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
@@ -431,13 +432,12 @@ struct HistoryView: View {
             Spacer(minLength: 0)
             if item.filePaths.isEmpty {
                 Button("贴屏", systemImage: "pin", action: input.historyCommand(.pin, for: item)).help("贴屏")
-                Button("AI 模板", systemImage: "bubble.left.and.bubble.right",
-                       action: input.historyCommand(.ai(nil), for: item)).help("AI 模板")
-                if item.imageID == nil {
+                if item.imageID != nil {
+                    Button("AI 模板", systemImage: "sparkles",
+                           action: input.historyCommand(.ai(nil), for: item)).help("AI 模板")
+                } else {
                     Button("保存为笔记", systemImage: "square.and.pencil",
                            action: input.historyCommand(.note, for: item)).help("保存为笔记")
-                    Button("脚本", systemImage: "terminal",
-                           action: input.historyCommand(.script(nil), for: item)).help("运行脚本")
                 }
                 Button(item.imageID == nil ? "生成二维码" : "识别二维码", systemImage: "qrcode",
                        action: input.historyCommand(.qr, for: item))
@@ -457,12 +457,12 @@ struct HistoryView: View {
             .padding(.top, compact ? 10 : 16)
         ScrollView {
             VStack(alignment: .leading, spacing: compact ? 9 : 14) {
-                ClipboardPreview(
-                    item: item, store: input.store, event: e, plain: input.plainIDs.contains(item.id))
-                if input.plans != nil && e?.hasOriginalFormat == true { formatSelector(item) }
                 if item.imageID == nil && item.filePaths.isEmpty {
                     HistoryRecommendations(input: input, item: item).id(item.id)
                 }
+                ClipboardPreview(
+                    item: item, store: input.store, event: e, plain: input.plainIDs.contains(item.id))
+                if input.plans != nil && e?.hasOriginalFormat == true { formatSelector(item) }
                 if !item.filePaths.isEmpty {
                     Button("复制路径", action: input.historyCommand(.copyText(item.text), for: item))
                 }

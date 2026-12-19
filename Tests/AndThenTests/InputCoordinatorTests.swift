@@ -742,7 +742,9 @@ extension InputCoordinatorTests {
             input.mode = .cycle
             try render(QuickMenu(input: input, cycle: GlobalAction.defaultCycle), size: menu, name: "cycle")
             input.mode = .selection
-            let choices = [(UUID(), "翻译"), (UUID(), "提炼要点")]
+            let choices = ["翻译", "提炼要点"].map {
+                FollowUpAction.ai(AITemplate(name: $0, body: "{{text}}"))
+            }
             let text = ContentSource(value: PasteContent(text: "海边散步"), origin: "划词")
             try render(SelectionBar(input: input, source: text, choices: choices), name: "bubble")
             input.mode = .special

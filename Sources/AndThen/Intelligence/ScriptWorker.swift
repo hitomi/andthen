@@ -5,6 +5,26 @@ import JavaScriptCore
 struct ScriptJob: Codable, Sendable {
     var code: String
     var text: String
+    var arguments: [String: Argument] = [:]
+
+    enum Argument: Codable, Sendable {
+        case text(String)
+        case toggle(Bool)
+        var value: Any {
+            switch self {
+            case .text(let text): return text
+            case .toggle(let flag): return flag
+            }
+        }
+    }
+
+    var inputSize: Int {
+        arguments.reduce(text.utf8.count) { size, pair in
+            let count = size + pair.key.utf8.count
+            if case .text(let text) = pair.value { return count + text.utf8.count }
+            return count + 1
+        }
+    }
 }
 
 struct ScriptResult: Codable, Sendable, Equatable {
@@ -138,15 +158,18 @@ enum ScriptWorker {
         """#
 
     private static func run(_ job: ScriptJob) -> ScriptResult {
-        guard job.code.utf8.count <= codeLimit, job.text.utf8.count <= outputLimit else {
+        guard job.code.utf8.count <= codeLimit, job.inputSize <= outputLimit else {
             return ScriptResult(error: "输入或脚本过长。")
         }
         guard let context = JSContext() else { return ScriptResult(error: "无法启动 JavaScriptCore。") }
         context.evaluateScript(prelude)
-        // User input is passed as a primitive string argument. It is never interpolated into source.
-        let function = context.evaluateScript("(function(input){'use strict';\n" + job.code + "\n})")
+        // Preserve the original function scope for scripts declaring their own local params.
+        var arguments: [Any] = [job.text]
+        if !job.arguments.isEmpty { arguments.append(job.arguments.mapValues(\.value)) }
+        let signature = job.arguments.isEmpty ? "input" : "input, params"
+        let function = context.evaluateScript("(function(\(signature)){'use strict';\n" + job.code + "\n})")
         if let error = context.exception { return exception(error) }
-        let value = function?.call(withArguments: [job.text])
+        let value = function?.call(withArguments: arguments)
         if let error = context.exception { return exception(error) }
         guard let value, value.isString else { return ScriptResult(error: "脚本应通过 return 返回一段文字。") }
         guard let string = JSValueToStringCopy(context.jsGlobalContextRef, value.jsValueRef, nil) else {
@@ -207,7 +230,7 @@ struct ScriptRunner: ScriptExecuting {
         guard job.code.utf8.count <= ScriptWorker.codeLimit else {
             return ScriptResult(error: "脚本超过 128 KiB。")
         }
-        guard job.text.utf8.count <= ScriptWorker.outputLimit else {
+        guard job.inputSize <= ScriptWorker.outputLimit else {
             return ScriptResult(error: "输入超过 4 MiB。")
         }
         let worker = ScriptProcess()

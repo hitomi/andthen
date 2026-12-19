@@ -22,7 +22,6 @@ import Darwin
     private var workspace: Workspace?
     private var status: NSStatusItem?
     private var recording: String?
-    private var actions: [() -> Void] = []
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaults = UserDefaults.standard
         let foreground = !CommandLine.arguments.contains("--background")
@@ -147,62 +146,90 @@ import Darwin
         button.title = text.map { "  " + $0 } ?? ""
         button.imagePosition = .imageLeading
     }
+    enum RecordingMenuState {
+        case idle, recording(stop: () -> Void), saving
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard let w = workspace else { return }
+        let state: RecordingMenuState
+        if w.recorder.isSaving { state = .saving }
+        else if recording != nil || w.recorder.isRecording { state = .recording(stop: w.recorder.stopAction) }
+        else { state = .idle }
+        populateStatusMenu(menu, workspace: w, recording: state, warning: w.recorder.warning != nil)
+    }
+
+    func populateStatusMenu(_ menu: NSMenu, workspace w: Workspace, recording: RecordingMenuState, warning: Bool) {
         menu.removeAllItems()
-        actions.removeAll()
-        func add(_ name: String, _ symbol: String? = nil, _ action: @escaping () -> Void) {
-            let i = menu.addItem(withTitle: name, action: #selector(runItem(_:)), keyEquivalent: "")
-            if let symbol { i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
-            i.target = self
-            i.tag = actions.count
-            actions.append(action)
+        func add(_ name: String, _ symbol: String? = nil, to parent: NSMenu = menu, _ action: @escaping () -> Void) {
+            let item = parent.addItem(withTitle: name, action: #selector(runItem(_:)), keyEquivalent: "")
+            if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+            item.target = self
+            item.representedObject = action
         }
-        func key(_ action: GlobalAction, _ symbol: String) {
+        func key(_ action: GlobalAction, _ symbol: String, to parent: NSMenu = menu) {
             let id = action.rawValue
-            add(id + (w.keys.bindings[id].map { "      " + $0.description } ?? ""), symbol) { w.fire(id) }
+            let hint = w.keys.bindings[id].map { "      " + $0.description } ?? ""
+            add(id + hint, symbol, to: parent) { w.fire(id) }
         }
-        if temporary {
-            add("在访达中查看临时资料库", "folder") { NSWorkspace.shared.open(w.store.root) }
-            menu.addItem(.separator())
+        func submenu(_ title: String, _ symbol: String) -> NSMenu {
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            let child = NSMenu(title: title)
+            item.submenu = child
+            return child
         }
-        if w.recorder.isSaving {
+
+        switch recording {
+        case .recording(let stop): add("停止录制", "stop.circle.fill", stop)
+        case .saving:
             menu.addItem(withTitle: "正在保存录屏…", action: nil, keyEquivalent: "").isEnabled = false
-        } else if recording != nil || w.recorder.isRecording {
-            add("停止录制", "stop.circle.fill", w.recorder.stopAction)
-        } else {
-            key(.record, "record.circle")
+        case .idle: break
         }
-        if w.recorder.warning != nil {
+        if warning {
             add("查看录屏提示", "exclamationmark.triangle") { w.openLibrary(.recordings) }
         }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        add(w.trial ? "临时资料库" : "资料库", "books.vertical") { w.openLibrary() }
+        menu.addItem(.separator())
         key(.capture, "viewfinder")
-        key(.previous, "rectangle.dashed")
-        menu.addItem(.separator())
-        key(.special, "doc.on.doc")
-        key(.paste, "clipboard")
+        if case .idle = recording { key(.record, "record.circle") }
         add("剪贴板历史", "clock") { w.input.history() }
-        add("生成二维码…", "qrcode") { w.generate() }
-        add("脚本…", "chevron.left.forwardslash.chevron.right") { w.scripts.open() }
-        menu.addItem(.separator())
-        key(.pin, "pin")
-        add("贴视频…", "video") { w.pins.chooseVideo() }
-        key(.visibility, "eye")
-        add("管理贴窗", "square.stack") { w.pins.manage() }
-        menu.addItem(.separator())
-        add("资料库", "books.vertical") { w.openLibrary() }
-        add("AI 调用历史", "bubble.left.and.bubble.right") { w.openLibrary(.conversations) }
-        add(w.prefs.record ? "暂停剪贴板记录" : "开启剪贴板记录", w.prefs.record ? "pause.circle" : "play.circle") {
-            if w.prefs.record { w.prefs.record = false } else { w.enableHistory() }
+
+        let pins = submenu("贴窗", "pin")
+        key(.pin, "pin", to: pins)
+        add("贴视频…", "video", to: pins) { w.pins.chooseVideo() }
+        pins.addItem(.separator())
+        key(.visibility, "eye", to: pins)
+        add("管理贴窗", "square.stack", to: pins) { w.pins.manage() }
+
+        let more = submenu("更多工具", "ellipsis.circle")
+        key(.previous, "rectangle.dashed", to: more)
+        key(.special, "doc.on.doc", to: more)
+        key(.paste, "clipboard", to: more)
+        add("生成二维码…", "qrcode", to: more) { w.generate() }
+        more.addItem(.separator())
+        add("后续操作", LibrarySection.followUps.icon, to: more) { w.openLibrary(.followUps) }
+        add("AI 调用历史", "bubble.left.and.bubble.right", to: more) { w.openLibrary(.conversations) }
+        more.addItem(.separator())
+        add("权限与访问…", "hand.raised", to: more) { w.openPermissions() }
+        if w.trial {
+            add("在访达中查看临时资料库", "folder", to: more) { NSWorkspace.shared.open(w.store.root) }
         }
+
         menu.addItem(.separator())
-        add("权限与访问…", "hand.raised") { w.openPermissions() }
+        if w.prefs.record {
+            add("暂停剪贴板记录", "pause.circle") { w.prefs.record = false }
+        } else {
+            add("开启剪贴板记录", "play.circle") { if !w.prefs.record { w.enableHistory() } }
+        }
         add("设置…", "gearshape") { w.openSettings() }
         add("退出 AndThen") { NSApp.terminate(nil) }
     }
+
     @objc private func runItem(_ sender: NSMenuItem) {
-        guard actions.indices.contains(sender.tag) else { return }
-        let action = actions[sender.tag]
+        // Keep the action tied to the item even if a later menu has a different layout.
+        guard let action = sender.representedObject as? () -> Void else { return }
         DispatchQueue.main.async { action() }
     }
     @objc private func settings() { workspace?.openSettings() }

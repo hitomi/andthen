@@ -679,6 +679,7 @@ struct ScanCodeView: View {
     let doc: CaptureDocument
     let reader: any CaptureImageReading
     let results: [CaptureQR]?
+    var input: InputCoordinator?
     var isCurrent: () -> Bool = { true }
     var canAct: () -> Bool = { true }
     let action: (ContentAction, String) -> Void
@@ -757,8 +758,14 @@ struct ScanCodeView: View {
                     HStack(spacing: 3) {
                         tool("贴成文字", "pin", .pin, key: key, at: selected)
                         tool("存笔记", "square.and.pencil", .note, key: key, at: selected)
-                        tool("脚本…", "terminal", .script(nil), key: key, at: selected)
-                        tool("AI 模板…", "bubble.left.and.bubble.right", .ai(nil), key: key, at: selected)
+                        if let input {
+                            FollowUpStrip(input: input, text: text) { choice in
+                                {
+                                    guard let value = session.text(for: key, at: selected, canAct: canAct) else { return }
+                                    action(choice, value)
+                                }
+                            }.layoutPriority(-1)
+                        }
                     }.padding(4).floatingGlass(radius: 19)
                     Spacer(minLength: 0)
                     Button("复制原文", systemImage: "doc.on.doc") {

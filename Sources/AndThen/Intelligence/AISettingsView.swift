@@ -105,7 +105,7 @@ struct AISettingsView: View {
                         .disabled(language.aiTrimmed.isEmpty || language.aiTrimmed == settings.language)
                 }
                 Button {
-                    controller.openTemplates()
+                    controller.onManageTemplates?()
                 } label: {
                     Label("管理提示词模板…", systemImage: "text.badge.star")
                 }
@@ -362,6 +362,7 @@ struct AIServiceEditor: View {
             return current != saved || !current.body.utf8.elementsEqual(saved.body.utf8)
         }
         return !current.name.isEmpty || !current.body.isEmpty || current.pinned || current.modelID != nil
+            || current.parameters?.isEmpty == false
     }
 
     func problem(in settings: AISettings) -> String? {
@@ -398,132 +399,46 @@ struct AIServiceEditor: View {
 }
 
 @MainActor
-struct AITemplatesView: View {
+struct TemplateEditor: View {
     @ObservedObject var controller: AIController
     @ObservedObject var draft: AITemplateDraft
     @State private var insertion = VerbatimTextArea.Insertion()
-    @State private var requestedID: UUID?
-    @State private var next: AITemplate?
-    @State private var deleting = false
-    private var items: [AITemplate] { controller.templates }
-    private var index: Int? { items.firstIndex { $0.id == current.id } }
-    private var dirty: Bool { draft.isDirty(in: items) }
+    @State private var arguments = [String: String]()
+    private var dirty: Bool { draft.isDirty(in: controller.templates) }
     private var problem: String? { draft.problem(in: controller.settings) }
     private var composing: Bool { draft.composing }
     private var current: AITemplate { draft.current }
 
-    init(controller: AIController, draft: AITemplateDraft? = nil) {
-        self.controller = controller
-        self.draft = draft ?? AITemplateDraft(controller.templates.first)
-    }
     private var preview: String {
         let data: [AITemplate.Field: String] = [
             .text: "A morning by the sea.", .ocr: "沿海步道", .input: "如何裁切？", .app: "Safari", .url: "https://example.org/",
             .clipboard: "日落 18:25", .language: controller.settings.language,
         ]
-        return (try? current.expand(values: data, images: [AIImage(title: "海岸")], preview: true).text) ?? "请先修正变量"
+        return (try? current.expand(values: data, images: [AIImage(title: "海岸")], arguments: arguments, preview: true).text) ?? "请先修正变量"
     }
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                List(items, selection: Binding<UUID?>(
-                    get: { index == nil ? nil : current.id },
-                    set: { requestedID = $0 }
-                )) { item in
-                    HStack {
-                        Label(item.name, systemImage: item.fields.contains(.image) ? "photo" : "text.alignleft")
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        if item.pinned {
-                            Image(systemName: "pin.fill").font(.caption).accessibilityLabel("已置顶")
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    .listRowSeparator(.hidden)
-                    .help(item.name)
-                    .tag(item.id)
-                }
-                .onChange(of: requestedID) {
-                    guard let requestedID else { return }
-                    self.requestedID = nil
-                    if let item = items.first(where: { $0.id == requestedID }) { choose(item) }
-                }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .accessibilityLabel("提示词模板")
-                .padding(.top, 6)
-                HStack {
-                    Button {
-                        choose(AITemplate())
-                    } label: {
-                        Image(systemName: "plus")
-                    }.help("新建模板").accessibilityLabel("新建模板")
-                    Button {
-                        duplicate()
-                    } label: {
-                        Image(systemName: "plus.square.on.square")
-                    }.disabled(index == nil || dirty).help("复制模板").accessibilityLabel("复制模板")
-                    Button {
-                        deleting = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }.disabled(index == nil).help("删除模板").accessibilityLabel("删除模板")
-                    Spacer()
-                    Button {
-                        move(-1)
-                    } label: {
-                        Image(systemName: "chevron.up")
-                    }.disabled(!canMove(-1)).help("在同一置顶分组内上移").accessibilityLabel("上移模板")
-                    Button {
-                        move(1)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }.disabled(!canMove(1)).help("在同一置顶分组内下移").accessibilityLabel("下移模板")
-                }.buttonStyle(.borderless).padding(12)
-            }.frame(minWidth: 178, idealWidth: 210, maxWidth: 230).disabled(composing)
-            VStack(spacing: 0) {
-                ScrollView { editor.padding(16) }
+        VStack(spacing: 0) {
+            FollowUpEditorHeader(title: "AI 模板", toggle: "AI 列表置顶", isOn: $draft.current.pinned,
+                                 canSave: dirty && problem == nil) { _ = draft.save(in: controller) }
+                .disabled(composing).padding([.top, .horizontal], 14)
+            ScrollView { editor.padding(.horizontal, 14).padding(.vertical, 11) }
+            let error = draft.message.isEmpty ? problem : draft.message
+            if let error, !composing {
                 Divider()
-                HStack {
-                    let error = draft.message.isEmpty ? problem : draft.message
-                    if let error, !composing {
-                        Label {
-                            Text(error).lineLimit(2).help(error)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        }.font(.callout)
-                    } else {
-                        Text(composing ? "请先完成输入法组词。" : dirty ? "尚未保存" : "历史调用保留原模板快照。")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("保存") { _ = draft.save(in: controller) }.keyboardShortcut("s").buttonStyle(.borderedProminent)
-                        .disabled(composing || !dirty || problem != nil)
-                }.padding(16).frame(minHeight: 60)
-            }.frame(minWidth: 390)
-        }
-        .frame(minWidth: 630, minHeight: 430)
-        .alert(
-            "放弃未保存的修改？", isPresented: Binding(get: { next != nil }, set: { if !$0 { next = nil } }), presenting: next
-        ) { item in
-            Button("放弃修改", role: .destructive) { switchTo(item) }
-            Button("取消", role: .cancel) {}
-        }
-        .alert("删除「\(index.map { items[$0].name } ?? current.name)」？", isPresented: $deleting) {
-            Button("删除", role: .destructive) { remove() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(dirty ? "未保存的修改会丢失。已有会话和模板快照将保留。" : "已有会话和模板快照将保留。")
+                Label {
+                    Text(error).lineLimit(2).help(error)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }
         }
     }
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                TextField("模板名称", text: $draft.current.name).font(.title3).textFieldStyle(.plain)
-                Toggle(isOn: $draft.current.pinned) {
-                    Label("置顶", systemImage: current.pinned ? "pin.fill" : "pin")
-                }.toggleStyle(.button).fixedSize()
+                TextField("模板名称", text: $draft.current.name).font(.title3.weight(.semibold)).textFieldStyle(.plain)
+                if dirty { Text("未保存").foregroundStyle(.secondary).font(.caption).fixedSize() }
             }
             Picker("目标模型", selection: $draft.current.modelID) {
                 let target = controller.settings.target(controller.settings.defaultModelID)
@@ -542,6 +457,8 @@ struct AITemplatesView: View {
             }
             HStack(alignment: .firstTextBaseline) {
                 Text("模板正文").fontWeight(.medium).fixedSize()
+                ParameterEditorButton(definitions: $draft.current.parameters, script: false, insert: insertion.insert)
+                    .id(current.id).disabled(composing)
                 Spacer()
                 Text(current.inputSummary).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
             }
@@ -552,7 +469,8 @@ struct AITemplatesView: View {
                 composing: Binding(get: { composing }, set: { if id == current.id { draft.composing = $0 } }),
                 insertion: insertion)
                 .id(current.id)
-                .frame(height: 118).background(.background, in: RoundedRectangle(cornerRadius: 9))
+                .frame(height: 140).background(.background, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
                 .clipShape(RoundedRectangle(cornerRadius: 9))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 154))], alignment: .leading) {
                 ForEach(AITemplate.Field.allCases, id: \.rawValue) { field in
@@ -570,42 +488,12 @@ struct AITemplatesView: View {
                 }
             }
             Text("输入预览 · 示例数据").fontWeight(.medium)
+            let inputs = current.inputs(language: controller.settings.language)
+            ParameterFields(definitions: inputs, values: $arguments)
+                .onChange(of: inputs) { arguments = [:] }
+                .onChange(of: current.id) { arguments = [:] }
             Text(preview).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 .padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
         }
-    }
-    private func choose(_ item: AITemplate) {
-        guard !composing, item.id != current.id else { return }
-        if dirty { next = item } else { switchTo(item) }
-    }
-    private func switchTo(_ item: AITemplate) {
-        insertion = VerbatimTextArea.Insertion()
-        draft.current = item
-    }
-    private func duplicate() {
-        var copy = current
-        copy.id = UUID()
-        copy.pinned = false
-        copy.name = current.name + " 副本"
-        var i = 1
-        while items.contains(where: { $0.name == copy.name }) {
-            i += 1
-            copy.name = current.name + " 副本 \(i)"
-        }
-        switchTo(copy)
-    }
-    private func canMove(_ by: Int) -> Bool {
-        guard !dirty, let index, items.indices.contains(index + by) else { return false }
-        return items[index + by].pinned == current.pinned
-    }
-    private func move(_ by: Int) {
-        guard let index, canMove(by) else { return }
-        var revised = items
-        revised.swapAt(index, index + by)
-        _ = draft.commit(revised, in: controller)
-    }
-    private func remove() {
-        let revised = items.filter { $0.id != current.id }
-        if draft.commit(revised, in: controller) { switchTo(revised.first ?? AITemplate()) }
     }
 }

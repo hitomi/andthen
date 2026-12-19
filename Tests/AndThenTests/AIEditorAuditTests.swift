@@ -86,7 +86,7 @@ final class AIEditorAuditTests: XCTestCase {
             XCTAssertEqual(host.frame.size, size)
             try saveSnapshot(host, name: name)
         }
-        try await render(AITemplatesView(controller: controller), size: CGSize(width: 760, height: 555), name: "template")
+        try await render(FollowUpLibrary(editor: templateTestEditor(controller), keys: ShortcutRegistry()), size: CGSize(width: 760, height: 555), name: "template")
         try await render(AISettingsView(controller: controller), size: CGSize(width: 570, height: 445), name: "settings")
         try await render(AIServiceEditor(controller: controller, service: service),
                          size: CGSize(width: 530, height: 570), name: "service")

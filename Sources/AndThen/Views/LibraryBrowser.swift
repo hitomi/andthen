@@ -191,6 +191,12 @@ struct LibraryBrowser: View {
                         }
                         Divider().frame(height: 16)
                     }
+                    if (item.kind == .clipboard || item.kind == .note), item.imageID == nil, item.filePaths.isEmpty {
+                        FollowUpStrip(input: model.workspace.input, text: item.text) { action in
+                            { model.perform(action, item) }
+                        }.layoutPriority(-1)
+                        Divider().frame(height: 16)
+                    }
                     LibraryActions(model: model, item: item)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)

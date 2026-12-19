@@ -4,6 +4,21 @@ import XCTest
 
 @testable import AndThen
 
+@MainActor func templateTestEditor(_ ai: AIController) -> FollowUpEditor {
+    let scripts = ScriptController(store: ai.store)
+    let catalog = FollowUpCatalog(store: ai.store, ai: ai, scripts: scripts)
+    return FollowUpEditor(catalog: catalog, ai: ai, scripts: scripts)
+}
+
+@MainActor private func hiddenFollowUpWindow(_ editor: FollowUpEditor) -> NSWindow {
+    let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 760, height: 555),
+                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: FollowUpLibrary(editor: editor, keys: ShortcutRegistry()))
+    window.contentView?.layoutSubtreeIfNeeded()
+    return window
+}
+
 @MainActor final class AITemplateEditingTests: XCTestCase {
     private func editor(in view: NSView) -> NSTextView? {
         if let text = view as? NSTextView, text.isEditable, !text.isFieldEditor { return text }
@@ -25,8 +40,9 @@ import XCTest
         try controller.saveSettings(.init(services: [service], defaultModelID: model.id, templates: [template] + AITemplate.defaults))
         let size = CGSize(width: 630, height: 430)
         defer { controller.cancelAll() }
-        let window = controller.templateEditorWindow()
-        XCTAssertEqual(window.contentMinSize, size)
+        let session = templateTestEditor(controller)
+        let window = hiddenFollowUpWindow(session)
+        defer { window.close() }
         window.setContentSize(size)
         let host = try XCTUnwrap(window.contentView)
         try await Task.sleep(for: .milliseconds(210))
@@ -112,7 +128,8 @@ import XCTest
         defer { try? FileManager.default.removeItem(at: root) }
         let controller = AIController(store: try LibraryStore(root: root))
         defer { controller.cancelAll() }
-        let window = controller.templateEditorWindow()
+        let session = templateTestEditor(controller)
+        let window = hiddenFollowUpWindow(session)
         let host = try XCTUnwrap(window.contentView)
         try await Task.sleep(for: .milliseconds(180))
         host.layoutSubtreeIfNeeded()
@@ -128,7 +145,8 @@ import XCTest
             return nil
         }
         let table = try XCTUnwrap(list(host))
-        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        let initialRow = try XCTUnwrap(table.selectedRowIndexes.first)
+        table.selectRowIndexes(IndexSet(integer: initialRow + 1), byExtendingSelection: false)
         try await Task.sleep(for: .milliseconds(180))
         host.layoutSubtreeIfNeeded()
         let next = try XCTUnwrap(editor(in: host))
@@ -137,11 +155,14 @@ import XCTest
         XCTAssertFalse(oldUndo === next.undoManager)
         next.insertText("补充", replacementRange: .init(location: 0, length: 0))
         window.close()
-        let reopened = controller.templateEditorWindow()
-        XCTAssertTrue(reopened === window)
-        XCTAssertEqual(try XCTUnwrap(editor(in: host)).string, "补充" + controller.templates[1].body)
-        controller.cancelAll()
-        XCTAssertNil(window.contentView)
+        window.contentView = nil
+        let reopened = hiddenFollowUpWindow(session)
+        defer { reopened.close() }
+        let restored = try XCTUnwrap(reopened.contentView)
+        try await Task.sleep(for: .milliseconds(100))
+        restored.layoutSubtreeIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(editor(in: restored)).string, "补充" + controller.templates[1].body)
+        XCTAssertFalse(reopened.isVisible)
     }
 }
 
@@ -158,7 +179,8 @@ extension WorkspaceTests {
         try await withWorkspace { workspace, _ in
             let script = workspace.scripts.editor()
             let scriptWindow = workspace.scripts.createWindow(for: script)
-            let editorWindow = workspace.ai.templateEditorWindow()
+            let editorWindow = hiddenFollowUpWindow(workspace.followUpEditor)
+            defer { editorWindow.close() }
             let content = try XCTUnwrap(editorWindow.contentView)
             content.layoutSubtreeIfNeeded()
             let field = try XCTUnwrap(self.templateBody(content))
@@ -197,7 +219,9 @@ extension WorkspaceTests {
 
     func testExitWaitsForCompositionAndRechecksTemplateAtDecision() async throws {
         try await withWorkspace { workspace, _ in
-            let host = try XCTUnwrap(workspace.ai.templateEditorWindow().contentView)
+            let window = hiddenFollowUpWindow(workspace.followUpEditor)
+            defer { window.close() }
+            let host = try XCTUnwrap(window.contentView)
             host.layoutSubtreeIfNeeded()
             let field = try XCTUnwrap(self.templateBody(host))
             let before = workspace.ai.templates

@@ -69,10 +69,11 @@ enum GlobalAction: String, CaseIterable {
     ]
     static let defaultCycle = Shortcut(kVK_ANSI_V, optionKey)
     static func template(_ id: UUID) -> String { "template." + id.uuidString }
+    static func script(_ id: UUID) -> String { "script." + id.uuidString }
     static func recognizes(_ id: String) -> Bool {
         if Self(rawValue: id) != nil { return true }
-        guard id.hasPrefix("template."), let uuid = UUID(uuidString: String(id.dropFirst(9))) else { return false }
-        return template(uuid) == id
+        guard let suffix = id.split(separator: ".").last, let uuid = UUID(uuidString: String(suffix)) else { return false }
+        return template(uuid) == id || script(uuid) == id
     }
 }
 
@@ -117,7 +118,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     private var counter: UInt32 = 0
     private var pressed: Set<UInt32> = []
     private var configured: [String: Shortcut] = [:]
-    private var knownTemplates: Set<UUID>?
+    private var knownActions: Set<String>?
     private var running = false
     private let defaults: UserDefaults
     private let key = "AndThen.shortcuts.v1"
@@ -282,7 +283,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             // Otherwise it can reclaim a new binding when the app restarts.
             if bindings[id] != value,
                let owner = configured.first(where: { $0.key != id && $0.value == value }) {
-                let name = GlobalAction(rawValue: owner.key)?.rawValue ?? "AI 模板"
+                let name = GlobalAction(rawValue: owner.key)?.rawValue ?? "后续操作"
                 issues[id] = "\(value) 已分配给「\(name)」，请先清除原绑定。"
                 return
             }
@@ -301,12 +302,11 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     }
     /// The first publication may be a fallback after a library load error.
     /// Only remove IDs observed disappearing from a successful settings edit.
-    func pruneTemplateBindings(keeping current: Set<UUID>) {
-        defer { knownTemplates = current }
-        guard let previous = knownTemplates, running else { return }
+    func pruneFollowUpBindings(keeping current: Set<String>) {
+        defer { knownActions = current }
+        guard let previous = knownActions, running else { return }
         var changed = false
-        for removed in previous.subtracting(current) {
-            let action = GlobalAction.template(removed)
+        for action in previous.subtracting(current) {
             release(action)
             issues[action] = nil
             if configured.removeValue(forKey: action) != nil { changed = true }

@@ -248,7 +248,7 @@ extension SettingsTests {
         let prefs = Preferences(defaults)
         let view = GeneralSettings(
             prefs: prefs, enableHistory: { XCTFail() }, checkAccess: { XCTFail() },
-            manageTemplates: { XCTFail() }, manageScripts: { XCTFail() }
+            manageFollowUps: { XCTFail() }
         ).defaultAppStorage(defaults)
         try await checkSettingsLayout(view, "general", width: 630, height: SettingsTab.general.height)
         prefs.record = true

@@ -6,11 +6,27 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     var body = ""
     var pinned = false
     var modelID: UUID?
+    var parameters: [ActionParameter]?
+
+    func inputs(language: String?) -> [ActionParameter] {
+        (parameters ?? []).filter { body.contains($0.token) }.map { field in
+            guard field.kind == .choice, field.defaultSource == .targetLanguage,
+                  let language, !language.aiTrimmed.isEmpty else { return field }
+            var resolved = field
+            resolved.defaultValue = language
+            if !resolved.options.contains(language) { resolved.options.append(language) }
+            return resolved
+        }
+    }
 
     static let defaults = [
         AITemplate(
             id: UUID(uuidString: "00000000-0000-4000-8000-000000000001")!, name: "翻译",
-            body: "将下文译成{{language}}，保留段落和代码。只输出译文。\n{{text}}", pinned: true),
+            body: "将下文译成{{param.language}}，保留段落和代码。只输出译文。\n{{text}}", pinned: true,
+            parameters: [ActionParameter(
+                id: UUID(uuidString: "00000000-0000-4000-8000-000000000201")!,
+                key: "language", label: "目标语言", kind: .choice, options: ["英语", "简体中文", "日语"],
+                defaultValue: "简体中文", defaultSource: .targetLanguage)]),
         AITemplate(
             id: UUID(uuidString: "00000000-0000-4000-8000-000000000002")!, name: "提炼要点",
             body: "从以下内容提炼最多三条要点，保留关键数字。\n{{text}}", pinned: true),
@@ -64,6 +80,7 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     enum Part {
         case literal(String)
         case field(Field)
+        case parameter(String)
     }
     var fields: [Field] { Field.allCases.filter { body.contains($0.token) } }
 
@@ -98,6 +115,8 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
         if used.contains(.image) { labels.append(used.contains(.ocr) ? "单图" : "图片") }
         if used.contains(.ocr) { labels.append(used.contains(.image) ? "OCR 文字" : "OCR 文字（不发图）") }
         for field in used where field != .image && field != .ocr { labels.append(field.label) }
+        let count = inputs(language: nil).count
+        if count > 0 { labels.append("\(count) 个参数") }
         return labels.joined(separator: " · ")
     }
 
@@ -113,6 +132,8 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     }
 
     func parts() throws -> [Part] {
+        let parameters = parameters ?? []
+        try ActionParameter.validate(parameters)
         var remaining = body[...]
         var result = [Part]()
         var keys = [Field]()
@@ -123,6 +144,11 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
             else { throw AIError("变量括号不匹配。") }
             if !prefix.isEmpty { result.append(.literal(String(prefix))) }
             let key = String(remaining[open.upperBound..<close.lowerBound])
+            if key.hasPrefix("param."), let parameter = parameters.first(where: { "param." + $0.key == key }) {
+                result.append(.parameter(parameter.key))
+                remaining = remaining[close.upperBound...]
+                continue
+            }
             guard let field = Field(rawValue: key) else {
                 if key.utf8.count > 48 || key.contains(where: \.isNewline) {
                     throw AIError("无法识别变量。请检查双花括号中的内容。")
@@ -135,7 +161,7 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
         }
         guard !remaining.contains("}}") else { throw AIError("变量括号不匹配。") }
         if !remaining.isEmpty { result.append(.literal(String(remaining))) }
-        if keys.isEmpty { throw AIError("请插入至少一个变量。") }
+        if keys.isEmpty && inputs(language: nil).isEmpty { throw AIError("请插入至少一个变量。") }
         if keys.filter({ $0 == .image }).count > 1 { throw AIError("{{image}} 只能出现一次，按所选顺序插入全部图片。") }
         return result
     }
@@ -154,13 +180,19 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// A single pass over the original template. Neither snippets nor user input are parsed twice.
-    func expand(values: [Field: String], images: [AIImage], preview: Bool = false) throws -> AIPrompt {
+    func expand(values: [Field: String], images: [AIImage], arguments: [String: String] = [:],
+                preview: Bool = false) throws -> AIPrompt {
+        let inputs = inputs(language: values[.language])
+        let parameters = try ActionParameter.values(inputs, overrides: arguments, preview: preview)
         var result = AIPrompt()
         var after = false
         for part in try parts() {
             let value: String
             switch part {
             case .literal(let literal): value = literal
+            case .parameter(let key):
+                guard let argument = parameters[key] else { throw AIError("请检查模板参数。") }
+                value = argument
             case .field(.image):
                 if !images.isEmpty {
                     result.images = images

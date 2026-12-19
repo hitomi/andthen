@@ -100,7 +100,9 @@ final class InputBoundsTests: XCTestCase {
     @MainActor func testReceiptKeepsFirstPinnedActionWhenOnlyOneFits() async throws {
         try await isolated { input in
             input.mode = .special
-            let choices = [(UUID(), "翻译"), (UUID(), "提炼要点")]
+            let choices = ["翻译", "提炼要点"].map {
+                FollowUpAction.ai(AITemplate(name: $0, body: "{{text}}"))
+            }
             let source = ContentSource(value: PasteContent(text: "First light over the South China Sea"), origin: "专用复制")
             @MainActor func bar(_ count: Int) -> SelectionBar {
                 SelectionBar(input: input, source: source, choices: Array(choices.prefix(count)), availableWidth: 438)
@@ -133,7 +135,9 @@ final class InputBoundsTests: XCTestCase {
     @MainActor func testReceiptAvoidsClippingWithTightWidthAndLongNames() async throws {
         try await isolated { input in
             input.mode = .special
-            let choices = [(UUID(), String(repeating: "研究资料中英互译", count: 7)), (UUID(), "提炼要点")]
+            let choices = [String(repeating: "研究资料中英互译", count: 7), "提炼要点"].map {
+                FollowUpAction.ai(AITemplate(name: $0, body: "{{text}}"))
+            }
             for (text, width) in [
                 ("#328B89", 224), ("1734606789123", 288), ("1734606789123", 650), ("1734606789", 600),
             ] {

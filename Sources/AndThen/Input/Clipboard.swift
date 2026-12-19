@@ -7,6 +7,13 @@ extension UsageEvent {
 }
 
 extension ContentAction {
+    var usesAI: Bool {
+        switch self {
+        case .ai, .followUp(.ai, _): true
+        default: false
+        }
+    }
+
     var needsOriginalFormat: Bool {
         if case .copy = self { return true }
         return false

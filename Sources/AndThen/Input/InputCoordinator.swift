@@ -116,6 +116,7 @@ enum InputKeyPolicy {
 }
 
 enum ContentAction {
+    case followUp(FollowUpAction, arguments: [String: String]? = nil)
     case ai(UUID?)
     case pin, qr
     case script(String?)
@@ -132,6 +133,7 @@ struct ContentSource {
     var origin: String
     var anchor: CGRect? = nil
     var copyEventID: UUID? = nil
+    var sourceApps: [String] = []
 }
 
 @MainActor final class InputCoordinator: ObservableObject {
@@ -149,9 +151,10 @@ struct ContentSource {
     var onPointerDown: ((NSWindow?) -> Void)?
     var pinCount: ((Set<UUID>) -> Int)?
     var preservePins: ((Set<UUID>) throws -> Void)?
-    var templates: () -> [(UUID, String)] = { [] }
+    @Published var followUps = FollowUpList()
+    var manageFollowUps: () -> Void = {}
+    var targetLanguage: () -> String? = { nil }
     var templateDestination: (UUID) -> String? = { _ in nil }
-    @Published var enabledScriptNames = Set<String>()
     private let popup = ToolPanel(key: true)
     private let bubble = ToolPanel()
     private let progress = ToolPanel()
@@ -739,7 +742,7 @@ struct ContentSource {
         let point = CGPoint(x: rect.maxX - min(0.5, rect.width), y: rect.midY)
         let width = (Placement.screen(near: point)?.visibleFrame.width ?? 640) - 12
         bubble.show(
-            SelectionBar(input: self, source: source, choices: templates(), availableWidth: width),
+            SelectionBar(input: self, source: source, availableWidth: width),
             near: rect, centered: true)
     }
     private func ownsBubble(_ source: ContentSource) -> Bool {
@@ -1332,7 +1335,7 @@ struct ContentSource {
         do {
             let e = event(item)
             let value: PasteContent
-            if case .ai = action, item.imageID != nil {
+            if action.usesAI, item.imageID != nil {
                 // Text-only OCR templates work while the original volume is offline.
                 // Workspace resolves the latest library image and its OCR version on demand.
                 value = PasteContent()

@@ -98,7 +98,7 @@ extension LibraryModel {
             return
         }
         let eventID = event(item)?.id
-        if case .ai = action, item.imageID != nil {
+        if action.usesAI, item.imageID != nil {
             workspace.perform {
                 guard var live = try store.item(id: item.id, withEvents: false),
                       LibraryPictureRequest(live) == LibraryPictureRequest(item) else {
@@ -202,7 +202,7 @@ struct LibraryActions: View {
                     icon("取色", "eyedropper") { model.imageAction(item, .sample) }
                 }
                 icon(picture ? "识别二维码" : "生成二维码", "qrcode") { model.perform(.qr, item) }
-                icon("AI 模板", "sparkles") { model.perform(.ai(nil), item) }
+                if picture { icon("AI 模板", "sparkles") { model.perform(.ai(nil), item) } }
             } else {
                 if PinController.singleVideo(in: item.filePaths) != nil {
                     icon("贴视频", "pin") { model.perform(.pin, item) }
@@ -224,7 +224,6 @@ struct LibraryActions: View {
                 Button("导出 PNG…") { model.imageAction(item, .export) }
                 Button("重新识别文字") { model.recognize(item) }
             } else if !picture && readable && !files {
-                Button("运行脚本…") { model.perform(.script(nil), item) }
                 if item.kind != .note { Button("保存为笔记") { model.perform(.note, item) } }
             }
             if item.kind == .clipboard {
@@ -295,6 +294,11 @@ struct LibraryDetail: View {
                 if preview?.hasOriginalFormat == true {
                     Toggle("纯文本", isOn: Binding(get: { plain }, set: { plainCopyID = $0 ? copy?.id : nil }))
                         .toggleStyle(.button).controlSize(.small)
+                }
+            }
+            if item.imageID == nil, item.filePaths.isEmpty {
+                FollowUpStrip(input: model.workspace.input, text: item.text) { action in
+                    { model.perform(action, item) }
                 }
             }
             if item.kind == .note {

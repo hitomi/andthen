@@ -159,24 +159,22 @@ extension WorkspaceTests {
         try await withWorkspace { w, board in
             let before = board.changeCount
             let scripts = w.scripts
-            let json = ContentChoices(input: w.input, value: PasteContent(text: "[1]"),
-                                      suggestion: ContentSuggestion.detect("[1]")) { _ in XCTFail() }
-            let encoded = ContentChoices(input: w.input, value: PasteContent(text: "SGVsbG8="),
-                                         suggestion: ContentSuggestion.detect("SGVsbG8=")) { _ in XCTFail() }
-            XCTAssertEqual(json.availableScripts, ["整理 JSON", "压缩 JSON"])
-            XCTAssertEqual(encoded.availableScripts, ["Base64 解码"])
+            var json: [String] { w.input.followUps.recommended(ContentSuggestion.detect("[1]")).map(\.name) }
+            var encoded: [String] { w.input.followUps.recommended(ContentSuggestion.detect("SGVsbG8=")).map(\.name) }
+            XCTAssertEqual(json, ["整理 JSON", "压缩 JSON"])
+            XCTAssertEqual(encoded, ["Base64 解码"])
             var list = scripts.scripts
             let pretty = try XCTUnwrap(list.firstIndex { $0.name == "整理 JSON" })
             list[pretty].enabled = false
             try scripts.commit(list)
-            XCTAssertEqual(json.availableScripts, ["压缩 JSON"])
+            XCTAssertEqual(json, ["压缩 JSON"])
             list[pretty].enabled = true
             list.removeAll { $0.name == "压缩 JSON" }
             let decode = try XCTUnwrap(list.firstIndex { $0.name == "Base64 解码" })
             list[decode].name = "我的脚本"
             try scripts.commit(list)
-            XCTAssertEqual(json.availableScripts, ["整理 JSON"])
-            XCTAssertTrue(encoded.availableScripts.isEmpty)
+            XCTAssertEqual(json, ["整理 JSON"])
+            XCTAssertTrue(encoded.isEmpty)
             XCTAssertEqual(board.changeCount, before)
             XCTAssertTrue(try w.store.items().isEmpty)
         }

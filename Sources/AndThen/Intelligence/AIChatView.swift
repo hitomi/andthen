@@ -268,7 +268,7 @@ private struct AIInputView: View {
     private var input: AIInput { session.input }
     private var preview: String {
         (try? template.expand(
-            values: session.values(language: controller.settings.language), images: input.images, preview: true))?
+            values: session.values(language: controller.settings.language), images: input.images, arguments: session.arguments, preview: true))?
             .text
             ?? ""
     }
@@ -289,7 +289,7 @@ private struct AIInputView: View {
                         Label(template.name, systemImage: "text.quote")
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    Button("管理模板…") { controller.openTemplates() }.buttonStyle(.link)
+                    Button("管理模板…") { controller.onManageTemplates?() }.buttonStyle(.link)
                 }
                 if !template.isFree {
                     Text(template.body).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
@@ -313,6 +313,8 @@ private struct AIInputView: View {
                         if input.text == nil { Button("粘贴文字") { controller.pasteText(in: session) } }
                     }
                 }
+                ParameterFields(definitions: template.inputs(language: controller.settings.language),
+                                values: $session.arguments)
                 ForEach(template.fields, id: \.rawValue) { field in
                     switch field {
                     case .text where input.text == nil: fieldEditor(field, multiple: true)

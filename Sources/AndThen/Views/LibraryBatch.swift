@@ -357,19 +357,20 @@ struct LibraryBatch: View {
             }.keyboardShortcut(.defaultAction).disabled(!ready)
         case .merge:
             Group {
-                Menu("继续处理") {
-                    Button("使用 AI…") {
-                        let input = AIInput(text: merged, origin: "合并文本", sourceApps: selection.sources)
+                if let merged {
+                    FollowUpStrip(input: workspace.input, text: merged, manage: {
                         dismiss()
-                        workspace.ai.start(input)
-                    }
-                    Button("脚本…") {
-                        if let merged {
+                        workspace.openLibrary(.followUps)
+                    }) { action in
+                        {
+                            guard ready, self.merged == merged else { return }
+                            let source = ContentSource(value: PasteContent(text: merged), origin: "合并文本",
+                                                       sourceApps: selection.sources)
                             dismiss()
-                            workspace.scripts.open(merged)
+                            workspace.process(action, source: source)
                         }
-                    }
-                }.fixedSize()
+                    }.layoutPriority(-1)
+                }
                 Button("存笔记") { saveNote() }.disabled(noteSaved)
                 Button("复制") {
                     guard let merged else { return }

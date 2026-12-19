@@ -33,7 +33,19 @@ final class AISession: ObservableObject, Identifiable {
     }
     private var materialEdited = false
     @Published var conversation: AIConversation?
-    @Published var template: AITemplate { didSet { draftRevision += 1 } }
+    @Published var template: AITemplate {
+        didSet {
+            draftRevision += 1
+            if oldValue.id != template.id || oldValue.parameters != template.parameters || oldValue.body != template.body {
+                arguments = [:]
+            }
+        }
+    }
+    @Published var arguments: [String: String] = [:] { didSet { draftRevision += 1 } }
+    @Published var awaitingParameters = false
+    func arguments(for item: AITemplate) -> [String: String] {
+        item == template ? arguments : [:]
+    }
     @Published var targetID: UUID? { didSet { draftRevision += 1 } }
     @Published var question = "" { didSet { draftRevision += 1 } }
     @Published var fields: [AITemplate.Field: String] = [:] { didSet { draftRevision += 1 } }
@@ -63,7 +75,7 @@ final class AISession: ObservableObject, Identifiable {
         history.filter { $0.status == .complete && $0.hasAnswerText && !excluded.contains($0.id) }
     }
     var hasDraft: Bool {
-        !question.aiTrimmed.isEmpty || fields.values.contains { !$0.aiTrimmed.isEmpty }
+        !question.aiTrimmed.isEmpty || !arguments.isEmpty || fields.values.contains { !$0.aiTrimmed.isEmpty }
             || (materialEdited && (input.text?.isEmpty == false || !input.images.isEmpty))
     }
     func pasteText(_ text: String, app: String?) {
@@ -107,7 +119,7 @@ final class AISession: ObservableObject, Identifiable {
         if let app = input.app { result[.app] = app }
         if let url = input.url { result[.url] = url }
         result[.ocr] = input.ocr
-        if result[.language] == nil { result[.language] = language }
+        if !template.fields.contains(.language) || result[.language] == nil { result[.language] = language }
         return result
     }
 
@@ -142,8 +154,7 @@ final class AIController: ObservableObject {
     private var sessions = [UUID: AISession]()
     private var librarySessionID: UUID?
     private var windows = [UUID: NSPanel]()
-    private var templatesWindow: NSWindow?
-    private var templateDraft: AITemplateDraft?
+    var onManageTemplates: (() -> Void)?
     private var tasks = [UUID: (turn: UUID, work: Task<Void, Never>)]()
     private var trusted = Set<String>()
     private var revision = 0
@@ -159,6 +170,15 @@ final class AIController: ObservableObject {
         do {
             if let data = try store.value(namespace: "ai", key: preferencesKey) {
                 settings = try JSONDecoder().decode(AISettings.self, from: data)
+                // Upgrade only the stock prompt, never saved conversation snapshots or edited bodies.
+                let translation = AITemplate.defaults[0]
+                if let i = settings.templates.firstIndex(where: {
+                    $0.id == translation.id && $0.parameters == nil &&
+                    $0.body == "将下文译成{{language}}，保留段落和代码。只输出译文。\n{{text}}"
+                }) {
+                    settings.templates[i].body = translation.body
+                    settings.templates[i].parameters = translation.parameters
+                }
             }
         } catch { issue = "无法读取 AI 设置。请核对资料库。" }
         templates = orderedTemplates()
@@ -394,57 +414,11 @@ final class AIController: ObservableObject {
         updateDrafts()
     }
 
-    func openTemplates() {
-        let window = templateEditorWindow()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    func templateEditorWindow() -> NSWindow {
-        if let templatesWindow { return templatesWindow }
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 555),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
-            backing: .buffered, defer: false)
-        window.title = "提示词模板"
-        window.isReleasedWhenClosed = false
-        let draft = AITemplateDraft(templates.first)
-        templateDraft = draft
-        window.contentView = NSHostingView(rootView: AITemplatesView(controller: self, draft: draft))
-        window.contentMinSize = NSSize(width: 630, height: 430)
-        window.center()
-        templatesWindow = window
-        return window
-    }
-
-    func confirmTemplateExit(decide: ((AITemplate) -> EditorCloseChoice)? = nil) -> Bool {
-        guard let draft = templateDraft else { return true }
-        guard !draft.composing, (templatesWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else {
-            return false
-        }
-        guard draft.isDirty(in: templates) else { return true }
-        let original = draft.current
-        let choice: EditorCloseChoice
-        if let decide {
-            choice = decide(original)
-        } else {
-            openTemplates()
-            choice = .ask("退出前保存提示词模板？")
-        }
-        guard draft === templateDraft, !draft.composing, draft.current == original,
-              draft.current.body.utf8.elementsEqual(original.body.utf8) else { return false }
-        switch choice {
-        case .save: return draft.save(in: self)
-        case .discard: return true
-        case .cancel: return false
-        }
-    }
-
     func textActions(_ input: AIInput) -> [AITemplate] {
         templates.filter { $0.pinned && $0.canRunInTip(input) }
     }
 
-    func runTextAction(_ template: AITemplate, in s: AISession) {
+    func runTextAction(_ template: AITemplate, in s: AISession, askForParameters: Bool = false) {
         guard sessions[s.id] === s, s.template.isFree, !s.busy, s.conversation == nil, s.review == nil,
             template.pinned, templates.contains(template), template.canRunInTip(s.input) else { return }
         let id = settings.preferred(template)
@@ -453,7 +427,8 @@ final class AIController: ObservableObject {
         }
         s.template = template
         s.targetID = id
-        request(s)
+        s.awaitingParameters = askForParameters && !template.inputs(language: settings.language).isEmpty
+        if !s.awaitingParameters { request(s) }
     }
 
     func dismissTextPanels() {
@@ -473,15 +448,18 @@ final class AIController: ObservableObject {
             self.panelClosed(s)
         }
         windows[s.id] = panel
-        if !s.template.isFree && s.conversation == nil { request(s) }
+        if !s.template.isFree && s.conversation == nil && !s.awaitingParameters { request(s) }
         panel.install(controller: self, session: s)
         return panel
     }
 
     @discardableResult func start(
-        _ input: AIInput, templateID: UUID? = nil, near anchor: CGRect? = nil, offerActions: Bool = false
+        _ input: AIInput, templateID: UUID? = nil, near anchor: CGRect? = nil, offerActions: Bool = false,
+        arguments: [String: String]? = nil
     ) -> AISession {
         let s = makeSession(input, templateID: templateID)
+        s.arguments = arguments ?? [:]
+        s.awaitingParameters = arguments == nil && !s.template.inputs(language: settings.language).isEmpty
         s.quick = true
         if s.template.canRunInTip(input) || (offerActions && templateID == nil && !textActions(input).isEmpty) {
             makeTextPanel(for: s, near: anchor ?? CGRect(origin: NSEvent.mouseLocation, size: .zero)).present()
@@ -489,7 +467,7 @@ final class AIController: ObservableObject {
         }
         dismissTextPanels()
         showQuickEditor(s)
-        if templateID != nil && !s.template.isFree && blockingReason(s) == nil { request(s) }
+        if templateID != nil && !s.template.isFree && !s.awaitingParameters && blockingReason(s) == nil { request(s) }
         return s
     }
 
@@ -604,7 +582,7 @@ final class AIController: ObservableObject {
         let prompt =
             (s.conversation == nil
                 ? try? item.expand(
-                    values: s.values(language: settings.language), images: s.input.images, preview: true)
+                    values: s.values(language: settings.language), images: s.input.images, arguments: s.arguments(for: item), preview: true)
                 : nil) ?? AIPrompt(before: s.question)
         let context = s.context
         s.review = AIReview(
@@ -659,7 +637,7 @@ final class AIController: ObservableObject {
                 // Validate the smallest possible non-empty text before the
                 // user submits. Count the actual clipboard once at submission.
                 values[.clipboard] = "\u{fffc}"
-                prompt = try s.template.expand(values: values, images: s.input.images)
+                prompt = try s.template.expand(values: values, images: s.input.images, arguments: s.arguments)
             } else {
                 if s.question.aiTrimmed.isEmpty { return "请输入追问。" }
                 prompt = AIPrompt(before: s.question)
@@ -682,6 +660,7 @@ final class AIController: ObservableObject {
         s.error = nil
         do {
             if retry == nil, let problem = blockingReason(s) { throw AIError(problem) }
+            s.awaitingParameters = false
             if let retry, !s.history.contains(retry) || retry.status == .running {
                 throw AIError("只能重试当前会话中已结束的调用。")
             }
@@ -718,7 +697,7 @@ final class AIController: ObservableObject {
                     values[.clipboard] = clipboard.text
                     if let source = clipboard.app { apps.append(source) }
                 }
-                prompt = try s.template.expand(values: values, images: s.input.images)
+                prompt = try s.template.expand(values: values, images: s.input.images, arguments: s.arguments)
             }
             try validate(target, history: context, prompt: prompt)
             let extra = Set(
@@ -890,6 +869,7 @@ final class AIController: ObservableObject {
                         s.question = ""
                     }
                     s.fields = [:]
+                    s.arguments = [:]
                 }
                 if first {
                     s.input = AIInput(origin: s.input.origin)
@@ -1017,10 +997,6 @@ final class AIController: ObservableObject {
         endRequest(s, turn: task.turn)
     }
     func cancelAll() {
-        templatesWindow?.close()
-        templatesWindow?.contentView = nil
-        templatesWindow = nil
-        templateDraft = nil
         dismissTextPanels()
         for id in runningIDs { if let s = sessions[id] { stop(s) } }
         for s in Array(sessions.values) where s.input.onAbandon != nil {

@@ -30,11 +30,14 @@ extension WorkspaceTests {
             let before = board.changeCount
             input.mode = .special
             input.current = ContentSource(value: PasteContent(text: "First light"), origin: "专用复制")
-            XCTAssertEqual(input.templates().map { $0.1 }, ["翻译", "提炼要点"])
+            @MainActor func choices() throws -> FollowUpList {
+                input.followUps.applicable(to: try XCTUnwrap(input.current).value)
+            }
+            XCTAssertEqual(try choices().toolbar.map(\.name), ["翻译", "提炼要点", "Base64 编码", "Base64 解码"])
             input.current = ContentSource(value: PasteContent(image: try QRArtwork(text: "海浪", side: 256).png), origin: "专用复制")
-            XCTAssertTrue(input.templates().isEmpty, "图片不应直接推荐仅接受文字的模板")
+            XCTAssertTrue(try choices().toolbar.isEmpty, "图片不应直接推荐仅接受文字的模板")
             input.current = ContentSource(value: PasteContent(text: "/folder/file", files: ["/folder/file"]), origin: "专用复制")
-            XCTAssertTrue(input.templates().isEmpty, "文件不应自动推荐翻译")
+            XCTAssertTrue(try choices().toolbar.isEmpty, "文件不应自动推荐翻译")
             input.close()
             XCTAssertEqual(board.changeCount, before)
         }
@@ -45,7 +48,9 @@ extension WorkspaceTests {
             let input = w.input
             let before = board.changeCount
             input.mode = .special
-            let choices = [(UUID(), "翻译并解释技术含义和相关背景"), (UUID(), "请提取会议下一步行动并总结")]
+            let choices = ["翻译并解释技术含义和相关背景", "请提取会议下一步行动并总结"].map {
+                FollowUpAction.ai(AITemplate(name: $0, body: "{{text}}"))
+            }
             let source = ContentSource(value: PasteContent(text: "1700000000"), origin: "专用复制")
             let bar = SelectionBar(input: input, source: source, choices: choices, availableWidth: 308)
             let view = NSHostingView(rootView: bar)
@@ -193,9 +198,9 @@ extension WorkspaceTests {
                 input.current = source
                 let panel = ToolPanel()
                 defer { panel.contentView = nil; panel.close() }
-                let choices = payload.files.isEmpty ? input.templates() : [(UUID(), "翻译")]
+                let choices = input.followUps.toolbar
                 let bar = SelectionBar(input: input, source: source, choices: choices, availableWidth: width)
-                if !payload.files.isEmpty { XCTAssertTrue(bar.choices.isEmpty) }
+                if !payload.files.isEmpty { XCTAssertTrue(bar.choices.all.isEmpty) }
                 let view = NSHostingView(rootView: bar)
                 panel.contentView = view
                 panel.setContentSize(view.fittingSize)

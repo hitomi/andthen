@@ -33,12 +33,14 @@ struct LibraryRoot: View {
                     Label(section.rawValue, systemImage: section.icon).tag(section)
                 }
                 Section("内容") {
-                    ForEach(LibrarySection.allCases.dropFirst(3).dropLast(), id: \.self) { section in
+                    ForEach(LibrarySection.allCases.dropFirst(3).filter(\.browsesRecords), id: \.self) { section in
                         Label(section.rawValue, systemImage: section.icon).tag(section)
                     }
                 }
                 Section {
-                    Label("存储管理", systemImage: "externaldrive").tag(LibrarySection.storage)
+                    ForEach([LibrarySection.followUps, .storage], id: \.self) { section in
+                        Label(section.rawValue, systemImage: section.icon).tag(section)
+                    }
                 }
             }.listStyle(.sidebar).controlSize(.large)
                 .safeAreaInset(edge: .bottom) {
@@ -54,8 +56,6 @@ struct LibraryRoot: View {
                             Button("新建笔记") { model.newNote() }
                             Button("新建对话") { model.navigate(.conversations, id: ai.newDraft()) }
                             Button("管理贴窗") { w.pins.manage() }
-                            Button("提示词模板") { ai.openTemplates() }
-                            Button("脚本") { w.scripts.open() }
                             Divider()
                             Menu("清空一类历史") {
                                 ForEach(ItemKind.allCases, id: \.self) { kind in
@@ -73,7 +73,9 @@ struct LibraryRoot: View {
                 }.navigationSplitViewColumnWidth(min: 146, ideal: 178, max: 260)
         } detail: {
             Group {
-                if model.section == .storage {
+                if model.section == .followUps {
+                    FollowUpLibrary(editor: w.followUpEditor, keys: w.keys)
+                } else if model.section == .storage {
                     StorageManagementView(
                         store: w.store, activity: model.storageActivity, onChange: model.volumesChanged, onRestore: model.restored,
                         beforeBackup: { try w.pins.flushSafely() })
@@ -198,7 +200,16 @@ struct LibraryRoot: View {
         }
     }
     @ToolbarContentBuilder private var tools: some ToolbarContent {
-        if model.section != .storage {
+        if model.section == .followUps {
+            ToolbarItem {
+                Menu {
+                    Button("AI 模板", systemImage: "sparkles") { w.followUpEditor.create(.ai(AITemplate())) }
+                    Button("本地脚本", systemImage: "terminal") { w.followUpEditor.create(.script(UserScript())) }
+                } label: {
+                    Label("新建后续操作", systemImage: "plus")
+                }.help("新建后续操作")
+            }
+        } else if model.section.browsesRecords {
             ToolbarItemGroup(placement: .automatic) {
                 if model.section.gallery {
                     Picker("显示方式", selection: $model.state.compact) {

@@ -18,30 +18,21 @@ struct ClipboardPathActions: View {
 }
 
 struct ContentChoices: View {
-    @ObservedObject var input: InputCoordinator
     let value: PasteContent
     let suggestion: ContentSuggestion?
     private let command: (ContentAction) -> () -> Void
 
-    init(input: InputCoordinator, value: PasteContent, suggestion: ContentSuggestion?,
+    init(value: PasteContent, suggestion: ContentSuggestion?,
          action: @escaping (ContentAction) -> Void) {
-        self.input = input
         self.value = value
         self.suggestion = suggestion
         command = { choice in { action(choice) } }
     }
 
     init(input: InputCoordinator, item: LibraryItem, suggestion: ContentSuggestion?) {
-        self.input = input
         self.value = PasteContent(text: item.text)
         self.suggestion = suggestion
         command = { input.historyCommand($0, for: item) }
-    }
-
-    var availableScripts: [String] {
-        guard case .script(let name) = suggestion else { return [] }
-        let names = name == "整理 JSON" ? [name, "压缩 JSON"] : [name]
-        return names.filter(input.enabledScriptNames.contains)
     }
 
     @ViewBuilder var body: some View {
@@ -51,14 +42,10 @@ struct ContentChoices: View {
                 .help(value.text)
         case .rgb(let rgb):
             Button("复制 RGB", action: command(.copyText(rgb))).help(rgb)
-        case .script:
-            ForEach(availableScripts, id: \.self) { name in
-                Button(name, action: command(.script(name)))
-            }
         case .time(let date):
             Text(ContentSuggestion.timestampPreview(date, source: value.text))
                 .font(.callout.monospacedDigit()).textSelection(.enabled)
-        case nil:
+        case .script, nil:
             EmptyView()
         }
     }
@@ -81,20 +68,22 @@ struct InputRowSize: Layout {
 struct SelectionBar: View {
     let input: InputCoordinator
     let source: ContentSource
-    let choices: [(UUID, String)]
+    let choices: FollowUpList
     let availableWidth: CGFloat
     private let special: Bool
     private let suggestion: ContentSuggestion?
     private let preview: String
     @State private var expanded = false
 
-    init(input: InputCoordinator, source: ContentSource, choices: [(UUID, String)], availableWidth: CGFloat = 640) {
+    init(input: InputCoordinator, source: ContentSource, choices: [FollowUpAction]? = nil, availableWidth: CGFloat = 640) {
         self.input = input
         self.source = source
-        self.choices = source.value.files.isEmpty ? choices : []
         self.availableWidth = availableWidth
         special = input.mode == .special
-        suggestion = source.value.isText ? ContentSuggestion.detect(source.value.text) : nil
+        let detected = source.value.isText ? ContentSuggestion.detect(source.value.text) : nil
+        let list = choices.map { FollowUpList(toolbar: $0) } ?? input.followUps
+        self.choices = list.applicable(to: source.value, suggestion: detected)
+        if case .script = detected { suggestion = nil } else { suggestion = detected }
         preview = special ? Self.summary(source.value) : ""
     }
 
@@ -106,7 +95,7 @@ struct SelectionBar: View {
 
     @ViewBuilder private func symbol(_ title: String, _ name: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: name).font(.system(size: 16)).frame(width: 30, height: 30)
+            Image(systemName: name).font(.system(size: 16)).foregroundStyle(.primary).frame(width: 30, height: 30)
         }.help(title).accessibilityLabel(title)
     }
 
@@ -122,6 +111,7 @@ struct SelectionBar: View {
         let color = ContentSuggestion.hexColor(source.value.text)
         let extra: CGFloat = source.value.image != nil ? 30 : color != nil ? 20 : 0
         let reserve: CGFloat = (symbolOnly ? 145 : 194) + extra
+        let summaryWidth = compact ? max(20, min(128, availableWidth - reserve)) : (symbolOnly ? 74 : 128)
         return Button { expanded.toggle() } label: {
             HStack(spacing: 5) {
                 if let color {
@@ -138,7 +128,7 @@ struct SelectionBar: View {
                 }
                 if !symbolOnly || source.value.image == nil {
                     Text(verbatim: preview).truncationMode(.middle)
-                        .frame(maxWidth: compact ? max(20, min(128, availableWidth - reserve)) : 128, alignment: .leading)
+                        .frame(maxWidth: summaryWidth, alignment: .leading)
                 }
             }.padding(.horizontal, 4)
         }
@@ -159,26 +149,17 @@ struct SelectionBar: View {
         }
     }
 
-    private func templateLabel(_ id: UUID, _ label: String) -> String {
-        guard let target = input.templateDestination(id) else { return label }
-        return label + " · " + target
-    }
-
-    private func more(shown: Int, recommendations: Bool) -> some View {
+    private func more(_ buttons: FollowUpButtons, recommendations: Bool) -> some View {
         Menu {
             if !recommendations, suggestion != nil {
-                ContentChoices(input: input, value: source.value, suggestion: suggestion, action: act)
+                ContentChoices(value: source.value, suggestion: suggestion, action: act)
             }
             if suggestion?.destination != nil { Button("复制地址") { act(.copyText(source.value.text)) } }
             if case .rgb = suggestion { Button("复制 HEX") { act(.copyText(source.value.text)) } }
             if source.value.image != nil && !recommendations { Button("识别二维码") { act(.qr) } }
             if source.value.files.isEmpty {
-                ForEach(choices.dropFirst(shown), id: \.0) { id, label in
-                    Button(templateLabel(id, label)) { act(.ai(id)) }
-                }
-                Button("AI 模板…") { act(.ai(nil)) }
+                buttons.overflow
                 if source.value.isText {
-                    Button("运行脚本…") { act(.script(nil)) }
                     Button("生成二维码…") { act(.qr) }
                     Button("保存为笔记") { act(.note) }
                 }
@@ -214,19 +195,16 @@ struct SelectionBar: View {
                 if !special, let color = ContentSuggestion.hexColor(source.value.text) {
                     Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
                 }
-                ContentChoices(input: input, value: source.value, suggestion: suggestion, action: act)
+                ContentChoices(value: source.value, suggestion: suggestion, action: act)
                 if source.value.image != nil { symbol("识别二维码", "qrcode.viewfinder") { act(.qr) } }
             }
-            if shown > 0 && !choices.isEmpty {
+            let buttons = FollowUpButtons(input: input, list: choices, shown: shown) { action in { act(action) } }
+            if shown > 0 && !choices.toolbar.isEmpty {
                 Divider().frame(height: 18).padding(.horizontal, 2)
-                ForEach(choices.prefix(shown), id: \.0) { id, label in
-                    Button { act(.ai(id)) } label: {
-                        Text(verbatim: label).frame(maxWidth: 116).padding(.horizontal, 5)
-                    }.help(templateLabel(id, label))
-                }
+                buttons
             }
             if special && recommendations { symbol("历史详情", "clock.arrow.circlepath") { act(.history) } }
-            more(shown: shown, recommendations: recommendations)
+            more(buttons, recommendations: recommendations)
             if special { symbol("关闭", "xmark") { input.dismissBubble(source) } }
         }.fixedSize()
     }
@@ -234,11 +212,16 @@ struct SelectionBar: View {
     var body: some View {
         InputRowSize(width: max(1, availableWidth - 14)) {
             ViewThatFits(in: .horizontal) {
+                if choices.toolbar.count >= 4 {
+                    row(recommendations: true, shown: 4)
+                    if special { row(recommendations: true, shown: 4, symbolOnly: true) }
+                }
+                if choices.toolbar.count >= 3 { row(recommendations: true, shown: 3) }
                 row(recommendations: true, shown: 2)
-                if choices.count > 1 { row(recommendations: true, shown: 1) }
+                if choices.toolbar.count > 1 { row(recommendations: true, shown: 1) }
                 if suggestion != nil { row(recommendations: true, shown: 0) }
-                if !choices.isEmpty { row(recommendations: false, shown: 2) }
-                if choices.count > 1 { row(recommendations: false, shown: 1) }
+                if !choices.toolbar.isEmpty { row(recommendations: false, shown: 2) }
+                if choices.toolbar.count > 1 { row(recommendations: false, shown: 1) }
                 row(recommendations: false, shown: 0)
                 if special { row(recommendations: false, shown: 0, symbolOnly: true) }
             }

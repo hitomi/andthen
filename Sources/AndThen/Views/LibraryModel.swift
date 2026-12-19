@@ -10,6 +10,7 @@ enum LibrarySection: String, CaseIterable, Sendable {
     case notes = "笔记"
     case conversations = "AI 对话"
     case recordings = "录屏"
+    case followUps = "后续操作"
     case storage = "存储管理"
     var icon: String {
         switch self {
@@ -20,9 +21,11 @@ enum LibrarySection: String, CaseIterable, Sendable {
         case .notes: return "note.text"
         case .conversations: return "bubble.left.and.bubble.right"
         case .recordings: return "video"
+        case .followUps: return "arrow.triangle.branch"
         case .storage: return "externaldrive"
         }
     }
+    var browsesRecords: Bool { self != .storage && self != .followUps }
     var gallery: Bool { self == .all || self == .favorites || self == .images }
     var kind: ItemKind? {
         switch self {
@@ -448,7 +451,7 @@ struct FrozenBatch: Identifiable {
     func reload(delay: Int = 0, direction: LibraryRead = .refresh) {
         cancelReload()
         let token = request
-        guard section != .storage else {
+        guard section.browsesRecords else {
             loading = false
             return
         }
