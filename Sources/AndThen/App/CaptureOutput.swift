@@ -13,7 +13,7 @@ import Foundation
     func save(_ doc: CaptureDocument, action: CaptureAction, source frontmost: String?) async throws {
         let source: String?
         switch doc.source {
-        case .window(let owner): source = owner
+        case .window(let owner), .application(let owner): source = owner
         case .frontmost:
             if let origin = doc.editOrigin, origin.id == doc.id, doc.screenRect == nil {
                 source = origin.source

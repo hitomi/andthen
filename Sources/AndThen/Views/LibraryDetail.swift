@@ -135,16 +135,15 @@ extension LibraryModel {
             workspace.process(action, source: current.librarySource(value))
         }
     }
-    func imageAction(_ item: LibraryItem, _ action: ImageTask) {
+    func imageAction(_ item: LibraryItem, _ action: ImageTask, presentEditor: Bool = true) {
         read(item) { [workspace] current, image in
             guard var doc = image else { throw InputFailure.unavailable }
             switch action {
             case .edit:
                 if current.kind == .capture { doc.editOrigin = CaptureEditRevision(current) }
                 else { doc.id = UUID() }
-                guard !workspace.capture.isActive else { throw AIError("请先完成当前截图。") }
-                workspace.captureSource = current.source
-                workspace.capture.edit(doc)
+                doc.source = .application(current.source)
+                workspace.capture.edit(doc, present: presentEditor)
             case .sample: workspace.pins.sample(document: doc, sourceID: current.id)
             case .export:
                 do {

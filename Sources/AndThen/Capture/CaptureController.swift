@@ -5,7 +5,7 @@ import SwiftUI
     var onSave: ((CaptureDocument, CaptureAction) async throws -> Void)?
     var onRecord: ((FrozenDesktop, CGRect, CaptureWindow?, @escaping (Bool) -> Void) throws -> Void)?
     var onCopyText: ((String) throws -> Void)?
-    var onQR: ((CaptureDocument, [CaptureQR]) -> Void)?
+    var onQR: ((CaptureController, CaptureDocument, [CaptureQR]) -> Void)?
     var onMessage: ((String) -> Void)?
     var onFreezeFailure: ((Error, Bool) -> Void)?
     var pinWindowIDs: () -> [CGWindowID] = { [] }
@@ -20,6 +20,10 @@ import SwiftUI
     private let lastKey = "capture.lastRegion"
     private var session: UUID?
     var isActive: Bool { session != nil }
+    private(set) var editors: [CaptureController] = []
+    private weak var parent: CaptureController?
+    private var detachedRegion: CaptureRegion?
+    var sourceApplication: String?
     private var desktop: FrozenDesktop?
     private(set) var selection: CGRect?
     private(set) var selectedWindow: CaptureWindow?
@@ -40,7 +44,8 @@ import SwiftUI
     private var work: Task<Void, Never>?
     private var suspended = false
     private var suppressOption = false
-    private var suppressCommand = false
+    private var spaceHeld = false
+    private var deactivateObserver: NSObjectProtocol?
     private var liveWindows: [CaptureWindow] = []
     private var tracking: Task<Void, Never>?
     @Published private(set) var liveWindowMode = false
@@ -79,11 +84,28 @@ import SwiftUI
         beautyPreferences = store.map { CapturePreferences(defaults: defaults, store: $0) } ?? preferences
     }
 
+    // A window owns a separate editing session. Only services and preferences
+    // are shared, never the frozen desktop, key monitor or pending save.
+    private init(editorOf owner: CaptureController) {
+        parent = owner
+        reader = owner.reader
+        freezer = owner.freezer
+        windowCapture = owner.windowCapture
+        defaults = owner.defaults
+        preferences = owner.preferences
+        beautyPreferences = owner.beautyPreferences
+        onSave = owner.onSave
+        onCopyText = owner.onCopyText
+        onQR = owner.onQR
+        onMessage = owner.onMessage
+        session = UUID()
+        historical = true
+    }
+
     func start(repeatLast: Bool = false, messageAfterFreeze: String? = nil) {
         guard beginSession() else { return }
         let token = session
         suppressOption = NSEvent.modifierFlags.contains(.option)
-        suppressCommand = NSEvent.modifierFlags.contains(.command)
         includePins = preferences.includePins
         work = Task { [weak self] in
             guard let self else { return }
@@ -93,7 +115,6 @@ import SwiftUI
                 guard session == token else { return }
                 guard Set(visiblePins) == Set(pinWindowIDs()) else { throw CaptureError.pinsUnavailable }
                 let pointer = NSEvent.mouseLocation
-                suppressCommand = suppressCommand && NSEvent.modifierFlags.contains(.command)
                 try prepareSelection(
                     scene, repeatLast: repeatLast, pointer: pointer,
                     includingPins: includePins, optionHeld: NSEvent.modifierFlags.contains(.option))
@@ -139,53 +160,88 @@ import SwiftUI
         includePins = includingPins
         suppressOption = suppressOption && optionHeld
         activeScreen = scene.screens.first { $0.frame.contains(pointer) } ?? scene.screens.first
-        if repeatLast {
-            if let data = defaults.data(forKey: lastKey),
-                let last = try? JSONDecoder().decode(CaptureRegion.self, from: data),
-                let rect = last.resolved(in: scene.screens)
-            {
-                do {
-                    try accept(rect)
-                    commit(.copy)
-                    return
-                } catch {
-                    message("无法截取上次区域，请重新框选。")
-                }
-            } else {
-                message("没有可复用的区域，或屏幕布局已改变，请重新框选。")
-            }
+        if repeatLast, selectLastRegion() {
+            commit(.copy)
+            return
         }
         updateHover(pointer, option: optionHeld, animated: false)
     }
 
-    func edit(_ document: CaptureDocument) {
-        guard beginSession() else { return }
-        do { try openEditor(MarkupCanvas(document: document)) } catch {
-            cancel()
+    // Only recover geometry. The local shortcut stops here so the selection
+    // can be adjusted, while the global repeat action explicitly commits.
+    @discardableResult func selectLastRegion() -> Bool {
+        guard let desktop, !historical, selection == nil, gesture == nil,
+              !busy, !suspended, !picking, !liveWindowMode else { return false }
+        guard let data = defaults.data(forKey: lastKey),
+              let last = try? JSONDecoder().decode(CaptureRegion.self, from: data),
+              let rect = last.resolved(in: desktop.screens)
+        else {
+            message("没有可复用的区域，或屏幕布局已改变，请重新框选。")
+            return false
+        }
+        do {
+            try accept(rect)
+            return true
+        } catch {
+            message("无法截取上次区域，请重新框选。")
+            return false
+        }
+    }
+
+    func edit(_ document: CaptureDocument, on display: CaptureScreen? = nil, present: Bool = true) {
+        do {
+            try openWindow(MarkupCanvas(document: document), on: display, transferring: false, present: present)
+        } catch {
             onMessage?(error.localizedDescription)
         }
     }
 
-    func editThumbnail(_ document: CaptureDocument, on display: CaptureScreen) {
-        guard beginSession() else { return }
+    func detachSelection(present: Bool = true) {
+        guard editorWindow == nil, let canvas, let activeScreen, selection != nil,
+              !busy, !suspended, !picking, beauty == nil, gesture == nil,
+              canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
         do {
-            let editor = try MarkupCanvas(document: document)
-            let screens = CaptureScreen.current
-            guard let screen = screens.first(where: { $0.identity == display.identity })
-                    ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
-                  let target = NSScreen.screens.first(where: { $0.frame == screen.frame })
-            else { throw CaptureError.screenUnavailable }
-            historical = true
-            activeScreen = screen
-            attach(editor)
-            let window = CaptureEditorWindow(owner: self, image: editor.base.captureSize, screen: target)
-            editorWindow = window
-            observeKeys()
+            try openWindow(canvas, on: activeScreen, transferring: true, present: present)
+        } catch {
+            message(error.localizedDescription)
+        }
+    }
+
+    private func openWindow(_ editor: MarkupCanvas, on display: CaptureScreen?, transferring: Bool, present: Bool) throws {
+        let screens = CaptureScreen.current
+        guard let screen = screens.first(where: { $0.identity == display?.identity })
+                ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
+              let target = NSScreen.screens.first(where: { $0.frame == screen.frame })
+        else { throw CaptureError.screenUnavailable }
+        let child = CaptureController(editorOf: self)
+        if transferring {
+            if !historical, let selection, let desktop {
+                child.detachedRegion = CaptureRegion(rect: selection, screens: desktop.screens)
+            }
+            if case .frontmost = editor.captureSource, editor.editOrigin == nil {
+                editor.captureSource = .application(sourceApplication)
+            }
+            child.retry = retry
+            child.canExportOnly = canExportOnly
+            child.status = status
+            previousApp = nil
+            finish(pinnedRegion: nil)
+        }
+        child.activeScreen = screen
+        child.attach(editor)
+        let window = CaptureEditorWindow(owner: child, image: editor.base.captureSize, screen: target)
+        child.editorWindow = window
+        if let prior = editors.last(where: { $0.activeScreen == screen })?.editorWindow {
+            let candidate = CGPoint(x: prior.frame.minX + 24, y: prior.frame.minY - 24)
+            if target.visibleFrame.contains(CGRect(origin: candidate, size: window.frame.size)) {
+                window.setFrameOrigin(candidate)
+            }
+        }
+        editors.append(child)
+        child.observeKeys()
+        if present {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-        } catch {
-            cancel()
-            onMessage?(error.localizedDescription)
         }
     }
 
@@ -201,7 +257,7 @@ import SwiftUI
 
     func hideEditorLoupe() { loupe?.orderOut(nil) }
 
-    private func openEditor(_ editor: MarkupCanvas) throws {
+    private func recoverOnCurrentScreen(_ editor: MarkupCanvas) throws {
         guard
             let screen = CaptureScreen.current.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                 ?? CaptureScreen.current.first
@@ -242,6 +298,11 @@ import SwiftUI
             return panel
         }
         observeKeys()
+        deactivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.releaseSpace(NSEvent.modifierFlags) }
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -251,7 +312,7 @@ import SwiftUI
     }
 
     private func observeKeys() {
-        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) {
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) {
             [weak self] event in
             MainActor.assumeIsolated { self?.key(event) == true } ? nil : event
         }
@@ -261,9 +322,10 @@ import SwiftUI
         guard !busy, !suspended, isActive, layoutIsStale else { return }
         invalidateRecognition()
         if let canvas {
+            canvas.finishText()
             dismissPanels()
             do {
-                try openEditor(canvas)
+                try recoverOnCurrentScreen(canvas)
                 message("屏幕布局已变化，已固定原选区和标注。")
             } catch {
                 cancel()
@@ -276,6 +338,7 @@ import SwiftUI
     }
 
     private func dismissPanels(pinnedRegion: CGRect? = nil) {
+        canvas?.finishText(commit: false)
         editorWindow?.delegate = nil
         editorWindow?.close()
         editorWindow = nil
@@ -287,6 +350,11 @@ import SwiftUI
         if let shortcutMonitor {
             NSEvent.removeMonitor(shortcutMonitor)
             self.shortcutMonitor = nil
+        }
+        spaceHeld = false
+        if let deactivateObserver {
+            NotificationCenter.default.removeObserver(deactivateObserver)
+            self.deactivateObserver = nil
         }
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
@@ -377,9 +445,10 @@ import SwiftUI
         picking = false
         historical = false
         liveWindowMode = false
-        suppressCommand = false
         suspended = false
         restorePreviousApp()
+        parent?.editors.removeAll { $0 === self }
+        parent = nil
     }
 
     private func restorePreviousApp() {
@@ -479,9 +548,8 @@ import SwiftUI
     }
     private func updateMode(_ flags: NSEvent.ModifierFlags) {
         if !flags.contains(.option) { suppressOption = false }
-        if !flags.contains(.command) { suppressCommand = false }
         guard gesture == nil, !busy else { return }
-        setLiveMode(flags.contains(.command) && !suppressCommand
+        setLiveMode(spaceHeld
                     && (!flags.contains(.option) || suppressOption) && selection == nil && !picking)
     }
 
@@ -563,16 +631,20 @@ import SwiftUI
     }
     func begin(_ event: NSEvent) {
         begin(at: point(event), clicks: event.clickCount, option: event.modifierFlags.contains(.option),
-              command: event.modifierFlags.contains(.command))
+              host: event.window?.contentView)
     }
-    func begin(at p: CGPoint, clicks: Int = 1, option: Bool = false, command: Bool = false) {
+    func begin(at p: CGPoint, clicks: Int = 1, option: Bool = false,
+               host: NSView? = nil) {
         guard !busy, !suspended, beauty == nil, gesture == nil else { return }
         if picking {
             sample(at: p)
             return
         }
-        // A pending OCR/QR result must not appear during an edit, including the
-        // modal text editor or a mask/crop drag that has not yet reached mouseUp.
+        if let canvas, canvas.editingText {
+            canvas.finishText()
+            return
+        }
+        // Invalidate late OCR/QR results before starting a text or pointer edit.
         cancelPendingRecognition()
         if let rect = selection {
             // Narrow windows have overlapping hit targets. A side handle must
@@ -588,7 +660,10 @@ import SwiftUI
                 return
             }
             if rect.contains(p), let canvas {
-                if canvas.begin(at: local(p), clicks: clicks, pixelsPerPoint: scale) {
+                let surface = host.flatMap { view in
+                    view.window.map { (view, view.convert($0.convertFromScreen(rect), from: nil)) }
+                }
+                if canvas.begin(at: local(p), clicks: clicks, pixelsPerPoint: scale, surface: surface) {
                     gesture = canvas.isDraggingMark ? .annotation : nil
                     return
                 }
@@ -601,7 +676,7 @@ import SwiftUI
             }
         }
         guard !historical else { return }
-        let live = selection == nil && command && !suppressCommand && !(option && !suppressOption)
+        let live = selection == nil && spaceHeld && !(option && !suppressOption)
         setLiveMode(live)
         // Lock the highlighted ID. A window that just disappeared must not
         // silently redirect this click to a different application underneath.
@@ -687,7 +762,7 @@ import SwiftUI
         var window: CaptureWindow?
         if box == nil, case .new(_, let snap, let live) = current {
             if live {
-                guard let snap, let screen = activeScreen else { message("请按住 ⌘ 单击可吸附的窗口。"); return }
+                guard let snap, let screen = activeScreen else { message("请按住空格键单击可吸附的窗口。"); return }
                 captureWindow(snap, on: screen)
                 return
             }
@@ -738,7 +813,7 @@ import SwiftUI
                     thumbnail.show(image, from: target.frame, on: screen) { [weak self] in
                         // A click during a slow disk write waits for the exact
                         // committed revision before entering the history editor.
-                        if doc.receipt != nil { requested = true } else { self?.editThumbnail(doc, on: screen) }
+                        if doc.receipt != nil { requested = true } else { self?.edit(doc, on: screen) }
                     }
                 }
                 do { try await onSave(doc, .windowCopy) }
@@ -747,7 +822,7 @@ import SwiftUI
                 doc.receipt = nil
                 busy = false
                 finish(pinnedRegion: nil)
-                if requested { editThumbnail(doc, on: screen) }
+                if requested { edit(doc, on: screen) }
             } catch {
                 guard let self, !Task.isCancelled, capturingWindow else { return }
                 capturingWindow = false
@@ -755,13 +830,40 @@ import SwiftUI
                 if layoutIsStale { layoutChanged(); return }
                 updateMode(NSEvent.modifierFlags)
                 if !panels.isEmpty { updateHover(NSEvent.mouseLocation) }
-                message((error as? CaptureError)?.localizedDescription ?? "实时截窗失败，请重试或松开 ⌘ 使用冻结画面。")
+                message((error as? CaptureError)?.localizedDescription ?? "实时截窗失败，请重试或松开空格键使用冻结画面。")
             }
         }
     }
 
+    // Space has no modifier flag. Track its edges locally, including releases
+    // during a click or a pending capture, without intercepting text entry.
+    func handleSpace(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 49 else { return false }
+        if event.type == .keyUp {
+            guard spaceHeld else { return false }
+            releaseSpace(event.modifierFlags)
+            return true
+        }
+        guard event.type == .keyDown, !historical, selection == nil, desktop != nil,
+              !picking, !busy, gesture == nil, event.modifierFlags.intersection([.command, .control]).isEmpty
+        else { return false }
+        if event.isARepeat || spaceHeld { return spaceHeld }
+        spaceHeld = true
+        updateMode(event.modifierFlags)
+        updateHover(NSEvent.mouseLocation, option: event.modifierFlags.contains(.option))
+        return true
+    }
+
+    private func releaseSpace(_ flags: NSEvent.ModifierFlags) {
+        guard spaceHeld else { return }
+        spaceHeld = false
+        updateMode(flags)
+        if !busy { updateHover(NSEvent.mouseLocation, option: flags.contains(.option)) }
+    }
+
     private func key(_ event: NSEvent) -> Bool {
-        guard isActive, (!busy || capturingWindow), !suspended, canvas?.editingText != true, beauty == nil,
+        if event.type == .keyUp { return handleSpace(event) }
+        guard isActive, (!busy || capturingWindow), !suspended, canvas?.hasInputFocus != true, beauty == nil,
             let window = event.window ?? NSApp.keyWindow,
             panels.contains(where: { $0 === window }) || window === palette || window === editorWindow,
             !(window.firstResponder is NSTextView)
@@ -777,6 +879,7 @@ import SwiftUI
             updateHover(NSEvent.mouseLocation, option: event.modifierFlags.contains(.option))
             return false
         }
+        if handleSpace(event) { return true }
         if event.keyCode == 53 {
             escape()
             return true
@@ -790,17 +893,23 @@ import SwiftUI
             commit(.copy)
             return true
         }
-        if preferences.action(key: event.charactersIgnoringModifiers?.uppercased() ?? "") == "取色" {
+        switch preferences.action(key: event.charactersIgnoringModifiers?.uppercased() ?? "") {
+        case "取色":
             togglePicker()
             return true
+        case "上次选区" where selection == nil && !liveWindowMode:
+            selectLastRegion()
+            return true
+        default:
+            return false
         }
-        return false
     }
 
     func escape(cancel all: Bool = false) {
         if capturingWindow { cancel(); return }
         guard !busy else { return }
         if !all {
+            if canvas?.editingText == true { canvas?.finishText(commit: false); return }
             if picking {
                 togglePicker()
                 return
@@ -830,7 +939,7 @@ import SwiftUI
     }
 
     func togglePins() {
-        guard !busy, !suspended, beauty == nil, gesture == nil, canvas?.editingText != true else { return }
+        guard !busy, !suspended, beauty == nil, gesture == nil, canvas?.finishText() != false else { return }
         guard !historical, let desktop, desktop.pinsAvailable else {
             message("无法取得同一时刻的贴窗，请重新截图。")
             return
@@ -852,7 +961,7 @@ import SwiftUI
 
     func togglePicker() {
         guard desktop != nil || editorWindow != nil, !busy, !suspended, beauty == nil,
-            gesture == nil, canvas?.editingText != true
+            gesture == nil, canvas?.finishText() != false
         else { return }
         cancelPendingRecognition()
         picking.toggle()
@@ -989,7 +1098,7 @@ import SwiftUI
     }
     func recognize(qr: Bool) {
         guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
-            !canvas.hasUnfinishedEdit
+            canvas.finishText(), !canvas.hasUnfinishedEdit
         else { return }
         invalidateRecognition()
         let token = UUID()
@@ -1021,7 +1130,7 @@ import SwiftUI
                     }
                     clearMessage()
                     suspend()
-                    onQR(document, codes)
+                    onQR(self, document, codes)
                 } else {
                     let text = try await reader.recognizeText(document)
                     guard recognitionID == token, canvas.revision == revision else { return }
@@ -1046,7 +1155,7 @@ import SwiftUI
         guard !busy, !suspended, !picking, !historical, beauty == nil, gesture == nil,
               let desktop, let onRecord else { return }
         guard let selection, let canvas else { message("请先框选区域或单击选中窗口。"); return }
-        guard !canvas.hasUnfinishedEdit else { message("请先完成当前标注。"); return }
+        guard canvas.finishText(), !canvas.hasUnfinishedEdit else { message("请先完成当前标注。"); return }
         if layoutIsStale { layoutChanged(); return }
         cancelPendingRecognition()
         // Keep the original canvas, including undo history, until the user
@@ -1066,7 +1175,7 @@ import SwiftUI
 
     func commit(_ action: CaptureAction) {
         guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
-            !canvas.hasUnfinishedEdit,
+            canvas.finishText(), !canvas.hasUnfinishedEdit,
             action != .retryCopy || retryAvailable
         else { return }
         guard let onSave else {
@@ -1134,8 +1243,13 @@ import SwiftUI
         }
     }
     private func rememberSelection() {
-        guard !historical, let selection, let desktop else { return }
-        let region = CaptureRegion(rect: selection, screens: desktop.screens)
+        let region: CaptureRegion
+        if let detachedRegion {
+            region = detachedRegion
+        } else {
+            guard !historical, let selection, let desktop else { return }
+            region = CaptureRegion(rect: selection, screens: desktop.screens)
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         if let data = try? encoder.encode(region), data != defaults.data(forKey: lastKey) {
@@ -1144,7 +1258,7 @@ import SwiftUI
     }
     func exportOnly() {
         guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
-            !canvas.hasUnfinishedEdit else { return }
+            canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
         cancelPendingRecognition()
         let dialog = NSSavePanel()
         dialog.nameFieldStringValue = "AndThen.png"
@@ -1167,7 +1281,7 @@ import SwiftUI
     }
     func openBeauty() {
         guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
-            !canvas.hasUnfinishedEdit, let screen = activeScreen
+            canvas.finishText(), !canvas.hasUnfinishedEdit, let screen = activeScreen
         else { return }
         cancelPendingRecognition()
         do {

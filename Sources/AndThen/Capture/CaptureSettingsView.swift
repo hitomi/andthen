@@ -28,7 +28,7 @@ import SwiftUI
         tools = order
     }
 
-    static let defaultKeys = ["矩形": "R", "文字": "T", "箭头": "A", "马赛克": "M", "取色": "I"]
+    static let defaultKeys = ["矩形": "R", "文字": "T", "箭头": "A", "马赛克": "M", "取色": "I", "上次选区": "F"]
     private let defaults: UserDefaults
     private let store: LibraryStore?
     @Published var includePins: Bool { didSet { defaults.set(includePins, forKey: "capture.includePins") } }
@@ -67,7 +67,12 @@ import SwiftUI
         var seen = Set<CaptureTool>()
         tools = defaults.stringArray(forKey: "capture.tools")?
             .compactMap(CaptureTool.init(rawValue:)).filter { seen.insert($0).inserted } ?? Self.defaultTools
-        keys = defaults.dictionary(forKey: "capture.keys") as? [String: String] ?? Self.defaultKeys
+        var bindings = defaults.dictionary(forKey: "capture.keys") as? [String: String] ?? Self.defaultKeys
+        // Older configurations lack this action. Respect a custom F and an explicit unbinding.
+        if bindings["上次选区"] == nil, let key = Self.defaultKeys["上次选区"], !bindings.values.contains(key) {
+            bindings["上次选区"] = key
+        }
+        keys = bindings
         loadPresets()
     }
 
@@ -110,7 +115,7 @@ import SwiftUI
             return "请使用单个英文字母。"
         }
         if let existing = action(key: key), existing != name { return "按键 \(key) 已用于「\(existing)」，原绑定已保留。" }
-        if key.isEmpty { keys.removeValue(forKey: name) } else { keys[name] = key }
+        if key.isEmpty && name != "上次选区" { keys.removeValue(forKey: name) } else { keys[name] = key }
         return nil
     }
     func restoreKeys() { keys = Self.defaultKeys }
@@ -121,7 +126,7 @@ struct CaptureEditKeysView: View {
     @State private var warning: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            ForEach(["矩形", "文字", "箭头", "马赛克", "取色"], id: \.self) { name in
+            ForEach(["矩形", "文字", "箭头", "马赛克", "取色", "上次选区"], id: \.self) { name in
                 HStack {
                     Text(name)
                     Spacer()
@@ -139,7 +144,7 @@ struct CaptureEditKeysView: View {
             }
             if let warning { Text(warning).font(.caption).foregroundStyle(.orange) }
             HStack {
-                Text("只在截图和贴图标注时生效。").font(.caption).foregroundStyle(.secondary)
+                Text("「上次选区」只在截图框选前生效，选中后可继续调整。").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("恢复默认") {
                     prefs.restoreKeys()
@@ -164,7 +169,7 @@ struct CaptureSettingsView: View {
                         set: { prefs.setIncluded(tool, $0) })
                     ) {
                         HStack(spacing: 5) {
-                            Image(systemName: tool.symbol).frame(width: 18)
+                            CaptureGlyph(symbol: tool.symbol).frame(width: 18)
                             Text(tool.rawValue)
                         }
                     }
@@ -283,7 +288,7 @@ private struct CaptureToolOrder: View {
         let position = prefs.tools.firstIndex(of: tool) ?? 0
         let active = selected == tool
         return Button { selection = tool } label: {
-            Image(systemName: tool.symbol).font(.system(size: 16, weight: .medium))
+            CaptureGlyph(symbol: tool.symbol).font(.system(size: 16, weight: .medium))
                 .frame(width: slot, height: slot)
                 .background { if active { Circle().fill(.tint.opacity(0.18)) } }
                 .contentShape(Rectangle())

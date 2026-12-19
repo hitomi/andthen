@@ -55,6 +55,12 @@ import XCTest
         try await body(owner, defaults)
     }
 
+    private func space(_ type: NSEvent.EventType, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+            characters: " ", charactersIgnoringModifiers: " ", isARepeat: repeatKey, keyCode: 49))
+    }
+
     private func settle(_ owner: CaptureController) async throws {
         for _ in 0..<100 where owner.busy { try await Task.sleep(for: .milliseconds(3)) }
         XCTAssertFalse(owner.busy)
@@ -78,7 +84,8 @@ import XCTest
                  CaptureWindow(id: 6, frame: self.window, isPin: false, ownerPID: 45, ownerName: "实时窗口")]
             }
             try owner.prepareSelection(scene(), repeatLast: false, pointer: focus, includingPins: false)
-            owner.begin(at: focus, command: true)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown)))
+            owner.begin(at: focus)
             XCTAssertTrue(owner.liveWindowMode)
             owner.end(at: focus)
             try await settle(owner)
@@ -107,30 +114,37 @@ import XCTest
         }
     }
 
-    func testWindowFailureCancellationAndCommandDragNeverUseWrongPixels() async throws {
+    func testWindowFailureCancellationAndSpaceDragNeverUseWrongPixels() async throws {
         try await isolated { _, defaults in
             let api = TestWindowCapture()
             let owner = CaptureController(defaults: defaults, windowCapture: api)
             owner.onSave = { _, _ in XCTFail("失败、取消或拖动不能自动复制") }
             defer { owner.cancel() }
             try owner.prepareSelection(scene(), repeatLast: false, pointer: focus, includingPins: true)
-            owner.begin(at: focus, option: true, command: true)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown, flags: .option)))
+            owner.begin(at: focus, option: true)
             owner.end(at: focus)
+            XCTAssertTrue(owner.handleSpace(try space(.keyUp)))
             XCTAssertTrue(api.requests.isEmpty)
-            owner.begin(at: focus, command: true)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown)))
+            owner.begin(at: focus)
             owner.end(at: focus)
+            XCTAssertTrue(owner.handleSpace(try space(.keyUp)))
             try await settle(owner)
+            XCTAssertFalse(owner.liveWindowMode)
             XCTAssertEqual(api.requests, [3])
             XCTAssertNil(owner.canvas)
             XCTAssertFalse(owner.status.isEmpty)
             api.delay = true
             api.image = try image(left, blue)
-            owner.begin(at: focus, command: true)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown)))
+            owner.begin(at: focus)
             owner.end(at: focus)
             await Task.yield()
             owner.escape()
             try owner.prepareSelection(scene(), repeatLast: false, pointer: focus, includingPins: false)
-            owner.begin(at: focus, command: true)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown)))
+            owner.begin(at: focus)
             owner.end(at: CGPoint(x: 60, y: 62))
             try await Task.sleep(for: .milliseconds(25))
             XCTAssertEqual(owner.canvas?.base.captureSize, CGSize(width: 28, height: 22))
@@ -167,16 +181,30 @@ import XCTest
                 return try XCTUnwrap(rep.colorAt(x: 5, y: 5)).alphaComponent
             }
             try move(.command)
+            XCTAssertFalse(owner.liveWindowMode)
+            XCTAssertFalse(owner.handleSpace(try space(.keyDown, flags: .command)))
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown)))
+            XCTAssertTrue(owner.liveWindowMode)
+            XCTAssertTrue(owner.handleSpace(try space(.keyDown, repeatKey: true)))
+            try move([])
             XCTAssertTrue(owner.liveWindowMode)
             XCTAssertEqual(owner.hovered, newer)
             XCTAssertLessThan(try opacity(), 0.03)
-            try move([.command, .option])
+            try move(.option)
             XCTAssertFalse(owner.liveWindowMode)
             XCTAssertNil(owner.hovered)
-            try move(.command)
+            try move([])
+            XCTAssertTrue(owner.liveWindowMode)
+            XCTAssertTrue(owner.handleSpace(try space(.keyUp)))
+            XCTAssertFalse(owner.liveWindowMode)
             try move([])
             XCTAssertEqual(owner.hovered, window)
             XCTAssertEqual(try opacity(), 1)
+            owner.begin(at: focus)
+            owner.end(at: focus)
+            XCTAssertEqual(owner.selection, window)
+            XCTAssertFalse(owner.handleSpace(try space(.keyDown)))
+            XCTAssertFalse(owner.liveWindowMode)
         }
     }
 
@@ -393,6 +421,38 @@ import XCTest
 }
 
 extension CaptureInteractionTests {
+    func testRestoreLastRegionLeavesAnEditableCropOnTheCurrentFrame() async throws {
+        try await isolated { owner, defaults in
+            owner.onSave = { _, _ in XCTFail("仅恢复范围不应保存或复制") }
+            let previous = CGRect(x: -48, y: 16, width: 96, height: 56)
+            let region = CaptureRegion(rect: previous, screens: [main, left])
+            let saved = try JSONEncoder().encode(region)
+            defaults.set(saved, forKey: "capture.lastRegion")
+            var unplugged = try scene()
+            unplugged.displays.removeLast()
+            try owner.prepareSelection(unplugged, repeatLast: false, pointer: focus, includingPins: false)
+            XCTAssertFalse(owner.selectLastRegion())
+            XCTAssertNil(owner.selection)
+            XCTAssertTrue(owner.status.contains("重新框选"))
+            owner.cancel()
+            try owner.prepareSelection(scene(new: true), repeatLast: false, pointer: focus, includingPins: false)
+            XCTAssertTrue(owner.selectLastRegion())
+            XCTAssertEqual(owner.selection, previous)
+            XCTAssertFalse(owner.busy)
+            XCTAssertNil(owner.selectedWindow)
+            let canvas = try XCTUnwrap(owner.canvas)
+            XCTAssertEqual(CaptureBitmap.pixel(canvas.base, x: 20, yFromTop: 20)?.hex, red.hex)
+            XCTAssertEqual(CaptureBitmap.pixel(canvas.base, x: 80, yFromTop: 20)?.hex, blue.hex)
+            owner.begin(at: focus)
+            owner.end(at: CGPoint(x: focus.x + 4, y: focus.y))
+            XCTAssertEqual(owner.selection, previous.offsetBy(dx: 4, dy: 0))
+            XCTAssertFalse(owner.selectLastRegion())
+            XCTAssertTrue(owner.canvas === canvas)
+            owner.cancel()
+            XCTAssertEqual(defaults.data(forKey: "capture.lastRegion"), saved)
+        }
+    }
+
     func testRepeatCopyFailureCanRetryWithoutAnotherStoreWrite() async throws {
         try await isolated { owner, defaults in
             let area = CGRect(x: -70, y: 16, width: 52, height: 60)

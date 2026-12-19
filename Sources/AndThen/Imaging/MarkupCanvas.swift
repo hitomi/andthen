@@ -6,6 +6,7 @@ import Combine
     var preferences: CapturePreferences = .shared
     @Published var tool: CaptureTool = .select {
         didSet {
+            if editingText, !finishText() { tool = oldValue; return }
             setStyleEditing(false)
             selected = nil
             gesture = nil
@@ -23,7 +24,11 @@ import Combine
     var onError: ((String) -> Void)?
     var onConfirm: (() -> Void)?
     var onPickColor: (() -> Void)?
-    private(set) var editingText = false { didSet { onChange?() } }
+    @Published private(set) var textEditor: MarkupTextEditor?
+    var editingText: Bool { textEditor != nil }
+    private var choosingWatermark = false { didSet { onChange?() } }
+    var hasInputFocus: Bool { editingText || choosingWatermark }
+    private var textBackdrop: CGImage?
     private(set) var base: CGImage
     private var original: Data?
     private var reusablePNG = true
@@ -45,9 +50,10 @@ import Combine
     }
     private var gesture: Gesture?
     var isDraggingMark: Bool { gesture != nil }
-    var hasUnfinishedEdit: Bool { isDraggingMark || editingText || styleOrigin != nil }
+    var hasUnfinishedEdit: Bool { isDraggingMark || hasInputFocus || styleOrigin != nil }
     var editableMarks: [CaptureMark] { markup.marks }
     var activeTool: CaptureTool {
+        if let textEditor { return textEditor.mark.tool }
         guard let selected, markup.marks.indices.contains(selected) else { return tool }
         return markup.marks[selected].tool
     }
@@ -220,6 +226,7 @@ import Combine
         }
     }
     func undoStep() {
+        guard finishText() else { return }
         finishInteraction()
         guard let value = past.popLast() else { return }
         selected = nil
@@ -228,6 +235,7 @@ import Combine
         changed()
     }
     func redoStep() {
+        guard finishText() else { return }
         finishInteraction()
         guard let value = future.popLast() else { return }
         selected = nil
@@ -263,6 +271,7 @@ import Combine
         guard style != newValue else { return }
         gesture = nil
         style = newValue
+        if let textEditor { textEditor.applyStyle(newValue); return }
         if let selected, markup.marks.indices.contains(selected) {
             var next = markup.marks
             next[selected].style = newValue
@@ -277,6 +286,7 @@ import Combine
         }
     }
     func acceptCorrection() {
+        guard finishText() else { return }
         guard let corrected = markup.marks.last?.corrected() else { return }
         var next = markup.marks
         next[next.count - 1] = corrected
@@ -292,8 +302,8 @@ import Combine
         dialog.allowedContentTypes = [.png, .jpeg, .tiff, .heic]
         dialog.allowsMultipleSelection = false
         dialog.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 6)
-        editingText = true
-        defer { editingText = false }
+        choosingWatermark = true
+        defer { choosingWatermark = false }
         guard dialog.runModal() == .OK, let url = dialog.url else {
             if tool == .watermark, watermark == nil { tool = .select }
             return
@@ -361,28 +371,64 @@ import Combine
         }
     }
 
-    private func requestText(mark: CaptureMark, existing: Int?) {
-        editingText = true
-        defer { editingText = false }
-        guard let text = MarkupTextEditor(mark).run() else { return }
-        var item = mark
-        item.text = text
-        if item.tool == .number, let value = Int(text) { nextNumber = min(99999, value + 1) }
-        var next = markup.marks
+    private func requestText(mark: CaptureMark, existing: Int?, surface: (NSView, CGRect)?) {
+        let (host, frame) = surface ?? (self, bounds)
+        let editor = MarkupTextEditor(mark, existing: existing)
+        guard editor.install(in: host, imageRect: frame, size: base.captureSize, finish: { [weak self] commit in
+            self?.finishText(commit: commit)
+        }) else {
+            onError?("无法在图片上输入文字，请重新点击图片。")
+            return
+        }
+        selected = nil
+        style = mark.style
+        textEditor = editor
         if let existing {
-            guard next.indices.contains(existing), next[existing].id == item.id else { return }
+            // Hide the original once, without mutating history or re-rendering
+            // the screenshot for every keystroke.
+            var preview = markup
+            preview.marks.remove(at: existing)
+            textBackdrop = preview.marks.isEmpty ? base : try? MarkupRenderer.render(base, visibleMarkup(preview))
+        }
+        redraw()
+    }
+
+    @discardableResult func finishText(commit: Bool = true) -> Bool {
+        guard let editor = textEditor else { return !choosingWatermark }
+        if commit {
+            guard !editor.field.hasMarkedText() else { return false }
+            if editor.number, editor.value == nil {
+                onError?("请输入 0 – 99999 的整数，或按 Esc 取消。")
+                return false
+            }
+        }
+        let value = editor.value
+        editor.remove()
+        textEditor = nil
+        textBackdrop = nil
+        defer { redraw() }
+        guard commit, let value else { return true }
+        var item = editor.mark
+        item.text = value
+        var next = markup.marks
+        if let existing = editor.existing {
+            guard next.indices.contains(existing), next[existing].id == item.id else { return false }
             next[existing] = item
         } else {
             next.append(item)
         }
+        if item.tool == .number, let number = Int(value) { nextNumber = min(99999, number + 1) }
         apply(next)
+        return true
     }
 
     /// Returns false when the caller should move the crop or handle default confirmation.
-    @discardableResult func begin(at point: CGPoint, clicks: Int, pixelsPerPoint: CGFloat = 1) -> Bool {
+    @discardableResult func begin(at point: CGPoint, clicks: Int, pixelsPerPoint: CGFloat = 1,
+                                  surface: (NSView, CGRect)? = nil) -> Bool {
+        if editingText { finishText(); return true }
         finishInteraction()
         if clicks >= 2, let index = hit(point, scale: pixelsPerPoint, textOnly: true) {
-            requestText(mark: markup.marks[index], existing: index)
+            requestText(mark: markup.marks[index], existing: index, surface: surface)
             return true
         }
         if clicks >= 2 { return false }
@@ -410,12 +456,12 @@ import Combine
             return true
         }
         if tool == .text, let index = hit(point, scale: pixelsPerPoint, textOnly: true) {
-            requestText(mark: markup.marks[index], existing: index)
+            requestText(mark: markup.marks[index], existing: index, surface: surface)
             return true
         }
         var mark = CaptureMark(tool: tool, start: point, end: point, style: style)
         if tool == .text {
-            requestText(mark: mark, existing: nil)
+            requestText(mark: mark, existing: nil, surface: surface)
             return true
         }
         if tool == .number {
@@ -504,6 +550,11 @@ import Combine
         redraw()
     }
 
+    override func layout() {
+        super.layout()
+        if window != nil { textEditor?.layout(in: bounds) }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if let context = NSGraphicsContext.current?.cgContext { drawImage(in: context, frame: bounds) }
     }
@@ -540,7 +591,7 @@ import Combine
                 }
                 image = try MarkupRenderer.render(base, visibleMarkup(preview))
             } else {
-                image = try rendered()
+                image = try textBackdrop ?? rendered()
             }
             context.draw(image, in: CGRect(origin: .zero, size: size))
             if let overlay {
@@ -578,6 +629,7 @@ import Combine
             y: p.y * base.captureSize.height / bounds.height)
     }
     override func mouseDown(with e: NSEvent) {
+        if editingText { finishText(); return }
         window?.makeFirstResponder(self)
         guard !bounds.isEmpty else { return }
         if !begin(
@@ -595,7 +647,7 @@ import Combine
     }
     override func keyDown(with e: NSEvent) { if !handleKey(e) { super.keyDown(with: e) } }
     func handleKey(_ e: NSEvent) -> Bool {
-        guard !editingText, !(NSApp.keyWindow?.firstResponder is NSTextView) else { return false }
+        guard !hasInputFocus, !(NSApp.keyWindow?.firstResponder is NSTextView) else { return false }
         let modifiers = e.modifierFlags.intersection([.option, .command, .shift, .control])
         let key = e.charactersIgnoringModifiers?.uppercased() ?? ""
         if key == "Z", modifiers == [.command] || modifiers == [.command, .shift] {

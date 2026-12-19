@@ -142,19 +142,22 @@ import XCTest
         XCTAssertLessThan(try XCTUnwrap(heights[.text]), try XCTUnwrap(heights[.number]))
     }
 
-    func testTextPanelAcceptsNewlinesAndValidatesNumberInPlace() throws {
+    func testInlineTextAcceptsNewlinesAndValidatesNumberInPlace() throws {
         _ = NSApplication.shared
         for tool in [CaptureTool.text, .number] {
             let mark = CaptureMark(tool: tool, start: a, end: a, text: tool == .number ? "6" : "海面上的第一缕光")
             let editor = MarkupTextEditor(mark)
-            let panel = editor.panel(near: .zero)
+            let panel = ToolPanel(key: true)
             defer { panel.close() }
-            let view = try XCTUnwrap(panel.contentView)
+            let view = NSView(frame: CGRect(x: 0, y: 0, width: 360, height: 160))
+            panel.setContentSize(view.bounds.size)
+            panel.contentView = view
+            XCTAssertTrue(editor.install(in: view, imageRect: view.bounds, size: view.bounds.size) { _ in XCTFail() })
             XCTAssertFalse(panel.isVisible)
-            XCTAssertFalse(panel.styleMask.contains(.titled))
-            XCTAssertTrue(panel.initialFirstResponder === editor.field)
+            XCTAssertTrue(panel.firstResponder === editor.field)
             XCTAssertTrue(editor.field.window === panel)
-            XCTAssertGreaterThan(editor.field.bounds.width, 150)
+            XCTAssertTrue(editor.field.isDescendant(of: view))
+            XCTAssertTrue(view.bounds.contains(try XCTUnwrap(editor.field.enclosingScrollView).frame))
             XCTAssertEqual(editor.value, mark.text)
             try saveSnapshot(view, name: "entry-" + tool.rawValue)
             if tool == .text {

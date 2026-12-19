@@ -137,6 +137,25 @@ final class CaptureTests: XCTestCase {
         XCTAssertNotEqual(saved.original, saved.composite)
     }
 
+    @MainActor func testLastRegionKeyRespectsLegacyBindingsAndExplicitDisable() throws {
+        let name = "andthen.keys." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(["取色": "F"], forKey: "capture.keys")
+        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "F"), "取色")
+        defaults.set(["取色": "B"], forKey: "capture.keys")
+        let prefs = CapturePreferences(defaults: defaults)
+        XCTAssertEqual(prefs.action(key: "F"), "上次选区")
+        XCTAssertNotNil(prefs.bind("上次选区", to: "B"))
+        XCTAssertNil(prefs.bind("上次选区", to: "L"))
+        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "L"), "上次选区")
+        XCTAssertNil(prefs.bind("上次选区", to: ""))
+        let reopened = CapturePreferences(defaults: defaults)
+        XCTAssertNil(reopened.action(key: "F"))
+        XCTAssertNil(reopened.action(key: "L"))
+        XCTAssertEqual(reopened.action(key: "B"), "取色")
+    }
+
     @MainActor func testKeyConflictKeepsOldValue() throws {
         let name = "andthen.tests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

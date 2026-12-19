@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The thumbnail is already a complete capture. Only its presentation changes
+/// The editor owns a complete image. Only its presentation changes
 /// as the window moves or resizes, never the pixel grid used for saved marks.
 @MainActor final class CaptureEditorWindow: NSWindow, NSWindowDelegate {
     private weak var owner: CaptureController?
@@ -19,7 +19,7 @@ import SwiftUI
         super.init(contentRect: CGRect(origin: .zero, size: size),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
-        title = "窗口截图"
+        title = "编辑标注"
         acceptsMouseMovedEvents = true
         contentMinSize = CGSize(width: min(width, 420), height: min(height, 260))
         let center = CGPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
@@ -90,6 +90,9 @@ import SwiftUI
     func syncGeometry() {
         guard let window, !imageRect.isEmpty else { return }
         owner?.updateEditorFrame(window.convertToScreen(convert(imageRect, to: nil)), on: window.screen)
+        if let host = window.contentView {
+            owner?.canvas?.textEditor?.layout(in: convert(imageRect, to: host))
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {

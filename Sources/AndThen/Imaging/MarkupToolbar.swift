@@ -48,13 +48,25 @@ private struct MarkupButtonStyle: ButtonStyle {
     }
 }
 
+// SF Symbols localizes textformat.alt (e.g. “格式”). Keep the tool glyph literal.
+struct CaptureGlyph: View {
+    let symbol: String?
+    var body: some View {
+        if let symbol {
+            Image(systemName: symbol).symbolRenderingMode(.monochrome)
+        } else {
+            Text(verbatim: "T").fontWeight(.semibold).accessibilityHidden(true)
+        }
+    }
+}
+
 struct CaptureIconButton: View {
     let title: String
-    let icon: String
+    let icon: String?
     var selected = false
     var indicator: Namespace.ID?
     let action: () -> Void
-    init(_ title: String, _ icon: String, selected: Bool = false, indicator: Namespace.ID? = nil,
+    init(_ title: String, _ icon: String?, selected: Bool = false, indicator: Namespace.ID? = nil,
          action: @escaping () -> Void) {
         self.indicator = indicator
         self.title = title
@@ -64,8 +76,7 @@ struct CaptureIconButton: View {
     }
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .symbolRenderingMode(.monochrome)
+            CaptureGlyph(symbol: icon)
                 .font(.system(size: icon == "oval" ? 15 : 16, weight: .medium))
                 .frame(width: 30, height: 30)
         }.buttonStyle(MarkupButtonStyle(selected: selected, indicator: indicator)).help(title).accessibilityLabel(title)
@@ -115,6 +126,7 @@ struct MarkupToolbar: View {
             }
             .popover(isPresented: $showingTools) {
                 MarkupToolPicker(canvas: canvas, keys: prefs.keys, activate: activate)
+                    .markupPopoverSurface()
             }
             Button {
                 showingStyle.toggle()
@@ -130,7 +142,9 @@ struct MarkupToolbar: View {
                 }.frame(width: 30, height: 30)
             }.help("标注样式").accessibilityLabel("标注样式")
                 .buttonStyle(MarkupButtonStyle(selected: showingStyle))
-                .popover(isPresented: $showingStyle) { CaptureStylePanel(canvas: canvas) }
+                .popover(isPresented: $showingStyle) {
+                    CaptureStylePanel(canvas: canvas).markupPopoverSurface()
+                }
             if !compact {
                 CaptureIconButton("撤销 (⌘Z)", "arrow.uturn.backward") { canvas.undoStep() }.disabled(
                     !canvas.canUndo)
@@ -148,6 +162,16 @@ struct MarkupToolbar: View {
     }
 }
 
+private extension View {
+    // The desktop behind a popover can be nearly black even in light mode.
+    // Give the system label colors their matching, opaque window surface.
+    func markupPopoverSurface() -> some View {
+        foregroundStyle(.primary)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.onClearGlass, false)
+    }
+}
+
 struct MarkupToolPicker: View {
     @ObservedObject var canvas: MarkupCanvas
     let keys: [String: String]
@@ -161,7 +185,7 @@ struct MarkupToolPicker: View {
                     let current = canvas.tool == tool
                     Button { activate(tool) } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: tool.symbol).frame(width: 18)
+                            CaptureGlyph(symbol: tool.symbol).frame(width: 18)
                             Text(tool.rawValue)
                             Spacer(minLength: 0)
                             if let key = keys[tool.rawValue] {
@@ -274,7 +298,7 @@ struct CaptureStylePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(tool == .select ? "默认样式" : tool.rawValue, systemImage: tool.symbol)
+                Label { Text(tool == .select ? "默认样式" : tool.rawValue) } icon: { CaptureGlyph(symbol: tool.symbol) }
                     .font(.headline)
                 Spacer()
                 if tool.usesInk {
@@ -413,13 +437,14 @@ struct CaptureEditorView: View {
             } catch { warning = error.localizedDescription }
         }
         .onDisappear {
+            canvas?.finishText(commit: false)
             canvas?.onError = nil
             canvas?.onConfirm = nil
             canvas?.onPickColor = nil
         }
     }
     private func finish(_ canvas: MarkupCanvas) {
-        guard !canvas.hasUnfinishedEdit else {
+        guard canvas.finishText(), !canvas.hasUnfinishedEdit else {
             warning = "请先完成当前标注。"
             return
         }

@@ -11,7 +11,7 @@ import XCTest
     // panels belonging to this process are ever requested.
     private var visible: Bool { ProcessInfo.processInfo.environment["ANDTHEN_TEST_VISIBLE_PANELS"] == "1" }
 
-    private func snapshot(_ panel: NSPanel) async throws -> CGImage {
+    private func snapshot(_ panel: NSWindow) async throws -> CGImage {
         let view = try XCTUnwrap(panel.contentView)
         view.layoutSubtreeIfNeeded()
         if !visible {
@@ -54,6 +54,108 @@ import XCTest
             }
         }
         XCTAssertGreaterThan(strokes, 12, label)
+    }
+
+    private func click(_ window: NSWindow, at point: CGPoint) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            window.sendEvent(event)
+        }
+    }
+
+    func testTypingOnFrozenImageAndOpeningAnIndependentWindow() async throws {
+        guard visible else { return }
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let owner = CaptureController(defaults: prefs)
+        let screen = try XCTUnwrap(CaptureScreen.current.first)
+        let frame = CGRect(x: screen.frame.midX - 310, y: screen.frame.midY - 90, width: 620, height: 280)
+        let context = try CaptureBitmap.context(frame.size)
+        context.setFillColor(CGColor(red: 0.22, green: 0.33, blue: 0.52, alpha: 1))
+        context.fill(CGRect(origin: .zero, size: frame.size))
+        let display = FrozenDisplay(screen: CaptureScreen(id: screen.id, frame: frame, scale: 1, identity: screen.identity),
+                                    image: try XCTUnwrap(context.makeImage()))
+        let desktop = CapturePanel(frame: frame, level: 2)
+        let bar = CapturePanel(frame: .zero, level: 3)
+        defer {
+            for child in owner.editors { child.cancel() }
+            bar.close()
+            desktop.close()
+            owner.cancel()
+        }
+        try owner.prepareSelection(FrozenDesktop(displays: [display], windows: []), repeatLast: false,
+                                   pointer: frame.origin, includingPins: false)
+        owner.begin(at: CGPoint(x: frame.minX + 12, y: frame.minY + 12))
+        owner.end(at: CGPoint(x: frame.maxX - 12, y: frame.maxY - 12))
+        let canvas = try XCTUnwrap(owner.canvas)
+        desktop.contentView = CaptureBackdrop(display: display, controller: owner)
+        desktop.makeKeyAndOrderFront(nil)
+        let host = NSHostingView(rootView: CaptureFloatingBar(owner: owner, compact: false))
+        bar.contentView = host
+        bar.setContentSize(host.fittingSize)
+        bar.setFrameOrigin(CGPoint(x: frame.minX, y: frame.minY - 55))
+        bar.orderFrontRegardless()
+        try await Task.sleep(for: .milliseconds(200))
+        try click(bar, at: CGPoint(x: 216, y: host.bounds.midY))
+        XCTAssertEqual(canvas.tool, .text)
+        try click(desktop, at: CGPoint(x: 90, y: 195))
+        let field = try XCTUnwrap(desktop.firstResponder as? NSTextView)
+        field.insertText("直接输入 · AndThen", replacementRange: field.selectedRange())
+        try await Task.sleep(for: .milliseconds(160))
+        if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
+            let image = try await snapshot(desktop)
+            try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: dir).appendingPathComponent("typing-native.png"))
+        }
+        try click(bar, at: CGPoint(x: host.bounds.maxX - 111, y: host.bounds.midY))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(owner.canvas)
+        let child = try XCTUnwrap(owner.editors.first)
+        XCTAssertTrue(child.canvas === canvas)
+        XCTAssertTrue(try XCTUnwrap(child.editorWindow).isVisible)
+        XCTAssertEqual(canvas.editableMarks.map(\.text), ["直接输入 · AndThen"])
+    }
+
+    func testCapturePopoversOnClearGlass() async throws {
+        guard visible else { return }
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        for dark in [false, true] {
+            for style in [false, true] {
+                let owner = CaptureController(defaults: prefs)
+                let size = CGSize(width: 640, height: 360)
+                let editor = MarkupCanvas(image: try XCTUnwrap(CaptureBitmap.context(size).makeImage()))
+                owner.prepareEditor(editor, on: CaptureScreen(id: 1, frame: CGRect(origin: .zero, size: size), scale: 1))
+                editor.tool = .text
+                let panel = CapturePanel(frame: CGRect(origin: .zero, size: size), level: 3)
+                defer { panel.close(); owner.cancel() }
+                panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let host = NSHostingView(rootView: CaptureFloatingBar(owner: owner, compact: false))
+                panel.contentView = host
+                panel.setContentSize(host.fittingSize)
+                panel.center()
+                panel.makeKeyAndOrderFront(nil)
+                try await Task.sleep(for: .milliseconds(180))
+                let existing = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+                let point = CGPoint(x: style ? 280 : 249, y: host.bounds.midY)
+                try click(panel, at: point)
+                try await Task.sleep(for: .milliseconds(360))
+                let popup = try XCTUnwrap(NSApp.windows.first {
+                    $0.isVisible && !existing.contains(ObjectIdentifier($0)) && $0.frame.width > 240
+                })
+                let image = try await snapshot(popup)
+                let name = "markup-" + (style ? "style" : "tools") + (dark ? "-dark" : "-light")
+                if let dir = ProcessInfo.processInfo.environment["ANDTHEN_SNAPSHOT_DIR"] {
+                    try CaptureBitmap.png(image).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+                }
+                try assertInk(image, region: 0.04..<0.96, name)
+            }
+        }
     }
 
     func testMediaContrastPreferencesAlwaysTakePriority() {

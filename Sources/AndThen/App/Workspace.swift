@@ -28,12 +28,11 @@ import SwiftUI
     private weak var generator: QRGeneration?
     private var scanSourceIsCurrent: (() -> Bool)?
     private var actionBindings: AnyCancellable?
-    var captureSource: String?
     var status: ((String?) -> Void)?
     var libraryOpenChanged: ((Bool) -> Void)?
     var imports = 0
     var busy: Bool {
-        capture.isActive || recorder.isActive || ai.hasRunningTasks || imports > 0 || catalog.saving > 0
+        capture.isActive || !capture.editors.isEmpty || recorder.isActive || ai.hasRunningTasks || imports > 0 || catalog.saving > 0
             || store.hasActiveMaintenance
     }
     private var checkingExit = false
@@ -202,10 +201,10 @@ import SwiftUI
             notice: tell)
         capture.onSave = { [weak self] doc, action in
             guard let self else { throw CancellationError() }
-            try await output.save(doc, action: action, source: self.captureSource)
+            try await output.save(doc, action: action, source: self.capture.sourceApplication)
         }
-        capture.onQR = { [weak self] doc, codes in
-            self?.scanSelection(doc, codes: codes)
+        capture.onQR = { [weak self] owner, doc, codes in
+            self?.scanSelection(doc, codes: codes, in: owner)
         }
         pins.allowsAlignment = { [weak self] in
             guard let self else { return false }
@@ -305,6 +304,7 @@ import SwiftUI
         library.flush()
         library.cancelReload()
         library.quickVideo = nil
+        for editor in capture.editors { editor.cancel() }
         input.stop()
         actionBindings = nil
         keys.stop()
@@ -403,9 +403,10 @@ import SwiftUI
             view, title: "生成二维码", size: CGSize(width: 410, height: 580), min: CGSize(width: 378, height: 550),
             present: present, onClose: { [weak self] in self?.generator = nil })
     }
-    func scanSelection(_ doc: CaptureDocument, codes: [CaptureQR], present: Bool = true) {
+    func scanSelection(_ doc: CaptureDocument, codes: [CaptureQR], in owner: CaptureController? = nil, present: Bool = true) {
+        let capture = owner ?? self.capture
         guard let canvas = capture.canvas else { return }
-        scan(doc, codes: codes, selection: canvas, present: present) { [weak capture, weak canvas] in
+        scan(doc, codes: codes, sourceCapture: capture, present: present) { [weak capture, weak canvas] in
             // Published changes arrive before the replacement canvas is set.
             // Never resume a different selection from an old result window.
             Task { @MainActor in
@@ -417,9 +418,10 @@ import SwiftUI
 
     func scan(
         _ doc: CaptureDocument, codes: [CaptureQR]? = nil, pin: PinSession? = nil,
-        item: LibraryItem? = nil, selection: MarkupCanvas? = nil,
+        item: LibraryItem? = nil, sourceCapture: CaptureController? = nil,
         present: Bool = true, onClose: (() -> Void)? = nil
     ) {
+        let selection = sourceCapture?.canvas
         let sourceIsCurrent: (() -> Bool)?
         if let item {
             sourceIsCurrent = { [store, id = item.id, imageID = item.imageID, markup = item.markup] in
@@ -427,7 +429,7 @@ import SwiftUI
                 return live.imageID == imageID && live.markup == markup
             }
         } else if let selection {
-            sourceIsCurrent = { [weak capture, weak selection, revision = selection.revision] in
+            sourceIsCurrent = { [weak capture = sourceCapture, weak selection, revision = selection.revision] in
                 guard let selection, capture?.canvas === selection else { return false }
                 return selection.revision == revision && !selection.hasUnfinishedEdit
             }
@@ -481,8 +483,8 @@ import SwiftUI
             pin?.onScanInvalidated = nil
             onClose?()
         }
-        if let selection, active {
-            selectionObserver = capture.$canvas.dropFirst().map { _ in () }
+        if let selection, let sourceCapture, active {
+            selectionObserver = sourceCapture.$canvas.dropFirst().map { _ in () }
                 .merge(with: selection.$revision.dropFirst().map { _ in () })
                 .sink { [weak self] in
                     if active { self?.scanHost.close() }
@@ -640,7 +642,7 @@ import SwiftUI
                 notice.show("请先完成或取消当前截图。")
                 return
             }
-            captureSource = NSWorkspace.shared.frontmostApplication?.localizedName
+            capture.sourceApplication = NSWorkspace.shared.frontmostApplication?.localizedName
             input.close()
             dismissTextTips()
             capture.start(repeatLast: action == .previous)

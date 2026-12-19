@@ -1,33 +1,48 @@
 import AppKit
-import SwiftUI
 
-// An IME can replace a selection without sending textDidChange until it commits.
-// Invalidate the previous value immediately, including during reconversion.
 private final class MarkupInputView: NSTextView {
-    var compositionChanged: (() -> Void)?
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-        compositionChanged?()
+    var finish: ((Bool) -> Void)?
+    private let history = UndoManager()
+    override var undoManager: UndoManager? { history }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.control, .shift, .option, .command])
+        if flags == .command, [36, 76].contains(event.keyCode) {
+            if !hasMarkedText() { finish?(true) }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
-    override func unmarkText() {
-        super.unmarkText()
-        compositionChanged?()
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection([.control, .shift, .option, .command])
+        if !hasMarkedText() {
+            if event.keyCode == 53, flags.isEmpty { finish?(false); return }
+            if [36, 76].contains(event.keyCode), flags == .command { finish?(true); return }
+        }
+        super.keyDown(with: event)
     }
 }
 
-/// Keeps text input beside the annotation. Only the explicit checkmark and
-/// Command-Return commit, leaving plain Return and IME candidate keys to AppKit.
-@MainActor final class MarkupTextEditor: NSObject, ObservableObject, NSTextViewDelegate {
-    let field: NSTextView
-    let number: Bool
-    @Published private(set) var value: String?
+/// The host draws the image. TextKit owns only the active label, including
+/// marked text, the insertion point and a private undo stack for this edit.
+@MainActor final class MarkupTextEditor: NSObject, NSTextViewDelegate {
+    private let input = MarkupInputView(frame: .zero)
+    private let scroll = NSScrollView()
+    private var imageRect = CGRect.zero
+    private var imageSize = CGSize.zero
+    private let inset: CGFloat = 4
+    private let anchor: CGPoint
+    private(set) var mark: CaptureMark
+    let existing: Int?
+    var field: NSTextView { input }
+    var number: Bool { mark.tool == .number }
 
-    init(_ mark: CaptureMark) {
-        let input = MarkupInputView()
-        field = input
-        number = mark.tool == .number
+    init(_ mark: CaptureMark, existing: Int? = nil) {
+        anchor = mark.start
+        self.mark = mark
+        self.existing = existing
         super.init()
-        input.compositionChanged = { [weak self] in self?.validate() }
         field.isRichText = false
         field.drawsBackground = false
         field.allowsUndo = true
@@ -35,21 +50,31 @@ private final class MarkupInputView: NSTextView {
         field.isAutomaticDashSubstitutionEnabled = false
         field.isAutomaticTextReplacementEnabled = false
         field.isAutomaticSpellingCorrectionEnabled = false
-        field.font = .systemFont(ofSize: 15)
-        field.textColor = .labelColor
-        field.textContainerInset = NSSize(width: 4, height: 8)
-        field.isVerticallyResizable = true
+        field.isAutomaticTextCompletionEnabled = false
+        field.isVerticallyResizable = false
         field.isHorizontallyResizable = false
-        field.autoresizingMask = [.width]
-        field.textContainer?.widthTracksTextView = true
+        field.textContainerInset = NSSize(width: inset, height: inset)
+        field.textContainer?.lineFragmentPadding = 0
+        field.textContainer?.widthTracksTextView = false
+        field.textContainer?.heightTracksTextView = false
+        field.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         field.string = mark.text
         field.setAccessibilityLabel(number ? "序号" : "标注文字")
-        field.selectAll(nil)
         field.delegate = self
-        validate()
+        scroll.drawsBackground = false
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 4
+        scroll.layer?.borderWidth = 1
+        scroll.documentView = field
+        scroll.toolTip = number ? "序号范围 0 – 99999" : "回车换行，⌘↩ 完成，Esc 取消"
     }
 
-    func textDidChange(_ notification: Notification) { validate() }
+    var value: String? {
+        guard !field.hasMarkedText() else { return nil }
+        if number { return Self.parseNumber(field.string).map(String.init) }
+        return field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : field.string
+    }
+
     static func parseNumber(_ string: String) -> Int? {
         let text = string.trimmingCharacters(in: .whitespacesAndNewlines)
             .applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? ""
@@ -59,93 +84,89 @@ private final class MarkupInputView: NSTextView {
         return n
     }
 
-    private func validate() {
-        guard !field.hasMarkedText() else { value = nil; return }
-        if number {
-            value = Self.parseNumber(field.string).map(String.init)
-        } else {
-            value = field.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : field.string
+    func install(in host: NSView, imageRect: CGRect, size: CGSize, finish: @escaping (Bool) -> Void) -> Bool {
+        guard let window = host.window, imageRect.intersects(host.bounds), size.width > 0, size.height > 0 else { return false }
+        input.finish = finish
+        imageSize = size
+        host.addSubview(scroll)
+        layout(in: imageRect)
+        if window.isVisible { window.makeKey() }
+        guard window.makeFirstResponder(field) else { remove(); return false }
+        field.selectAll(nil)
+        return true
+    }
+
+    func remove() {
+        input.finish = nil
+        if let window = field.window, window.firstResponder === field {
+            window.makeFirstResponder(scroll.superview)
         }
+        scroll.removeFromSuperview()
     }
 
-    func panel(near point: CGPoint) -> ToolPanel {
-        let panel = ToolPanel(key: true)
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 7)
-        let host = NSHostingView(rootView: MarkupTextEntry(editor: self))
-        panel.contentView = host
-        panel.setFrame(
-            Placement.floating(
-                host.fittingSize, anchor: CGRect(origin: point, size: .zero),
-                centered: true), display: false)
-        host.layoutSubtreeIfNeeded()
-        panel.initialFirstResponder = field
-        panel.onKey = { [weak self] event in
-            let modifiers = event.modifierFlags.intersection([.control, .shift, .option, .command])
-            if event.keyCode == 53, modifiers.isEmpty {
-                NSApp.stopModal(withCode: .cancel)
-                return true
-            }
-            if [36, 76].contains(event.keyCode), modifiers == .command {
-                self?.confirm()
-                return true
-            }
-            return false
+    func applyStyle(_ style: CaptureStyle) {
+        mark.style = style
+        updateAppearance()
+    }
+
+    func layout(in rect: CGRect) {
+        guard !rect.isEmpty, imageSize.width > 0, imageSize.height > 0 else { return }
+        guard rect != imageRect else { return }
+        imageRect = rect
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        let rect = imageRect
+        let size = max(1, mark.style.fontSize * rect.height / imageSize.height)
+        let font = NSFont(name: "HelveticaNeue-Medium", size: size) ?? .systemFont(ofSize: size, weight: .medium)
+        let color = NSColor(cgColor: mark.style.color.color) ?? .labelColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = size * 1.25
+        paragraph.maximumLineHeight = size * 1.25
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+        field.typingAttributes = attributes
+        field.textStorage?.addAttributes(attributes, range: NSRange(location: 0, length: field.string.utf16.count))
+        let ink = mark.style.color
+        let light = ink.red * 0.299 + ink.green * 0.587 + ink.blue * 0.114 > 0.58
+        scroll.layer?.backgroundColor = NSColor(white: light ? 0 : 1, alpha: 0.38).cgColor
+        field.insertionPointColor = light ? .white : .black
+        resize()
+    }
+
+    func textDidChange(_ notification: Notification) { resize() }
+
+    private func resize() {
+        guard let host = scroll.superview, let manager = field.layoutManager, let container = field.textContainer else { return }
+        let area = imageRect.intersection(host.bounds)
+        guard !area.isEmpty else { return }
+        manager.ensureLayout(for: container)
+        let used = manager.usedRect(for: container)
+        let size = mark.style.fontSize * imageRect.height / imageSize.height
+        let line = max(1, size * 1.25)
+        // TextKit's used rect may include the entire unbounded line fragment
+        // after a newline. Measure the actual string for horizontal placement.
+        let textWidth = field.attributedString().size().width
+        let width = ceil(max(textWidth + 2, number ? 40 : 64) + 2 * inset)
+        let height = ceil(max(line, used.maxY, manager.extraLineFragmentRect.maxY) + 2 * inset)
+        let sx = imageRect.width / imageSize.width
+        let sy = imageRect.height / imageSize.height
+        var point = CGPoint(x: imageRect.minX + anchor.x * sx, y: imageRect.minY + anchor.y * sy)
+        if existing == nil {
+            // A new label can grow back into the image from the bottom/right.
+            // Persist the same anchor we display, even on a scaled second screen.
+            let inkWidth = max(size, textWidth)
+            point.x = max(area.minX, min(point.x, area.maxX - inkWidth - inset))
+            point.y = min(area.maxY, max(point.y, area.minY + height - inset))
+            mark.start = CGPoint(x: (point.x - imageRect.minX) / sx, y: (point.y - imageRect.minY) / sy)
+            mark.end = mark.start
         }
-        return panel
-    }
-
-    func confirm() {
-        validate()
-        guard !field.hasMarkedText(), value != nil else { return }
-        NSApp.stopModal(withCode: .OK)
-    }
-
-    func run() -> String? {
-        let panel = panel(near: NSEvent.mouseLocation)
-        defer { panel.close() }
-        return NSApp.runModal(for: panel) == .OK ? value : nil
-    }
-}
-
-private struct MarkupTextField: NSViewRepresentable {
-    let field: NSTextView
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.useCompactTextScroller()
-        scroll.drawsBackground = false
-        scroll.documentView = field
-        return scroll
-    }
-    func updateNSView(_ view: NSScrollView, context: Context) {}
-}
-
-struct MarkupTextEntry: View {
-    @ObservedObject var editor: MarkupTextEditor
-    var body: some View {
-        VStack(spacing: 8) {
-            MarkupTextField(field: editor.field)
-                .frame(height: editor.number ? 38 : 96)
-                .background(.primary.opacity(0.055), in: .rect(cornerRadius: 11))
-            HStack(spacing: 8) {
-                CaptureIconButton("取消 (Esc)", "xmark") { NSApp.stopModal(withCode: .cancel) }
-                Spacer(minLength: 0)
-                if editor.number && editor.value == nil && !editor.field.hasMarkedText() {
-                    Text("请输入 0 – 99999 的整数").font(.caption).foregroundStyle(.red)
-                } else {
-                    Text(editor.number ? "序号范围 0 – 99999" : "回车换行　⌘↩ 完成")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Button(action: editor.confirm) {
-                    Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold))
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.borderedProminent).buttonBorderShape(.circle)
-                .accessibilityLabel("完成").help("完成 (⌘↩)").disabled(editor.value == nil)
-            }
-        }
-        .padding(10).frame(width: editor.number ? 244 : 328)
-        .floatingGlass(radius: 20, interactive: false)
+        let x = max(area.minX, min(point.x - (number ? width / 2 : inset), area.maxX - min(width, line + 8)))
+        let top = min(area.maxY, max(point.y + inset + (number ? line / 2 : 0), area.minY + min(height, line + 8)))
+        let visible = CGSize(width: min(width, area.maxX - x), height: min(height, top - area.minY))
+        scroll.frame = CGRect(x: x, y: top - visible.height, width: visible.width, height: visible.height)
+        field.setFrameSize(NSSize(width: width, height: height))
+        scroll.layer?.borderColor = (number && value == nil ? NSColor.systemRed : .controlAccentColor).cgColor
+        field.scrollRangeToVisible(field.selectedRange())
     }
 }

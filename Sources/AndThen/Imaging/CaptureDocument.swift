@@ -17,6 +17,7 @@ struct CaptureDocument: Codable, Sendable {
     // A window without an identifiable owner must not inherit the frontmost app.
     enum Source: Sendable {
         case frontmost
+        case application(String?)
         case window(String?)
     }
     var source: Source = .frontmost
@@ -207,7 +208,7 @@ enum CaptureTool: String, Codable, CaseIterable, Identifiable, Sendable {
     case watermark = "图片水印"
     var id: String { rawValue }
     var isMask: Bool { self == .mosaic || self == .mask || self == .blur }
-    var symbol: String {
+    var symbol: String? {
         switch self {
         case .select: return "cursorarrow"
         case .pen: return "pencil.and.scribble"
@@ -215,7 +216,7 @@ enum CaptureTool: String, Codable, CaseIterable, Identifiable, Sendable {
         case .oval: return "oval"
         case .arrow: return "line.diagonal.arrow"
         case .line: return "line.diagonal"
-        case .text: return "textformat.alt"
+        case .text: return nil
         case .number: return "1.circle"
         case .mosaic: return "squareshape.split.3x3"
         case .blur: return "drop"

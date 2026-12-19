@@ -361,7 +361,18 @@ enum CaptureBarPlacement {
     }
 }
 
+private struct CaptureMenuLabel: View {
+    @Environment(\.onClearGlass) private var clear
+
+    var body: some View {
+        Image(systemName: "ellipsis").font(.system(size: 17, weight: .medium))
+            .foregroundStyle(clear ? Color.white : .primary)
+            .frame(width: 30, height: 30).contentShape(Circle())
+    }
+}
+
 struct CaptureFloatingBar: View {
+    @Environment(\.colorScheme) private var hostScheme
     @ObservedObject var owner: CaptureController
     var compact: Bool
     var overDimmedDesktop = false
@@ -376,8 +387,12 @@ struct CaptureFloatingBar: View {
     var pickerTitle: String { owner.preferences.title(for: "取色") }
     private var selectionHint: String {
         if owner.picking { return "点按复制颜色 · Esc 取消" }
-        if owner.liveWindowMode { return compact ? "⌘ 单击实时截窗" : "⌘ 单击截取实时窗口 · 松开使用冻结画面" }
-        return compact ? "选窗或框选 · ⌘ 实时截窗" : "单击选窗或拖动框选 · ⌘ 实时截窗 · ⌥ 暂停吸附"
+        if owner.liveWindowMode { return compact ? "空格 + 单击实时截窗" : "按住空格键单击截窗 · 松开使用冻结画面" }
+        var hint = compact ? "按住空格实时截窗" : "单击选窗或拖动框选 · 按住空格实时截窗 · ⌥ 暂停吸附"
+        if let key = owner.preferences.keys["上次选区"], !key.isEmpty {
+            hint += " · \(key) 上次选区"
+        }
+        return hint
     }
     private var statusWidth: CGFloat {
         let action = !owner.picking && (owner.canExportOnly || owner.retryAvailable)
@@ -413,7 +428,7 @@ struct CaptureFloatingBar: View {
                 .floatingGlass(radius: 17)
                 .disabled(owner.busy)
             }
-            HStack(spacing: 3) {
+            HStack(spacing: compact ? 1 : 2) {
                 if !windowed || owner.picking {
                     CaptureIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
                         owner.escape(cancel: !owner.picking)
@@ -432,12 +447,18 @@ struct CaptureFloatingBar: View {
                         CaptureIconButton("贴屏", "pin") { owner.commit(.pin) }
                         CaptureIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
                     }
+                    if !windowed && (!compact || !owner.historical) {
+                        CaptureIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
+                    }
                     if !owner.historical {
                         CaptureIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "record.circle") {
                             owner.chooseRecording()
                         }
                     }
                     Menu {
+                        if !windowed && compact && owner.historical {
+                            Button("在窗口中编辑") { owner.detachSelection() }
+                        }
                         Button("复制识别文字") { owner.recognize(qr: false) }
                         Button("识别二维码") { owner.recognize(qr: true) }
                         Button(pickerTitle) { owner.togglePicker() }
@@ -451,8 +472,7 @@ struct CaptureFloatingBar: View {
                         Button("另存为 PNG…") { owner.commit(.export) }
                         Button("美化截图…") { owner.openBeauty() }
                     } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 17, weight: .medium))
-                            .frame(width: 30, height: 30).contentShape(Circle())
+                        CaptureMenuLabel()
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
                     .accessibilityLabel("更多操作")
@@ -478,7 +498,11 @@ struct CaptureFloatingBar: View {
                         CaptureIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
                     }
                 }
-            }.padding(4).floatingGlass(radius: 19, backdrop: backdrop).disabled(owner.busy)
+            }
+            // Clear glass needs light glyphs, but native menus and popovers
+            // draw their own backgrounds and must use the window's appearance.
+            .environment(\.colorScheme, hostScheme)
+            .padding(4).floatingGlass(radius: 19, backdrop: backdrop).disabled(owner.busy)
         }
         .padding(7)
     }

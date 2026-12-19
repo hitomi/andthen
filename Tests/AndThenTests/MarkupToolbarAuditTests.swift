@@ -8,14 +8,16 @@ import XCTest
     func testLongTextScrollsAndIMEIsNotReadyToSubmit() throws {
         _ = NSApplication.shared
         let text = String(repeating: "海面上的第一缕光 🌅\n", count: 30)
-        let mark = CaptureMark(tool: .text, start: .zero, end: .zero, text: text)
+        let mark = CaptureMark(tool: .text, start: .init(x: 8, y: 133), end: .zero, text: text)
         let editor = MarkupTextEditor(mark)
         let field = editor.field
-        let host = NSHostingView(rootView: MarkupTextEntry(editor: editor))
+        let host = NSView(frame: CGRect(x: 0, y: 0, width: 360, height: 146))
         let panel = ToolPanel(key: true)
         defer { panel.close() }
+        panel.setContentSize(host.bounds.size)
         panel.contentView = host
-        panel.setContentSize(host.fittingSize)
+        XCTAssertTrue(editor.install(in: host, imageRect: host.bounds, size: host.bounds.size) { _ in XCTFail() })
+        XCTAssertTrue(panel.firstResponder === field)
         host.layoutSubtreeIfNeeded()
         field.layoutManager?.ensureLayout(for: try XCTUnwrap(field.textContainer))
         XCTAssertFalse(panel.isVisible)
