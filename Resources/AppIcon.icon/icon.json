@@ -1,0 +1,13 @@
+{
+  "fill":{"linear-gradient":["extended-srgb:0.212,0.224,0.255,1.000","extended-srgb:0.075,0.078,0.098,1.000"]},
+  "groups":[{
+    "layers":[
+      {"name":"Frost","image-name":"Frost.svg","glass":true,"hidden":false},
+      {"name":"Amber","image-name":"Amber.svg","glass":true,"hidden":false}
+    ],
+    "shadow":{"kind":"neutral","opacity":0.15},
+    "specular":true,
+    "translucency":{"enabled":true,"value":0.2}
+  }],
+  "supported-platforms":{"circles":["watchOS"],"squares":"shared"}
+}

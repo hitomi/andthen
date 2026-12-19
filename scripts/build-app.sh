@@ -31,6 +31,17 @@ fi
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$binary" "$bundle/Contents/MacOS/AndThen"
 install -m 644 Resources/Info.plist "$bundle/Contents/Info.plist"
+# Compile the layered app icon and the template menu image into the main bundle.
+xcrun actool Resources/AppIcon.icon Resources/Assets.xcassets \
+    --platform macosx --target-device mac --minimum-deployment-target "$minimum" \
+    --app-icon AppIcon --compile "$bundle/Contents/Resources" \
+    --output-partial-info-plist "$bundle/Contents/Icons.plist" \
+    --output-format human-readable-text --warnings --notices
+(
+    cd "$bundle/Contents"
+    /usr/libexec/PlistBuddy -c 'Merge Icons.plist' Info.plist
+    rm Icons.plist
+)
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign "${identity:--}" --identifier app.hitomi.AndThen --timestamp=none "$bundle"
 codesign --verify --strict "$bundle"

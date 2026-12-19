@@ -136,11 +136,16 @@ import Darwin
     }
     private func update(_ text: String?) {
         recording = text
-        status?.button?.image = NSImage(
-            systemSymbolName: text == nil ? "square.on.square.dashed" : "stop.circle.fill",
-            accessibilityDescription: "AndThen")
-        status?.button?.title = text.map { "  " + $0 } ?? ""
-        status?.button?.imagePosition = .imageLeading
+        guard let button = status?.button else { return }
+        if text != nil {
+            button.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "AndThen")
+        } else {
+            button.image = NSImage(named: "MenuBar")
+                ?? NSImage(systemSymbolName: "square.on.square.dashed", accessibilityDescription: "AndThen")
+            button.image?.accessibilityDescription = "AndThen"
+        }
+        button.title = text.map { "  " + $0 } ?? ""
+        button.imagePosition = .imageLeading
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard let w = workspace else { return }
