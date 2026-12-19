@@ -239,6 +239,12 @@ import SwiftUI
             }
         }
         recorder.onStatus = { [weak self] in self?.status?($0) }
+        recorder.onSnapshotShortcut = { [keys] shortcut in
+            let id = GlobalAction.recordingSnapshot.rawValue
+            if let issue = keys.setSnapshotMode(shortcut != nil) { tell("录屏快速截图：" + issue) }
+            guard let shortcut else { return }
+            keys.$bindings.map { $0[id] }.removeDuplicates().assign(to: &shortcut.$binding)
+        }
         recorder.onSnapshot = { [catalog] doc in
             try await catalog.save(doc, source: "AndThen", title: "录屏截图")
         }
@@ -653,6 +659,7 @@ import SwiftUI
         case .cycle: input.quick(cycle: binding)
         case .special: input.special()
         case .visibility: pins.toggleAll()
+        case .recordingSnapshot: recorder.snapshotFromShortcut()
         case .record:
             if capture.isActive, !recorder.isActive {
                 capture.chooseRecording()

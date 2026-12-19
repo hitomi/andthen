@@ -55,6 +55,18 @@ struct RecordingWarning {
     private let defaultFolder: URL?
     var onStatus: ((String?) -> Void)?
     var onSnapshot: ((CaptureDocument) async throws -> Void)?
+    var onSnapshotShortcut: ((RecordingSnapshotShortcut?) -> Void)?
+    private var snapshotShortcut: RecordingSnapshotShortcut? {
+        didSet {
+            if snapshotShortcut !== oldValue { onSnapshotShortcut?(snapshotShortcut) }
+        }
+    }
+
+    func snapshotFromShortcut() {
+        guard NSApp.modalWindow == nil else { return }
+        snapshotShortcut?.presses.send()
+    }
+
     private(set) var pendingSnapshots = 0
     var onFinish: ((RecordingDestination, Data?, TimeInterval) async throws -> Void)?
     var onMessage: ((String) -> Void)?
@@ -245,6 +257,7 @@ struct RecordingWarning {
             let tools = RecordingOverlay(screen: screen, bounds: capture.rect, preparing: true, content: view)
             overlay = tools
             chooser = tools.bar
+            snapshotShortcut = draft.snapshotShortcut
             tools.bar.delegate = self
             tools.bar.onKey = { event in
                 if event.keyCode == 53 { cancel(); return true }
@@ -270,6 +283,7 @@ struct RecordingWarning {
         panel.contentView = NSHostingView(rootView: view)
         panel.contentMinSize = NSSize(width: 560, height: 410)
         chooser = panel
+        snapshotShortcut = draft.snapshotShortcut
         panel.delegate = self
         NSApp.activate(ignoringOtherApps: true)
         panel.center()
@@ -332,6 +346,7 @@ struct RecordingWarning {
         if showControls {
             let progress = RecordingProgress()
             self.progress = progress
+            snapshotShortcut = progress.snapshotShortcut
             let bar = RecordingStopBar(progress: progress, snapshot: { [weak self] in
                 guard let self, session === token, phase == .recording, let stream else { return false }
                 return await saveSnapshot { try await stream.snapshot() }
@@ -472,6 +487,7 @@ struct RecordingWarning {
     }
 
     private func cancelMonitoring() {
+        snapshotShortcut = nil
         monitor?.cancel()
         monitor = nil
         pinUpdate?.cancel()

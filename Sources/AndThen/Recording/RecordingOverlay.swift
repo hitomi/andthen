@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum RecordingPlacement {
@@ -192,16 +193,27 @@ struct RecordingSetupBar: View {
     }
 }
 
+/// Each bar gets its own channel, so a closing chooser cannot respond to
+/// shortcuts intended for the recording that replaces it.
+@MainActor final class RecordingSnapshotShortcut: ObservableObject {
+    @Published var binding: Shortcut?
+    let presses = PassthroughSubject<Void, Never>()
+}
+
 struct RecordingSnapshotButton: View {
     private enum Phase { case ready, capturing, saved }
     @State private var state = Phase.ready
+    @Environment(\.isEnabled) private var enabled
+    @ObservedObject private var shortcut: RecordingSnapshotShortcut
     private let action: (() async -> Bool)?
 
-    init(action: @escaping () async -> Bool) {
+    init(shortcut: RecordingSnapshotShortcut, action: @escaping () async -> Bool) {
+        self.shortcut = shortcut
         self.action = action
     }
 
     init(draft: RecordingDraft, plan: RecordingPlan?) {
+        shortcut = draft.snapshotShortcut
         if let plan, let snapshot = draft.onSnapshot {
             action = { await snapshot(plan) }
         } else {
@@ -209,14 +221,18 @@ struct RecordingSnapshotButton: View {
         }
     }
 
+    private func takeSnapshot() {
+        guard enabled, let action, state != .capturing else { return }
+        state = .capturing
+        Task.immediate { state = await action() ? .saved : .ready }
+    }
+
     var body: some View {
         ToolbarIconButton("截取当前范围并保存到资料库", state == .saved ? "checkmark" : "camera",
-                          selected: state == .saved) {
-            guard let action, state != .capturing else { return }
-            state = .capturing
-            Task.immediate { state = await action() ? .saved : .ready }
-        }
+                          selected: state == .saved, shortcut: shortcut.binding?.description ?? "",
+                          action: takeSnapshot)
         .disabled(action == nil || state == .capturing)
+        .onReceive(shortcut.presses) { takeSnapshot() }
         .task(id: state) {
             guard state == .saved else { return }
             try? await Task.sleep(for: .milliseconds(850))
@@ -226,6 +242,7 @@ struct RecordingSnapshotButton: View {
 }
 
 @MainActor @Observable final class RecordingProgress {
+    let snapshotShortcut = RecordingSnapshotShortcut()
     var status = "准备录制…"
     var saving = false
     var canSnapshot = false
@@ -244,7 +261,7 @@ struct RecordingStopBar: View {
             }.frame(width: 16, height: 16)
             Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1).frame(width: 119, alignment: .leading)
-            RecordingSnapshotButton(action: snapshot)
+            RecordingSnapshotButton(shortcut: progress.snapshotShortcut, action: snapshot)
                 .disabled(progress.saving || !progress.canSnapshot)
             Button(action: stop) {
                 Label("停止", systemImage: "stop.fill")

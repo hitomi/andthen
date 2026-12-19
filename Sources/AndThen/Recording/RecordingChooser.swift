@@ -197,6 +197,7 @@ struct RecordingPreview {
 }
 
 @MainActor @Observable final class RecordingDraft {
+    let snapshotShortcut = RecordingSnapshotShortcut()
     var onSnapshot: ((RecordingPlan) async -> Bool)?
     private(set) var screen: CaptureScreen?
     var kind: RecordingKind = .display { didSet { if kind != oldValue { cancelCheck() } } }

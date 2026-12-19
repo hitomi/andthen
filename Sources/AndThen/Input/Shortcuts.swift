@@ -62,6 +62,7 @@ enum GlobalAction: String, CaseIterable {
     case pin = "贴出当前剪贴板"
     case visibility = "显示或隐藏全部贴窗"
     case record = "录屏"
+    case recordingSnapshot = "录屏快速截图"
     static let defaults: [String: Shortcut] = [
         capture.rawValue: Shortcut(kVK_ANSI_A, optionKey | shiftKey),
         special.rawValue: Shortcut(kVK_ANSI_C, optionKey | cmdKey),
@@ -120,6 +121,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     private var configured: [String: Shortcut] = [:]
     private var knownActions: Set<String>?
     private var running = false
+    private var snapshotMode = false
     private let defaults: UserDefaults
     private let key = "AndThen.shortcuts.v1"
     init(defaults: UserDefaults = .standard, acquire: Acquire? = nil) {
@@ -181,9 +183,24 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             }
         let standard = GlobalAction.allCases.map(\.rawValue)
         for id in standard + configured.keys.filter({ !standard.contains($0) }).sorted() {
+            if id == GlobalAction.recordingSnapshot.rawValue, !snapshotMode { continue }
             if let spec = configured[id] { register(id, spec) }
         }
     }
+
+    // A saved camera key belongs to other apps whenever the recording UI is closed.
+    func setSnapshotMode(_ enabled: Bool) -> String? {
+        guard snapshotMode != enabled else { return nil }
+        snapshotMode = enabled
+        let id = GlobalAction.recordingSnapshot.rawValue
+        if enabled, running, let spec = configured[id] {
+            if !register(id, spec) { return issues[id] }
+        } else {
+            release(id)
+        }
+        return nil
+    }
+
     func stop() {
         running = false
         for id in Array(refs.keys) { release(id) }
@@ -263,6 +280,12 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             issues[id] = "无法注册 \(spec)，请检查系统和其他应用的快捷键。"
             return false
         }
+        if id == GlobalAction.recordingSnapshot.rawValue, !snapshotMode {
+            // Check for conflicts at assignment time without keeping the key.
+            ref.cancel()
+            issues[id] = nil
+            return true
+        }
         release(id)
         refs[id] = ref
         identifiers[ref.index] = id
@@ -273,6 +296,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     func buttonTitle(_ id: String) -> String {
         if let shortcut = bindings[id] { return shortcut.description }
         guard let saved = configured[id], saved.valid else { return "未设置" }
+        if id == GlobalAction.recordingSnapshot.rawValue, !snapshotMode { return saved.description }
         return "\(saved) 未启用"
     }
 

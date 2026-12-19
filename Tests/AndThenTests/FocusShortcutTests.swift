@@ -72,6 +72,40 @@ extension FocusShortcutTests {
         try body(registry, system)
     }
 
+    @MainActor func testRecordingSnapshotReservesKeyOnlyDuringRecordingMode() throws {
+        try isolated { registry, system in
+            let id = GlobalAction.recordingSnapshot.rawValue
+            let camera = Shortcut(kVK_ANSI_S, optionKey | shiftKey)
+            registry.assign(id, camera)
+            XCTAssertNil(system.registered[camera])
+            registry.stop()
+            registry.start()
+            XCTAssertEqual(registry.buttonTitle(id), camera.description)
+            XCTAssertNil(system.registered[camera])
+
+            system.rejected.insert(camera)
+            XCTAssertNotNil(registry.setSnapshotMode(true))
+            XCTAssertNil(registry.bindings[id])
+            XCTAssertNil(registry.setSnapshotMode(false))
+            system.rejected.remove(camera)
+            XCTAssertNil(registry.setSnapshotMode(true))
+            let index = try XCTUnwrap(system.registered[camera])
+            var actions = [String]()
+            registry.trigger = { action, _ in actions.append(action) }
+            registry.receive(index, down: true)
+            registry.receive(index, down: true)
+            XCTAssertNil(registry.setSnapshotMode(false))
+            XCTAssertNil(system.registered[camera])
+            registry.receive(index, down: true)
+            XCTAssertEqual(actions, [id])
+
+            XCTAssertNil(registry.setSnapshotMode(true))
+            registry.assign(id, nil)
+            XCTAssertNil(system.registered[camera])
+            XCTAssertEqual(registry.buttonTitle(id), "未设置")
+        }
+    }
+
     @MainActor func testFollowUpShortcutReleasesOnlyRemovedTypeWithSharedUUID() throws {
         try isolated { registry, system in
             let id = UUID()
