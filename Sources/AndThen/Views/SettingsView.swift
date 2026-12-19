@@ -373,8 +373,7 @@ private struct ShortcutSettings: View {
             Form {
                 Section {
                     ForEach(GlobalAction.allCases.filter { $0 != .cycle }, id: \.self) { action in
-                        row(action.rawValue, action.rawValue, detail: action == .recordingSnapshot
-                            ? "仅在准备录屏和录制期间生效，截图直接保存到资料库。" : nil)
+                        row(action.rawValue, action.rawValue, detail: shortcutDetail(action))
                     }
                     HStack {
                         Text("点按后录入组合键，按 Delete 清除，Esc 取消。")
@@ -443,6 +442,14 @@ private struct ShortcutSettings: View {
                 }
         }
     }
+    private func shortcutDetail(_ action: GlobalAction) -> String? {
+        switch action {
+        case .toggleRecording: "选好录屏范围后，按一次开始录制，再按一次停止并保存。"
+        case .recordingSnapshot: "仅在准备录屏和录制期间生效，截图直接保存到资料库。"
+        default: nil
+        }
+    }
+
     private func row(_ title: String, _ id: String, symbol: String? = nil, detail: String? = nil) -> some View {
         HStack {
             if let symbol { Image(systemName: symbol).foregroundStyle(.secondary) }

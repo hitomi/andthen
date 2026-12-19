@@ -55,16 +55,21 @@ struct RecordingWarning {
     private let defaultFolder: URL?
     var onStatus: ((String?) -> Void)?
     var onSnapshot: ((CaptureDocument) async throws -> Void)?
-    var onSnapshotShortcut: ((RecordingSnapshotShortcut?) -> Void)?
-    private var snapshotShortcut: RecordingSnapshotShortcut? {
+    var onRecordingShortcuts: ((RecordingShortcuts?) -> Void)?
+    private var recordingShortcuts: RecordingShortcuts? {
         didSet {
-            if snapshotShortcut !== oldValue { onSnapshotShortcut?(snapshotShortcut) }
+            if recordingShortcuts !== oldValue { onRecordingShortcuts?(recordingShortcuts) }
         }
     }
 
     func snapshotFromShortcut() {
         guard NSApp.modalWindow == nil else { return }
-        snapshotShortcut?.presses.send()
+        recordingShortcuts?.snapshotPresses.send()
+    }
+
+    func toggleFromShortcut() {
+        guard NSApp.modalWindow == nil else { return }
+        recordingShortcuts?.togglePresses.send()
     }
 
     private(set) var pendingSnapshots = 0
@@ -257,7 +262,7 @@ struct RecordingWarning {
             let tools = RecordingOverlay(screen: screen, bounds: capture.rect, preparing: true, content: view)
             overlay = tools
             chooser = tools.bar
-            snapshotShortcut = draft.snapshotShortcut
+            recordingShortcuts = draft.recordingShortcuts
             tools.bar.delegate = self
             tools.bar.onKey = { event in
                 if event.keyCode == 53 { cancel(); return true }
@@ -283,7 +288,7 @@ struct RecordingWarning {
         panel.contentView = NSHostingView(rootView: view)
         panel.contentMinSize = NSSize(width: 560, height: 410)
         chooser = panel
-        snapshotShortcut = draft.snapshotShortcut
+        recordingShortcuts = draft.recordingShortcuts
         panel.delegate = self
         NSApp.activate(ignoringOtherApps: true)
         panel.center()
@@ -346,7 +351,7 @@ struct RecordingWarning {
         if showControls {
             let progress = RecordingProgress()
             self.progress = progress
-            snapshotShortcut = progress.snapshotShortcut
+            recordingShortcuts = progress.recordingShortcuts
             let bar = RecordingStopBar(progress: progress, snapshot: { [weak self] in
                 guard let self, session === token, phase == .recording, let stream else { return false }
                 return await saveSnapshot { try await stream.snapshot() }
@@ -487,7 +492,7 @@ struct RecordingWarning {
     }
 
     private func cancelMonitoring() {
-        snapshotShortcut = nil
+        recordingShortcuts = nil
         monitor?.cancel()
         monitor = nil
         pinUpdate?.cancel()

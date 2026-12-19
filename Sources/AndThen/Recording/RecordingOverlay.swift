@@ -124,6 +124,10 @@ struct RecordingSetupBar: View {
         }
     }
 
+    private func begin() {
+        if let plan { draft.begin(plan, onStart: onStart) }
+    }
+
     private var controls: some View {
         HStack(spacing: 3) {
             Group {
@@ -149,9 +153,7 @@ struct RecordingSetupBar: View {
             }.disabled(draft.checking != nil)
             RecordingSnapshotButton(draft: draft, plan: plan)
                 .disabled(draft.checking != nil)
-            Button {
-                if let plan { draft.begin(plan, onStart: onStart) }
-            } label: {
+            Button(action: begin) {
                 HStack(spacing: 5) {
                     Group {
                         if draft.checking != nil { ProgressView().controlSize(.small) }
@@ -161,6 +163,7 @@ struct RecordingSetupBar: View {
                 }
             }
             .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.red)
+            .modifier(RecordingToggleShortcut(shortcuts: draft.recordingShortcuts, title: "开始录制", action: begin))
             .disabled(plan == nil || draft.requesting != nil || draft.checking != nil)
             .padding(.leading, 3)
         }
@@ -195,25 +198,40 @@ struct RecordingSetupBar: View {
 
 /// Each bar gets its own channel, so a closing chooser cannot respond to
 /// shortcuts intended for the recording that replaces it.
-@MainActor final class RecordingSnapshotShortcut: ObservableObject {
-    @Published var binding: Shortcut?
-    let presses = PassthroughSubject<Void, Never>()
+@MainActor final class RecordingShortcuts: ObservableObject {
+    @Published var snapshot: Shortcut?
+    @Published var toggle: Shortcut?
+    let snapshotPresses = PassthroughSubject<Void, Never>()
+    let togglePresses = PassthroughSubject<Void, Never>()
+}
+
+struct RecordingToggleShortcut: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @ObservedObject var shortcuts: RecordingShortcuts
+    let title: String
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .toolbarTooltip(title, shortcut: shortcuts.toggle?.description ?? "")
+            .onReceive(shortcuts.togglePresses) { if enabled { action() } }
+    }
 }
 
 struct RecordingSnapshotButton: View {
     private enum Phase { case ready, capturing, saved }
     @State private var state = Phase.ready
     @Environment(\.isEnabled) private var enabled
-    @ObservedObject private var shortcut: RecordingSnapshotShortcut
+    @ObservedObject private var shortcut: RecordingShortcuts
     private let action: (() async -> Bool)?
 
-    init(shortcut: RecordingSnapshotShortcut, action: @escaping () async -> Bool) {
+    init(shortcut: RecordingShortcuts, action: @escaping () async -> Bool) {
         self.shortcut = shortcut
         self.action = action
     }
 
     init(draft: RecordingDraft, plan: RecordingPlan?) {
-        shortcut = draft.snapshotShortcut
+        shortcut = draft.recordingShortcuts
         if let plan, let snapshot = draft.onSnapshot {
             action = { await snapshot(plan) }
         } else {
@@ -229,10 +247,10 @@ struct RecordingSnapshotButton: View {
 
     var body: some View {
         ToolbarIconButton("截取当前范围并保存到资料库", state == .saved ? "checkmark" : "camera",
-                          selected: state == .saved, shortcut: shortcut.binding?.description ?? "",
+                          selected: state == .saved, shortcut: shortcut.snapshot?.description ?? "",
                           action: takeSnapshot)
         .disabled(action == nil || state == .capturing)
-        .onReceive(shortcut.presses) { takeSnapshot() }
+        .onReceive(shortcut.snapshotPresses) { takeSnapshot() }
         .task(id: state) {
             guard state == .saved else { return }
             try? await Task.sleep(for: .milliseconds(850))
@@ -242,7 +260,7 @@ struct RecordingSnapshotButton: View {
 }
 
 @MainActor @Observable final class RecordingProgress {
-    let snapshotShortcut = RecordingSnapshotShortcut()
+    let recordingShortcuts = RecordingShortcuts()
     var status = "准备录制…"
     var saving = false
     var canSnapshot = false
@@ -261,7 +279,7 @@ struct RecordingStopBar: View {
             }.frame(width: 16, height: 16)
             Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1).frame(width: 119, alignment: .leading)
-            RecordingSnapshotButton(shortcut: progress.snapshotShortcut, action: snapshot)
+            RecordingSnapshotButton(shortcut: progress.recordingShortcuts, action: snapshot)
                 .disabled(progress.saving || !progress.canSnapshot)
             Button(action: stop) {
                 Label("停止", systemImage: "stop.fill")
@@ -270,7 +288,9 @@ struct RecordingStopBar: View {
                     .background(progress.saving ? Color.secondary : .red, in: Capsule())
                     .contentShape(Capsule())
             }
-            .buttonStyle(.plain).disabled(progress.saving).toolbarTooltip("停止录制")
+            .buttonStyle(.plain)
+            .modifier(RecordingToggleShortcut(shortcuts: progress.recordingShortcuts, title: "停止录制", action: stop))
+            .disabled(progress.saving)
         }
         .padding(.leading, 13).padding(.trailing, 5).frame(height: 40)
         .floatingToolbar(radius: 20)

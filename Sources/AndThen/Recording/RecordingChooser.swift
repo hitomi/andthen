@@ -197,7 +197,7 @@ struct RecordingPreview {
 }
 
 @MainActor @Observable final class RecordingDraft {
-    let snapshotShortcut = RecordingSnapshotShortcut()
+    let recordingShortcuts = RecordingShortcuts()
     var onSnapshot: ((RecordingPlan) async -> Bool)?
     private(set) var screen: CaptureScreen?
     var kind: RecordingKind = .display { didSet { if kind != oldValue { cancelCheck() } } }
@@ -661,6 +661,7 @@ struct RecordingChooser: View {
             Button("开始录制", systemImage: "record.circle", action: begin)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent).tint(.red).fixedSize()
+                .modifier(RecordingToggleShortcut(shortcuts: draft.recordingShortcuts, title: "开始录制", action: begin))
                 .disabled(plan == nil || choosing || loading || draft.requesting != nil)
         }.controlSize(.large)
     }

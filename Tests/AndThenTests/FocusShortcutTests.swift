@@ -72,6 +72,34 @@ extension FocusShortcutTests {
         try body(registry, system)
     }
 
+    @MainActor func testRecordingToggleRequiresReleaseAcrossBarChangeAndSurvivesCameraConflict() throws {
+        try isolated { registry, system in
+            let id = GlobalAction.toggleRecording.rawValue
+            let cameraID = GlobalAction.recordingSnapshot.rawValue
+            let toggle = Shortcut(kVK_ANSI_R, optionKey | shiftKey)
+            let camera = Shortcut(kVK_ANSI_S, optionKey | shiftKey)
+            registry.assign(id, toggle)
+            registry.assign(cameraID, camera)
+            XCTAssertNil(system.registered[toggle])
+            system.rejected.insert(camera)
+            XCTAssertNotNil(registry.setRecordingMode(true))
+            XCTAssertNil(registry.bindings[cameraID])
+            let index = try XCTUnwrap(system.registered[toggle])
+            var actions = [String]()
+            registry.trigger = { action, _ in actions.append(action) }
+            registry.receive(index, down: true)
+            XCTAssertNil(registry.setRecordingMode(true))
+            registry.receive(index, down: true)
+            XCTAssertEqual(actions, [id])
+            registry.receive(index, down: false)
+            registry.receive(index, down: true)
+            XCTAssertEqual(actions, [id, id])
+            XCTAssertNil(registry.setRecordingMode(false))
+            XCTAssertNil(system.registered[toggle])
+            XCTAssertEqual(registry.buttonTitle(id), toggle.description)
+        }
+    }
+
     @MainActor func testRecordingSnapshotReservesKeyOnlyDuringRecordingMode() throws {
         try isolated { registry, system in
             let id = GlobalAction.recordingSnapshot.rawValue
@@ -84,22 +112,22 @@ extension FocusShortcutTests {
             XCTAssertNil(system.registered[camera])
 
             system.rejected.insert(camera)
-            XCTAssertNotNil(registry.setSnapshotMode(true))
+            XCTAssertNotNil(registry.setRecordingMode(true))
             XCTAssertNil(registry.bindings[id])
-            XCTAssertNil(registry.setSnapshotMode(false))
+            XCTAssertNil(registry.setRecordingMode(false))
             system.rejected.remove(camera)
-            XCTAssertNil(registry.setSnapshotMode(true))
+            XCTAssertNil(registry.setRecordingMode(true))
             let index = try XCTUnwrap(system.registered[camera])
             var actions = [String]()
             registry.trigger = { action, _ in actions.append(action) }
             registry.receive(index, down: true)
             registry.receive(index, down: true)
-            XCTAssertNil(registry.setSnapshotMode(false))
+            XCTAssertNil(registry.setRecordingMode(false))
             XCTAssertNil(system.registered[camera])
             registry.receive(index, down: true)
             XCTAssertEqual(actions, [id])
 
-            XCTAssertNil(registry.setSnapshotMode(true))
+            XCTAssertNil(registry.setRecordingMode(true))
             registry.assign(id, nil)
             XCTAssertNil(system.registered[camera])
             XCTAssertEqual(registry.buttonTitle(id), "未设置")
