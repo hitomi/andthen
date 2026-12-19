@@ -33,7 +33,18 @@
 
 ## 验证
 
-在项目根目录按改动选择相关测试，再运行全套。下列命令可分别执行。
+开发过程中按改动范围和风险选择验证方式。同一轮迭代可以多次交付试用包，无需每次都跑全量测试。
+
+| 改动范围 | 验证方式 |
+| --- | --- |
+| 仅修改文档 | 核对内容、链接和差异，运行 `git diff --check` |
+| 仅调整 UI 外观 | 编译并查看受影响的界面，检查相关交互状态。需要用户确认的视觉细节，等确认后再考虑补充回归测试 |
+| 单个功能或缺陷修复 | 复现问题，运行覆盖该功能和相关边界的测试 |
+| 共用组件或跨模块改动 | 沿调用链检查受影响的模块，运行相关测试并验证模块间的衔接 |
+
+一批功能完成、准备集中验收时，运行一次全量测试 `swift test -j 6`。发布前确认候选版本已通过全量测试，并完成实机验收和签名检查。同一版本已有全量结果时可直接复用。
+
+在项目根目录按需选择下列命令。若发现影响超出预期，再扩大验证范围。
 
 ```sh
 swift test --filter BrowserCopyBoundaryTests
@@ -41,7 +52,6 @@ swift test --filter 'ScriptTipTests|AITip|AITextTip'
 swift test --filter RecordingSelectionTests
 swift test --filter PinWindowLifecycleTests
 swift test --filter ArchivePreviewTests
-swift test -j 6
 ```
 
 测试使用临时资料库、独立剪贴板和合成数据。图片样本由 `Tests/AndThenTests/SampleImages.swift` 生成。归档回归要实际覆盖多卷、重复图片、分页、离线检索和重新接回。无需保存验收截图。
@@ -50,6 +60,8 @@ swift test -j 6
 
 ```sh
 ANDTHEN_TEST_OLLAMA=1 swift test --filter OllamaTests
+ANDTHEN_TEST_VISIBLE_PANELS=1 swift test --filter FloatingGlassTests
+# 集中验收时按需运行带额外环境的全量测试
 ANDTHEN_TEST_VISIBLE_PANELS=1 ANDTHEN_TEST_OLLAMA=1 swift test -c release -j 6
 ```
 
