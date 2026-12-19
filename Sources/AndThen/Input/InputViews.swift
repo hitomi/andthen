@@ -156,14 +156,9 @@ struct QuickMenu: View {
                             Spacer(minLength: 0)
                         }
                         if cycle == nil {
-                            Button {
+                            ToolbarIconButton("打开历史详情，检查内容与粘贴格式", "clock.arrow.circlepath") {
                                 input.history(input.active?.id, keep: true)
-                            } label: {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.system(size: 15)).frame(width: 30, height: 30)
-                            }
-                            .buttonStyle(FloatingActionStyle()).accessibilityLabel("历史详情")
-                            .help("打开历史详情，检查内容与粘贴格式")
+                            }.accessibilityLabel("历史详情")
                         }
                     }.padding(.leading, 6)
                 } else if let cycle {
@@ -272,7 +267,7 @@ struct PasteProgress: View {
                     }.frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
-        }.controlSize(.small).padding(10).floatingGlass()
+        }.controlSize(.small).padding(10).floatingToolbar(radius: 18)
     }
 }
 
@@ -307,12 +302,7 @@ struct HistoryView: View {
     @FocusState private var focused: Bool
     private func controls(compact: Bool) -> some View {
         HStack(spacing: compact ? 8 : 12) {
-            Button("关闭历史", systemImage: "xmark.circle.fill") { input.close() }.help("关闭历史").labelStyle(
-                .iconOnly
-            )
-            .buttonStyle(
-                .plain
-            ).foregroundStyle(.secondary)
+            ToolbarIconButton("关闭历史", "xmark.circle.fill") { input.close() }
             if !compact { Text("剪贴板历史").font(.headline).fixedSize() }
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -336,7 +326,7 @@ struct HistoryView: View {
                 ForEach(["全部", "文本", "图片", "文件", "收藏"], id: \.self) { Text($0) }
             }.labelsHidden().frame(width: compact ? 76 : 100)
             Button(input.plans == nil ? "多选" : "取消多选") { input.plans = input.plans == nil ? [] : nil }
-            Menu {
+            ToolbarMenu("更多", symbol: "ellipsis.circle") {
                 if input.historyFiltered {
                     Button("删除当前筛选结果…", role: .destructive) { input.clearHistory(.matches) }
                         .disabled(input.snapshot.isEmpty)
@@ -344,10 +334,7 @@ struct HistoryView: View {
                 }
                 Button("清空全部剪贴板历史…", role: .destructive) { input.clearHistory(.all) }
                     .disabled(input.snapshot.isEmpty && !input.historyFiltered)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多").accessibilityLabel(
-                "更多")
+            }
         }.padding(.horizontal, compact ? 12 : 17).frame(height: compact ? 46 : 56)
     }
     private var sidebar: some View {
@@ -421,39 +408,34 @@ struct HistoryView: View {
     }
     @ViewBuilder private func detail(_ item: LibraryItem, compact: Bool) -> some View {
         let e = input.event(item)
-        HStack(spacing: compact ? 6 : 15) {
-            Button(
-                item.pinned == nil ? "置顶" : "取消置顶",
-                systemImage: item.pinned == nil ? "arrow.up.to.line" : "arrow.down.from.line",
-                action: input.historyAction(for: item) { $0.mark($1, star: false) }
-            ).help(item.pinned == nil ? "置顶" : "取消置顶")
-            Button(item.favorite ? "取消收藏" : "收藏", systemImage: item.favorite ? "heart.fill" : "heart",
-                action: input.historyAction(for: item) { $0.mark($1, star: true) }).help(item.favorite ? "取消收藏" : "收藏")
+        HStack(spacing: compact ? 3 : 6) {
+            ToolbarIconButton(item.pinned == nil ? "置顶" : "取消置顶",
+                              item.pinned == nil ? "arrow.up.to.line" : "arrow.down.from.line",
+                              action: input.historyAction(for: item) { $0.mark($1, star: false) })
+            ToolbarIconButton(item.favorite ? "取消收藏" : "收藏", item.favorite ? "heart.fill" : "heart",
+                              action: input.historyAction(for: item) { $0.mark($1, star: true) })
             Spacer(minLength: 0)
             if item.filePaths.isEmpty {
-                Button("贴屏", systemImage: "pin", action: input.historyCommand(.pin, for: item)).help("贴屏")
+                ToolbarIconButton("贴屏", "pin", action: input.historyCommand(.pin, for: item))
                 if item.imageID != nil {
-                    Button("AI 模板", systemImage: "sparkles",
-                           action: input.historyCommand(.ai(nil), for: item)).help("AI 模板")
+                    ToolbarIconButton("AI 模板", "sparkles", action: input.historyCommand(.ai(nil), for: item))
                 } else {
-                    Button("保存为笔记", systemImage: "square.and.pencil",
-                           action: input.historyCommand(.note, for: item)).help("保存为笔记")
+                    ToolbarIconButton("保存为笔记", "square.and.pencil", action: input.historyCommand(.note, for: item))
                 }
-                Button(item.imageID == nil ? "生成二维码" : "识别二维码", systemImage: "qrcode",
-                       action: input.historyCommand(.qr, for: item))
-                    .help(item.imageID == nil ? "生成二维码" : "识别二维码")
+                ToolbarIconButton(item.imageID == nil ? "生成二维码" : "识别二维码", "qrcode",
+                                  action: input.historyCommand(.qr, for: item))
             } else {
                 if item.isVideo {
-                    Button("贴视频", systemImage: "pin", action: input.historyCommand(.pin, for: item)).help("贴视频")
+                    ToolbarIconButton("贴视频", "pin", action: input.historyCommand(.pin, for: item))
                 }
-                Menu("路径操作") {
+                ToolbarMenu("处理完整路径文本") {
                     ClipboardPathActions(files: item.filePaths) { input.historyCommand($0, for: item) }
-                }.menuStyle(.borderlessButton).fixedSize().help("处理完整路径文本")
+                } label: { Text("路径操作") }
             }
             if input.plans == nil {
-                Button("删除记录", systemImage: "trash", action: input.historyAction(for: item) { $0.remove = [$1.id] }).help("删除记录")
+                ToolbarIconButton("删除记录", "trash", action: input.historyAction(for: item) { $0.remove = [$1.id] })
             }
-        }.labelStyle(.iconOnly).buttonStyle(.borderless).font(.title3).padding(.horizontal, compact ? 12 : 18)
+        }.padding(.horizontal, compact ? 12 : 18)
             .padding(.top, compact ? 10 : 16)
         ScrollView {
             VStack(alignment: .leading, spacing: compact ? 9 : 14) {
@@ -596,10 +578,7 @@ struct HistoryView: View {
             Button("设置直接粘贴权限…") { input.requestAccessibility() }.buttonStyle(.link)
                 .help("开启后，请从原输入位置重新打开历史。")
         } else {
-            Text(
-                input.failure
-                    ?? (input.hasSequence ? "请先结束当前队列" : input.canPaste ? input.targetName : "没有可用的粘贴目标")
-            )
+            Text(input.hasSequence ? "请先结束当前队列" : input.canPaste ? input.targetName : "没有可用的粘贴目标")
             .lineLimit(2).font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -649,6 +628,7 @@ struct HistoryView: View {
             columns(size: proxy.size)
         }
         .floatingGlass(radius: 20, interactive: false).disabled(!input.remove.isEmpty)
+        .floatingFeedback(input.historyNeedsAccessibility ? nil : input.failure)
         .overlay { deletion }.clipShape(RoundedRectangle(cornerRadius: 20))
     }
     private func columns(size: CGSize) -> some View {

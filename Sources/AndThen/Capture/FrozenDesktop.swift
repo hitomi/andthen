@@ -15,6 +15,18 @@ struct CaptureScreen: Codable, Equatable, Sendable {
         self.rotation = rotation
         self.identity = identity ?? String(id)
     }
+    /// Match the top-left sampling convention used by sourcePixels and
+    /// ScreenCaptureKit, including ties on screens with negative origins.
+    func alignedFrame(_ rect: CGRect) -> CGRect {
+        guard !rect.isEmpty, scale > 0 else { return rect }
+        let w = max(1, roundedPixel(rect.width * scale))
+        let h = max(1, roundedPixel(rect.height * scale))
+        let left = roundedPixel((rect.midX - frame.minX) * scale - w / 2)
+        let top = roundedPixel((frame.maxY - rect.midY) * scale - h / 2)
+        return CGRect(x: frame.minX + left / scale, y: frame.maxY - (top + h) / scale,
+                      width: w / scale, height: h / scale)
+    }
+
     static func sameLayout(_ saved: [CaptureScreen], _ current: [CaptureScreen]) -> Bool {
         // NSScreen can change enumeration order without changing any pixels.
         saved.count == current.count && Set(saved.map(\.id)).count == saved.count
@@ -148,7 +160,7 @@ struct FrozenDisplay {
     // without layer geometry must conservatively be treated as fully changed.
     fileprivate(set) var pinPixels: [CGRect]? = nil
     var scale: CGFloat { CGFloat(image.width) / screen.frame.width }
-    private var verticalScale: CGFloat { CGFloat(image.height) / screen.frame.height }
+    fileprivate var verticalScale: CGFloat { CGFloat(image.height) / screen.frame.height }
     func frame(_ pins: Bool) -> CGImage { pins ? (withPins ?? image) : image }
     func localRect(_ global: CGRect) -> CGRect {
         global.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
@@ -196,7 +208,7 @@ struct FrozenDisplay {
         ctx.translateBy(x: -screen.frame.minX, y: -screen.frame.minY)
         for layer in local {
             ctx.setAlpha(layer.alpha)
-            ctx.draw(layer.image, in: layer.rect)
+            ctx.drawRaster(layer.image, in: layer.rect)
         }
         guard let composite = ctx.makeImage() else { throw CaptureError.invalidImage }
         let toPixels = CGAffineTransform(scaleX: scale, y: verticalScale)
@@ -296,6 +308,33 @@ struct FrozenDesktop {
             let source = part.sourcePixels(box, output: target.size, outputScale: scale)
             return Tile(display: part, source: source, target: target)
         }
+    }
+
+    // A selection can cross displays with different scales. Map each integer
+    // crop tile back to its own screen, using the same edges as the PNG.
+    struct PreviewTile {
+        let screen: CGRect
+        let pixels: CGRect       // bottom-up portion of the composite
+        let destination: CGRect  // global points, snapped to this screen's pixels
+
+        func canvasFrame(size: CGSize) -> CGRect {
+            let sx = destination.width / pixels.width
+            let sy = destination.height / pixels.height
+            return CGRect(x: destination.minX - pixels.minX * sx, y: destination.minY - pixels.minY * sy,
+                          width: size.width * sx, height: size.height * sy)
+        }
+    }
+
+    func previewTiles(_ rect: CGRect) -> [CGDirectDisplayID: PreviewTile] {
+        var result: [CGDirectDisplayID: PreviewTile] = [:]
+        for tile in tiles(rect) {
+            let display = tile.display, screen = display.screen
+            let local = tile.native.applying(CGAffineTransform(scaleX: 1 / display.scale, y: 1 / display.verticalScale))
+            let destination = local.alignedToPixels(scale: screen.scale)
+                .offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+            result[screen.id] = PreviewTile(screen: screen.frame, pixels: tile.target, destination: destination)
+        }
+        return result
     }
 
     func pinsAffectCrop(_ rect: CGRect) -> Bool {

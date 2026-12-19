@@ -318,7 +318,8 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         let view = tools.contentView
         let size = view?.fittingSize ?? CGSize(width: 290, height: 40)
         guard let screen = PinScreen.best(for: panel.frame, screens: screens()) else { return }
-        tools.setFrame(screen.toolbar(size: size, anchor: panel.frame), display: true)
+        let target = screen.toolbar(size: size, anchor: panel.frame)
+        if tools.frame != target { tools.setFrame(target, display: true) }
         // A separate accessory keeps the close target independent of pin
         // opacity, text dragging, color sampling and captured content.
         guard !editing, !state.folded, !state.hidden, !panel.ignoresMouseEvents, !moving else {
@@ -339,7 +340,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
             control.orderOut(nil)
             return
         }
-        control.setFrame(frame, display: true)
+        if control.frame != frame { control.setFrame(frame, display: true) }
         control.presentFloatingControls()
     }
 
@@ -427,7 +428,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         var frame = panel.frame
         frame.origin.y = frame.maxY - size.height
         frame.size = size
-        let fitted = screen.fit(frame)
+        let fitted = screen.pixelAligned(screen.fit(frame))
         guard fitted != panel.frame else { return }
         panel.setFrame(fitted, display: true)
         if moving { motionFrame = panel.frame }

@@ -8,6 +8,11 @@ import SwiftUI
     private let surface: CaptureEditorSurface
     private let bar: NSHostingView<CaptureFloatingBar>
 
+    private let inspectorButton = NSButton()
+    private let inspector: NSView
+    private var inspectorWidth: NSLayoutConstraint!
+    private var wantsInspector = true
+
     private let zoomControl = NSSegmentedControl()
     private let zoomLevels: [CGFloat] = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8, 16]
     var displayScale: CGFloat { surface.displayScale }
@@ -16,9 +21,12 @@ import SwiftUI
         self.owner = owner
         surface = CaptureEditorSurface(owner: owner, image: image)
         bar = NSHostingView(rootView: CaptureFloatingBar(owner: owner, compact: false, windowed: true))
+        let properties = NSHostingView(rootView: owner.canvas.map { CaptureEditorInspector(owner: owner, canvas: $0) })
+        let tools = NSHostingView(rootView: owner.canvas.map { CaptureEditorTools(owner: owner, canvas: $0) })
+        inspector = properties
         let area = screen.visibleFrame
-        let width = min(max(680, image.width / screen.backingScaleFactor + 32), 1080, area.width * 0.86)
-        let height = min(max(320, (width - 32) * image.height / image.width + 90), 820, area.height * 0.78)
+        let width = min(max(1000, image.width / screen.backingScaleFactor + 368), 1320, area.width * 0.86)
+        let height = min(max(640, (width - 368) * image.height / image.width + 90), 880, area.height * 0.82)
         let size = CGSize(width: width, height: height)
         super.init(contentRect: CGRect(origin: .zero, size: size),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -29,25 +37,39 @@ import SwiftUI
         let center = CGPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
         setFrameOrigin(center)
         guard let root = contentView else { return }
-        root.addSubview(surface)
-        root.addSubview(bar)
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        surface.translatesAutoresizingMaskIntoConstraints = false
+        tools.sizingOptions = []
+        properties.sizingOptions = []
+        bar.sizingOptions = []
+        for view: NSView in [surface, tools, inspector, bar] {
+            root.addSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+        }
+        inspectorWidth = inspector.widthAnchor.constraint(equalToConstant: 284)
         NSLayoutConstraint.activate([
-            bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            bar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -7),
-            surface.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            surface.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            bar.heightAnchor.constraint(equalToConstant: 48),
+            tools.topAnchor.constraint(equalTo: root.topAnchor),
+            tools.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            tools.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            tools.widthAnchor.constraint(equalToConstant: 48),
+            inspector.topAnchor.constraint(equalTo: root.topAnchor),
+            inspector.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            inspector.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            inspectorWidth,
+            surface.leadingAnchor.constraint(equalTo: tools.trailingAnchor),
+            surface.trailingAnchor.constraint(equalTo: inspector.leadingAnchor),
             surface.topAnchor.constraint(equalTo: root.topAnchor),
             surface.bottomAnchor.constraint(equalTo: bar.topAnchor)
         ])
-        installZoomControl()
+        installTitlebarControls()
         delegate = self
         updateTools()
         root.layoutSubtreeIfNeeded()
     }
 
-    private func installZoomControl() {
+    private func installTitlebarControls() {
         zoomControl.segmentCount = 3
         zoomControl.trackingMode = .momentary
         zoomControl.segmentStyle = .texturedRounded
@@ -73,14 +95,35 @@ import SwiftUI
         zoomControl.setMenu(menu, forSegment: 1)
         zoomControl.setShowsMenuIndicator(true, forSegment: 1)
         zoomControl.sizeToFit()
+        inspectorButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: "标注样式与画布")
+        inspectorButton.bezelStyle = .texturedRounded
+        inspectorButton.setButtonType(.pushOnPushOff)
+        inspectorButton.imagePosition = .imageOnly
+        inspectorButton.target = self
+        inspectorButton.action = #selector(toggleInspector)
+        inspectorButton.toolTip = "标注样式与画布"
+        inspectorButton.sizeToFit()
+        inspectorButton.setFrameOrigin(NSPoint(x: zoomControl.frame.width + 10, y: 0))
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
-        let container = NSView(frame: CGRect(x: 0, y: 0, width: zoomControl.frame.width + 10,
-                                              height: zoomControl.frame.height))
-        zoomControl.autoresizingMask = [.minYMargin, .maxYMargin]
-        container.addSubview(zoomControl)
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: inspectorButton.frame.maxX + 10,
+                                              height: max(zoomControl.frame.height, inspectorButton.frame.height)))
+        for control in [zoomControl as NSControl, inspectorButton] {
+            control.autoresizingMask = [.minYMargin, .maxYMargin]
+            container.addSubview(control)
+        }
         accessory.view = container
         addTitlebarAccessoryViewController(accessory)
+    }
+
+    @objc private func toggleInspector() {
+        wantsInspector = inspector.isHidden
+        if wantsInspector && contentLayoutRect.width < 640 {
+            var expanded = frame
+            expanded.size.width += 680 - contentLayoutRect.width
+            setFrame(constrainFrameRect(expanded, to: screen), display: true)
+        }
+        updateTools()
     }
 
     fileprivate func updateZoomControl() {
@@ -136,11 +179,20 @@ import SwiftUI
     }
 
     private func updateTools() {
-        let compact = contentLayoutRect.width < 600
+        let show = wantsInspector && contentLayoutRect.width >= 640
+        inspectorButton.state = show ? .on : .off
+        inspector.isHidden = !show
+        inspectorWidth.constant = show ? 284 : 0
+        let compact = contentLayoutRect.width < 590
         if bar.rootView.compact != compact { bar.rootView.compact = compact }
     }
 
-    func redraw() { surface.needsDisplay = true }
+    func redraw() { surface.updateFrameStyle() }
+    func refreshCursor() { invalidateCursorRects(for: surface) }
+
+    func outputPixel(at point: CGPoint) -> CGPoint? {
+        surface.outputPixel(at: convertPoint(fromScreen: point))
+    }
     func windowDidResize(_ notification: Notification) {
         owner?.canvas?.dismissSizeHint()
         updateTools()
@@ -159,11 +211,14 @@ import SwiftUI
 @MainActor private final class CaptureEditorSurface: NSView {
     private weak var owner: CaptureController?
     private let image: CGSize
+    private var style: CaptureBeauty?
+    private var layoutSize: CGSize { style?.outputSize(for: image) ?? image }
     private var tracking: NSTrackingArea?
 
     init(owner: CaptureController, image: CGSize) {
         self.owner = owner
         self.image = image
+        style = owner.canvas?.frameStyle
         super.init(frame: .zero)
         clipsToBounds = true
     }
@@ -175,30 +230,43 @@ import SwiftUI
     private var offset = CGPoint.zero
     private var backing: CGFloat { window?.backingScaleFactor ?? 1 }
     private var fit: CGFloat {
-        min(max(1, bounds.width - 32) / image.width, max(1, bounds.height - 20) / image.height) * backing
+        min(max(1, bounds.width - 32) / layoutSize.width, max(1, bounds.height - 20) / layoutSize.height) * backing
     }
     var minimum: CGFloat { min(0.1, fit) }
     var maximum: CGFloat { max(16, fit) }
     var displayScale: CGFloat { fixedScale ?? fit }
-    private var imageRect: CGRect {
+    private var outputRect: CGRect {
         let factor = displayScale / backing
-        let size = CGSize(width: image.width * factor, height: image.height * factor)
-        var origin = CGPoint(x: bounds.midX + offset.x - size.width / 2, y: bounds.midY + offset.y - size.height / 2)
-        if displayScale == 1 {
-            origin.x = (origin.x * backing).rounded() / backing
-            origin.y = (origin.y * backing).rounded() / backing
-        }
-        return CGRect(origin: origin, size: size)
+        let size = CGSize(width: layoutSize.width * factor, height: layoutSize.height * factor)
+        let origin = CGPoint(x: bounds.midX + offset.x - size.width / 2, y: bounds.midY + offset.y - size.height / 2)
+        return CGRect(origin: origin, size: size).alignedToPixels(scale: backing)
+    }
+
+    // Input, text editing and sampling share the very same snapped source rect.
+    private var imageRect: CGRect {
+        let outer = outputRect
+        guard let layout = try? style?.layout(for: image) else { return outer }
+        let sx = outer.width / layout.size.width, sy = outer.height / layout.size.height
+        return CGRect(x: outer.minX + layout.source.minX * sx, y: outer.minY + layout.source.minY * sy,
+                      width: image.width * sx, height: image.height * sy).alignedToPixels(scale: backing)
+    }
+
+    func updateFrameStyle() {
+        let next = owner?.canvas?.frameStyle
+        if style != next {
+            style = next
+            refresh()
+        } else { needsDisplay = true }
     }
 
     func zoom(to value: CGFloat?, around point: CGPoint? = nil) {
         guard owner?.canvas?.isDraggingMark != true else { return }
         guard value?.isFinite != false else { return }
         owner?.canvas?.dismissSizeHint()
-        let old = imageRect
+        let old = outputRect
         fixedScale = value.map { min(maximum, max(minimum, $0)) }
         let anchor = point ?? CGPoint(x: bounds.midX, y: bounds.midY)
-        let ratio = imageRect.width / old.width
+        let ratio = outputRect.width / old.width
         offset = CGPoint(x: anchor.x - bounds.midX + (old.midX - anchor.x) * ratio,
                          y: anchor.y - bounds.midY + (old.midY - anchor.y) * ratio)
         refresh()
@@ -211,7 +279,7 @@ import SwiftUI
     override func scrollWheel(with event: NSEvent) {
         if owner?.adjustSize(event, host: self) == true { return }
         guard owner?.canvas?.isDraggingMark != true, owner?.busy != true, owner?.picking != true,
-              imageRect.width > bounds.width || imageRect.height > bounds.height else { return }
+              outputRect.width > bounds.width || outputRect.height > bounds.height else { return }
         owner?.canvas?.dismissSizeHint()
         let delta: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 16
         offset.x += event.scrollingDeltaX * delta
@@ -220,7 +288,7 @@ import SwiftUI
     }
 
     func refresh() {
-        let rect = imageRect
+        let rect = outputRect
         let dx = max(0, (rect.width - bounds.width) / 2)
         let dy = max(0, (rect.height - bounds.height) / 2)
         offset.x = min(dx, max(-dx, offset.x))
@@ -246,7 +314,23 @@ import SwiftUI
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        owner?.canvas?.drawImage(in: context, frame: imageRect)
+        NSColor.underPageBackgroundColor.setFill()
+        dirtyRect.fill()
+        let source = imageRect
+        guard !source.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        if let style, let layout = try? style.layout(for: image) {
+            let outer = outputRect
+            let transform = CGAffineTransform(translationX: outer.minX, y: outer.minY)
+                .scaledBy(x: outer.width / layout.size.width, y: outer.height / layout.size.height)
+            context.clip(to: outer)
+            context.concatenate(transform)
+            let inverse = transform.inverted()
+            style.drawBackdrop(in: context, size: layout.size, source: source.applying(inverse), scale: displayScale)
+            context.concatenate(inverse)
+        }
+        owner?.canvas?.drawImage(in: context, frame: source)
     }
 
     override func updateTrackingAreas() {
@@ -258,7 +342,19 @@ import SwiftUI
         tracking = area
     }
 
-    override func resetCursorRects() { addCursorRect(imageRect.intersection(bounds), cursor: .crosshair) }
+    func outputPixel(at windowPoint: CGPoint) -> CGPoint? {
+        let point = convert(windowPoint, from: nil)
+        let rect = outputRect
+        guard bounds.contains(point), rect.contains(point) else { return nil }
+        let x = min(layoutSize.width - 1, floor((point.x - rect.minX) * layoutSize.width / rect.width))
+        let y = min(layoutSize.height - 1, floor((point.y - rect.minY) * layoutSize.height / rect.height))
+        return CGPoint(x: x, y: layoutSize.height - 1 - y)
+    }
+
+    override func resetCursorRects() {
+        let rect = owner?.picking == true ? outputRect : imageRect
+        addCursorRect(rect.intersection(bounds), cursor: .crosshair)
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseMoved(with event: NSEvent) { owner?.hover(event) }
     override func mouseExited(with event: NSEvent) { owner?.hideEditorLoupe() }

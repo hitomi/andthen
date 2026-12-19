@@ -120,18 +120,22 @@ import SwiftUI
             c.setFillColor(NSColor.windowBackgroundColor.cgColor)
             c.fill(bounds)
         } else {
-            c.draw(display.frame(controller.includePins), in: bounds)
+            c.drawRaster(display.frame(controller.includePins), in: bounds)
         }
         // Hover and uncropped drags are entirely composited by the snap layer.
         guard let selection = controller.selection else { return }
         let global = controller.preview ?? selection
-        let selected = display.localRect(global)
+        let selected = display.localRect(display.screen.alignedFrame(global))
         let piece = selected.intersection(bounds)
-        if !piece.isEmpty {
-            // Keep active masks and annotations anchored to the same pixels during a crop drag.
+        if !piece.isEmpty, let canvas = controller.canvas, controller.historical || canvas.needsMarkupPreview {
+            // During a drag keep annotations anchored to the accepted crop.
             c.saveGState()
             c.clip(to: piece)
-            controller.canvas?.drawImage(in: c, frame: display.localRect(selection))
+            if controller.historical {
+                canvas.drawImage(in: c, frame: selected)
+            } else if let tile = controller.previewTiles[display.screen.id] {
+                canvas.drawImage(in: c, frame: display.localRect(tile.destination), source: tile.pixels)
+            }
             c.restoreGState()
         }
         if !controller.historical {
@@ -362,18 +366,30 @@ enum CaptureBarPlacement {
     }
 }
 
-private struct CaptureMenuLabel: View {
-    @Environment(\.onClearGlass) private var clear
-
+/// A 16 pt floppy disk matching the toolbar's monochrome symbols.
+struct CaptureSaveIcon: View {
     var body: some View {
-        Image(systemName: "ellipsis").font(.system(size: 17, weight: .medium))
-            .foregroundStyle(clear ? Color.white : .primary)
-            .frame(width: 30, height: 30).contentShape(Circle())
+        Path { path in
+            path.move(to: CGPoint(x: 2, y: 1))
+            path.addLine(to: CGPoint(x: 11, y: 1))
+            path.addLine(to: CGPoint(x: 15, y: 5))
+            path.addLine(to: CGPoint(x: 15, y: 14))
+            path.addQuadCurve(to: CGPoint(x: 14, y: 15), control: CGPoint(x: 15, y: 15))
+            path.addLine(to: CGPoint(x: 2, y: 15))
+            path.addQuadCurve(to: CGPoint(x: 1, y: 14), control: CGPoint(x: 1, y: 15))
+            path.addLine(to: CGPoint(x: 1, y: 2))
+            path.addQuadCurve(to: CGPoint(x: 2, y: 1), control: CGPoint(x: 1, y: 1))
+            path.closeSubpath()
+            path.addLines([CGPoint(x: 4, y: 1), CGPoint(x: 4, y: 6), CGPoint(x: 10, y: 6), CGPoint(x: 10, y: 1)])
+            path.addLines([CGPoint(x: 4, y: 15), CGPoint(x: 4, y: 10), CGPoint(x: 12, y: 10), CGPoint(x: 12, y: 15)])
+        }
+        .stroke(style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+        .frame(width: 16, height: 16)
+        .accessibilityHidden(true)
     }
 }
 
 struct CaptureFloatingBar: View {
-    @Environment(\.colorScheme) private var hostScheme
     @ObservedObject var owner: CaptureController
     var compact: Bool
     var overDimmedDesktop = false
@@ -396,7 +412,13 @@ struct CaptureFloatingBar: View {
         return hint
     }
     var body: some View {
-        controls
+        Group {
+            if windowed, let canvas = owner.canvas {
+                CaptureEditorActions(owner: owner, canvas: canvas, compact: compact, busy: showProgress)
+            } else {
+                controls
+            }
+        }
             .task(id: owner.busy) {
                 showProgress = false
                 guard owner.busy else { return }
@@ -405,55 +427,66 @@ struct CaptureFloatingBar: View {
                 showProgress = owner.busy
             }
     }
+    private var actionWidth: CGFloat { compact ? 26 : 28 }
+    private var separator: some View {
+        Divider().frame(height: 20).padding(.horizontal, compact ? 0 : 1)
+    }
+
     private var controls: some View {
-        HStack(spacing: compact ? 1 : 2) {
-            if !windowed || owner.picking {
-                CaptureIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
-                    owner.escape(cancel: !owner.picking)
-                }
+        HStack(spacing: 0) {
+            ToolbarIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
+                owner.escape(cancel: !owner.picking)
             }
             if let canvas = owner.canvas, !owner.picking {
-                if !windowed { Divider().frame(height: 20) }
+                separator
                 MarkupToolbar(canvas: canvas, compact: compact, useCaptureLayout: true,
-                              reserveCorrection: true, prefs: owner.preferences)
-                Divider().frame(height: 20)
+                              showsCorrectionButton: true, spacing: 0, prefs: owner.preferences)
+                    .environment(\.toolbarButtonWidth, compact ? 26 : 30)
+                separator
                 if !compact {
-                    CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) {
-                        owner.togglePicker()
-                    }
-                    CaptureIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
-                    CaptureIconButton("贴屏", "pin") { owner.commit(.pin) }
-                    CaptureIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                    ToolbarIconButton(pickerTitle, "eyedropper") { owner.togglePicker() }
+                    ToolbarIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
+                    ToolbarIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
                 }
-                if !windowed && (!compact || !owner.historical) {
-                    CaptureIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
-                }
-                if !owner.historical {
-                    CaptureIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "record.circle") {
-                        owner.chooseRecording()
+                let showEditor = !compact || !owner.historical
+                ToolbarMenu("更多操作") {
+                    if compact {
+                        Button(pickerTitle, systemImage: "eyedropper") { owner.togglePicker() }
+                        Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
                     }
-                }
-                Menu {
-                    if !windowed && compact && owner.historical {
-                        Button("在窗口中编辑") { owner.detachSelection() }
+                    Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
+                    if compact {
+                        Button("AI 模板…", systemImage: "sparkles") { owner.commit(.ai) }
                     }
-                    Button("复制识别文字") { owner.recognize(qr: false) }
-                    Button("识别二维码") { owner.recognize(qr: true) }
-                    Button(pickerTitle) { owner.togglePicker() }
-                    Button("AI 模板…") { owner.commit(.ai) }
+                    if !showEditor {
+                        Divider()
+                        Button("在窗口中编辑", systemImage: "macwindow.badge.plus") { owner.detachSelection() }
+                    }
                     if !owner.historical {
-                        Button(owner.includePins ? "排除贴窗" : "包含贴窗") { owner.togglePins() }
+                        Divider()
+                        Button(owner.includePins ? "排除贴窗" : "包含贴窗",
+                               systemImage: owner.includePins ? "pin.slash" : "pin") { owner.togglePins() }
                     }
                     Divider()
-                    Button("贴屏") { owner.commit(.pin) }
-                    Button("收入资料库") { owner.commit(.save) }
-                    Button("另存为 PNG…") { owner.commit(.export) }
-                    Button("美化截图…") { owner.openBeauty() }
-                } label: {
-                    CaptureMenuLabel()
+                    Button("收入资料库", systemImage: "tray.and.arrow.down") { owner.commit(.save) }
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
-                .accessibilityLabel("更多操作")
+                if showEditor || !owner.historical {
+                    separator
+                    if !owner.historical {
+                        ToolbarIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "video") {
+                            owner.chooseRecording()
+                        }
+                    }
+                    if showEditor {
+                        ToolbarIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
+                    }
+                }
+                separator
+                ToolbarIconButton("贴屏", "pin") { owner.commit(.pin) }
+                Button { owner.commit(.export) } label: {
+                    CaptureSaveIcon().frame(width: actionWidth, height: 30)
+                }
+                .buttonStyle(ToolbarButtonStyle()).toolbarTooltip("保存文件…")
                 if showProgress {
                     ProgressView().controlSize(.small).frame(width: 30, height: 30)
                         .accessibilityLabel("正在处理截图")
@@ -466,21 +499,19 @@ struct CaptureFloatingBar: View {
                                 width: 30, height: 30
                             ).background(Color.accentColor, in: Circle())
                     }
-                    .buttonStyle(.plain).help("复制并保存 ↵").accessibilityLabel("复制并保存")
+                    .buttonStyle(.plain).toolbarTooltip("复制并保存", shortcut: "↵")
                 }
             } else {
                 Text(selectionHint)
                     .font(.callout).padding(.horizontal, 5)
-                CaptureIconButton(pickerTitle, "eyedropper", selected: owner.picking) { owner.togglePicker() }
+                ToolbarIconButton(pickerTitle, "eyedropper", selected: owner.picking) { owner.togglePicker() }
                 if !owner.historical {
-                    CaptureIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
+                    ToolbarIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
                 }
             }
         }
-        // Clear glass needs light glyphs, but native menus and popovers
-        // draw their own backgrounds and must use the window's appearance.
-        .environment(\.colorScheme, hostScheme)
-        .padding(4).floatingGlass(radius: 19, backdrop: backdrop).disabled(owner.busy)
-        .padding(7)
+        .environment(\.toolbarButtonWidth, actionWidth)
+        .padding(4).floatingToolbar(backdrop: backdrop).disabled(owner.busy)
+        .padding(.horizontal, compact ? 4 : 6).padding(.vertical, 7)
     }
 }

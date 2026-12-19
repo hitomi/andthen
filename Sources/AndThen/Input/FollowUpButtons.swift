@@ -40,14 +40,12 @@ struct FollowUpButtons: View {
         ForEach(list.toolbar.prefix(shown)) { item in
             Group {
                 if let field = item.singleChoice(language: input.targetLanguage()) {
-                    Menu { choices(field, for: item) } label: { label(item) }
-                        .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
+                    ToolbarMenu(description(item)) { choices(field, for: item) } label: { label(item) }
                 } else {
-                    Button(action: command(.followUp(item))) { label(item) }
+                    Button(action: command(.followUp(item))) { label(item) }.toolbarTooltip(description(item))
                 }
             }
             .accessibilityLabel(item.typeName + "，" + item.name)
-            .help(description(item))
         }
     }
 
@@ -83,12 +81,7 @@ struct FollowUpStrip: View {
                 let buttons = FollowUpButtons(input: input, list: list, shown: count, manage: manage, command: command)
                 HStack(spacing: 4) {
                     buttons
-                    Menu {
-                        buttons.overflow
-                    } label: {
-                        Image(systemName: "ellipsis").frame(width: 28, height: 30)
-                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .help("更多后续操作").accessibilityLabel("更多后续操作")
+                    ToolbarMenu("更多后续操作") { buttons.overflow }
                 }.fixedSize()
             }
         }

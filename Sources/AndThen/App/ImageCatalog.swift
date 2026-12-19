@@ -111,7 +111,12 @@ enum ImageProtection {
             if images.imageID != images.originalID {
                 _ = try CaptureBitmap.image(doc.original)
             }
-            let rect = CGRect(origin: .zero, size: image.captureSize)
+            if let source = marks.framedSourceSize {
+                guard try marks.frameStyle?.layout(for: source).size == image.captureSize else {
+                    throw CaptureError.invalidImage
+                }
+            }
+            let rect = CGRect(origin: .zero, size: marks.framedSourceSize ?? image.captureSize)
             let masked = marks.masks(size: rect.size)
             let terms =
                 ["\(image.width) × \(image.height) px"]

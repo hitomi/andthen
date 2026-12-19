@@ -218,7 +218,7 @@ struct LibraryActions: View {
                 model.mutate(item.id) { $0.favorite.toggle() }
             }
         }
-        Menu {
+        ToolbarMenu("更多操作") {
             if picture && !unavailable {
                 Button("导出 PNG…") { model.imageAction(item, .export) }
                 Button("重新识别文字") { model.recognize(item) }
@@ -233,15 +233,10 @@ struct LibraryActions: View {
             if !unavailable { Button("显示详情") { model.revealInspector(item) } }
             Divider()
             Button("删除…", role: .destructive) { model.requestDelete([item]) }
-        } label: {
-            Label("更多", systemImage: "ellipsis").frame(width: 30, height: 30)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
+        }
     }
     private func icon(_ title: String, _ icon: String, _ fn: @escaping () -> Void) -> some View {
-        Button(action: fn) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 16)).frame(width: 30, height: 30).contentShape(Rectangle())
-        }.help(title)
+        ToolbarIconButton(title, icon, action: fn)
     }
 }
 
@@ -355,7 +350,7 @@ struct LibraryDetail: View {
             HStack {
                 Spacer()
                 LibraryActions(model: model, item: item, plain: plain)
-                    .padding(.horizontal, 10).padding(.vertical, 5).floatingGlass(radius: 20)
+                    .padding(.horizontal, 10).padding(.vertical, 5).floatingToolbar(radius: 20)
                 Spacer()
             }
         }.padding(20)
@@ -630,18 +625,16 @@ private struct GalleryPicture: View {
                         Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary)
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if let message {
-                    HStack(spacing: 10) {
-                        Label(message, systemImage: "externaldrive.badge.exclamationmark")
-                            .textSelection(.enabled)
-                        Button("重新检查") { model.volumesChanged() }.fixedSize()
-                    }.controlSize(.small).fixedSize(horizontal: false, vertical: true)
-                }
+                    .overlay(alignment: .top) {
+                        if let message {
+                            FloatingFeedback(text: message, action: "重新检查", perform: model.volumesChanged)
+                                .padding(12)
+                        }
+                    }
                 if !stale {
                     LibraryActions(model: model, item: item, previewUnavailable: message != nil)
                         .disabled(message == nil && frame == nil)
-                        .padding(.horizontal, 10).padding(.vertical, 6).floatingGlass(radius: 21)
+                        .padding(.horizontal, 10).padding(.vertical, 6).floatingToolbar(radius: 21)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -675,10 +668,7 @@ struct LibraryPreview: View {
     @FocusState private var focused: Bool
 
     private func control(_ title: String, _ symbol: String, run: @escaping () -> Void) -> some View {
-        Button(action: run) {
-            Label(title, systemImage: symbol).labelStyle(.iconOnly).font(.body.weight(.medium))
-                .frame(width: 30, height: 30).contentShape(Circle())
-        }.buttonStyle(.plain).floatingGlass(radius: 15).help(title)
+        ToolbarIconButton(title, symbol, action: run).floatingToolbar(radius: 15)
     }
 
     var body: some View {
@@ -690,11 +680,9 @@ struct LibraryPreview: View {
                         control("关闭预览", "xmark") { model.preview = nil }
                         Text(item.caption).font(.headline).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        GlassEffectContainer(spacing: 6) {
-                            HStack(spacing: 8) {
-                                control("上一张", "chevron.left") { model.stepPreview(-1) }
-                                control("下一张", "chevron.right") { model.stepPreview(1) }
-                            }
+                        HStack(spacing: 8) {
+                            control("上一张", "chevron.left") { model.stepPreview(-1) }
+                            control("下一张", "chevron.right") { model.stepPreview(1) }
                         }
                     }
                     let request = LibraryPictureRequest(item)

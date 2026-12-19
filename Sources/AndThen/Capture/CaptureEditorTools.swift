@@ -1,0 +1,139 @@
+import SwiftUI
+
+/// A permanent tool rail leaves the image unobstructed, including during a stroke.
+struct CaptureEditorTools: View {
+    @ObservedObject var owner: CaptureController
+    @ObservedObject var canvas: MarkupCanvas
+
+    @State private var showingTools = false
+
+    private func select(_ tool: CaptureTool) {
+        showingTools = false
+        if owner.picking { owner.togglePicker() }
+        canvas.tool = canvas.tool == tool ? .select : tool
+    }
+
+    private func group(_ tools: [CaptureTool]) -> some View {
+        ForEach(tools) { tool in
+            ToolbarIconButton(owner.preferences.title(for: tool.rawValue), tool.symbol,
+                              selected: !owner.picking && canvas.tool == tool) { select(tool) }
+        }
+    }
+
+    private var divider: some View { Divider().padding(.vertical, 3) }
+
+    private var picker: some View {
+        ToolbarIconButton(owner.preferences.title(for: "取色"), "eyedropper", selected: owner.picking) {
+            owner.togglePicker()
+        }
+    }
+
+    private var fullRail: some View {
+        VStack(spacing: 3) {
+            group([.select, .pen, .text, .number])
+            divider
+            group([.rectangle, .oval, .line, .arrow, .measure])
+            divider
+            group([.mosaic, .blur, .mask])
+            divider
+            group([.spotlight, .lens, .watermark])
+            divider
+            picker
+        }
+    }
+
+    private var compactRail: some View {
+        GeometryReader { geometry in
+            let count = max(0, Int((geometry.size.height - 10) / 33) - 2)
+            let favorites = Array(owner.preferences.toolbarTools(compact: false).prefix(count))
+            let overflow = !owner.picking && !favorites.contains(canvas.tool)
+            VStack(spacing: 3) {
+                group(favorites)
+                ToolbarIconButton("更多标注", overflow ? canvas.tool.symbol : "square.grid.2x2", selected: overflow) {
+                    showingTools.toggle()
+                }
+                .popover(isPresented: $showingTools, arrowEdge: .trailing) {
+                    MarkupToolPicker(canvas: canvas, keys: owner.preferences.keys, activate: select)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+                divider
+                picker
+            }
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            fullRail.fixedSize()
+            compactRail
+        }
+        .frame(width: 32).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .disabled(owner.busy)
+        .overlay(alignment: .trailing) { Color(nsColor: .separatorColor).frame(width: 1) }
+    }
+}
+
+/// Editing commands stay on the left. Output destinations stay at the trailing edge.
+struct CaptureEditorActions: View {
+    @ObservedObject var owner: CaptureController
+    @ObservedObject var canvas: MarkupCanvas
+    let compact: Bool
+    let busy: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if owner.picking {
+                ToolbarIconButton("取消取色", "xmark") { owner.togglePicker() }
+                Text("点按复制颜色 · Esc 取消").foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                ToolbarIconButton("撤销", "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }
+                    .disabled(!canvas.canUndo)
+                ToolbarIconButton("重做", "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }
+                    .disabled(!canvas.canRedo)
+                ToolbarIconButton("删除标注", "trash", shortcut: "⌫") { canvas.deleteSelection() }
+                    .disabled(canvas.selected == nil)
+                ToolbarIconButton(canvas.correction.map { "修正为" + $0.rawValue } ?? "修正手绘形状",
+                                  "wand.and.stars") { canvas.acceptCorrection() }
+                    .disabled(canvas.correction == nil)
+                Spacer(minLength: 0)
+                if !compact {
+                    Text("\(Int(canvas.outputSize.width)) × \(Int(canvas.outputSize.height)) px")
+                        .monospacedDigit().font(.callout).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    ToolbarIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
+                    ToolbarIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                }
+                ToolbarMenu("更多操作") {
+                    if compact {
+                        Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
+                        Button("AI 模板…", systemImage: "sparkles") { owner.commit(.ai) }
+                    }
+                    Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
+                    Divider()
+                    Button("收入资料库", systemImage: "tray.and.arrow.down") { owner.commit(.save) }
+                }
+                Divider().frame(height: 20).padding(.horizontal, 4)
+                ToolbarIconButton("贴屏", "pin") { owner.commit(.pin) }
+                Button { owner.commit(.export) } label: {
+                    CaptureSaveIcon().frame(width: 30, height: 30)
+                }.buttonStyle(ToolbarButtonStyle()).toolbarTooltip("保存文件…")
+                Button { owner.commit(.copy) } label: {
+                    HStack(spacing: 5) {
+                        if busy { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "checkmark") }
+                        Text("复制并保存")
+                    }
+                    .frame(width: 96, height: 22)
+                }
+                .buttonStyle(.borderedProminent)
+                .toolbarTooltip("复制并保存", shortcut: "↵")
+                .padding(.leading, 4)
+            }
+        }
+        .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) { Color(nsColor: .separatorColor).frame(height: 1) }
+        .disabled(owner.busy)
+    }
+}

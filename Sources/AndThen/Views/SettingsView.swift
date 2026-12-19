@@ -183,6 +183,7 @@ struct SettingsView: View {
     @ObservedObject var prefs: Preferences
     @ObservedObject var keys: ShortcutRegistry
     @ObservedObject var ai: AIController
+    @State private var recordingIssue: String?
     var body: some View {
         Group {
             switch route.tab {
@@ -204,9 +205,11 @@ struct SettingsView: View {
                     }
                     Section("录屏") {
                         RecordingSettingsView(
-                            defaults: prefs.defaults, defaultFolder: workspace.trial ? workspace.store.root : nil)
+                            defaults: prefs.defaults, defaultFolder: workspace.trial ? workspace.store.root : nil,
+                            onIssue: { recordingIssue = $0 })
                     }
                 }.formStyle(.grouped)
+                    .floatingFeedback(recordingIssue, persistent: true) { recordingIssue = nil }
             case .ai: AISettingsView(controller: ai)
             case .privacy:
                 PrivacySettings(
@@ -267,11 +270,9 @@ struct GeneralSettings: View {
                 }
                 Toggle("后台录屏或 AI 回答完成时通知我", isOn: Binding(get: { notify }, set: setNotifications))
                     .disabled(requesting)
-                if !notificationIssue.isEmpty {
-                    Text(notificationIssue).font(.caption).foregroundStyle(.orange)
-                }
             }
         }.formStyle(.grouped)
+            .floatingFeedback(notificationIssue, persistent: true) { notificationIssue = "" }
     }
 
     private func setNotifications(_ enabled: Bool) {
@@ -365,12 +366,12 @@ private struct ShortcutSettings: View {
     let capture: CapturePreferences
     let motion: PinMotionPreferences
     @State private var showReset = false
+    @State private var shortcutIssue: String?
     private let cycle = GlobalAction.cycle.rawValue
     var body: some View {
         ScrollViewReader { proxy in
             Form {
                 Section {
-                    if let issue = keys.issues["全局"] { Text(issue).foregroundStyle(.red) }
                     ForEach(GlobalAction.allCases.filter { $0 != .cycle }, id: \.self) { action in
                         row(action.rawValue, action.rawValue)
                     }
@@ -398,9 +399,8 @@ private struct ShortcutSettings: View {
                         if keys.bindings[cycle] == nil, let previous = keys.cyclePreference {
                             Text("上次使用 \(previous.description)").font(.caption).foregroundStyle(.secondary)
                         }
-                        ShortcutPicker(registry: keys, id: cycle).frame(width: 120)
+                        picker(cycle, title: "循环选择并粘贴")
                     }
-                    if let issue = keys.issues[cycle] { Text(issue).foregroundStyle(.red).font(.caption) }
                     Text("设置快捷键即开启。按住修饰键，重复按主键切换，松开修饰键粘贴。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -420,6 +420,12 @@ private struct ShortcutSettings: View {
                     }
                 }
             }.formStyle(.grouped)
+                .floatingFeedback(shortcutIssue ?? keys.issues["全局"], persistent: shortcutIssue == nil) {
+                    shortcutIssue = nil
+                }
+                .onChange(of: keys.issues) { old, updated in
+                    shortcutIssue = updated.first { $0.key != "全局" && old[$0.key] != $0.value }?.value
+                }
                 .onChange(of: route.showEditKeys, initial: true) { _, requested in
                     guard requested else { return }
                     DispatchQueue.main.async {
@@ -437,14 +443,25 @@ private struct ShortcutSettings: View {
         }
     }
     private func row(_ title: String, _ id: String, symbol: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                if let symbol { Image(systemName: symbol).foregroundStyle(.secondary) }
-                Text(title).lineLimit(1).help(title)
-                Spacer()
-                ShortcutPicker(registry: keys, id: id).frame(width: 120).accessibilityLabel(title + "快捷键")
+        HStack {
+            if let symbol { Image(systemName: symbol).foregroundStyle(.secondary) }
+            Text(title).lineLimit(1).help(title)
+            Spacer()
+            picker(id, title: title)
+        }
+    }
+
+    private func picker(_ id: String, title: String) -> some View {
+        HStack(spacing: 4) {
+            Color.clear.frame(width: 18, height: 18).overlay {
+                if let issue = keys.issues[id] {
+                    Button { shortcutIssue = issue } label: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain).toolbarTooltip(issue)
+                }
             }
-            if let issue = keys.issues[id] { Text(issue).foregroundStyle(.red).font(.caption) }
+            ShortcutPicker(registry: keys, id: id).frame(width: 120).accessibilityLabel(title + "快捷键")
         }
     }
 }

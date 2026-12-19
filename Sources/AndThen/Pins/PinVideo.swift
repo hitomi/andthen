@@ -177,7 +177,7 @@ struct VideoControls: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            CaptureIconButton(playback.playing ? "暂停" : "播放", playback.playing ? "pause.fill" : "play.fill") {
+            ToolbarIconButton(playback.playing ? "暂停" : "播放", playback.playing ? "pause.fill" : "play.fill") {
                 playback.toggle()
             }
             if showsProgress {
@@ -194,10 +194,10 @@ struct VideoControls: View {
                 Text(time(scrub ?? playback.seconds)).font(.callout.monospacedDigit())
                     .frame(width: 60).help("总时长 " + time(playback.duration))
             }
-            CaptureIconButton(playback.muted ? "取消静音" : "静音", playback.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
+            ToolbarIconButton(playback.muted ? "取消静音" : "静音", playback.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
                 playback.toggleMute()
             }
-            CaptureIconButton("循环播放", "repeat", selected: playback.looping) {
+            ToolbarIconButton("循环播放", "repeat", selected: playback.looping) {
                 playback.looping.toggle()
             }
         }.disabled(playback.duration == 0)

@@ -38,7 +38,8 @@ import Combine
     var captureSource: CaptureDocument.Source = .frontmost
     private var markup: CaptureMarkup
     private var cached: CGImage?
-    private var past = [[CaptureMark]](), future = [[CaptureMark]]()
+    private var past = [CaptureMarkup](), future = [CaptureMarkup]()
+    private var frameEdit: (key: PartialKeyPath<CaptureBeauty>, revision: Int, time: TimeInterval)?
     private var watermark: Data?
     private var styleOrigin: [CaptureMark]?
     private var wheelEdit: (id: UUID, revision: Int, time: TimeInterval)?
@@ -68,9 +69,34 @@ import Combine
     var beauty: CaptureBeauty? {
         get { markup.beauty }
         set {
+            guard markup.beauty != newValue else { return }
             markup.beauty = newValue
-            changed()
+            if newValue == nil { markup.framedSourceSize = nil }
+            revision += 1
+            redraw()
         }
+    }
+    var frameStyle: CaptureBeauty? { markup.frameStyle }
+    var outputSize: CGSize { frameStyle?.outputSize(for: base.captureSize) ?? base.captureSize }
+
+    func setFrameStyle(_ style: CaptureBeauty?, adjusting key: PartialKeyPath<CaptureBeauty>? = nil) {
+        guard frameStyle != style, !isDraggingMark, finishText() else { return }
+        if let style {
+            do { _ = try style.layout(for: base.captureSize) }
+            catch { onError?(error.localizedDescription); return }
+        }
+        setStyleEditing(false)
+        let time = ProcessInfo.processInfo.systemUptime
+        let continuing = frameEdit.map { $0.key == key && $0.revision == revision && time - $0.time < 0.5 } == true
+        if !continuing { past.append(markup) }
+        future.removeAll()
+        if let style { markup.beauty = style }
+        markup.framedSourceSize = style == nil ? nil : base.captureSize
+        let restored = continuing && past.last == markup
+        if restored { past.removeLast() }
+        revision += 1
+        frameEdit = restored ? nil : key.map { ($0, revision, time) }
+        redraw()
     }
 
     init(document: CaptureDocument) throws {
@@ -84,6 +110,7 @@ import Combine
         // upright PNG, even when the final edit removes the last annotation.
         reusablePNG = decoded.reusablePNG
         markup = try CaptureMarkup.decode(document.markup)
+        if let size = markup.framedSourceSize, size != base.captureSize { throw CaptureError.invalidImage }
         super.init(frame: CGRect(origin: .zero, size: base.captureSize))
         let highest =
             markup.marks.filter { $0.tool == .number }.compactMap { Int($0.text) }
@@ -122,10 +149,19 @@ import Combine
         let visible: CaptureMarkup
         let cached: CGImage?
 
+        func annotatedImage() throws -> CGImage {
+            try cached ?? (visible.marks.isEmpty ? base : MarkupRenderer.render(base, visible))
+        }
+
         func encode(beautify: Bool = false) throws -> CaptureDocument {
             let source = try original ?? CaptureBitmap.png(base)
-            let rendered = try cached ?? (visible.marks.isEmpty ? base : MarkupRenderer.render(base, visible))
-            let composite = reusablePNG && visible.marks.isEmpty ? source : try CaptureBitmap.png(rendered)
+            let rendered = try annotatedImage()
+            let composite: Data
+            if let style = visible.frameStyle {
+                composite = try CaptureBitmap.png(style.render(rendered))
+            } else {
+                composite = reusablePNG && visible.marks.isEmpty ? source : try CaptureBitmap.png(rendered)
+            }
             var doc = CaptureDocument(id: id, original: source, composite: composite, markup: try visible.encoded())
             doc.editOrigin = editOrigin
             doc.source = captureSource
@@ -188,8 +224,16 @@ import Combine
             }
         }
         markup.marks = transform(markup.marks)
-        past = past.map(transform)
-        future = future.map(transform)
+        func reframed(_ state: CaptureMarkup) -> CaptureMarkup {
+            var result = state
+            result.marks = transform(state.marks)
+            result.sealedMasks = markup.sealedMasks
+            if result.framedSourceSize != nil { result.framedSourceSize = image.captureSize }
+            return result
+        }
+        if markup.framedSourceSize != nil { markup.framedSourceSize = image.captureSize }
+        past = past.map(reframed)
+        future = future.map(reframed)
         base = image
         original = nil
         reusablePNG = true
@@ -218,7 +262,7 @@ import Combine
         setStyleEditing(false)
         guard next != markup.marks else { return }
         gesture = nil
-        past.append(markup.marks)
+        past.append(markup)
         future.removeAll()
         markup.marks = next
         changed()
@@ -236,8 +280,8 @@ import Combine
         finishInteraction()
         guard let value = past.popLast() else { return }
         selected = nil
-        future.append(markup.marks)
-        markup.marks = value
+        future.append(markup)
+        markup = value
         changed()
     }
     func redoStep() {
@@ -245,8 +289,8 @@ import Combine
         finishInteraction()
         guard let value = future.popLast() else { return }
         selected = nil
-        past.append(markup.marks)
-        markup.marks = value
+        past.append(markup)
+        markup = value
         changed()
     }
     func deleteSelection() {
@@ -266,7 +310,9 @@ import Combine
         } else if let before = styleOrigin {
             styleOrigin = nil
             if before != markup.marks {
-                past.append(before)
+                var previous = markup
+                previous.marks = before
+                past.append(previous)
                 future.removeAll()
                 objectWillChange.send()
             }
@@ -327,12 +373,12 @@ import Combine
                     $0.id == id && $0.revision == revision && (0...0.4).contains(time - $0.time)
                 } ?? false
                 if !continuing {
-                    past.append(markup.marks)
+                    past.append(markup)
                     future.removeAll()
                 }
                 markup.marks[target].style[keyPath: key] = value
                 // Rolling back to the original size must not leave a no-op undo.
-                let restored = continuing && past.last?[target].style[keyPath: key] == value
+                let restored = continuing && past.last?.marks[target].style[keyPath: key] == value
                 if restored { past.removeLast() }
                 changed()
                 wheelEdit = restored ? nil : (id, revision, time)
@@ -630,15 +676,26 @@ import Combine
     override func draw(_ dirtyRect: NSRect) {
         if let context = NSGraphicsContext.current?.cgContext { drawImage(in: context, frame: bounds) }
     }
-    func drawImage(in context: CGContext, frame: CGRect) {
+    // Before the first edit the frozen desktop already contains the exact
+    // pixels. Drawing a second copy over it can introduce a resampling pass.
+    var needsMarkupPreview: Bool {
+        !markup.marks.isEmpty || gesture != nil || textBackdrop != nil || numberPreview != nil
+    }
+
+    func drawImage(in context: CGContext, frame: CGRect, source: CGRect? = nil) {
         guard !frame.isEmpty else { return }
         let size = base.captureSize
+        let full = CGRect(origin: .zero, size: size)
+        let pixels = source ?? full
+        guard !pixels.isEmpty else { return }
+        let destination = context.pixelAlignedFrame(frame)
         context.saveGState()
         defer { context.restoreGState() }
-        context.clip(to: frame)
-        context.translateBy(x: frame.minX, y: frame.minY)
-        context.scaleBy(x: frame.width / size.width, y: frame.height / size.height)
-        let px = size.width / frame.width
+        context.clip(to: destination)
+        context.translateBy(x: destination.minX, y: destination.minY)
+        context.scaleBy(x: destination.width / pixels.width, y: destination.height / pixels.height)
+        context.translateBy(x: -pixels.minX, y: -pixels.minY)
+        let px = pixels.width / destination.width
         do {
             let image: CGImage
             // Recompute blur and mosaic where they must sample the live mark.
@@ -665,7 +722,16 @@ import Combine
             } else {
                 image = try textBackdrop ?? rendered()
             }
-            context.draw(image, in: CGRect(origin: .zero, size: size))
+            if pixels == full {
+                context.drawRaster(image, in: pixels, preservingSamples: source != nil)
+            } else {
+                let topDown = CGRect(x: pixels.minX, y: size.height - pixels.maxY,
+                                     width: pixels.width, height: pixels.height)
+                guard let piece = image.cropping(to: topDown) else { throw CaptureError.invalidImage }
+                // FrozenDesktop expands 1× tiles with nearest-neighbour
+                // sampling. Undo that expansion without blending adjacent pixels.
+                context.drawRaster(piece, in: pixels, preservingSamples: true)
+            }
             if let numberPreview {
                 context.saveGState()
                 context.setAlpha(0.75)

@@ -75,7 +75,8 @@ struct RecordingPlan {
     }
 
     var sourceRect: CGRect {
-        CGRect(
+        let bounds = screen.alignedFrame(self.bounds)
+        return CGRect(
             x: bounds.minX - screen.frame.minX, y: screen.frame.maxY - bounds.maxY, width: bounds.width,
             height: bounds.height)
     }
@@ -119,7 +120,7 @@ struct RecordingPlan {
     }
 
     var outputPixels: (width: Int, height: Int) {
-        let pixels = bounds.size.applying(CGAffineTransform(scaleX: screen.scale, y: screen.scale))
+        let pixels = sourceRect.size.applying(CGAffineTransform(scaleX: screen.scale, y: screen.scale))
         // Keep the preview and the actual encoder within the same codec limits.
         let hevc = Self.codec == .hevc
         let longSide: CGFloat = hevc ? 7680 : 4096

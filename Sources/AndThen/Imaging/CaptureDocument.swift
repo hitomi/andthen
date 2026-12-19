@@ -173,6 +173,36 @@ enum CaptureBitmap {
     }
 }
 
+// Keep layout in points until the destination display is known. Round
+// the extent independently so a pan cannot grow or shrink an image.
+extension CGRect {
+    func alignedToPixels(scale: CGFloat) -> CGRect {
+        guard !isEmpty, scale > 0 else { return self }
+        return CGRect(x: (minX * scale).rounded() / scale, y: (minY * scale).rounded() / scale,
+                      width: max(1, (width * scale).rounded()) / scale,
+                      height: max(1, (height * scale).rounded()) / scale)
+    }
+}
+
+extension CGContext {
+    // Axis-aligned views can have a fractional origin in their parent window.
+    // Round in device space, including the full view-to-backing transform.
+    func pixelAlignedFrame(_ rect: CGRect) -> CGRect {
+        convertToUserSpace(convertToDeviceSpace(rect).alignedToPixels(scale: 1))
+    }
+
+    func drawRaster(_ image: CGImage, in rect: CGRect, preservingSamples: Bool = false) {
+        guard !rect.isEmpty else { return }
+        let frame = pixelAlignedFrame(rect)
+        let pixels = convertToDeviceSpace(frame)
+        let original = interpolationQuality
+        let shrinking = pixels.width.rounded() < CGFloat(image.width) || pixels.height.rounded() < CGFloat(image.height)
+        interpolationQuality = shrinking && !preservingSamples ? .high : .none
+        draw(image, in: frame)
+        interpolationQuality = original
+    }
+}
+
 extension CGImage {
     var captureSize: CGSize { CGSize(width: width, height: height) }
 }
@@ -422,6 +452,11 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
     var version = 1
     var marks: [CaptureMark] = []
     var beauty: CaptureBeauty?
+    /// Only new, framed composites set this. Older documents kept an export
+    /// preset in beauty but displayed an unframed composite.
+    var framedSourceSize: CGSize?
+
+    var frameStyle: CaptureBeauty? { framedSourceSize == nil ? nil : beauty }
     /// Top-left, normalized rectangles inherited from an already flattened image.
     var sealedMasks: [CGRect] = []
 
@@ -442,10 +477,43 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
                     && $0.minY >= -1e-9 && $0.maxY <= 1 + 1e-9
             })
         else { throw CaptureError.unsupportedMarkup }
+        if let source = value.framedSourceSize {
+            try CaptureBitmap.validateSize(source)
+            guard let style = value.beauty, source.width.rounded() == source.width,
+                  source.height.rounded() == source.height else { throw CaptureError.unsupportedMarkup }
+            _ = try style.layout(for: source)
+        }
         return value
     }
 
+    // Marks and inherited exclusions always use original-image coordinates.
+    // Translate once when a consumer reads the rendered composite.
+    private func projectedMasks(size: CGSize, recognition: Bool) -> [CGRect] {
+        let source = framedSourceSize ?? size
+        var rects = sourceMasks(size: source)
+        if rects.isEmpty { return [] }
+        if recognition {
+            let frame = CGRect(origin: .zero, size: source)
+            let redactions = rects
+            for mark in marks where mark.tool == .text || mark.tool == .number {
+                let bounds = mark.contentBounds.integral.intersection(frame)
+                if !bounds.isEmpty, redactions.contains(where: { $0.intersects(bounds) }) {
+                    rects.append(bounds)
+                }
+            }
+        }
+        guard size != source else { return rects }
+        guard let layout = try? frameStyle?.layout(for: source), layout.size == size else {
+            return [CGRect(origin: .zero, size: size)]
+        }
+        return rects.map { $0.offsetBy(dx: layout.source.minX, dy: layout.source.minY) }
+    }
+
     func masks(size: CGSize) -> [CGRect] {
+        projectedMasks(size: size, recognition: false)
+    }
+
+    private func sourceMasks(size: CGSize) -> [CGRect] {
         let frame = CGRect(origin: .zero, size: size)
         let rects =
             marks.filter { $0.tool.isMask }.map(\.bounds)
@@ -460,17 +528,7 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
     /// OCR can split a partly covered label into several readable fragments.
     /// Preserve the complete exclusion before a flattened copy loses the label.
     func recognitionMasks(size: CGSize) -> [CGRect] {
-        let redactions = masks(size: size)
-        guard !redactions.isEmpty else { return [] }
-        let frame = CGRect(origin: .zero, size: size)
-        var result = redactions
-        for mark in marks where mark.tool == .text || mark.tool == .number {
-            let bounds = mark.contentBounds.integral.intersection(frame)
-            if !bounds.isEmpty, redactions.contains(where: { $0.intersects(bounds) }) {
-                result.append(bounds)
-            }
-        }
-        return result
+        projectedMasks(size: size, recognition: true)
     }
 
     fileprivate func flattened(in rect: CGRect, canvas: CGSize) throws -> Data? {
@@ -487,7 +545,7 @@ extension CaptureDocument {
     /// For a copied composite pass only these rectangles, never editable marks or original pixels.
     func flattenedMarkup() throws -> Data? {
         let editor = try CaptureMarkup.decode(markup)
-        guard !editor.marks.isEmpty else {
+        guard !editor.marks.isEmpty || editor.frameStyle != nil else {
             return try CaptureMarkup(sealedMasks: editor.sealedMasks).encoded()
         }
         let size = try CaptureBitmap.image(composite).captureSize

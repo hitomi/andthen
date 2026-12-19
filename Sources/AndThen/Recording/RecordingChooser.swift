@@ -39,6 +39,7 @@ import SwiftUI
 
     func choose(_ url: URL, deadline: Duration = .seconds(8)) {
         cancel()
+        error = nil
         let expires = ContinuousClock.now.advanced(by: deadline)
         checking = Task { [weak self] in
             let valid = await RecordingDeadline.run(until: expires) {
@@ -61,7 +62,10 @@ import SwiftUI
 struct RecordingSettingsView: View {
     @State private var settings: RecordingDirectorySettings
 
-    init(defaults: UserDefaults = .standard, defaultFolder: URL? = nil) {
+    let onIssue: (String?) -> Void
+
+    init(defaults: UserDefaults = .standard, defaultFolder: URL? = nil, onIssue: @escaping (String?) -> Void) {
+        self.onIssue = onIssue
         _settings = State(initialValue: RecordingDirectorySettings(defaults: defaults, defaultFolder: defaultFolder))
     }
 
@@ -85,14 +89,12 @@ struct RecordingSettingsView: View {
                     dialog.prompt = "选取录屏目录"
                     if dialog.runModal() == .OK, let url = dialog.url { settings.choose(url) }
                 }.fixedSize()
-                if !settings.path.isEmpty || settings.error != nil {
-                    Button("恢复默认") { settings.reset() }.fixedSize()
-                }
+                Button("恢复默认") { settings.reset() }.fixedSize()
+                    .disabled(settings.path.isEmpty && settings.error == nil && settings.checking == nil)
             }
-            if let error = settings.error {
-                Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            }
-        }.onDisappear { settings.cancel() }
+        }
+        .onChange(of: settings.error, initial: true) { _, issue in onIssue(issue) }
+        .onDisappear { settings.cancel() }
     }
 }
 
@@ -499,7 +501,7 @@ struct RecordingChooser: View {
     @ViewBuilder private var rangeControl: some View {
         if kind == .window && !choices.isEmpty {
             let source = display.screen
-            Menu {
+            ToolbarMenu(rangeLabel + "。按窗口大小和左上角位置区分同名窗口。") {
                 ForEach(choices, id: \.id) { window in
                     let x = Int(window.frame.minX - source.frame.minX)
                     let y = Int(source.frame.maxY - window.frame.maxY)
@@ -515,14 +517,12 @@ struct RecordingChooser: View {
                     }
                 }
             } label: {
-                Text(verbatim: rangeLabel).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: rangeLabel).lineLimit(1).truncationMode(.middle).frame(maxWidth: 156, alignment: .leading)
             }
-            .menuStyle(.borderlessButton)
             .frame(maxWidth: 185, alignment: .leading)
             .disabled(loading || choosing)
             .accessibilityLabel("选择录制窗口")
             .accessibilityValue(rangeLabel)
-            .help(rangeLabel + "。按窗口大小和左上角位置区分同名窗口。")
         } else {
             Text(verbatim: rangeLabel).lineLimit(1).truncationMode(.middle).help(rangeLabel)
         }
@@ -625,35 +625,32 @@ struct RecordingChooser: View {
             .contentShape(Capsule())
         }
         .toggleStyle(.button).buttonStyle(.plain).fixedSize()
-        .accessibilityLabel(title)
-        .help((value.wrappedValue ? "关闭" : "开启") + title)
+        .toolbarTooltip((value.wrappedValue ? "关闭" : "开启") + title, accessibilityTitle: title)
     }
 
     private var controls: some View {
-        GlassEffectContainer(spacing: 5) {
-            HStack(spacing: 8) {
-                Button("取消") {
-                    draft.cancel()
-                    onCancel()
-                }.keyboardShortcut(.cancelAction).buttonStyle(.glass)
-                Spacer(minLength: 0)
-                HStack(spacing: 1) {
-                    option("系统声音", on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
-                    option("麦克风", on: "mic.fill", off: "mic.slash",
-                           value: Binding(get: { draft.mic }, set: { draft.setMic($0) }))
-                        .disabled(draft.requesting != nil)
-                    Divider().frame(height: 15).padding(.horizontal, 3)
-                    option("录制光标", on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
-                    option("包含贴窗", on: "pin.fill", off: "pin.slash", value: $draft.include)
-                        .help("本次录制期间新开的贴窗也遵循此设置")
-                }.disabled(loading).padding(4).floatingGlass(radius: 19)
-                Spacer(minLength: 0)
-                Button("开始录制", systemImage: "record.circle", action: begin)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.glassProminent).tint(.red)
-                    .disabled(plan == nil || choosing || loading || draft.requesting != nil)
-            }.controlSize(.large)
-        }
+        HStack(spacing: 8) {
+            Button("取消") {
+                draft.cancel()
+                onCancel()
+            }.keyboardShortcut(.cancelAction).buttonStyle(.bordered)
+            Spacer(minLength: 0)
+            HStack(spacing: 1) {
+                option("系统声音", on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
+                option("麦克风", on: "mic.fill", off: "mic.slash",
+                       value: Binding(get: { draft.mic }, set: { draft.setMic($0) }))
+                    .disabled(draft.requesting != nil)
+                Divider().frame(height: 15).padding(.horizontal, 3)
+                option("录制光标", on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
+                option("包含贴窗", on: "pin.fill", off: "pin.slash", value: $draft.include)
+                    .help("本次录制期间新开的贴窗也遵循此设置")
+            }.disabled(loading).padding(4).floatingToolbar()
+            Spacer(minLength: 0)
+            Button("开始录制", systemImage: "record.circle", action: begin)
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent).tint(.red)
+                .disabled(plan == nil || choosing || loading || draft.requesting != nil)
+        }.controlSize(.large)
     }
 
     var body: some View {

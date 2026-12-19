@@ -47,7 +47,6 @@ struct LibraryBrowser: View {
     @State private var columns = 1
     @State private var cursor = GalleryCursor()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var actionGlass
     private var unified: Bool { model.section.gallery }
     private var calendar: Calendar { Calendar.current }
     var body: some View {
@@ -172,9 +171,9 @@ struct LibraryBrowser: View {
         }
     }
     private var actions: some View {
-        GlassEffectContainer(spacing: 10) {
+        Group {
             if model.state.chosen.count > 1 {
-                BatchBar(model: model).glassEffectID("actions", in: actionGlass)
+                BatchBar(model: model)
             } else if !model.state.chosen.isEmpty, let item = model.active {
                 HStack(spacing: 4) {
                     if let video = model.quickVideo {
@@ -200,8 +199,7 @@ struct LibraryBrowser: View {
                     LibraryActions(model: model, item: item)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .floatingGlass(radius: 24)
-                .glassEffectID("actions", in: actionGlass)
+                .floatingToolbar(radius: 24)
             }
         }
         .padding(.horizontal, 6)
@@ -529,7 +527,7 @@ struct BatchBar: View {
                 Text("\(model.state.chosen.count)").fixedSize()
             }.font(.callout.weight(.medium)).monospacedDigit()
                 .accessibilityLabel("已选 \(model.state.chosen.count) 项")
-            Menu("批量操作") {
+            ToolbarMenu("批量操作") {
                 ForEach(BatchMode.allCases, id: \.self) { mode in
                     Button(mode.rawValue) {
                         let chosen = model.state.chosen
@@ -543,18 +541,10 @@ struct BatchBar: View {
                         }
                     }
                 }
-            }.menuStyle(.borderlessButton).fixedSize()
+            } label: { Text("批量操作") }
             Divider().frame(height: 16)
-            Button {
-                model.requestDelete(model.selected)
-            } label: {
-                Image(systemName: "trash").frame(width: 28, height: 30).contentShape(Rectangle())
-            }.help("删除所选项").accessibilityLabel("删除所选项")
-            Button {
-                model.select(model.state.focus)
-            } label: {
-                Image(systemName: "xmark.circle").frame(width: 28, height: 30).contentShape(Rectangle())
-            }.help("结束多选").accessibilityLabel("结束多选")
-        }.buttonStyle(.plain).padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6).floatingGlass(radius: 22)
+            ToolbarIconButton("删除所选项", "trash") { model.requestDelete(model.selected) }
+            ToolbarIconButton("结束多选", "xmark.circle") { model.select(model.state.focus) }
+        }.buttonStyle(.plain).padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6).floatingToolbar(radius: 22)
     }
 }

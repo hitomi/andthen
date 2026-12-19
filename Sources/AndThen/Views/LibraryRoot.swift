@@ -51,7 +51,7 @@ struct LibraryRoot: View {
                             Label("设置", systemImage: "gearshape")
                         }
                         Spacer()
-                        Menu {
+                        ToolbarMenu("更多工具", symbol: "ellipsis.circle") {
                             Button("导入图片…") { model.importImages() }
                             Button("新建笔记") { model.newNote() }
                             Button("新建对话") { model.navigate(.conversations, id: ai.newDraft()) }
@@ -65,9 +65,7 @@ struct LibraryRoot: View {
                                     ) { model.requestClear(kind) }
                                 }
                             }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }.menuStyle(.borderlessButton).fixedSize().help("更多工具")
+                        }
                     }.padding(.horizontal, 16).padding(.vertical, 13).buttonStyle(.plain)
                         .foregroundStyle(Color(nsColor: .labelColor))
                 }.navigationSplitViewColumnWidth(min: 146, ideal: 178, max: 260)

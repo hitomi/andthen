@@ -169,7 +169,7 @@ struct CaptureSettingsView: View {
                         set: { prefs.setIncluded(tool, $0) })
                     ) {
                         HStack(spacing: 5) {
-                            CaptureGlyph(symbol: tool.symbol).frame(width: 18)
+                            ToolbarGlyph(symbol: tool.symbol).frame(width: 18)
                             Text(tool.rawValue)
                         }
                     }
@@ -251,7 +251,7 @@ private struct CaptureToolOrder: View {
                 let count = prefs.toolbarTools(compact: false).count
                 if count > 0 {
                     Color.clear.frame(width: CGFloat(count) * slot + 8)
-                        .glassEffect(.regular, in: .capsule)
+                        .floatingToolbar()
                 }
             }
             .overlay(alignment: .leading) {
@@ -288,7 +288,7 @@ private struct CaptureToolOrder: View {
         let position = prefs.tools.firstIndex(of: tool) ?? 0
         let active = selected == tool
         return Button { selection = tool } label: {
-            CaptureGlyph(symbol: tool.symbol).font(.system(size: 16, weight: .medium))
+            ToolbarGlyph(symbol: tool.symbol).font(.system(size: 16, weight: .medium))
                 .frame(width: slot, height: slot)
                 .background { if active { Circle().fill(.tint.opacity(0.18)) } }
                 .contentShape(Rectangle())

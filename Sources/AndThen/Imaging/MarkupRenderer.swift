@@ -50,7 +50,11 @@ enum MarkupRenderer {
         _ text: String, at p: CGPoint, font: CGFloat, color: CGColor, center: Bool, in c: CGContext
     ) {
         let type = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, font, nil)
-        var y = p.y - (center ? font * 0.35 : font)
+        // Align the anchor once. Core Text owns glyph spacing, centering and
+        // baselines. Rounding each line independently distorts small text.
+        let device = c.convertToDeviceSpace(p)
+        let anchor = c.convertToUserSpace(CGPoint(x: device.x.rounded(), y: device.y.rounded()))
+        var y = anchor.y - (center ? font * 0.35 : font)
         for string in text.components(separatedBy: "\n") {
             let line = CTLineCreateWithAttributedString(
                 NSAttributedString(
@@ -61,7 +65,7 @@ enum MarkupRenderer {
                     ]))
             let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             c.textMatrix = .identity
-            c.textPosition = CGPoint(x: p.x - (center ? width / 2 : 0), y: y)
+            c.textPosition = CGPoint(x: anchor.x - (center ? width / 2 : 0), y: y)
             CTLineDraw(line, c)
             y -= font * 1.25
         }
@@ -162,11 +166,11 @@ enum MarkupRenderer {
             c.fill(circle)
             c.translateBy(x: b.x - a.x * scale, y: b.y - a.y * scale)
             c.scaleBy(x: scale, y: scale)
-            c.draw(source, in: CGRect(origin: .zero, size: source.captureSize))
+            c.drawRaster(source, in: CGRect(origin: .zero, size: source.captureSize))
         case .watermark:
             guard let data = mark.watermark else { throw CaptureError.invalidImage }
             c.setAlpha(style.opacity)
-            c.draw(try CaptureBitmap.image(data), in: box)
+            c.drawRaster(try CaptureBitmap.image(data), in: box)
         }
     }
 }
@@ -187,23 +191,30 @@ extension CaptureBeauty {
     }
 
     func render(_ image: CGImage) throws -> CGImage {
-        try draw(image, preview: false)
+        try draw(image, previewLimit: nil)
     }
 
-    func preview(_ image: CGImage) throws -> CGImage {
-        // The panel is at most 715 pt wide, including the inspector. Keep the
-        // export limits even when the smaller preview would fit in memory.
-        try draw(image, preview: true)
+    func preview(_ image: CGImage, maxEdge: CGFloat = 960) throws -> CGImage {
+        try draw(image, previewLimit: maxEdge)
     }
 
-    private func draw(_ image: CGImage, preview: Bool) throws -> CGImage {
+    private func draw(_ image: CGImage, previewLimit: CGFloat?) throws -> CGImage {
         let (size, rect) = try layout(for: image.captureSize)
-        let scale = preview ? min(1, 960 / max(size.width, size.height)) : 1
+        let scale = previewLimit.map { min(1, $0 / max(size.width, size.height)) } ?? 1
         let pixels = CGSize(
             width: max(1, (size.width * scale).rounded()),
             height: max(1, (size.height * scale).rounded()))
         let context = try CaptureBitmap.context(pixels, space: image.colorSpace)
         context.scaleBy(x: pixels.width / size.width, y: pixels.height / size.height)
+        drawBackdrop(in: context, size: size, source: rect, scale: scale)
+        context.drawRaster(image, in: rect)
+        guard let output = context.makeImage() else { throw CaptureError.invalidImage }
+        return output
+    }
+
+    /// Paint in output pixels, leaving the source clip for either the live
+    /// annotation surface or the final raster. The caller owns graphics state.
+    func drawBackdrop(in context: CGContext, size: CGSize, source rect: CGRect, scale: CGFloat) {
         if gradient,
             let fill = CGGradient(
                 colorsSpace: CaptureBitmap.sRGB, colors: [background.color, second.color] as CFArray,
@@ -234,8 +245,5 @@ extension CaptureBeauty {
         }
         context.addPath(path)
         context.clip()
-        context.draw(image, in: rect)
-        guard let output = context.makeImage() else { throw CaptureError.invalidImage }
-        return output
     }
 }

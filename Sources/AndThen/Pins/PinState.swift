@@ -41,9 +41,8 @@ struct PinScreen: Equatable {
 
     // AppKit can round a fractional frame differently before and after ordering a panel front.
     func pixelAligned(_ frame: CGRect) -> CGRect {
-        func pixel(_ n: CGFloat) -> CGFloat { (n * backingScale).rounded() / backingScale }
-        return CGRect(x: pixel(frame.minX), y: pixel(frame.minY),
-                      width: pixel(frame.width), height: pixel(frame.height))
+        frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY).alignedToPixels(scale: backingScale)
+            .offsetBy(dx: bounds.minX, dy: bounds.minY)
     }
 
     func fit(_ frame: CGRect) -> CGRect {

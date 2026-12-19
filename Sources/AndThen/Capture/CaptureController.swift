@@ -16,7 +16,7 @@ import SwiftUI
     private let windowCapture: any WindowCapturing
     private let defaults: UserDefaults
     let preferences: CapturePreferences
-    private let beautyPreferences: CapturePreferences
+    let beautyPreferences: CapturePreferences
     private let lastKey = "capture.lastRegion"
     private var session: UUID?
     var isActive: Bool { session != nil }
@@ -26,6 +26,7 @@ import SwiftUI
     var sourceApplication: String?
     private var desktop: FrozenDesktop?
     private(set) var selection: CGRect?
+    private(set) var previewTiles: [CGDirectDisplayID: FrozenDesktop.PreviewTile] = [:]
     private(set) var selectedWindow: CaptureWindow?
     private(set) var preview: CGRect?
     private(set) var hovered: CGRect?
@@ -37,7 +38,6 @@ import SwiftUI
     private(set) var editorWindow: CaptureEditorWindow?
     private var panels: [CapturePanel] = []
     private var palette: CapturePanel?
-    private var beauty: CapturePanel?
     private var loupe: CapturePanel?
     private var shortcutMonitor: Any?
     private var screenObserver: NSObjectProtocol?
@@ -64,7 +64,21 @@ import SwiftUI
     private var gesture: Drag?
     @Published private(set) var canvas: MarkupCanvas?
     @Published private(set) var includePins = true
-    @Published private(set) var picking = false
+    private let sampleRenderer = BeautyPreviewRenderer()
+    private var sampleTask: Task<Void, Never>?
+    private var sampleImage: CGImage?
+    private var pendingPixel: CGPoint?
+    @Published private(set) var picking = false {
+        didSet {
+            if !picking {
+                sampleTask?.cancel()
+                sampleTask = nil
+                pendingPixel = nil
+                sampleImage = nil
+                loupe?.contentView = nil
+            }
+        }
+    }
     @Published private(set) var busy = false
     let feedback = CaptureFeedback()
     private(set) var status = ""
@@ -199,7 +213,7 @@ import SwiftUI
 
     func detachSelection(present: Bool = true) {
         guard editorWindow == nil, let canvas, let activeScreen, selection != nil,
-              !busy, !suspended, !picking, beauty == nil, gesture == nil,
+              !busy, !suspended, !picking, gesture == nil,
               canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
         do {
             try openWindow(canvas, on: activeScreen, transferring: true, present: present)
@@ -371,7 +385,7 @@ import SwiftUI
                 reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             panels = []
         }
-        for panel in panels + [palette, loupe, beauty].compactMap({ $0 }) {
+        for panel in panels + [palette, loupe].compactMap({ $0 }) {
             panel.orderOut(nil)
             panel.contentView = nil
             panel.close()
@@ -379,7 +393,6 @@ import SwiftUI
         panels = []
         palette = nil
         loupe = nil
-        beauty = nil
     }
 
     private func suspend() {
@@ -441,6 +454,7 @@ import SwiftUI
         canvas = nil
         retry = nil
         selection = nil
+        previewTiles = [:]
         selectedWindow = nil
         preview = nil
         gesture = nil
@@ -518,6 +532,7 @@ import SwiftUI
         selectedWindow = window
         canvas?.captureSource = window?.source ?? .frontmost
         selection = rect
+        previewTiles = desktop.previewTiles(rect)
         // At a shared edge the release screen can own the pointer but none
         // of the pixels. Only infer placement when no screen was specified.
         if let toolbarScreen {
@@ -539,8 +554,15 @@ import SwiftUI
     private func point(_ event: NSEvent) -> CGPoint {
         event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
     }
+    private func canvasFrame(at point: CGPoint, fallback: CGRect) -> CGRect {
+        guard !historical, let canvas, let tile = previewTiles.values.first(where: { $0.screen.contains(point) })
+        else { return fallback }
+        return tile.canvasFrame(size: canvas.base.captureSize)
+    }
+
     private func local(_ p: CGPoint) -> CGPoint {
-        guard let rect = selection, !rect.isEmpty, let size = canvas?.base.captureSize else { return .zero }
+        guard let selection, !selection.isEmpty, let size = canvas?.base.captureSize else { return .zero }
+        let rect = canvasFrame(at: p, fallback: selection)
         // Invert MarkupCanvas.drawImage's two independent axes, including
         // any rounding of the crop's last row or column.
         return CGPoint(
@@ -628,7 +650,7 @@ import SwiftUI
         }
     }
     func adjustSize(_ event: NSEvent, host: NSView) -> Bool {
-        guard !busy, !suspended, !picking, gesture == nil, beauty == nil,
+        guard !busy, !suspended, !picking, gesture == nil,
               let selection, let canvas else { return false }
         let position = point(event)
         guard selection.contains(position) else { return false }
@@ -648,7 +670,7 @@ import SwiftUI
     }
     func begin(at p: CGPoint, clicks: Int = 1, option: Bool = false,
                host: NSView? = nil) {
-        guard !busy, !suspended, beauty == nil, gesture == nil else { return }
+        guard !busy, !suspended, gesture == nil else { return }
         if picking {
             sample(at: p)
             return
@@ -674,7 +696,7 @@ import SwiftUI
             }
             if rect.contains(p), let canvas {
                 let surface = host.flatMap { view in
-                    view.window.map { (view, view.convert($0.convertFromScreen(rect), from: nil)) }
+                    view.window.map { (view, view.convert($0.convertFromScreen(canvasFrame(at: p, fallback: rect)), from: nil)) }
                 }
                 if canvas.begin(at: local(p), clicks: clicks, pixelsPerPoint: scale, surface: surface) {
                     gesture = canvas.isDraggingMark ? .annotation : nil
@@ -876,7 +898,7 @@ import SwiftUI
 
     private func key(_ event: NSEvent) -> Bool {
         if event.type == .keyUp { return handleSpace(event) }
-        guard isActive, (!busy || capturingWindow), !suspended, canvas?.hasInputFocus != true, beauty == nil,
+        guard isActive, (!busy || capturingWindow), !suspended, canvas?.hasInputFocus != true,
             let window = event.window ?? NSApp.keyWindow,
             panels.contains(where: { $0 === window }) || window === palette || window === editorWindow,
             !(window.firstResponder is NSTextView)
@@ -952,7 +974,7 @@ import SwiftUI
     }
 
     func togglePins() {
-        guard !busy, !suspended, beauty == nil, gesture == nil, canvas?.finishText() != false else { return }
+        guard !busy, !suspended, gesture == nil, canvas?.finishText() != false else { return }
         guard !historical, let desktop, desktop.pinsAvailable else {
             message("无法取得同一时刻的贴窗，请重新截图。")
             return
@@ -973,15 +995,25 @@ import SwiftUI
     }
 
     func togglePicker() {
-        guard desktop != nil || editorWindow != nil, !busy, !suspended, beauty == nil,
+        guard desktop != nil || editorWindow != nil, !busy, !suspended,
             gesture == nil, canvas?.finishText() != false
         else { return }
         cancelPendingRecognition()
         canvas?.dismissSizeHint()
         picking.toggle()
+        editorWindow?.refreshCursor()
         updateMode(NSEvent.modifierFlags)
         if picking {
             clearSnap()
+            if editorWindow != nil, let canvas {
+                do { try prepareSample(canvas) }
+                catch {
+                    picking = false
+                    editorWindow?.refreshCursor()
+                    message(error.localizedDescription)
+                    return
+                }
+            }
             // Avoid the smaller picker controls, not the previous drawing bar.
             refreshBar()
             if !panels.isEmpty || editorWindow != nil { showLoupe(at: NSEvent.mouseLocation) }
@@ -992,7 +1024,33 @@ import SwiftUI
         }
     }
 
+    // Core Graphics dithers gradients differently for a small tile. Render the
+    // same pixels as export once per session, then release them on exit.
+    private func prepareSample(_ canvas: MarkupCanvas) throws {
+        let image = try canvas.rendered()
+        guard let style = canvas.frameStyle else { sampleImage = image; return }
+        let edge = max(canvas.outputSize.width, canvas.outputSize.height)
+        sampleTask = Task { [weak self, sampleRenderer] in
+            do {
+                let result = try await sampleRenderer.render(image, options: style, maxEdge: edge)
+                guard !Task.isCancelled, let self, picking else { return }
+                sampleTask = nil
+                sampleImage = result
+                if let pendingPixel { copySample(result, at: pendingPixel) }
+                else { showLoupe(at: NSEvent.mouseLocation) }
+            } catch {
+                guard !Task.isCancelled, let self, picking else { return }
+                togglePicker()
+                message(error.localizedDescription)
+            }
+        }
+    }
+
     private func pixel(_ p: CGPoint) -> (CGImage, CGPoint)? {
+        if let editorWindow {
+            guard let sampleImage, let pixel = editorWindow.outputPixel(at: p) else { return nil }
+            return (sampleImage, pixel)
+        }
         if historical {
             guard let rect = selection, rect.contains(p), let canvas else { return nil }
             // Map the fitted image like the frozen desktop. Checking the point
@@ -1032,9 +1090,19 @@ import SwiftUI
     }
 
     private func sample(at p: CGPoint) {
-        guard let (image, point) = pixel(p),
-            let color = CaptureBitmap.pixel(image, x: Int(point.x), yFromTop: Int(point.y))
-        else {
+        if sampleTask != nil, let position = editorWindow?.outputPixel(at: p) {
+            pendingPixel = position
+            return
+        }
+        guard let (image, point) = pixel(p) else {
+            message("该位置没有可采样的像素。")
+            return
+        }
+        copySample(image, at: point)
+    }
+
+    private func copySample(_ image: CGImage, at point: CGPoint) {
+        guard let color = CaptureBitmap.pixel(image, x: Int(point.x), yFromTop: Int(point.y)) else {
             message("该位置没有可采样的像素。")
             return
         }
@@ -1136,7 +1204,7 @@ import SwiftUI
         clearMessage()
     }
     func recognize(qr: Bool) {
-        guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
+        guard let canvas, !busy, !suspended, !picking, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit
         else { return }
         invalidateRecognition()
@@ -1191,7 +1259,7 @@ import SwiftUI
     }
 
     func chooseRecording() {
-        guard !busy, !suspended, !picking, !historical, beauty == nil, gesture == nil,
+        guard !busy, !suspended, !picking, !historical, gesture == nil,
               let desktop, let onRecord else { return }
         guard let selection, let canvas else { message("请先框选区域或单击选中窗口。"); return }
         guard canvas.finishText(), !canvas.hasUnfinishedEdit else { message("请先完成当前标注。"); return }
@@ -1213,7 +1281,7 @@ import SwiftUI
     }
 
     func commit(_ action: CaptureAction) {
-        guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
+        guard let canvas, !busy, !suspended, !picking, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit,
             action != .retryCopy || retryAvailable
         else { return }
@@ -1223,7 +1291,8 @@ import SwiftUI
         }
         cancelPendingRecognition()
         busy = true
-        let retrying = retryAvailable && [.copy, .copyBeauty, .retryCopy].contains(action)
+        let retrying = retryAvailable && (action == .retryCopy || action == .copy
+            || (action == .copyBeauty && retry?.document.beautified != nil))
         let revision = canvas.revision
         work = Task { [weak self] in
             guard let self else { return }
@@ -1296,7 +1365,7 @@ import SwiftUI
         }
     }
     func exportOnly() {
-        guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
+        guard let canvas, !busy, !picking, !suspended, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
         cancelPendingRecognition()
         let dialog = NSSavePanel()
@@ -1312,49 +1381,10 @@ import SwiftUI
         work = Task {
             defer { busy = false; resume() }
             do {
-                let bytes = try await canvas.encodedSnapshot().composite
-                try await ImageExport.writePNG(bytes, to: url)
+                let doc = try await canvas.encodedSnapshot()
+                try await ImageExport.writePNG(doc.composite, to: url)
                 message("仅导出 PNG，未保存可编辑记录。")
             } catch { message("导出失败。" + error.localizedDescription) }
         }
-    }
-    func openBeauty() {
-        guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
-            canvas.finishText(), !canvas.hasUnfinishedEdit, let screen = activeScreen
-        else { return }
-        cancelPendingRecognition()
-        do {
-            let image = try canvas.rendered()
-            let size = CGSize(
-                width: min(715, screen.frame.width - 22), height: min(435, screen.frame.height - 36))
-            let frame = CGRect(
-                x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2,
-                width: size.width, height: size.height)
-            let panel = CapturePanel(frame: frame, level: 5)
-            let view = CaptureBeautyView(
-                source: image, options: canvas.beauty ?? CaptureBeauty(),
-                onCancel: { [weak self] in self?.closeBeauty() },
-                onOutput: { [weak self] options, action in
-                    self?.closeBeauty()
-                    canvas.beauty = options
-                    self?.commit(action)
-                }, preferences: beautyPreferences)
-            panel.contentView = NSHostingView(
-                rootView: view.frame(width: size.width, height: size.height).floatingGlass(radius: 22))
-            panel.hasShadow = true
-            beauty = panel
-            editorWindow?.ignoresMouseEvents = true
-            panels.forEach { $0.ignoresMouseEvents = true }
-            palette?.orderOut(nil)
-            panel.makeKeyAndOrderFront(nil)
-        } catch { message(error.localizedDescription) }
-    }
-    private func closeBeauty() {
-        beauty?.close()
-        beauty = nil
-        editorWindow?.ignoresMouseEvents = false
-        panels.forEach { $0.ignoresMouseEvents = false }
-        focusActiveScreen()
-        refreshBar()
     }
 }

@@ -180,14 +180,12 @@ private actor QRRenderer {
 
 private struct QRActionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var primary = false
 
     func makeBody(configuration: Configuration) -> some View {
         let accented = primary && enabled
         configuration.label
             .font(.body.weight(.medium)).labelStyle(.titleAndIcon)
-            .floatingPress(configuration.isPressed, reduceMotion: reduceMotion)
             .padding(.horizontal, 14).frame(height: 32)
             .contentShape(Capsule())
             .foregroundStyle(accented ? Color.white : .primary)
@@ -689,9 +687,10 @@ struct ScanCodeView: View {
 
     private func controls(_ codes: [CaptureQR], selected: Int, key: QRScanRequest) -> some View {
         HStack(spacing: 5) {
-            Button("上一个二维码", systemImage: "chevron.left") { session.move(.left, for: key, canAct: canAct) }
-                .labelStyle(.iconOnly).disabled(selected == 0).help("上一个二维码（←）")
-            Menu {
+            ToolbarIconButton("上一个二维码", "chevron.left", shortcut: "←") {
+                session.move(.left, for: key, canAct: canAct)
+            }.disabled(selected == 0)
+            ToolbarMenu("选择二维码") {
                 ForEach(codes.indices, id: \.self) { i in
                     Button { session.select(i, for: key, canAct: canAct) } label: {
                         let preview = QRScanSession.preview(String(codes[i].payload.prefix(28)))
@@ -703,20 +702,17 @@ struct ScanCodeView: View {
             } label: {
                 Text("\(selected + 1) / \(codes.count)").font(.callout.monospacedDigit())
             }
-            .fixedSize().menuStyle(.borderlessButton)
             .accessibilityLabel("选择二维码，当前第 \(selected + 1) 个，共 \(codes.count) 个")
-            Button("下一个二维码", systemImage: "chevron.right") { session.move(.right, for: key, canAct: canAct) }
-                .labelStyle(.iconOnly).disabled(selected == codes.count - 1).help("下一个二维码（→）")
+            ToolbarIconButton("下一个二维码", "chevron.right", shortcut: "→") {
+                session.move(.right, for: key, canAct: canAct)
+            }.disabled(selected == codes.count - 1)
         }.controlSize(.small)
     }
 
     private func tool(_ title: String, _ symbol: String, _ choice: ContentAction, key: QRScanRequest, at selected: Int) -> some View {
-        Button {
+        ToolbarIconButton(title, symbol) {
             if let value = session.text(for: key, at: selected, canAct: canAct) { action(choice, value) }
-        } label: {
-            Image(systemName: symbol).font(.system(size: 17)).foregroundStyle(.primary)
-                .frame(width: 30, height: 30).contentShape(Circle())
-        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+        }
     }
 
     private func result(_ codes: [CaptureQR], key: QRScanRequest, at selected: Int) -> some View {
@@ -739,9 +735,9 @@ struct ScanCodeView: View {
                 Spacer(minLength: 0)
                 if QRPreviewLayout.visibleBox(codes[selected].bounds) != nil {
                     let title = session.zoomed ? "显示整张图片" : "放大所选二维码"
-                    Button(title, systemImage: session.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") {
+                    ToolbarIconButton(title, session.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") {
                         session.toggleZoom(for: key, at: selected, canAct: canAct)
-                    }.controlSize(.small).labelStyle(.iconOnly).help(title)
+                    }
                 }
                 if codes.count > 1 { controls(codes, selected: selected, key: key) }
             }
@@ -753,25 +749,23 @@ struct ScanCodeView: View {
                 ScrollView { content }
             }.id(selected).frame(minHeight: 32, idealHeight: 70, maxHeight: 155, alignment: .top)
             Divider()
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 3) {
-                        tool("贴成文字", "pin", .pin, key: key, at: selected)
-                        tool("存笔记", "square.and.pencil", .note, key: key, at: selected)
-                        if let input {
-                            FollowUpStrip(input: input, text: text) { choice in
-                                {
-                                    guard let value = session.text(for: key, at: selected, canAct: canAct) else { return }
-                                    action(choice, value)
-                                }
-                            }.layoutPriority(-1)
-                        }
-                    }.padding(4).floatingGlass(radius: 19)
-                    Spacer(minLength: 0)
-                    Button("复制原文", systemImage: "doc.on.doc") {
-                        if let value = session.text(for: key, at: selected, canAct: canAct) { action(.copy, value) }
-                    }.buttonStyle(QRActionStyle(primary: true))
-                }
+            HStack(spacing: 8) {
+                HStack(spacing: 3) {
+                    tool("贴成文字", "pin", .pin, key: key, at: selected)
+                    tool("存笔记", "square.and.pencil", .note, key: key, at: selected)
+                    if let input {
+                        FollowUpStrip(input: input, text: text) { choice in
+                            {
+                                guard let value = session.text(for: key, at: selected, canAct: canAct) else { return }
+                                action(choice, value)
+                            }
+                        }.layoutPriority(-1)
+                    }
+                }.padding(4).floatingToolbar()
+                Spacer(minLength: 0)
+                Button("复制原文", systemImage: "doc.on.doc") {
+                    if let value = session.text(for: key, at: selected, canAct: canAct) { action(.copy, value) }
+                }.buttonStyle(.borderedProminent)
             }
         }
     }

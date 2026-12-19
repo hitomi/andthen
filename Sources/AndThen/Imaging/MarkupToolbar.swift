@@ -9,91 +9,16 @@ extension CaptureColor {
     }
 }
 
-private struct MarkupButtonStyle: ButtonStyle {
-    let selected: Bool
-    var indicator: Namespace.ID?
-    @State private var hovered = false
-    @Environment(\.onClearGlass) private var clear
-    @Environment(\.isEnabled) private var enabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        let tint = clear ? Color.white : (selected ? Color.accentColor : Color.primary)
-        let highlight = configuration.isPressed ? 0.22 : (hovered && enabled ? 0.11 : 0)
-        configuration.label
-            .foregroundStyle(clear && selected ? Color.black : tint)
-            .shadow(color: clear && !selected ? .black.opacity(0.36) : .clear, radius: 0.8, y: 0.5)
-            .floatingPress(configuration.isPressed, reduceMotion: reduceMotion)
-            .background(tint.opacity(highlight), in: Circle())
-            .background {
-                // Only the tint moves. Animating the whole HStack can shift
-                // the symbols while the host is measuring a new panel.
-                ZStack {
-                    if selected {
-                        let shape = Circle().fill(clear ? Color.white : Color.accentColor.opacity(0.15))
-                        if let indicator, !reduceMotion {
-                            shape.matchedGeometryEffect(id: "activeTool", in: indicator)
-                        } else {
-                            shape
-                        }
-                    }
-                }
-                .animation(indicator == nil || reduceMotion ? nil : .snappy(duration: 0.16, extraBounce: 0),
-                           value: selected)
-            }
-            .contentShape(Rectangle())
-            .onHover { hovered = $0 }
-            .opacity(enabled ? 1 : 0.32)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: highlight)
-    }
-}
-
-// SF Symbols localizes textformat.alt (e.g. “格式”). Keep the tool glyph literal.
-struct CaptureGlyph: View {
-    let symbol: String?
-    var body: some View {
-        if let symbol {
-            Image(systemName: symbol).symbolRenderingMode(.monochrome)
-        } else {
-            Text(verbatim: "T").fontWeight(.semibold).accessibilityHidden(true)
-        }
-    }
-}
-
-struct CaptureIconButton: View {
-    let title: String
-    let icon: String?
-    var selected = false
-    var indicator: Namespace.ID?
-    let action: () -> Void
-    init(_ title: String, _ icon: String?, selected: Bool = false, indicator: Namespace.ID? = nil,
-         action: @escaping () -> Void) {
-        self.indicator = indicator
-        self.title = title
-        self.icon = icon
-        self.selected = selected
-        self.action = action
-    }
-    var body: some View {
-        Button(action: action) {
-            CaptureGlyph(symbol: icon)
-                .font(.system(size: icon == "oval" ? 15 : 16, weight: .medium))
-                .frame(width: 30, height: 30)
-        }.buttonStyle(MarkupButtonStyle(selected: selected, indicator: indicator)).help(title).accessibilityLabel(title)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
 struct MarkupToolbar: View {
-    @Environment(\.onClearGlass) private var clear
     @ObservedObject var canvas: MarkupCanvas
     var compact = false
     var useCaptureLayout = false
-    var reserveCorrection = false
+    var showsCorrectionButton = false
+    var spacing: CGFloat = 1
+    @Environment(\.toolbarButtonWidth) private var buttonWidth
     @ObservedObject var prefs: CapturePreferences = .shared
     @State private var showingStyle = false
     @State private var showingTools = false
-    @Namespace private var indicator
     private var visible: [CaptureTool] {
         prefs.toolbarTools(compact: compact, useCaptureLayout: useCaptureLayout)
     }
@@ -105,22 +30,22 @@ struct MarkupToolbar: View {
         canvas.tool = tool == canvas.tool ? .select : tool
     }
     var body: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: spacing) {
             ForEach(visible) { tool in
-                CaptureIconButton(title(for: tool), tool.symbol, selected: canvas.tool == tool, indicator: indicator) {
+                ToolbarIconButton(title(for: tool), tool.symbol, selected: canvas.tool == tool) {
                     activate(tool)
                 }
             }
             let inPicker = !visible.contains(canvas.tool)
-            CaptureIconButton(
+            ToolbarIconButton(
                 inPicker ? "更多标注 · " + title(for: canvas.tool) : "更多标注",
                 inPicker ? canvas.tool.symbol : "square.grid.2x2",
-                selected: inPicker, indicator: indicator
+                selected: inPicker
             ) { showingTools.toggle() }
             .overlay(alignment: .bottomTrailing) {
                 if inPicker {
                     Image(systemName: "arrowtriangle.down.fill").font(.system(size: 6))
-                        .foregroundStyle(clear ? Color.black : Color.accentColor).padding(1)
+                        .foregroundStyle(Color.accentColor).padding(1)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
@@ -137,24 +62,25 @@ struct MarkupToolbar: View {
                     } else {
                         Image(systemName: "slider.horizontal.3").font(.system(size: 16))
                     }
-                }.frame(width: 30, height: 30)
-            }.help("标注样式").accessibilityLabel("标注样式")
-                .buttonStyle(MarkupButtonStyle(selected: showingStyle))
+                }.frame(width: buttonWidth, height: 30)
+            }.toolbarTooltip("标注样式")
+                .buttonStyle(ToolbarButtonStyle(selected: showingStyle))
                 .popover(isPresented: $showingStyle) {
                     CaptureStylePanel(canvas: canvas).markupPopoverSurface()
                 }
             if !compact {
-                CaptureIconButton("撤销 (⌘Z)", "arrow.uturn.backward") { canvas.undoStep() }.disabled(
-                    !canvas.canUndo)
-                CaptureIconButton("重做 (⇧⌘Z)", "arrow.uturn.forward") { canvas.redoStep() }.disabled(
-                    !canvas.canRedo)
-                if reserveCorrection || canvas.correction != nil {
-                    CaptureIconButton(
+                if showsCorrectionButton {
+                    Divider().frame(height: 20)
+                    ToolbarIconButton(
                         canvas.correction.map { "修正为" + $0.rawValue } ?? "手绘近似直线、矩形或椭圆后可修正",
                         "wand.and.stars"
                     ) { canvas.acceptCorrection() }
                     .disabled(canvas.correction == nil)
                 }
+                ToolbarIconButton("撤销", "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }.disabled(
+                    !canvas.canUndo)
+                ToolbarIconButton("重做", "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }.disabled(
+                    !canvas.canRedo)
             }
         }
     }
@@ -166,7 +92,6 @@ private extension View {
     func markupPopoverSurface() -> some View {
         foregroundStyle(.primary)
             .background(Color(nsColor: .windowBackgroundColor))
-            .environment(\.onClearGlass, false)
     }
 }
 
@@ -183,7 +108,7 @@ struct MarkupToolPicker: View {
                     let current = canvas.tool == tool
                     Button { activate(tool) } label: {
                         HStack(spacing: 5) {
-                            CaptureGlyph(symbol: tool.symbol).frame(width: 18)
+                            ToolbarGlyph(symbol: tool.symbol).frame(width: 18)
                             Text(tool.rawValue)
                             Spacer(minLength: 0)
                             if let key = keys[tool.rawValue] {
@@ -313,7 +238,7 @@ struct CaptureStylePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label { Text(tool == .select ? "默认样式" : tool.rawValue) } icon: { CaptureGlyph(symbol: tool.symbol) }
+                Label { Text(tool == .select ? "默认样式" : tool.rawValue) } icon: { ToolbarGlyph(symbol: tool.symbol) }
                     .font(.headline)
                 Spacer()
                 if tool.usesInk {
@@ -351,7 +276,11 @@ private struct MarkupNumberControl: View {
 
     var body: some View {
         HStack {
-            Text("下个序号")
+            if let draft, MarkupTextEditor.parseNumber(draft) == nil {
+                Text("限 0 – 99999").foregroundStyle(.red).toolbarTooltip("请输入 0 – 99999 的整数")
+            } else {
+                Text("下个序号")
+            }
             Spacer()
             TextField("下个序号", text: Binding(
                 get: { draft ?? String(number) },
@@ -367,9 +296,6 @@ private struct MarkupNumberControl: View {
                     Stepper("调整下个序号", value: $number, in: 0...99999).labelsHidden()
                 }
             }.frame(width: 48, alignment: .leading)
-        }
-        if let draft, MarkupTextEditor.parseNumber(draft) == nil {
-            Text("请输入 0 – 99999 的整数").font(.caption).foregroundStyle(.red)
         }
     }
 
@@ -419,11 +345,12 @@ struct CaptureEditorView: View {
                 }
                 GeometryReader { geo in
                     HStack(spacing: 3) {
-                        CaptureIconButton("取消", "xmark", action: onCancel)
+                        ToolbarIconButton("取消", "xmark", action: onCancel)
                         Spacer(minLength: 0)
-                        MarkupToolbar(canvas: canvas, compact: geo.size.width < 520, prefs: canvas.preferences)
+                        MarkupToolbar(canvas: canvas, compact: geo.size.width < 520,
+                                      showsCorrectionButton: geo.size.width >= 550, prefs: canvas.preferences)
                         if onPickColor != nil {
-                            CaptureIconButton(canvas.preferences.title(for: "取色"), "eyedropper") {
+                            ToolbarIconButton(canvas.preferences.title(for: "取色"), "eyedropper") {
                                 canvas.onPickColor?()
                             }
                         }
@@ -431,7 +358,7 @@ struct CaptureEditorView: View {
                         Button("完成") { finish(canvas) }.buttonStyle(.borderedProminent).controlSize(.small)
                     }
                     .padding(.vertical, 5).padding(.leading, 5).padding(.trailing, 10)
-                    .floatingGlass(radius: 20)
+                    .floatingToolbar(radius: 20)
                 }.frame(height: 40)
             } else {
                 Spacer()

@@ -30,7 +30,11 @@ import QuartzCore
             path.addRect(bounds)
             let cutout = screen.intersection(selection)
             if !cutout.isEmpty {
-                path.addRect(cutout.offsetBy(dx: -screen.minX, dy: -screen.minY))
+                // The fade may cover a partial edge pixel but must never
+                // uncover anything outside the selected area.
+                let local = cutout.offsetBy(dx: -screen.minX, dy: -screen.minY)
+                let hole = panel.backingAlignedRect(local, options: .alignAllEdgesInward)
+                if !hole.isEmpty { path.addRect(hole) }
             }
             let host = NSView(frame: bounds)
             let shade = CAShapeLayer()

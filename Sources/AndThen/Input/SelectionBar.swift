@@ -94,9 +94,7 @@ struct SelectionBar: View {
     private func act(_ action: ContentAction) { input.dispatch(action, source) }
 
     @ViewBuilder private func symbol(_ title: String, _ name: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: name).font(.system(size: 16)).foregroundStyle(.primary).frame(width: 30, height: 30)
-        }.help(title).accessibilityLabel(title)
+        ToolbarIconButton(title, name, action: action)
     }
 
     private func status(symbolOnly: Bool) -> some View {
@@ -110,7 +108,7 @@ struct SelectionBar: View {
     private func receipt(compact: Bool, symbolOnly: Bool) -> some View {
         let color = ContentSuggestion.hexColor(source.value.text)
         let extra: CGFloat = source.value.image != nil ? 30 : color != nil ? 20 : 0
-        let reserve: CGFloat = (symbolOnly ? 145 : 194) + extra
+        let reserve: CGFloat = (symbolOnly ? 155 : 204) + extra
         let summaryWidth = compact ? max(20, min(128, availableWidth - reserve)) : (symbolOnly ? 74 : 128)
         return Button { expanded.toggle() } label: {
             HStack(spacing: 5) {
@@ -150,7 +148,7 @@ struct SelectionBar: View {
     }
 
     private func more(_ buttons: FollowUpButtons, recommendations: Bool) -> some View {
-        Menu {
+        ToolbarMenu("更多") {
             if !recommendations, suggestion != nil {
                 ContentChoices(value: source.value, suggestion: suggestion, action: act)
             }
@@ -172,13 +170,11 @@ struct SelectionBar: View {
                 Divider()
                 Button("在此应用关闭划词气泡") { input.dismissBubble(source, exclude: true) }
             }
-        } label: {
-            Image(systemName: "ellipsis").frame(width: 30, height: 30)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多").accessibilityLabel("更多")
+        }
     }
 
     private func row(recommendations: Bool, shown: Int, symbolOnly: Bool = false) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             if special {
                 status(symbolOnly: symbolOnly)
                 receipt(compact: !recommendations, symbolOnly: symbolOnly)
@@ -228,6 +224,6 @@ struct SelectionBar: View {
         }
         .buttonStyle(FloatingActionStyle(minimumHeight: 30)).font(.system(size: 13, weight: .medium)).lineLimit(1)
         .padding(.horizontal, 7).padding(.vertical, 5)
-        .floatingGlass(radius: 20)
+        .floatingToolbar(radius: 20)
     }
 }

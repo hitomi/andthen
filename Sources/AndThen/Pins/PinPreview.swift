@@ -14,7 +14,11 @@ struct PinPreview: Sendable {
          adapter: any PinColorAdapter, editSource: (base: CGImage, masks: [CGRect])? = nil) throws {
         let base: CGImage
         if sampling, let editSource { base = editSource.base }
-        else if sampling, document.original != document.composite { base = try CaptureBitmap.image(document.original) }
+        else if sampling, document.original != document.composite {
+            let original = try CaptureBitmap.image(document.original)
+            let style = try CaptureMarkup.decode(document.markup).frameStyle
+            base = try style?.render(original) ?? original
+        }
         else { base = image }
         guard image.width == base.width, image.height == base.height else { throw CaptureError.invalidImage }
 

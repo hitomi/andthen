@@ -20,15 +20,9 @@ extension TextTipContent {
     func icon(_ title: String, _ symbol: String, shortcut: String = "", action: @escaping () -> Void)
         -> some View
     {
-        Button {
+        ToolbarIconButton(title, symbol, shortcut: shortcut) {
             if active() { action() }
-        } label: {
-            Image(systemName: symbol).font(.system(size: 15, weight: .regular)).frame(width: 30, height: 30)
         }
-        .buttonStyle(FloatingActionStyle())
-        .help(shortcut.isEmpty ? title : title + "  " + shortcut)
-        .accessibilityLabel(title)
-        .accessibilityHint(shortcut)
     }
 }
 

@@ -168,7 +168,8 @@ private final class MarkupInputView: NSTextView {
         let x = max(area.minX, min(point.x - (number ? width / 2 : inset), area.maxX - min(width, line + 8)))
         let top = min(area.maxY, max(point.y + inset + (number ? line / 2 : 0), area.minY + min(height, line + 8)))
         let visible = CGSize(width: min(width, area.maxX - x), height: min(height, top - area.minY))
-        scroll.frame = CGRect(x: x, y: top - visible.height, width: visible.width, height: visible.height)
+        let frame = CGRect(x: x, y: top - visible.height, width: visible.width, height: visible.height)
+        scroll.frame = host.backingAlignedRect(frame, options: .alignAllEdgesNearest)
         field.setFrameSize(NSSize(width: width, height: height))
         scroll.layer?.borderColor = (number && value == nil ? NSColor.systemRed : .controlAccentColor).cgColor
         field.scrollRangeToVisible(field.selectedRange())

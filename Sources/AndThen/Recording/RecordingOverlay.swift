@@ -69,6 +69,7 @@ enum RecordingPlacement {
 
     private func place() {
         let area = RecordingPlacement.visibleArea(on: screen)
+        let bounds = screen.alignedFrame(self.bounds)
         outline.setFrame(RecordingPlacement.outline(around: bounds, on: screen.frame), display: true)
         bar.setFrame(RecordingPlacement.toolbar(size, around: bounds, in: area), display: true)
     }
@@ -99,7 +100,7 @@ struct RecordingSetupBar: View {
 
     private var target: some View {
         HStack(spacing: 3) {
-            CaptureIconButton("返回截图 (Esc)", "chevron.backward", action: onCancel)
+            ToolbarIconButton("返回截图", "chevron.backward", shortcut: "Esc", action: onCancel)
                 .keyboardShortcut(.cancelAction)
             if let plan {
                 let pixels = plan.outputPixels
@@ -125,22 +126,22 @@ struct RecordingSetupBar: View {
     private var controls: some View {
         HStack(spacing: 3) {
             Group {
-                CaptureIconButton("系统声音", draft.system ? "speaker.wave.2.fill" : "speaker.slash", selected: draft.system) {
+                ToolbarIconButton("系统声音", draft.system ? "speaker.wave.2.fill" : "speaker.slash", selected: draft.system) {
                     draft.system.toggle()
                 }
-                CaptureIconButton(draft.denied ? "打开麦克风设置…" : "麦克风",
+                ToolbarIconButton(draft.denied ? "打开麦克风设置…" : "麦克风",
                                   draft.denied ? "mic.badge.xmark" : draft.mic ? "mic.fill" : "mic.slash",
                                   selected: draft.mic) {
                     draft.toggleInlineMic(onMessage: onMessage)
                 }.disabled(draft.requesting != nil)
-                CaptureIconButton("录制光标", draft.showsCursor ? "cursorarrow" : "cursorarrow.slash",
+                ToolbarIconButton("录制光标", draft.showsCursor ? "cursorarrow" : "cursorarrow.slash",
                                   selected: draft.showsCursor) {
                     draft.showsCursor.toggle()
                 }
-                CaptureIconButton("包含贴窗", draft.include ? "pin.fill" : "pin.slash", selected: draft.include) {
+                ToolbarIconButton("包含贴窗", draft.include ? "pin.fill" : "pin.slash", selected: draft.include) {
                     draft.include.toggle()
                 }
-                CaptureIconButton(draft.folderError ?? draft.destination.path, draft.folderError == nil ? "folder" : "folder.badge.questionmark") {
+                ToolbarIconButton(draft.folderError ?? draft.destination.path, draft.folderError == nil ? "folder" : "folder.badge.questionmark") {
                     draft.chooseFolder()
                 }
                 .accessibilityLabel("更改本次录屏的保存位置")
@@ -149,12 +150,14 @@ struct RecordingSetupBar: View {
                 if let plan { draft.begin(plan, onStart: onStart) }
             } label: {
                 HStack(spacing: 5) {
-                    if draft.checking != nil { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "record.circle") }
+                    Group {
+                        if draft.checking != nil { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "record.circle") }
+                    }.frame(width: 16, height: 16)
                     Text("开始录制")
                 }
             }
-            .keyboardShortcut(.defaultAction).buttonStyle(.glassProminent).tint(.red)
+            .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.red)
             .disabled(plan == nil || draft.requesting != nil || draft.checking != nil)
             .padding(.leading, 3)
         }
@@ -174,7 +177,7 @@ struct RecordingSetupBar: View {
                 }
             }
         }
-        .padding(5).floatingGlass(radius: 20)
+        .padding(5).floatingToolbar(radius: 20)
         .onChange(of: draft.folderError) { _, message in
             if let message { onMessage(message) }
         }
@@ -198,8 +201,10 @@ struct RecordingStopBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if progress.saving { ProgressView().controlSize(.small) }
-            else { Circle().fill(.red).frame(width: 8, height: 8) }
+            Group {
+                if progress.saving { ProgressView().controlSize(.small) }
+                else { Circle().fill(.red).frame(width: 8, height: 8) }
+            }.frame(width: 16, height: 16)
             Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1).frame(width: 119, alignment: .leading)
             Button(action: stop) {
@@ -209,9 +214,9 @@ struct RecordingStopBar: View {
                     .background(progress.saving ? Color.secondary : .red, in: Capsule())
                     .contentShape(Capsule())
             }
-            .buttonStyle(.plain).disabled(progress.saving).accessibilityLabel("停止录制")
+            .buttonStyle(.plain).disabled(progress.saving).toolbarTooltip("停止录制")
         }
         .padding(.leading, 13).padding(.trailing, 5).frame(height: 40)
-        .floatingGlass(radius: 20)
+        .floatingToolbar(radius: 20)
     }
 }

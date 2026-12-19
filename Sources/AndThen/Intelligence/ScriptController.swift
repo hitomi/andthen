@@ -486,10 +486,10 @@ struct ScriptEditorView: View {
             HStack(spacing: 6) {
                 TextField("脚本名称", text: model.field(\.script.name)).textFieldStyle(.plain)
                     .font(.title3.weight(.semibold)).id(model.editID)
-                if model.isDirty {
+                HStack(spacing: 6) {
                     Text("未保存").foregroundStyle(.secondary).font(.caption).fixedSize()
                     Divider().frame(height: 12).padding(.horizontal, 2)
-                }
+                }.opacity(model.isDirty ? 1 : 0)
                 ParameterEditorButton(definitions: model.field(\.script.parameters), script: true, insert: insertion.insert)
                     .id(model.editID).disabled(model.composing)
                 Text("JavaScript").font(.callout.monospaced()).foregroundStyle(.secondary)
@@ -547,13 +547,13 @@ struct ScriptEditorView: View {
                         if !embedded, let result = model.output, ScriptPreview.isLong(result) { sizeLabel(result) }
                         Spacer()
                         if model.output != nil {
-                            Menu("接续处理") {
+                            ToolbarMenu("接续处理") {
                                 Button("用作输入") { continueWith(nil, resultID: resultID) }
                                 Divider()
                                 ForEach(controller.scripts.filter(\.enabled)) { script in
                                     Button("运行「\(script.name)」") { choose(script, chain: resultID) }
                                 }
-                            }.menuStyle(.borderlessButton).fixedSize()
+                            } label: { Text("接续处理") }
                         }
                     }.frame(height: 22)
                     if let result = model.output {
@@ -584,7 +584,7 @@ struct ScriptEditorView: View {
                         }.buttonStyle(.borderless).layoutPriority(-1)
                     } else {
                         outputActions.buttonStyle(.plain)
-                            .padding(.horizontal, 12).padding(.vertical, 8).floatingGlass()
+                            .padding(.horizontal, 12).padding(.vertical, 8).floatingToolbar(radius: 18)
                     }
                 }
                 Spacer(minLength: 6)

@@ -134,7 +134,7 @@ private final class DimensionLabel: CATextLayer {
             }
             return
         }
-        let local = frame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        let local = screen.alignedFrame(frame).offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
         let piece = local.intersection(layer.bounds)
         let visible = !piece.isEmpty
         // After acceptance AppKit draws the editable selection, while this

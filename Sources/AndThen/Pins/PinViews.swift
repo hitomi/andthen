@@ -86,7 +86,7 @@ private struct PinIcon: View {
             }
         }
         .frame(width: 48, height: 48)
-        .floatingGlass(radius: 14)
+        .floatingGlass(radius: 14, interactive: true)
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0).onChanged { _ in
             guard let (frame, dx, dy) = drag.track(NSEvent.mouseLocation, in: session) else { return }
@@ -232,8 +232,7 @@ final class PinImageView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(dirtyRect)
         guard let image, session?.display === image else { return }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: bounds)
+        ctx.drawRaster(image, in: bounds)
         guard let raster, session?.raster === raster, session?.canUseColors == true else { return }
         if let box {
             let sx = bounds.width / CGFloat(raster.width), sy = bounds.height / CGFloat(raster.height)
@@ -444,7 +443,7 @@ struct PinTools: View {
             actions(.narrow)
         }
         .padding(4)
-        .floatingGlass(radius: 19, backdrop: session.document == nil ? .standard : .media)
+        .floatingToolbar(backdrop: session.document == nil ? .standard : .media)
         .onHover { session.hover($0, region: .toolbar) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(session.playback != nil ? "视频贴窗工具" : session.document == nil ? "贴文工具" : "贴图工具")
@@ -456,46 +455,46 @@ struct PinTools: View {
 
     private func actions(_ layout: Layout) -> some View {
         HStack(spacing: 1) {
-            CaptureIconButton("折叠为图标", "minus") { session.fold() }
+            ToolbarIconButton("折叠为图标", "minus") { session.fold() }
             separator
             if let playback = session.playback {
                 VideoControls(playback: playback, compact: layout != .full)
             } else if session.document != nil {
-                if layout != .narrow { CaptureIconButton("标注", "pencil.tip") { session.edit() } }
-                CaptureIconButton(session.sampling ? "退出取色" : "贴图取色", "eyedropper", selected: session.sampling) {
+                if layout != .narrow { ToolbarIconButton("标注", "pencil.tip") { session.edit() } }
+                ToolbarIconButton(session.sampling ? "退出取色" : "贴图取色", "eyedropper", selected: session.sampling) {
                     if session.sampling { session.owner?.stopSampling(session) }
                     else { session.owner?.showSampling(session) }
                 }
                 if layout == .full {
                     let gray = session.state.sampling.effect == .gray
-                    CaptureIconButton(gray ? "恢复原色" : "灰度预览", "circle.lefthalf.filled", selected: gray) {
+                    ToolbarIconButton(gray ? "恢复原色" : "灰度预览", "circle.lefthalf.filled", selected: gray) {
                         session.apply(effect: gray ? .original : .gray)
                     }
-                    CaptureIconButton("识别二维码", "qrcode.viewfinder") { code() }
+                    ToolbarIconButton("识别二维码", "qrcode.viewfinder") { code() }
                     separator
                 }
-                if layout != .narrow { CaptureIconButton("复制图片", "doc.on.doc", action: copy) }
+                if layout != .narrow { ToolbarIconButton("复制图片", "doc.on.doc", action: copy) }
             } else if session.state.text != nil {
                 if session.noteID != nil {
-                    CaptureIconButton(session.editingNote ? "完成编辑" : "编辑笔记",
+                    ToolbarIconButton(session.editingNote ? "完成编辑" : "编辑笔记",
                                       session.editingNote ? "checkmark" : "square.and.pencil",
                                       selected: session.editingNote) { session.toggleNoteEditor() }
                         .disabled(session.composingNote)
-                    if session.editingNote && layout == .full {
-                        CaptureIconButton("插入待办事项", "checklist") {
+                    if layout == .full {
+                        ToolbarIconButton("插入待办事项", "checklist") {
                             session.noteInsertion.insertTask()
-                        }
+                        }.disabled(!session.editingNote)
                     }
                 } else if session.owner?.notes != nil {
-                    CaptureIconButton("转为笔记并编辑", "note.text.badge.plus") {
+                    ToolbarIconButton("转为笔记并编辑", "note.text.badge.plus") {
                         session.owner?.convertToNote(session)
                     }
                 }
-                if layout != .narrow { CaptureIconButton("复制文字", "doc.on.doc", action: copy) }
-                if layout == .full { CaptureIconButton("生成二维码", "qrcode") { code() } }
+                if layout != .narrow { ToolbarIconButton("复制文字", "doc.on.doc", action: copy) }
+                if layout == .full { ToolbarIconButton("生成二维码", "qrcode") { code() } }
             }
-            if layout == .full && session.playback == nil { CaptureIconButton("AI 模板", "sparkles") { ai() } }
-            CaptureIconButton("贴窗选项", "ellipsis", selected: session.optionsOpen) {
+            if layout == .full && session.playback == nil { ToolbarIconButton("AI 模板", "sparkles") { ai() } }
+            ToolbarIconButton("贴窗选项", "ellipsis", selected: session.optionsOpen) {
                 session.setOptionsOpen(!session.optionsOpen)
             }
             .popover(isPresented: Binding(get: { session.optionsOpen }, set: session.setOptionsOpen)) {
@@ -666,7 +665,7 @@ private struct PinManagerRow: View {
             Toggle("穿透", isOn: Binding(get: { session.state.pass }, set: session.setPass))
                 .toggleStyle(.switch).controlSize(.small).fixedSize()
             HStack(spacing: 1) {
-                CaptureIconButton("移动方式与速度",
+                ToolbarIconButton("移动方式与速度",
                                   session.motionMode == .still ? "arrow.up.and.down.and.arrow.left.and.right" : session.motionMode.symbol,
                                   selected: showMotion || session.motionMode != .still) {
                     showMotion.toggle()
@@ -677,17 +676,17 @@ private struct PinManagerRow: View {
                         .padding(16).frame(width: 276)
                 }
                 if session.document != nil {
-                    CaptureIconButton("标注", "pencil.tip") { session.edit() }
+                    ToolbarIconButton("标注", "pencil.tip") { session.edit() }
                 } else {
                     Color.clear.frame(width: 30, height: 30).accessibilityHidden(true)
                 }
-                CaptureIconButton(session.state.folded ? "展开" : "折叠", session.state.folded ? "plus" : "minus") {
+                ToolbarIconButton(session.state.folded ? "展开" : "折叠", session.state.folded ? "plus" : "minus") {
                     session.fold()
                 }
-                CaptureIconButton(session.state.hidden ? "显示" : "隐藏", session.state.hidden ? "eye" : "eye.slash") {
+                ToolbarIconButton(session.state.hidden ? "显示" : "隐藏", session.state.hidden ? "eye" : "eye.slash") {
                     session.hide(!session.state.hidden)
                 }
-                CaptureIconButton("关闭贴窗", "xmark") { session.owner?.close(session) }
+                ToolbarIconButton("关闭贴窗", "xmark") { session.owner?.close(session) }
             }
         }.padding(.vertical, 5)
     }

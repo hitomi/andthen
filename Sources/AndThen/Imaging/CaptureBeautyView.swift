@@ -1,43 +1,72 @@
 import SwiftUI
 
-// Core Graphics drawing cannot be interrupted halfway. Serialize it per panel
-// so slider updates can cancel queued work without rendering stale frames.
 actor BeautyPreviewRenderer {
-    func render(_ source: CGImage, options: CaptureBeauty) throws -> CGImage {
+    func render(_ source: CGImage, options: CaptureBeauty, maxEdge: CGFloat = 960) throws -> CGImage {
         try Task.checkCancellation()
-        let result = try options.preview(source)
+        let result = try options.preview(source, maxEdge: maxEdge)
         try Task.checkCancellation()
         return result
     }
 }
 
+struct CaptureEditorInspector: View {
+    @ObservedObject var owner: CaptureController
+    @ObservedObject var canvas: MarkupCanvas
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                CaptureStylePanel(canvas: canvas)
+                Divider()
+                CaptureBeautyView(source: canvas.base, options: canvas.beauty ?? CaptureBeauty(),
+                                  enabled: canvas.frameStyle != nil,
+                                  onCancel: { canvas.setFrameStyle(nil) },
+                                  onOutput: { canvas.setFrameStyle($0, adjusting: $1) },
+                                  preferences: owner.beautyPreferences)
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .disabled(owner.busy || owner.picking)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .leading) { Color(nsColor: .separatorColor).frame(width: 1) }
+    }
+}
+
+/// The inspector only edits the current canvas. It owns no preview or output actions.
 struct CaptureBeautyView: View {
     let source: CGImage
-    @State private var options: CaptureBeauty
+    let options: CaptureBeauty
+    let enabled: Bool
     let onCancel: () -> Void
-    let onOutput: (CaptureBeauty, CaptureAction) -> Void
+    let onOutput: (CaptureBeauty, PartialKeyPath<CaptureBeauty>?) -> Void
     @ObservedObject private var prefs: CapturePreferences
     @State private var name = ""
-    @State private var renderer = BeautyPreviewRenderer()
-    @State private var preview: (options: CaptureBeauty, image: CGImage)?
-    @State private var message: String?
     @State private var deleting = false
     @FocusState private var naming: Bool
 
-    init(source: CGImage, options: CaptureBeauty, onCancel: @escaping () -> Void,
-         onOutput: @escaping (CaptureBeauty, CaptureAction) -> Void, preferences: CapturePreferences? = nil) {
+    init(source: CGImage, options: CaptureBeauty, enabled: Bool = true, onCancel: @escaping () -> Void,
+         onOutput: @escaping (CaptureBeauty, PartialKeyPath<CaptureBeauty>?) -> Void,
+         preferences: CapturePreferences? = nil) {
         self.source = source
-        _options = State(initialValue: options)
+        self.options = options
+        self.enabled = enabled
         self.onCancel = onCancel
         self.onOutput = onOutput
         prefs = preferences ?? .shared
+    }
+
+    private func binding<T>(_ key: WritableKeyPath<CaptureBeauty, T>, continuous: Bool = false) -> Binding<T> {
+        Binding(get: { options[keyPath: key] }, set: { value in
+            var next = options
+            next[keyPath: key] = value
+            onOutput(next, continuous ? key : nil)
+        })
     }
 
     private var key: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canSave: Bool {
         prefs.presetsAvailable && !key.isEmpty && options.isValid && prefs.presets[key] != options
     }
-    private var ready: Bool { preview?.options == options && message == nil }
 
     private func savePreset() {
         guard canSave else { return }
@@ -46,102 +75,101 @@ struct CaptureBeautyView: View {
     }
 
     private func swatch(_ key: WritableKeyPath<CaptureBeauty, CaptureColor>) -> Binding<Color> {
-        Binding(
-            get: { options[keyPath: key].swatch },
-            set: { if let color = CaptureColor($0) { options[keyPath: key] = color } })
+        Binding(get: { options[keyPath: key].swatch }, set: { value in
+            if let color = CaptureColor(value) { binding(key, continuous: true).wrappedValue = color }
+        })
     }
 
-    private func slider(_ title: String, _ binding: Binding<CGFloat>, _ limit: CGFloat) -> some View {
-        HStack(spacing: 9) {
+    private func slider(_ title: String, _ key: WritableKeyPath<CaptureBeauty, CGFloat>, _ limit: CGFloat) -> some View {
+        let binding = binding(key, continuous: true)
+        return HStack(spacing: 9) {
             Text(title)
-            Slider(value: binding, in: 0...max(limit, binding.wrappedValue), step: 1)
+            Slider(value: Binding(get: { binding.wrappedValue }, set: { binding.wrappedValue = $0.rounded() }),
+                   in: 0...max(limit, binding.wrappedValue))
                 .accessibilityLabel(title)
                 .accessibilityValue("\(Int(binding.wrappedValue)) 像素")
             Text("\(Int(binding.wrappedValue)) px")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                .frame(minWidth: 42, alignment: .trailing)
+                .frame(width: 46, alignment: .trailing)
+        }
+    }
+
+    private static let colors: [(String, CaptureColor, CaptureColor)] = [
+        ("雾蓝", CaptureBeauty().background, CaptureBeauty().second),
+        ("薄荷", .init(red: 0.82, green: 0.96, blue: 0.87), .init(red: 0.29, green: 0.68, blue: 0.72)),
+        ("暮紫", .init(red: 0.94, green: 0.83, blue: 1), .init(red: 0.46, green: 0.52, blue: 0.92)),
+        ("杏色", .init(red: 1, green: 0.93, blue: 0.71), .init(red: 1, green: 0.59, blue: 0.51)),
+        ("墨色", .init(red: 0.26, green: 0.28, blue: 0.33), .init(red: 0.07, green: 0.08, blue: 0.10))
+    ]
+
+    private var palette: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.colors, id: \.0) { title, start, end in
+                let active = enabled && options.gradient && options.background == start && options.second == end
+                Button {
+                    var next = options
+                    next.gradient = true
+                    next.background = start
+                    next.second = end
+                    onOutput(next, nil)
+                } label: {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(LinearGradient(colors: [start.swatch, end.swatch], startPoint: .bottomLeading, endPoint: .topTrailing))
+                        .frame(height: 26)
+                        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.black.opacity(0.08)) }
+                        .padding(3)
+                        .overlay { if active { RoundedRectangle(cornerRadius: 8).strokeBorder(.tint, lineWidth: 2) } }
+                }
+                .buttonStyle(.plain).help(title).accessibilityLabel(title)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button("取消", action: onCancel).keyboardShortcut(.cancelAction)
-                Text("截图美化").font(.headline)
-                Spacer(minLength: 2)
-                Group {
-                    Button("导出美化图…") { onOutput(options, .exportBeauty) }
-                    Button("复制美化图") { onOutput(options, .copyBeauty) }
-                        .keyboardShortcut(naming ? nil : .defaultAction)
-                        .buttonStyle(.borderedProminent)
-                }.disabled(!ready)
-            }.padding(.horizontal, 16).padding(.vertical, 12)
-            Divider()
-            HStack(spacing: 0) {
-                canvas
-                Divider()
-                ScrollView {
-                    controls.padding(16)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(width: 252)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("画布", systemImage: "photo.artframe").font(.headline)
+                Spacer()
+                Toggle("画布背景", isOn: Binding(get: { enabled }, set: { value in
+                    if value { onOutput(options, nil) } else { onCancel() }
+                })).labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
-        }
-        .task(id: options) { await updatePreview(options) }
-    }
-
-    private var canvas: some View {
-        let size = options.outputSize(for: source.captureSize)
-        return VStack(spacing: 12) {
-            ZStack {
-                if let preview {
-                    Image(decorative: preview.image, scale: 1).resizable().scaledToFit()
-                        .opacity(message == nil ? 1 : 0.2)
-                }
-                if let message {
-                    Text(message).multilineTextAlignment(.center).padding(12)
-                } else if preview == nil {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(message ?? "美化预览")
-            Text("\(Int(size.width)) × \(Int(size.height)) px")
-                .monospacedDigit().foregroundStyle(.secondary).font(.callout)
-                .overlay(alignment: .leading) {
-                    if preview != nil && !ready && message == nil {
-                        ProgressView().controlSize(.mini).offset(x: -22)
-                    }
-                }
-        }
-        .padding(18)
-    }
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            if let issue = prefs.presetIssue {
-                Text(issue).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if !prefs.presetsAvailable { Button("重新读取预设", action: prefs.loadPresets) }
-            }
+            palette
             HStack {
                 Text("预设")
                 Menu {
-                    Button("恢复默认参数") { name = ""; options = CaptureBeauty() }
+                    Button("恢复默认参数") { name = ""; onOutput(CaptureBeauty(), nil) }
                     if !prefs.presets.isEmpty { Divider() }
                     ForEach(prefs.presets.keys.sorted(), id: \.self) { title in
                         Button(title) {
                             guard let value = prefs.presets[title] else { return }
                             name = title
-                            options = value
+                            onOutput(value, nil)
                         }
                     }
                 } label: {
                     Text(prefs.presets[key] == nil ? "选取预设" : key).lineLimit(1).truncationMode(.middle)
                 }
             }
-            Divider()
-            Picker("画布比例", selection: $options.ratio) {
+            if enabled {
+                adjustments
+            } else {
+                Text("原图尺寸 · \(Int(source.width)) × \(Int(source.height)) px").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .floatingFeedback(prefs.presetsAvailable ? prefs.presetIssue : nil)
+        .overlay(alignment: .top) {
+            if !prefs.presetsAvailable, let issue = prefs.presetIssue {
+                FloatingFeedback(text: issue, action: "重新读取预设", perform: prefs.loadPresets).padding(12)
+            }
+        }
+    }
+
+    private var adjustments: some View {
+        Group {
+            Picker("画布比例", selection: binding(\.ratio)) {
                 Text("适合原图").tag(CGFloat.zero)
                 ForEach(CaptureBeauty.aspectRatios, id: \.0) { width, height in
                     Text("\(width) : \(height)").tag(CGFloat(width) / CGFloat(height))
@@ -152,7 +180,7 @@ struct CaptureBeautyView: View {
                     Text("自定义比例").tag(options.ratio)
                 }
             }
-            Picker("背景", selection: $options.gradient) {
+            Picker("背景", selection: binding(\.gradient)) {
                 Text("纯色").tag(false)
                 Text("渐变").tag(true)
             }.pickerStyle(.segmented)
@@ -163,9 +191,9 @@ struct CaptureBeautyView: View {
                     ColorPicker("终点", selection: swatch(\.second), supportsOpacity: false)
                 }
             }
-            slider("边距", $options.padding, 320)
-            slider("圆角", $options.radius, 120)
-            slider("阴影", $options.shadow, 100)
+            slider("边距", \.padding, 320)
+            slider("圆角", \.radius, 120)
+            slider("阴影", \.shadow, 100)
             Divider()
             HStack {
                 TextField("预设名称", text: $name)
@@ -183,20 +211,6 @@ struct CaptureBeautyView: View {
                     if prefs.presets[key] == nil { name = "" }
                 }
             }
-        }
-    }
-
-    private func updatePreview(_ value: CaptureBeauty) async {
-        guard !Task.isCancelled else { return }
-        message = nil
-        guard preview?.options != value else { return }
-        do {
-            if preview != nil { try await Task.sleep(for: .milliseconds(35)) }
-            let rendered = try await renderer.render(source, options: value)
-            try Task.checkCancellation()
-            preview = (value, rendered)
-        } catch is CancellationError {} catch {
-            if !Task.isCancelled { message = error.localizedDescription }
         }
     }
 }

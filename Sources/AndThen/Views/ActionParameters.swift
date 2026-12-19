@@ -51,10 +51,13 @@ struct ParameterPrompt: View {
     var body: some View {
         ParameterFields(definitions: definitions, values: $values, limit: min(196, limit - 100))
         HStack {
-            if let error {
-                Text(verbatim: error).font(.caption).lineLimit(2).help(error)
-            }
             Spacer(minLength: 2)
+                .overlay(alignment: .leading) {
+                    if let error {
+                        Text(verbatim: error).font(.caption).lineLimit(2).help(error)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             Button(title, action: run).buttonStyle(.borderedProminent).fixedSize()
         }
     }
@@ -216,7 +219,7 @@ private struct ParameterForm: View {
                 case .toggle: field.defaultValue = "false"
                 }
             }
-        if let error { Text(error).font(.callout).foregroundStyle(.red) }
+            .floatingFeedback(error) { error = nil }
         HStack {
             Spacer()
             Button("取消", action: cancel)

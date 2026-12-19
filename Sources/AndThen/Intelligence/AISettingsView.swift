@@ -427,7 +427,7 @@ struct TemplateEditor: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 TextField("模板名称", text: $draft.current.name).font(.title3.weight(.semibold)).textFieldStyle(.plain)
-                if dirty { Text("未保存").foregroundStyle(.secondary).font(.caption).fixedSize() }
+                Text("未保存").foregroundStyle(.secondary).font(.caption).fixedSize().opacity(dirty ? 1 : 0)
             }
             Picker("目标模型", selection: $draft.current.modelID) {
                 let target = controller.settings.target(controller.settings.defaultModelID)

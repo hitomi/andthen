@@ -201,9 +201,9 @@ struct PinInspector: View {
                     Text("HEX").tag(PinColorFormat.hex)
                     Text("RGB").tag(PinColorFormat.rgb)
                 }.labelsHidden().frame(width: 66).controlSize(.small)
-                CaptureIconButton(settings.visible ? "隐藏全部取色点" : "显示全部取色点",
+                ToolbarIconButton(settings.visible ? "隐藏全部取色点" : "显示全部取色点",
                           settings.visible ? "eye" : "eye.slash") { if active { session.state.sampling.visible.toggle() } }
-                CaptureIconButton("删除所选取色点", "trash") { if active { session.deleteSample() } }
+                ToolbarIconButton("删除所选取色点", "trash") { if active { session.deleteSample() } }
                     .disabled(settings.points.isEmpty || !session.canUseColors)
             }
             if settings.points.isEmpty {
@@ -265,7 +265,7 @@ struct PinInspector: View {
             .accessibilityValue(value ?? "不可取样")
             .accessibilityHint("方向键可微调取色位置")
             .help("坐标 \(point.x), \(point.y) · 方向键微调")
-            CaptureIconButton("复制取色点 \(index + 1) · " + (value ?? "不可取样"), "doc.on.doc") {
+            ToolbarIconButton("复制取色点 \(index + 1) · " + (value ?? "不可取样"), "doc.on.doc") {
                 if active { PinColorCopy.sample(index, point).copy(in: session) }
             }.disabled(value == nil)
         }
@@ -384,7 +384,7 @@ struct PinInspector: View {
                 Button("复制色板图片") {
                     if active && session.canUseColors && !session.choosingRegion { session.copyPalette() }
                 }.disabled(colors.isEmpty)
-                CaptureIconButton("另存色板 PNG", "square.and.arrow.down") {
+                ToolbarIconButton("另存色板 PNG", "square.and.arrow.down") {
                     if active && session.canUseColors && !session.choosingRegion { session.exportPNG(palette: true) }
                 }.disabled(colors.isEmpty)
             }

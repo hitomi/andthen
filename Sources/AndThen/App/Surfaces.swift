@@ -19,43 +19,6 @@ enum EditorCloseChoice {
     }
 }
 
-enum GlassBackdrop {
-    case standard, media, dimmedMedia
-
-    func resolved(reduceTransparency: Bool, increasedContrast: Bool) -> Self {
-        reduceTransparency || increasedContrast ? .standard : self
-    }
-}
-
-extension EnvironmentValues {
-    @Entry var onClearGlass = false
-}
-
-private struct FloatingGlass: ViewModifier {
-    let radius: CGFloat
-    let interactive: Bool
-    let backdrop: GlassBackdrop
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.colorScheme) private var scheme
-
-    func body(content: Content) -> some View {
-        let surface = backdrop.resolved(reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased)
-        let clear = surface != .standard
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        // Keep the controls inside the effect. A separate glass sibling can
-        // cover the foreground during WindowServer composition of a panel.
-        content
-            .environment(\.onClearGlass, clear)
-            .environment(\.colorScheme, clear ? .dark : scheme)
-            .glassEffect((clear ? Glass.clear : .regular).interactive(interactive), in: shape)
-            .background {
-                // Clear glass doesn't adjust luminosity. Only shade its own footprint.
-                if surface == .media { shape.fill(.black.opacity(0.48)).allowsHitTesting(false) }
-            }
-    }
-}
-
 /// A container receives keyboard commands, but the selection inside it is
 /// the visual cue. Keep the inherited focus treatment for its controls.
 private struct PanelKeyboardFocus: ViewModifier {
@@ -77,14 +40,8 @@ extension View {
         modifier(PanelKeyboardFocus(focus: focus, enabled: enabled))
     }
 
-    func floatingGlass(radius: CGFloat = 18, interactive: Bool = true, backdrop: GlassBackdrop = .standard) -> some View {
-        modifier(FloatingGlass(radius: radius, interactive: interactive, backdrop: backdrop))
-    }
-
-    /// Animate the label only, leaving the button frame and focus ring stationary.
-    func floatingPress(_ pressed: Bool, reduceMotion: Bool) -> some View {
-        scaleEffect(pressed && !reduceMotion ? 0.94 : 1)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.16, extraBounce: 0), value: pressed)
+    func floatingGlass(radius: CGFloat = 18, interactive: Bool = false) -> some View {
+        glassEffect(.regular.interactive(interactive), in: .rect(cornerRadius: radius))
     }
 }
 
@@ -99,7 +56,6 @@ struct FloatingActionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .floatingPress(configuration.isPressed, reduceMotion: reduceMotion)
             .frame(minHeight: minimumHeight)
             .contentShape(Rectangle())
             .background(Color.primary.opacity(configuration.isPressed ? 0.17 : hovered && enabled ? 0.09 : 0),
