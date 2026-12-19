@@ -190,14 +190,34 @@ private struct ExampleReader: CaptureImageReading {
 }
 
 extension CaptureFailureTests {
+    @MainActor func testConfirmAfterOCRSavesWithoutCopyingImage() async throws {
+        let owner = CaptureController(reader: ExampleReader(label: "识别结果"))
+        defer { owner.cancel() }
+        owner.prepareEditor(MarkupCanvas(image: try baseImage()), on: screen)
+        var copied: String?
+        owner.onCopyText = { copied = $0 }
+        var actions = [CaptureAction]()
+        owner.onSave = { _, action in actions.append(action) }
+        owner.recognize(qr: false)
+        try await waitUntil { copied == "识别结果" }
+        let rect = try XCTUnwrap(owner.selection)
+        owner.begin(at: CGPoint(x: rect.midX, y: rect.midY), clicks: 2)
+        try await waitForSave(owner)
+        XCTAssertEqual(actions, [.save])
+        XCTAssertNil(owner.canvas)
+    }
+
     @MainActor func testTextRecognitionSuccessEmptyFailureAndCancellation() async throws {
-        for text in ["已确认", "  ", nil, "取消"] {
+        for text in ["已确认", "  ", nil, "取消", "写入失败"] {
             let owner = CaptureController(reader: ExampleReader(label: text))
             let editor = MarkupCanvas(image: try baseImage())
             owner.prepareEditor(editor, on: screen)
             let previous = owner.selection
             var copied = [String]()
-            owner.onCopyText = { copied.append($0) }
+            owner.onCopyText = {
+                if $0 == "写入失败" { throw InputFailure.clipboard }
+                copied.append($0)
+            }
             owner.onSave = { _, _ in XCTFail("临时识别不可自动保存图片") }
             owner.recognize(qr: false)
             if text == "取消" { owner.cancel() }
@@ -210,6 +230,7 @@ extension CaptureFailureTests {
             if text == nil { XCTAssertTrue(owner.status.contains("失败")) }
             if text == "  " { XCTAssertTrue(owner.status.contains("未识别")) }
             XCTAssertEqual(copied, text == "已确认" ? ["已确认"] : [])
+            XCTAssertEqual(owner.hasCopiedResult, text == "已确认")
             owner.cancel()
         }
     }

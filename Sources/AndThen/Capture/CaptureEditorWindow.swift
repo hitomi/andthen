@@ -210,7 +210,7 @@ import SwiftUI
 
 @MainActor private final class CaptureEditorSurface: NSView {
     private weak var owner: CaptureController?
-    private let image: CGSize
+    private var image: CGSize
     private var style: CaptureBeauty?
     private var layoutSize: CGSize { style?.outputSize(for: image) ?? image }
     private var tracking: NSTrackingArea?
@@ -252,8 +252,11 @@ import SwiftUI
     }
 
     func updateFrameStyle() {
-        let next = owner?.canvas?.frameStyle
-        if style != next {
+        guard let owner, let canvas = owner.canvas else { return }
+        let next = owner.editorCrop == nil ? canvas.frameStyle : nil
+        let size = owner.editorCrop?.image.captureSize ?? canvas.base.captureSize
+        if image != size || style != next {
+            image = size
             style = next
             refresh()
         } else { needsDisplay = true }
@@ -320,6 +323,10 @@ import SwiftUI
         guard !source.isEmpty else { return }
         context.saveGState()
         defer { context.restoreGState() }
+        if let crop = owner?.editorCrop {
+            crop.draw(in: context, frame: source)
+            return
+        }
         if let style, let layout = try? style.layout(for: image) {
             let outer = outputRect
             let transform = CGAffineTransform(translationX: outer.minX, y: outer.minY)
@@ -360,9 +367,20 @@ import SwiftUI
     override func mouseExited(with event: NSEvent) { owner?.hideEditorLoupe() }
     override func mouseDown(with event: NSEvent) {
         syncGeometry()
+        if let crop = owner?.editorCrop {
+            crop.begin(at: convert(event.locationInWindow, from: nil), in: imageRect)
+            return
+        }
         owner?.begin(event, host: self)
     }
-    override func mouseDragged(with event: NSEvent) { owner?.drag(event) }
-    override func mouseUp(with event: NSEvent) { owner?.end(event) }
+    private func updateDrag(_ event: NSEvent, ending: Bool) {
+        if let crop = owner?.editorCrop {
+            crop.update(at: convert(event.locationInWindow, from: nil), in: imageRect, ending: ending)
+            needsDisplay = true
+        } else if ending { owner?.end(event) }
+        else { owner?.drag(event) }
+    }
+    override func mouseDragged(with event: NSEvent) { updateDrag(event, ending: false) }
+    override func mouseUp(with event: NSEvent) { updateDrag(event, ending: true) }
     override func rightMouseDown(with event: NSEvent) { owner?.escape() }
 }

@@ -21,6 +21,32 @@ extension WorkspaceTests {
         return try XCTUnwrap(window.contentViewController as? NSHostingController<ScanCodeView>).rootView
     }
 
+    func testConfirmAfterCopyingQRKeepsClipboardAndSavesCapture() async throws {
+        try await withWorkspace { w, board in
+            let doc = try QRArtwork(text: "海岸", side: 256).document
+            let screen = CaptureScreen(id: 1, frame: CGRect(x: 0, y: 0, width: 900, height: 700), scale: 1)
+            let codes = try await VisionImageReader().detectQR(doc)
+            let owner = w.capture
+            defer { w.scanHost.close(); owner.cancel() }
+            owner.prepareEditor(try MarkupCanvas(document: doc), on: screen)
+            w.scanSelection(doc, codes: codes, present: false)
+            let scan = try self.hiddenScan(w)
+            XCTAssertFalse(owner.hasCopiedResult)
+            scan.action(.copy, try XCTUnwrap(codes.first).payload)
+            XCTAssertEqual(board.string(forType: .string), "海岸")
+            let count = board.changeCount
+            w.scanHost.close()
+            scan.action(.copy, "旧窗口")
+            let rect = try XCTUnwrap(owner.selection)
+            owner.begin(at: CGPoint(x: rect.midX, y: rect.midY), clicks: 2)
+            try await waitUntil { !owner.busy }
+            XCTAssertNil(owner.canvas)
+            XCTAssertEqual(try w.store.items(kind: .capture).count, 1)
+            XCTAssertEqual(board.changeCount, count)
+            XCTAssertEqual(board.string(forType: .string), "海岸")
+        }
+    }
+
     func testQRBoundarySelectionCancelReplaceAndReeditInvalidatePreviousResults() async throws {
         try await withWorkspace { w, board in
             let doc = try QRArtwork(text: "海岸", side: 256).document

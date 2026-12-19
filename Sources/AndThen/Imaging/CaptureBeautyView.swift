@@ -26,7 +26,7 @@ struct CaptureEditorInspector: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize)
-        .disabled(owner.busy || owner.picking)
+        .disabled(owner.busy || owner.picking || owner.editorCrop != nil)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .leading) { Color(nsColor: .separatorColor).frame(width: 1) }
     }

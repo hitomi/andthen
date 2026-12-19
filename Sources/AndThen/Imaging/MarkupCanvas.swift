@@ -31,6 +31,7 @@ import Combine
     var hasInputFocus: Bool { editingText || choosingWatermark }
     private var textBackdrop: CGImage?
     private(set) var base: CGImage
+    private var fullImage: CGImage
     private var original: Data?
     private var reusablePNG = true
     private let documentID: UUID
@@ -92,7 +93,9 @@ import Combine
 
     init(document: CaptureDocument) throws {
         let decoded = try CaptureBitmap.decode(document.original)
-        base = decoded.image
+        let layers = try CaptureMarkup.decode(document.markup)
+        fullImage = decoded.image
+        base = try layers.crop?.apply(to: decoded.image) ?? decoded.image
         documentID = document.id
         captureSource = document.source
         if document.editOrigin?.id == document.id { editOrigin = document.editOrigin }
@@ -100,7 +103,7 @@ import Combine
         // Imports keep their exact original bytes. Exports must always be a single,
         // upright PNG, even when the final edit removes the last annotation.
         reusablePNG = decoded.reusablePNG
-        markup = try CaptureMarkup.decode(document.markup)
+        markup = layers
         if let size = markup.framedSourceSize, size != base.captureSize { throw CaptureError.invalidImage }
         super.init(frame: CGRect(origin: .zero, size: base.captureSize))
         let highest =
@@ -109,6 +112,7 @@ import Combine
         nextNumber = min(99999, highest + 1)
     }
     init(image: CGImage) {
+        fullImage = image
         base = image
         documentID = UUID()
         markup = CaptureMarkup()
@@ -135,9 +139,11 @@ import Combine
         let editOrigin: CaptureEditRevision?
         let captureSource: CaptureDocument.Source
         let base: CGImage
+        let fullImage: CGImage
         let original: Data?
         let reusablePNG: Bool
         let visible: CaptureMarkup
+        let editable: CaptureMarkup
         let cached: CGImage?
 
         func annotatedImage() throws -> CGImage {
@@ -145,15 +151,15 @@ import Combine
         }
 
         func encode() throws -> CaptureDocument {
-            let source = try original ?? CaptureBitmap.png(base)
+            let source = try original ?? CaptureBitmap.png(fullImage)
             let rendered = try annotatedImage()
             let composite: Data
             if let style = visible.frameStyle {
                 composite = try CaptureBitmap.png(style.render(rendered))
             } else {
-                composite = reusablePNG && visible.marks.isEmpty ? source : try CaptureBitmap.png(rendered)
+                composite = reusablePNG && visible.crop == nil && visible.marks.isEmpty ? source : try CaptureBitmap.png(rendered)
             }
-            var doc = CaptureDocument(id: id, original: source, composite: composite, markup: try visible.encoded())
+            var doc = CaptureDocument(id: id, original: source, composite: composite, markup: try editable.encoded())
             doc.editOrigin = editOrigin
             doc.source = captureSource
             return doc
@@ -166,9 +172,10 @@ import Combine
     }
 
     private var frozenFrame: Frame {
-        Frame(id: documentID, editOrigin: editOrigin, captureSource: captureSource,
-              base: base, original: original, reusablePNG: reusablePNG,
-              visible: visibleMarkup(markup), cached: cached)
+        let visible = visibleMarkup(markup)
+        return Frame(id: documentID, editOrigin: editOrigin, captureSource: captureSource,
+                     base: base, fullImage: fullImage, original: original, reusablePNG: reusablePNG,
+                     visible: visible, editable: markup.crop == nil ? visible : markup, cached: cached)
     }
 
     func snapshot() throws -> CaptureDocument {
@@ -184,6 +191,43 @@ import Combine
         guard version == revision, !hasUnfinishedEdit else { throw CancellationError() }
         original = doc.original
         return doc
+    }
+
+    var cropRect: CGRect { markup.crop?.rect ?? CGRect(origin: .zero, size: fullImage.captureSize) }
+
+    private func layers(for rect: CGRect) -> CaptureMarkup {
+        let origin = cropRect.origin
+        let offset = CGPoint(x: origin.x - rect.minX, y: origin.y - rect.minY)
+        // Discard displaced marks from the frozen desktop before preserving
+        // layers outside a reversible editor crop.
+        var next = markup.crop == nil ? visibleMarkup(markup) : markup
+        for index in next.marks.indices {
+            next.marks[index].transform(offset: offset)
+        }
+        next.crop = rect.size == fullImage.captureSize ? nil : CaptureCrop(originalSize: fullImage.captureSize, rect: rect)
+        next.version = next.crop == nil ? 1 : 2
+        if next.framedSourceSize != nil { next.framedSourceSize = rect.size }
+        return next
+    }
+
+    func cropPreview() throws -> CGImage {
+        if markup.crop == nil { return try rendered() }
+        let full = layers(for: CGRect(origin: .zero, size: fullImage.captureSize))
+        return full.marks.isEmpty ? fullImage : try MarkupRenderer.render(fullImage, full)
+    }
+
+    func applyCrop(_ rect: CGRect) throws {
+        guard !hasUnfinishedEdit, rect != cropRect else { return }
+        try CaptureCrop(originalSize: fullImage.captureSize, rect: rect).validate()
+        _ = try frameStyle?.layout(for: rect.size)
+        let next = layers(for: rect)
+        let image = try next.crop?.apply(to: fullImage) ?? fullImage
+        past.append(markup)
+        future.removeAll()
+        selected = nil
+        base = image
+        markup = next
+        changed()
     }
 
     func reframe(image: CGImage, scale: CGFloat, offset: CGPoint,
@@ -221,6 +265,7 @@ import Combine
         if markup.framedSourceSize != nil { markup.framedSourceSize = image.captureSize }
         past = past.map(reframed)
         future = future.map(reframed)
+        fullImage = image
         base = image
         original = nil
         reusablePNG = true
@@ -262,22 +307,31 @@ import Combine
             redraw()
         }
     }
+    private func restore(_ value: CaptureMarkup) -> Bool {
+        if value.crop != markup.crop {
+            do { base = try value.crop?.apply(to: fullImage) ?? fullImage }
+            catch { onError?(error.localizedDescription); return false }
+        }
+        selected = nil
+        markup = value
+        return true
+    }
     func undoStep() {
         guard finishText() else { return }
         finishInteraction()
-        guard let value = past.popLast() else { return }
-        selected = nil
-        future.append(markup)
-        markup = value
+        let current = markup
+        guard let value = past.last, restore(value) else { return }
+        past.removeLast()
+        future.append(current)
         changed()
     }
     func redoStep() {
         guard finishText() else { return }
         finishInteraction()
-        guard let value = future.popLast() else { return }
-        selected = nil
-        past.append(markup)
-        markup = value
+        let current = markup
+        guard let value = future.last, restore(value) else { return }
+        future.removeLast()
+        past.append(current)
         changed()
     }
     func deleteSelection() {

@@ -69,7 +69,7 @@ struct CaptureEditorTools: View {
         }
         .frame(width: 32).padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .disabled(owner.busy)
+        .disabled(owner.busy || owner.editorCrop != nil)
         .overlay(alignment: .trailing) { Color(nsColor: .separatorColor).frame(width: 1) }
     }
 }
@@ -83,7 +83,9 @@ struct CaptureEditorActions: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if owner.picking {
+            if let crop = owner.editorCrop {
+                CaptureCropActions(crop: crop, owner: owner)
+            } else if owner.picking {
                 ToolbarIconButton("取消取色", "xmark") { owner.togglePicker() }
                 Text("点按复制颜色 · Esc 取消").foregroundStyle(.secondary)
                 Spacer()
@@ -92,6 +94,7 @@ struct CaptureEditorActions: View {
                     .disabled(!canvas.canUndo)
                 ToolbarIconButton("重做", "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }
                     .disabled(!canvas.canRedo)
+                ToolbarIconButton("裁剪", "crop", action: owner.beginCrop)
                 ToolbarIconButton("删除标注", "trash", shortcut: "⌫") { canvas.deleteSelection() }
                     .disabled(canvas.selected == nil)
                 ToolbarIconButton(canvas.correction.map { "修正为" + $0.rawValue } ?? "修正手绘形状",
@@ -112,23 +115,23 @@ struct CaptureEditorActions: View {
                     }
                     Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
                     Divider()
-                    Button("收入资料库", systemImage: "tray.and.arrow.down") { owner.commit(.save) }
+                    CaptureAlternateSaveButton(owner: owner)
                 }
                 Divider().frame(height: 20).padding(.horizontal, 4)
                 ToolbarIconButton("贴屏", "pin") { owner.commit(.pin) }
                 Button { owner.commit(.export) } label: {
                     CaptureSaveIcon().frame(width: 30, height: 30)
                 }.buttonStyle(ToolbarButtonStyle()).toolbarTooltip("保存文件…")
-                Button { owner.commit(.copy) } label: {
+                Button(action: owner.confirm) {
                     HStack(spacing: 5) {
                         if busy { ProgressView().controlSize(.small) }
                         else { Image(systemName: "checkmark") }
-                        Text("复制并保存")
+                        Text(owner.confirmTitle)
                     }
                     .frame(width: 96, height: 22)
                 }
                 .buttonStyle(.borderedProminent)
-                .toolbarTooltip("复制并保存", shortcut: "↵")
+                .toolbarTooltip(owner.confirmTitle, shortcut: "↵")
                 .padding(.leading, 4)
             }
         }

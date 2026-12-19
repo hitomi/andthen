@@ -447,6 +447,28 @@ struct CaptureBeauty: Codable, Equatable, Sendable {
     }
 }
 
+/// Bottom-left pixel coordinates within the original selection, never the desktop.
+struct CaptureCrop: Codable, Equatable, Sendable {
+    let originalSize: CGSize
+    let rect: CGRect
+
+    func validate() throws {
+        try CaptureBitmap.validateSize(originalSize)
+        guard originalSize.width.rounded() == originalSize.width, originalSize.height.rounded() == originalSize.height,
+              rect.size.width >= 1, rect.size.height >= 1, rect == rect.integral,
+              CGRect(origin: .zero, size: originalSize).contains(rect)
+        else { throw CaptureError.unsupportedMarkup }
+    }
+
+    func apply(to image: CGImage) throws -> CGImage {
+        try validate()
+        let region = CGRect(x: rect.minX, y: originalSize.height - rect.maxY, width: rect.width, height: rect.height)
+        guard image.captureSize == originalSize, let result = image.cropping(to: region),
+              result.captureSize == rect.size else { throw CaptureError.invalidImage }
+        return result
+    }
+}
+
 struct CaptureMarkup: Codable, Equatable, Sendable {
     var version = 1
     var marks: [CaptureMark] = []
@@ -454,13 +476,14 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
     /// Only new, framed composites set this. Older documents kept an export
     /// preset in beauty but displayed an unframed composite.
     var framedSourceSize: CGSize?
+    var crop: CaptureCrop?
 
     var frameStyle: CaptureBeauty? { framedSourceSize == nil ? nil : beauty }
     /// Top-left, normalized rectangles inherited from an already flattened image.
     var sealedMasks: [CGRect] = []
 
     func encoded() throws -> Data? {
-        if marks.isEmpty && beauty == nil && sealedMasks.isEmpty { return nil }
+        if marks.isEmpty && beauty == nil && crop == nil && sealedMasks.isEmpty { return nil }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         return try encoder.encode(self)
@@ -468,7 +491,8 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
 
     static func decode(_ data: Data?) throws -> Self {
         guard let data else { return Self() }
-        guard let value = try? PropertyListDecoder().decode(Self.self, from: data), value.version == 1,
+        guard let value = try? PropertyListDecoder().decode(Self.self, from: data),
+            value.version == (value.crop == nil ? 1 : 2),
             value.marks.allSatisfy(\.isValid), value.beauty?.isValid != false,
             value.sealedMasks.allSatisfy({
                 // Allow floating-point noise from bottom-left / top-left conversion.
@@ -476,19 +500,21 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
                     && $0.minY >= -1e-9 && $0.maxY <= 1 + 1e-9
             })
         else { throw CaptureError.unsupportedMarkup }
+        try value.crop?.validate()
         if let source = value.framedSourceSize {
             try CaptureBitmap.validateSize(source)
-            guard let style = value.beauty, source.width.rounded() == source.width,
+            guard (value.crop?.rect.size ?? source) == source,
+                  let style = value.beauty, source.width.rounded() == source.width,
                   source.height.rounded() == source.height else { throw CaptureError.unsupportedMarkup }
             _ = try style.layout(for: source)
         }
         return value
     }
 
-    // Marks and inherited exclusions always use original-image coordinates.
-    // Translate once when a consumer reads the rendered composite.
+    // Marks are crop-local. Inherited exclusions stay normalized to the entire
+    // original so expanding a saved crop cannot discard a prior exclusion.
     private func projectedMasks(size: CGSize, recognition: Bool) -> [CGRect] {
-        let source = framedSourceSize ?? size
+        let source = framedSourceSize ?? crop?.rect.size ?? size
         var rects = sourceMasks(size: source)
         if rects.isEmpty { return [] }
         if recognition {
@@ -514,12 +540,14 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
 
     private func sourceMasks(size: CGSize) -> [CGRect] {
         let frame = CGRect(origin: .zero, size: size)
+        let original = crop?.originalSize ?? size
+        let offset = crop?.rect.origin ?? .zero
         let rects =
             marks.filter { $0.tool.isMask }.map(\.bounds)
             + sealedMasks.map {
                 CGRect(
-                    x: $0.minX * size.width, y: (1 - $0.maxY) * size.height, width: $0.width * size.width,
-                    height: $0.height * size.height)
+                    x: $0.minX * original.width - offset.x, y: (1 - $0.maxY) * original.height - offset.y,
+                    width: $0.width * original.width, height: $0.height * original.height)
             }
         return rects.map { $0.integral.intersection(frame) }.filter { !$0.isEmpty }
     }
@@ -535,10 +563,13 @@ extension CaptureDocument {
     /// For a copied composite pass only these rectangles, never editable marks or original pixels.
     func flattenedMarkup() throws -> Data? {
         let editor = try CaptureMarkup.decode(markup)
-        guard !editor.marks.isEmpty || editor.frameStyle != nil else {
+        guard !editor.marks.isEmpty || editor.frameStyle != nil || editor.crop != nil else {
             return try CaptureMarkup(sealedMasks: editor.sealedMasks).encoded()
         }
         let size = try CaptureBitmap.image(composite).captureSize
+        if let crop = editor.crop, (editor.framedSourceSize ?? size) != crop.rect.size {
+            throw CaptureError.invalidImage
+        }
         if let source = editor.framedSourceSize {
             guard try editor.frameStyle?.layout(for: source).size == size else { throw CaptureError.invalidImage }
         }

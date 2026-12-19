@@ -389,6 +389,18 @@ struct CaptureSaveIcon: View {
     }
 }
 
+struct CaptureAlternateSaveButton: View {
+    @ObservedObject var owner: CaptureController
+
+    var body: some View {
+        if owner.hasCopiedResult {
+            Button("复制图片并保存", systemImage: "doc.on.doc") { owner.commit(.copy) }
+        } else {
+            Button("收入资料库", systemImage: "tray.and.arrow.down") { owner.commit(.save) }
+        }
+    }
+}
+
 struct CaptureFloatingBar: View {
     @ObservedObject var owner: CaptureController
     var compact: Bool
@@ -468,7 +480,7 @@ struct CaptureFloatingBar: View {
                                systemImage: owner.includePins ? "pin.slash" : "pin") { owner.togglePins() }
                     }
                     Divider()
-                    Button("收入资料库", systemImage: "tray.and.arrow.down") { owner.commit(.save) }
+                    CaptureAlternateSaveButton(owner: owner)
                 }
                 if showEditor || !owner.historical {
                     separator
@@ -491,15 +503,13 @@ struct CaptureFloatingBar: View {
                     ProgressView().controlSize(.small).frame(width: 30, height: 30)
                         .accessibilityLabel("正在处理截图")
                 } else {
-                    Button {
-                        owner.commit(.copy)
-                    } label: {
+                    Button(action: owner.confirm) {
                         Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.white).frame(
                                 width: 30, height: 30
                             ).background(Color.accentColor, in: Circle())
                     }
-                    .buttonStyle(.plain).toolbarTooltip("复制并保存", shortcut: "↵")
+                    .buttonStyle(.plain).toolbarTooltip(owner.confirmTitle, shortcut: "↵")
                 }
             } else {
                 Text(selectionHint)

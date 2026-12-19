@@ -16,8 +16,9 @@ struct PinPreview: Sendable {
         if sampling, let editSource { base = editSource.base }
         else if sampling, document.original != document.composite {
             let original = try CaptureBitmap.image(document.original)
-            let style = try CaptureMarkup.decode(document.markup).frameStyle
-            base = try style?.render(original) ?? original
+            let layers = try CaptureMarkup.decode(document.markup)
+            let cropped = try layers.crop?.apply(to: original) ?? original
+            base = try layers.frameStyle?.render(cropped) ?? cropped
         }
         else { base = image }
         guard image.width == base.width, image.height == base.height else { throw CaptureError.invalidImage }

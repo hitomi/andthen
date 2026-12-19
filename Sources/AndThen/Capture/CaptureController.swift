@@ -36,6 +36,7 @@ import SwiftUI
     let pinTransition = CapturePinTransition()
     let thumbnail = WindowThumbnail()
     private(set) var editorWindow: CaptureEditorWindow?
+    @Published private(set) var editorCrop: CaptureEditorCrop?
     private var panels: [CapturePanel] = []
     private var palette: CapturePanel?
     private var loupe: CapturePanel?
@@ -80,6 +81,8 @@ import SwiftUI
         }
     }
     @Published private(set) var busy = false
+    @Published private(set) var hasCopiedResult = false
+    var confirmTitle: String { hasCopiedResult ? "仅保存截图" : "复制并保存" }
     let feedback = CaptureFeedback()
     private(set) var status = ""
     @Published private(set) var canExportOnly = false
@@ -237,6 +240,7 @@ import SwiftUI
                 editor.captureSource = .application(sourceApplication)
             }
             child.retry = retry
+            child.hasCopiedResult = hasCopiedResult
             child.canExportOnly = canExportOnly
             child.status = status
             previousApp = nil
@@ -272,6 +276,32 @@ import SwiftUI
     }
 
     func hideEditorLoupe() { loupe?.orderOut(nil) }
+
+    func beginCrop() {
+        guard let editorWindow, let canvas, editorCrop == nil, !busy, !suspended, !picking,
+              gesture == nil, canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
+        cancelPendingRecognition()
+        clearMessage()
+        canvas.cancelTool()
+        editorWindow.makeFirstResponder(nil)
+        do {
+            editorCrop = try CaptureEditorCrop(canvas: canvas)
+            editorWindow.redraw()
+        } catch { message(error.localizedDescription) }
+    }
+
+    func cancelCrop() {
+        editorCrop = nil
+        editorWindow?.redraw()
+    }
+
+    func applyCrop() {
+        guard let editorCrop, let canvas else { return }
+        do {
+            try canvas.applyCrop(editorCrop.rect)
+            cancelCrop()
+        } catch { message(error.localizedDescription) }
+    }
 
     private func recoverOnCurrentScreen(_ editor: MarkupCanvas) throws {
         guard
@@ -361,6 +391,7 @@ import SwiftUI
         editorWindow?.delegate = nil
         editorWindow?.close()
         editorWindow = nil
+        editorCrop = nil
         if liveWindowMode, !panels.isEmpty { NSCursor.arrow.set() }
         tracking?.cancel()
         tracking = nil
@@ -452,6 +483,7 @@ import SwiftUI
         dismissPanels(pinnedRegion: pinnedRegion)
         desktop = nil
         canvas = nil
+        hasCopiedResult = false
         retry = nil
         selection = nil
         previewTiles = [:]
@@ -650,7 +682,7 @@ import SwiftUI
         }
     }
     func adjustSize(_ event: NSEvent, host: NSView) -> Bool {
-        guard !busy, !suspended, !picking, gesture == nil,
+        guard !busy, !suspended, !picking, editorCrop == nil, gesture == nil,
               let selection, let canvas else { return false }
         let position = point(event)
         guard selection.contains(position) else { return false }
@@ -703,7 +735,7 @@ import SwiftUI
                     return
                 }
                 if clicks == 2 {
-                    commit(.copy)
+                    confirm()
                     return
                 }
                 if !historical { gesture = .move(p, rect) }
@@ -919,13 +951,19 @@ import SwiftUI
             escape()
             return true
         }
+        if editorCrop != nil {
+            guard [36, 76].contains(event.keyCode),
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+            if !event.isARepeat { applyCrop() }
+            return true
+        }
         if busy || picking || gesture != nil { return false }
         if canvas?.handleKey(event) == true { return true }
         guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
             !event.isARepeat
         else { return false }
         if [36, 76].contains(event.keyCode), canvas != nil {
-            commit(.copy)
+            confirm()
             return true
         }
         switch preferences.action(key: event.charactersIgnoringModifiers?.uppercased() ?? "") {
@@ -944,6 +982,7 @@ import SwiftUI
         if capturingWindow { cancel(); return }
         guard !busy else { return }
         if !all {
+            if editorCrop != nil { cancelCrop(); return }
             if canvas?.editingText == true { canvas?.finishText(commit: false); return }
             if picking {
                 togglePicker()
@@ -995,7 +1034,7 @@ import SwiftUI
     }
 
     func togglePicker() {
-        guard desktop != nil || editorWindow != nil, !busy, !suspended,
+        guard desktop != nil || editorWindow != nil, !busy, !suspended, editorCrop == nil,
             gesture == nil, canvas?.finishText() != false
         else { return }
         cancelPendingRecognition()
@@ -1107,8 +1146,7 @@ import SwiftUI
             return
         }
         do {
-            guard let onCopyText else { throw CaptureError.copyFailed }
-            try onCopyText(color.hex)
+            try copyResultText(color.hex)
             if selection == nil {
                 cancel()
                 onMessage?("已复制 " + color.hex)
@@ -1204,7 +1242,7 @@ import SwiftUI
         clearMessage()
     }
     func recognize(qr: Bool) {
-        guard let canvas, !busy, !suspended, !picking, gesture == nil,
+        guard let canvas, !busy, !suspended, !picking, editorCrop == nil, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit
         else { return }
         invalidateRecognition()
@@ -1245,12 +1283,8 @@ import SwiftUI
                         message("未识别到文字，可调整选区后重试。")
                         return
                     }
-                    guard let onCopyText else {
-                        message("剪贴板暂不可用。")
-                        return
-                    }
-                    try onCopyText(text)
-                    message("已复制识别文字。")
+                    try copyResultText(text)
+                    message("已复制识别文字，点 ✓ 仅保存截图。")
                 }
             } catch {
                 if recognitionID == token { message("识别或复制失败，选区已保留。" + error.localizedDescription) }
@@ -1280,8 +1314,19 @@ import SwiftUI
         }
     }
 
+    func copyResultText(_ text: String) throws {
+        guard let onCopyText else { throw InputFailure.clipboard }
+        try onCopyText(text)
+        // Keep the user's last copy, even if the canvas is edited afterwards.
+        if canvas != nil { hasCopiedResult = true }
+    }
+
+    func confirm() {
+        commit(hasCopiedResult ? .save : .copy)
+    }
+
     func commit(_ action: CaptureAction) {
-        guard let canvas, !busy, !suspended, !picking, gesture == nil,
+        guard let canvas, !busy, !suspended, !picking, editorCrop == nil, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit,
             action != .retryCopy || retryAvailable
         else { return }

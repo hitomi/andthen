@@ -479,8 +479,15 @@ import SwiftUI
         }
         let view = ScanCodeView(
             doc: doc, reader: catalog.reader, results: codes, input: input, isCurrent: isCurrent, canAct: canAct
-        ) { [weak self] action, text in
-            guard let self, active else { return }
+        ) { [weak self, weak sourceCapture] action, text in
+            guard let self, canAct() else { return }
+            if case .copy = action, let sourceCapture {
+                perform {
+                    try sourceCapture.copyResultText(text)
+                    self.notice.show("已复制原文，点 ✓ 仅保存截图。")
+                }
+                return
+            }
             process(action, source: ContentSource(value: PasteContent(text: text), origin: "二维码"))
         }
         scanHost.show(

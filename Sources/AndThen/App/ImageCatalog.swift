@@ -108,8 +108,13 @@ enum ImageProtection {
             let marks = try CaptureMarkup.decode(doc.markup)
             let image = try CaptureBitmap.image(doc.composite)
             let images = try LibraryImageWrite(image: doc.composite, original: doc.original)
-            if images.imageID != images.originalID {
-                _ = try CaptureBitmap.image(doc.original)
+            if images.imageID != images.originalID || marks.crop != nil {
+                let original = try CaptureBitmap.image(doc.original)
+                if let crop = marks.crop {
+                    guard crop.originalSize == original.captureSize,
+                          crop.rect.size == (marks.framedSourceSize ?? image.captureSize)
+                    else { throw CaptureError.invalidImage }
+                }
             }
             if let source = marks.framedSourceSize {
                 guard try marks.frameStyle?.layout(for: source).size == image.captureSize else {
