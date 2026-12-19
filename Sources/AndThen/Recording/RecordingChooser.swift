@@ -197,6 +197,7 @@ struct RecordingPreview {
 }
 
 @MainActor @Observable final class RecordingDraft {
+    var onSnapshot: ((RecordingPlan) async -> Bool)?
     private(set) var screen: CaptureScreen?
     var kind: RecordingKind = .display { didSet { if kind != oldValue { cancelCheck() } } }
     var window: CaptureWindow? {
@@ -613,10 +614,11 @@ struct RecordingChooser: View {
 
     private func option(_ title: String, on: String, off: String, value: Binding<Bool>) -> some View {
         Toggle(isOn: value) {
-            HStack(spacing: 5) {
+            Label {
+                Text(title)
+            } icon: {
                 Image(systemName: value.wrappedValue ? on : off)
                     .frame(width: 17).contentTransition(.symbolEffect(.replace))
-                Text(title)
             }
             .font(.callout.weight(.medium))
             .padding(.horizontal, 5).frame(height: 30)
@@ -628,27 +630,36 @@ struct RecordingChooser: View {
         .toolbarTooltip((value.wrappedValue ? "关闭" : "开启") + title, accessibilityTitle: title)
     }
 
+    private var options: some View {
+        HStack(spacing: 1) {
+            option("系统声音", on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
+            option("麦克风", on: "mic.fill", off: "mic.slash",
+                   value: Binding(get: { draft.mic }, set: { draft.setMic($0) }))
+                .disabled(draft.requesting != nil)
+            Divider().frame(height: 15).padding(.horizontal, 3)
+            option("录制光标", on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
+            option("包含贴窗", on: "pin.fill", off: "pin.slash", value: $draft.include)
+                .help("本次录制期间新开的贴窗也遵循此设置")
+        }.disabled(loading).padding(4).floatingToolbar().fixedSize()
+    }
+
     private var controls: some View {
         HStack(spacing: 8) {
             Button("取消") {
                 draft.cancel()
                 onCancel()
-            }.keyboardShortcut(.cancelAction).buttonStyle(.bordered)
+            }.keyboardShortcut(.cancelAction).buttonStyle(.bordered).fixedSize()
             Spacer(minLength: 0)
-            HStack(spacing: 1) {
-                option("系统声音", on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
-                option("麦克风", on: "mic.fill", off: "mic.slash",
-                       value: Binding(get: { draft.mic }, set: { draft.setMic($0) }))
-                    .disabled(draft.requesting != nil)
-                Divider().frame(height: 15).padding(.horizontal, 3)
-                option("录制光标", on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
-                option("包含贴窗", on: "pin.fill", off: "pin.slash", value: $draft.include)
-                    .help("本次录制期间新开的贴窗也遵循此设置")
-            }.disabled(loading).padding(4).floatingToolbar()
+            ViewThatFits(in: .horizontal) {
+                options.labelStyle(.titleAndIcon)
+                options.labelStyle(.iconOnly)
+            }
             Spacer(minLength: 0)
+            RecordingSnapshotButton(draft: draft, plan: plan)
+                .disabled(choosing || loading)
             Button("开始录制", systemImage: "record.circle", action: begin)
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent).tint(.red)
+                .buttonStyle(.borderedProminent).tint(.red).fixedSize()
                 .disabled(plan == nil || choosing || loading || draft.requesting != nil)
         }.controlSize(.large)
     }

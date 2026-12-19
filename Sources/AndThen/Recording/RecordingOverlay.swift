@@ -146,6 +146,8 @@ struct RecordingSetupBar: View {
                 }
                 .accessibilityLabel("更改本次录屏的保存位置")
             }.disabled(draft.checking != nil)
+            RecordingSnapshotButton(draft: draft, plan: plan)
+                .disabled(draft.checking != nil)
             Button {
                 if let plan { draft.begin(plan, onStart: onStart) }
             } label: {
@@ -167,7 +169,7 @@ struct RecordingSetupBar: View {
         // The overlay measures once. Keep both window modes the same width
         // and move the controls to a second row on narrow displays.
         Group {
-            if RecordingPlacement.visibleArea(on: screen).width < (draft.kind == .window ? 480 : 410) {
+            if RecordingPlacement.visibleArea(on: screen).width < (draft.kind == .window ? 515 : 445) {
                 VStack(spacing: 4) { target; controls }
             } else {
                 HStack(spacing: 3) {
@@ -190,13 +192,48 @@ struct RecordingSetupBar: View {
     }
 }
 
+struct RecordingSnapshotButton: View {
+    private enum Phase { case ready, capturing, saved }
+    @State private var state = Phase.ready
+    private let action: (() async -> Bool)?
+
+    init(action: @escaping () async -> Bool) {
+        self.action = action
+    }
+
+    init(draft: RecordingDraft, plan: RecordingPlan?) {
+        if let plan, let snapshot = draft.onSnapshot {
+            action = { await snapshot(plan) }
+        } else {
+            action = nil
+        }
+    }
+
+    var body: some View {
+        ToolbarIconButton("截取当前范围并保存到资料库", state == .saved ? "checkmark" : "camera",
+                          selected: state == .saved) {
+            guard let action, state != .capturing else { return }
+            state = .capturing
+            Task.immediate { state = await action() ? .saved : .ready }
+        }
+        .disabled(action == nil || state == .capturing)
+        .task(id: state) {
+            guard state == .saved else { return }
+            try? await Task.sleep(for: .milliseconds(850))
+            if !Task.isCancelled, state == .saved { state = .ready }
+        }
+    }
+}
+
 @MainActor @Observable final class RecordingProgress {
     var status = "准备录制…"
     var saving = false
+    var canSnapshot = false
 }
 
 struct RecordingStopBar: View {
     let progress: RecordingProgress
+    let snapshot: () async -> Bool
     let stop: () -> Void
 
     var body: some View {
@@ -207,6 +244,8 @@ struct RecordingStopBar: View {
             }.frame(width: 16, height: 16)
             Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1).frame(width: 119, alignment: .leading)
+            RecordingSnapshotButton(action: snapshot)
+                .disabled(progress.saving || !progress.canSnapshot)
             Button(action: stop) {
                 Label("停止", systemImage: "stop.fill")
                     .font(.callout.weight(.semibold)).foregroundStyle(.white)

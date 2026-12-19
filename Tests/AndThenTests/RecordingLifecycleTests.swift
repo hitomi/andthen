@@ -35,6 +35,7 @@ import XCTest
         if let startError { throw startError }
     }
     func stop() async throws { stops += 1 }
+    func snapshot() async throws -> CGImage { throw RecordingIssue.stream }
     func validateTarget() throws {
         checks += 1
         if moved { throw RecordingIssue.moved }

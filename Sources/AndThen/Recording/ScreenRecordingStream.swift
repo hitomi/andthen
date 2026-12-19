@@ -17,6 +17,7 @@ typealias RecordingEventHandler = @MainActor @Sendable (RecordingEvent) -> Void
     var currentBounds: CGRect? { get }
     func start() async throws
     func stop() async throws
+    func snapshot() async throws -> CGImage
     func validateTarget() throws
     var needsPinUpdate: Bool { get }
     func updatePins() async throws
@@ -207,6 +208,7 @@ final class RecordingDestination: Sendable {
 
 @MainActor final class ScreenRecordingStream: RecordingStream {
     private let stream: SCStream
+    private var activeFilter: SCContentFilter
     private let output: SCRecordingOutput
     private let receiver: RecordingReceiver
     private let target: RecordingPlan
@@ -250,6 +252,7 @@ final class RecordingDestination: Sendable {
         self.pins = pins
         self.control = control
         receiver = RecordingReceiver(receive, destination: destination)
+        activeFilter = filter
         stream = SCStream(filter: filter, configuration: target.settings(), delegate: receiver)
         try await Task.detached(priority: .userInitiated) {
             try destination.check()
@@ -266,6 +269,29 @@ final class RecordingDestination: Sendable {
     }
 
     func stop() async throws { try await stream.stopCapture() }
+
+    func snapshot() async throws -> CGImage {
+        // Reuse the recording's exclusions without retaining a second feed of
+        // video frames or changing the live stream's configuration.
+        try await Self.snapshot(target, filter: activeFilter)
+    }
+
+    static func previewSnapshot(_ target: RecordingPlan, control: CGWindowID,
+                                pins: () throws -> [CGWindowID]) async throws -> CGImage {
+        let content = try await shareableContent(for: target)
+        try Task.checkCancellation()
+        let filter = try target.filter(content: content, pins: Set(pins()), control: control)
+        return try await snapshot(target, filter: filter)
+    }
+
+    private static func snapshot(_ target: RecordingPlan, filter: SCContentFilter) async throws -> CGImage {
+        let bounds = try validate(target)
+        let config = target.snapshotSettings(windowBounds: bounds)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let latest = try validate(target)
+        guard latest?.size == bounds?.size else { throw RecordingIssue.moved }
+        return image
+    }
 
     private(set) var currentBounds: CGRect?
 
@@ -299,6 +325,7 @@ final class RecordingDestination: Sendable {
         guard resolved != knownPins || normalWindows != visible else { return }
         let filter = try target.filter(content: content, pins: latest, control: control)
         try await stream.updateContentFilter(filter)
+        activeFilter = filter
         try Task.checkCancellation()
         knownPins = resolved
         normalWindows = visible

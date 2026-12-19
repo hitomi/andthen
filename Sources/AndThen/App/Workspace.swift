@@ -33,7 +33,7 @@ import SwiftUI
     var imports = 0
     var busy: Bool {
         capture.isActive || !capture.editors.isEmpty || recorder.isActive || ai.hasRunningTasks || imports > 0 || catalog.saving > 0
-            || store.hasActiveMaintenance
+            || recorder.pendingSnapshots > 0 || store.hasActiveMaintenance
     }
     private var checkingExit = false
     private var pendingRestart: (() throws -> Void)?
@@ -239,6 +239,9 @@ import SwiftUI
             }
         }
         recorder.onStatus = { [weak self] in self?.status?($0) }
+        recorder.onSnapshot = { [catalog] doc in
+            try await catalog.save(doc, source: "AndThen", title: "录屏截图")
+        }
         recorder.onFinish = { [store, prefs] output, cover, _ in
             try await LibraryMedia.register(output, cover: cover, store: store)
             SettingsNotifications.post("录屏已保存", defaults: prefs.defaults)

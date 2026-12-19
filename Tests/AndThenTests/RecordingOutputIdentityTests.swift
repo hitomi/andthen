@@ -8,6 +8,7 @@ import XCTest
     var needsPinUpdate: Bool { false }
     func start() async throws { try startWriter() }
     func stop() async throws { stops += 1 }
+    func snapshot() async throws -> CGImage { throw RecordingIssue.stream }
     func validateTarget() throws {}
     func updatePins() async throws {}
 }

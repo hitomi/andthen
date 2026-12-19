@@ -54,6 +54,8 @@ struct RecordingWarning {
     private let defaults: UserDefaults
     private let defaultFolder: URL?
     var onStatus: ((String?) -> Void)?
+    var onSnapshot: ((CaptureDocument) async throws -> Void)?
+    private(set) var pendingSnapshots = 0
     var onFinish: ((RecordingDestination, Data?, TimeInterval) async throws -> Void)?
     var onMessage: ((String) -> Void)?
     var onSetupFailure: ((Error) -> Void)?
@@ -219,8 +221,19 @@ struct RecordingWarning {
             guard self?.session === token else { return }
             self?.begin(target, url: url)
         }
+        let snapshot = { [weak self] (target: RecordingPlan) async -> Bool in
+            guard let self, session === token, let chooser, chooser.windowNumber > 0 else { return false }
+            let control = CGWindowID(chooser.windowNumber)
+            return await saveSnapshot {
+                try await ScreenRecordingStream.previewSnapshot(target, control: control) {
+                    guard self.session === token else { throw CancellationError() }
+                    return self.pinWindowIDs()
+                }
+            }
+        }
         if let capture, let screen = capture.draft.screen {
             let draft = capture.draft
+            draft.onSnapshot = snapshot
             try draft.useCapture(capture.rect, window: capture.window, in: desktop, owners: owners)
             draft.checkMic()
             captureCompletion = completion
@@ -242,6 +255,7 @@ struct RecordingWarning {
         let cursor = NSEvent.mouseLocation
         let initial = RecordingPreview.initialDisplay(at: cursor, in: desktop.screens)
         let draft = try makeDraft(for: desktop.displays[initial].screen)
+        draft.onSnapshot = snapshot
         let view = RecordingChooser(
             desktop: desktop, windowOwners: owners, windowNames: names, cursor: cursor, draft: draft,
             onCancel: cancel, onStart: start)
@@ -318,8 +332,11 @@ struct RecordingWarning {
         if showControls {
             let progress = RecordingProgress()
             self.progress = progress
-            let tools = RecordingOverlay(screen: target.screen, bounds: target.bounds, preparing: false,
-                                         content: RecordingStopBar(progress: progress, stop: stopAction))
+            let bar = RecordingStopBar(progress: progress, snapshot: { [weak self] in
+                guard let self, session === token, phase == .recording, let stream else { return false }
+                return await saveSnapshot { try await stream.snapshot() }
+            }, stop: stopAction)
+            let tools = RecordingOverlay(screen: target.screen, bounds: target.bounds, preparing: false, content: bar)
             overlay = tools
             controlID = CGWindowID(tools.bar.windowNumber)
         }
@@ -380,6 +397,32 @@ struct RecordingWarning {
                     }
                 }
             }
+        }
+    }
+
+    private func saveSnapshot(_ capture: @escaping @MainActor () async throws -> CGImage) async -> Bool {
+        guard let onSnapshot else { return false }
+        // Once acquired, the still must finish saving even if the user
+        // starts or stops recording while the PNG is being encoded.
+        pendingSnapshots += 1
+        defer { pendingSnapshots -= 1 }
+        do {
+            let result = await RecordingDeadline.run(until: .now + .seconds(5)) { @MainActor in
+                do { return Result<CGImage, Error>.success(try await capture()) }
+                catch { return .failure(error) }
+            }
+            guard let result else { throw RecordingIssue.snapshotTimeout }
+            let image = try result.get()
+            let png = try await Task.detached(priority: .userInitiated) {
+                try CaptureBitmap.png(image)
+            }.value
+            try await onSnapshot(CaptureDocument(original: png, composite: png))
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            onMessage?("录屏截图未保存。" + error.localizedDescription)
+            return false
         }
     }
 
@@ -467,6 +510,7 @@ struct RecordingWarning {
                         if lastSecond == nil {
                             timeout?.cancel()
                             timeout = nil
+                            progress?.canSnapshot = onSnapshot != nil
                         }
                         let elapsed = stream.elapsed
                         let valid = elapsed.isFinite && elapsed >= 0 && elapsed <= Double(Int32.max)

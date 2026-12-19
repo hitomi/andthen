@@ -30,7 +30,7 @@ struct RecordingAudio: Equatable {
 }
 
 enum RecordingIssue: LocalizedError {
-    case missing, moved, area, mic, target, folder, stream, privacy, busy, reference
+    case missing, moved, area, mic, target, folder, stream, privacy, busy, reference, snapshotTimeout
     var errorDescription: String? {
         switch self {
         case .busy: return "已有录屏任务，请先完成当前录屏。"
@@ -42,6 +42,7 @@ enum RecordingIssue: LocalizedError {
         case .target: return "窗口已关闭、最小化或无法访问。"
         case .folder: return "无法写入录屏目录，请在「设置 → 截取」中选择可用目录。"
         case .stream: return "无法完成录制，请检查磁盘空间和屏幕录制权限。"
+        case .snapshotTimeout: return "获取画面超时，请重试。"
         case .privacy: return "无法确认录屏中应包含的窗口，请重新选择录制范围。"
         }
     }
@@ -158,6 +159,18 @@ struct RecordingPlan {
             settings.includeChildWindows = false
         }
         return settings
+    }
+
+    func snapshotSettings(windowBounds: CGRect?) -> SCStreamConfiguration {
+        let config = settings()
+        // Stills keep the selection's native pixels, including odd edges that
+        // would otherwise be rounded down for the video encoder.
+        let frame = screen.alignedFrame(windowBounds ?? bounds)
+        config.width = Int((frame.width * screen.scale).rounded())
+        config.height = Int((frame.height * screen.scale).rounded())
+        config.capturesAudio = false
+        config.captureMicrophone = false
+        return config
     }
 
     // A numeric window ID may be reused between obtaining the pin list and the

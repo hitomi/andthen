@@ -180,8 +180,8 @@ import XCTest
         try await snapshot(setup, "recording-inline")
         // Turn off pins so the stream can only ever see this process's test window.
         let width = setup.frame.width
+        try click(setup, at: CGPoint(x: width - 219, y: 20))
         try click(setup, at: CGPoint(x: width - 186, y: 20))
-        try click(setup, at: CGPoint(x: width - 153, y: 20))
         try await Task.sleep(for: .milliseconds(110))
         try await snapshot(setup, "recording-inline-follow")
         try click(setup, at: CGPoint(x: width - 46, y: 20))
