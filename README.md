@@ -8,12 +8,22 @@ AndThen 把截图、剪贴板和选中文字接到同一套工具上。你可以
 
 ## 从源码运行
 
+在 Mac 上安装带 **macOS 27.3 或更高版本 SDK** 的 Xcode，并将命令行工具指向它。应用最低运行系统为 macOS 26.0。项目使用 SwiftPM，无第三方包。
+
 ### 让 Agent 构建 Release 版
 
-在 Mac 上用能执行终端命令的编程 Agent 打开克隆或解压后的项目目录，复制下面整段提示词即可。完成后，Agent 会在访达中选中可直接打开的 `AndThen.app`。
+使用能执行终端命令的编程 Agent。构建完成后，Agent 会在访达中选中 `AndThen.app`。
+
+- **还没下载源码**　打开想存放项目的文件夹，复制下面整段提示词。
+- **已有源码**　打开克隆或解压后的项目根目录（包含 `Package.swift`），粘贴后删掉开头的「下载源码」一段，直接从「构建应用」开始。
 
 ```text
-请在这台 Mac 上直接把当前目录的 AndThen 源码构建成可用的 Release 版应用，执行并验证以下步骤。
+【下载源码】
+请在当前目录执行下面的命令，成功后在新下载的项目根目录继续构建。如果命令失败，请停止并说明原因，不要覆盖已有文件。
+git clone https://github.com/hitomi/andthen.git andthen && cd andthen
+
+【构建应用】
+请在这台 Mac 上将当前项目根目录中的 AndThen 源码构建成可用的 Release 版应用，执行并验证以下步骤。
 
 1. 阅读 README.md、AGENTS.md 和 scripts/build-app.sh，检查 Xcode、Swift 和 macOS SDK 是否符合项目要求。
 2. 在项目根目录运行 swift test。默认测试通过后继续，记录跳过的测试，无需开启录屏或调用模型。
@@ -30,9 +40,13 @@ AndThen 把截图、剪贴板和选中文字接到同一套工具上。你可以
 
 ### 手动构建
 
-在 Mac 上安装带 **macOS 27.3 或更高版本 SDK** 的 Xcode，并将命令行工具指向它。应用最低运行系统为 macOS 26.0。构建需要较新的 SDK，以编译按应用检查控制权限的代码。项目使用 SwiftPM，无第三方包。
+在终端中进入想存放项目的文件夹，执行以下命令下载源码并进入项目目录。已有源码时，直接进入包含 `Package.swift` 的目录，跳过这一步。
 
-在项目根目录执行以下命令。脚本按本机架构生成应用并检查签名。
+```sh
+git clone https://github.com/hitomi/andthen.git andthen && cd andthen
+```
+
+在项目根目录执行以下命令。构建需要较新的 SDK，以编译按应用检查控制权限的代码。脚本按本机架构生成应用并检查签名。
 
 ```sh
 xcrun --sdk macosx --show-sdk-version
