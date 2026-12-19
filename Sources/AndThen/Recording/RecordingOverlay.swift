@@ -1,0 +1,217 @@
+import AppKit
+import SwiftUI
+
+enum RecordingPlacement {
+    static func outline(around bounds: CGRect, on screen: CGRect) -> CGRect {
+        // Only move the edges that run out of display space. The capture
+        // rectangle stays unchanged and the status-level panel stays excluded.
+        bounds.insetBy(dx: -3, dy: -3).intersection(screen)
+    }
+
+    @MainActor static func visibleArea(on screen: CaptureScreen) -> CGRect {
+        NSScreen.screens.first { $0.frame == screen.frame }?.visibleFrame ?? screen.frame
+    }
+
+    static func toolbar(_ size: CGSize, around box: CGRect, in area: CGRect) -> CGRect {
+        let gap: CGFloat = 10
+        let x = box.midX - size.width / 2
+        let y = box.midY - size.height / 2
+        let positions = [
+            CGPoint(x: x, y: box.minY - gap - size.height),
+            CGPoint(x: x, y: box.maxY + gap),
+            CGPoint(x: box.maxX + gap, y: y),
+            CGPoint(x: box.minX - gap - size.width, y: y)
+        ]
+        for origin in positions {
+            let frame = Placement.fit(CGRect(origin: origin, size: size), in: area)
+            if !frame.intersects(box.insetBy(dx: -5, dy: -5)) { return frame }
+        }
+        // Full display or nearly edge to edge. The stream excludes the panel.
+        return Placement.fit(CGRect(x: x, y: area.minY + gap, width: size.width, height: size.height), in: area)
+    }
+}
+
+@MainActor final class RecordingOverlay {
+    private let outline = CapturePanel(frame: .zero, level: 1)
+    let bar: ToolPanel
+    private let screen: CaptureScreen
+    private var bounds: CGRect
+    private let size: CGSize
+
+    init<V: View>(screen: CaptureScreen, bounds: CGRect, preparing: Bool, content: V) {
+        self.screen = screen
+        self.bounds = bounds
+        bar = ToolPanel(key: preparing)
+        let host = NSHostingView(rootView: content.fixedSize())
+        size = host.fittingSize
+        bar.contentView = host
+        bar.isMovableByWindowBackground = !preparing
+        bar.hidesOnDeactivate = false
+        outline.ignoresMouseEvents = true
+        outline.hasShadow = false
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.borderWidth = 2
+        view.layer?.borderColor = (preparing ? NSColor.controlAccentColor : NSColor.systemRed).cgColor
+        view.layer?.cornerRadius = 3
+        outline.contentView = view
+        place()
+        outline.orderFrontRegardless()
+        bar.presentFloatingControls()
+        if preparing { bar.makeKey() }
+    }
+
+    func follow(_ rect: CGRect) {
+        guard rect != bounds else { return }
+        bounds = rect
+        place()
+    }
+
+    private func place() {
+        let area = RecordingPlacement.visibleArea(on: screen)
+        outline.setFrame(RecordingPlacement.outline(around: bounds, on: screen.frame), display: true)
+        bar.setFrame(RecordingPlacement.toolbar(size, around: bounds, in: area), display: true)
+    }
+
+    func close() {
+        bar.delegate = nil
+        bar.orderOut(nil)
+        bar.contentView = nil
+        bar.close()
+        outline.close()
+    }
+}
+
+struct RecordingSetupBar: View {
+    @Bindable var draft: RecordingDraft
+    let screen: CaptureScreen
+    let bounds: CGRect
+    let ownerPID: pid_t?
+    let onMessage: (String) -> Void
+    let onCancel: () -> Void
+    let onStart: (RecordingPlan, URL) -> Void
+
+    private var plan: RecordingPlan? {
+        var owners: [CGWindowID: pid_t] = [:]
+        if let id = draft.window?.id, let ownerPID { owners[id] = ownerPID }
+        return draft.plan(for: screen, bounds: bounds, owners: owners)
+    }
+
+    private var target: some View {
+        HStack(spacing: 3) {
+            CaptureIconButton("返回截图 (Esc)", "chevron.backward", action: onCancel)
+                .keyboardShortcut(.cancelAction)
+            if let plan {
+                let pixels = plan.outputPixels
+                let size = Text(verbatim: "\(pixels.width) × \(pixels.height)").font(.callout.monospacedDigit())
+                if plan.kind == .window {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 7) {
+                            Text(plan.includePins ? "固定范围" : "跟随窗口").font(.callout.weight(.semibold))
+                            size
+                        }
+                        Text(plan.includePins ? "移动或缩放窗口会停止录制" : "移出本屏或关闭窗口会停止录制")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(width: 156)
+                    .accessibilityElement(children: .combine)
+                } else {
+                    size.padding(.horizontal, 5).help("录制实时画面，截图标注和遮挡不会录入")
+                }
+            }
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 3) {
+            Group {
+                CaptureIconButton("系统声音", draft.system ? "speaker.wave.2.fill" : "speaker.slash", selected: draft.system) {
+                    draft.system.toggle()
+                }
+                CaptureIconButton(draft.denied ? "打开麦克风设置…" : "麦克风",
+                                  draft.denied ? "mic.badge.xmark" : draft.mic ? "mic.fill" : "mic.slash",
+                                  selected: draft.mic) {
+                    draft.toggleInlineMic(onMessage: onMessage)
+                }.disabled(draft.requesting != nil)
+                CaptureIconButton("录制光标", draft.showsCursor ? "cursorarrow" : "cursorarrow.slash",
+                                  selected: draft.showsCursor) {
+                    draft.showsCursor.toggle()
+                }
+                CaptureIconButton("包含贴窗", draft.include ? "pin.fill" : "pin.slash", selected: draft.include) {
+                    draft.include.toggle()
+                }
+                CaptureIconButton(draft.folderError ?? draft.destination.path, draft.folderError == nil ? "folder" : "folder.badge.questionmark") {
+                    draft.chooseFolder()
+                }
+                .accessibilityLabel("更改本次录屏的保存位置")
+            }.disabled(draft.checking != nil)
+            Button {
+                if let plan { draft.begin(plan, onStart: onStart) }
+            } label: {
+                HStack(spacing: 5) {
+                    if draft.checking != nil { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "record.circle") }
+                    Text("开始录制")
+                }
+            }
+            .keyboardShortcut(.defaultAction).buttonStyle(.glassProminent).tint(.red)
+            .disabled(plan == nil || draft.requesting != nil || draft.checking != nil)
+            .padding(.leading, 3)
+        }
+    }
+
+    var body: some View {
+        // The overlay measures once. Keep both window modes the same width
+        // and move the controls to a second row on narrow displays.
+        Group {
+            if RecordingPlacement.visibleArea(on: screen).width < (draft.kind == .window ? 480 : 410) {
+                VStack(spacing: 4) { target; controls }
+            } else {
+                HStack(spacing: 3) {
+                    target
+                    Divider().frame(height: 17)
+                    controls
+                }
+            }
+        }
+        .padding(5).floatingGlass(radius: 20)
+        .onChange(of: draft.folderError) { _, message in
+            if let message { onMessage(message) }
+        }
+        .onChange(of: draft.denied) { _, denied in
+            if denied { onMessage(RecordingIssue.mic.localizedDescription + "再点麦克风可打开系统设置。") }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            draft.checkMic()
+        }
+    }
+}
+
+@MainActor @Observable final class RecordingProgress {
+    var status = "准备录制…"
+    var saving = false
+}
+
+struct RecordingStopBar: View {
+    let progress: RecordingProgress
+    let stop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if progress.saving { ProgressView().controlSize(.small) }
+            else { Circle().fill(.red).frame(width: 8, height: 8) }
+            Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
+                .lineLimit(1).frame(width: 119, alignment: .leading)
+            Button(action: stop) {
+                Label("停止", systemImage: "stop.fill")
+                    .font(.callout.weight(.semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 12).frame(height: 30)
+                    .background(progress.saving ? Color.secondary : .red, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain).disabled(progress.saving).accessibilityLabel("停止录制")
+        }
+        .padding(.leading, 13).padding(.trailing, 5).frame(height: 40)
+        .floatingGlass(radius: 20)
+    }
+}

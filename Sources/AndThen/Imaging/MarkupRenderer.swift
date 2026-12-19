@@ -1,0 +1,241 @@
+import CoreGraphics
+import CoreImage
+import CoreText
+import Foundation
+
+enum MarkupRenderer {
+    private static let filters = CIContext(options: [.cacheIntermediates: false])
+    private static func numberInk(on color: CaptureColor) -> CGColor {
+        // Pick the higher-contrast neutral using linear sRGB luminance.
+        func linear(_ c: CGFloat) -> CGFloat {
+            c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
+        return CGColor(gray: luminance > 0.179 ? 0 : 1, alpha: 1)
+    }
+    static func render(_ original: CGImage, _ markup: CaptureMarkup) throws -> CGImage {
+        let size = original.captureSize
+        let context = try CaptureBitmap.context(size, space: original.colorSpace)
+        context.draw(original, in: CGRect(origin: .zero, size: size))
+        let masks = markup.masks(size: size)
+        // A magnifier always samples the base with *all* exclusions applied, including later marks.
+        var sample = original
+        if !masks.isEmpty && markup.marks.contains(where: { $0.tool == .lens }) {
+            context.setFillColor(CGColor(gray: 0.16, alpha: 1))
+            masks.forEach { context.fill($0) }
+            guard let masked = context.makeImage() else { throw CaptureError.invalidImage }
+            sample = masked
+            // The neutral exclusions belong only to the lens. Restore the base
+            // before drawing the actual marks and their chosen mask colours.
+            context.setBlendMode(.copy)
+            context.draw(original, in: CGRect(origin: .zero, size: size))
+            context.setBlendMode(.normal)
+        }
+        for mark in markup.marks where !mark.tool.isMask { try draw(mark, in: context, source: sample) }
+        let solids = markup.marks.filter { $0.tool == .mask }
+        let effects = markup.marks.filter { $0.tool == .blur || $0.tool == .mosaic }
+        if !effects.isEmpty {
+            // Each filter samples the current composite and can spread pixels
+            // beyond a solid mask's boundary. Redact *before* it reads them.
+            for mark in solids { try draw(mark, in: context, source: original) }
+            for mark in effects { try draw(mark, in: context, source: original) }
+        }
+        // Keep the redaction solid even where a filter softened its edges.
+        for mark in solids { try draw(mark, in: context, source: original) }
+        guard let image = context.makeImage() else { throw CaptureError.invalidImage }
+        return image
+    }
+
+    static func label(
+        _ text: String, at p: CGPoint, font: CGFloat, color: CGColor, center: Bool, in c: CGContext
+    ) {
+        let type = CTFontCreateWithName("HelveticaNeue-Medium" as CFString, font, nil)
+        var y = p.y - (center ? font * 0.35 : font)
+        for string in text.components(separatedBy: "\n") {
+            let line = CTLineCreateWithAttributedString(
+                NSAttributedString(
+                    string: string,
+                    attributes: [
+                        NSAttributedString.Key(kCTFontAttributeName as String): type,
+                        NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+                    ]))
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            c.textMatrix = .identity
+            c.textPosition = CGPoint(x: p.x - (center ? width / 2 : 0), y: y)
+            CTLineDraw(line, c)
+            y -= font * 1.25
+        }
+    }
+
+    static func draw(_ mark: CaptureMark, in c: CGContext, source: CGImage) throws {
+        c.saveGState()
+        defer { c.restoreGState() }
+        let style = mark.style
+        let box = mark.bounds
+        let a = mark.start
+        let b = mark.end
+        let width = max(0.5, style.width)
+        c.setStrokeColor(style.color.color)
+        c.setFillColor(style.color.color)
+        c.setLineWidth(width)
+        c.setLineCap(.round)
+        c.setLineJoin(.round)
+        if style.dashed { c.setLineDash(phase: 0, lengths: [width * 3, width * 2.5]) }
+        switch mark.tool {
+        case .select: break
+        case .rectangle: c.stroke(box)
+        case .oval: c.strokeEllipse(in: box)
+        case .pen:
+            c.move(to: a)
+            for point in mark.points { c.addLine(to: point) }
+            c.addLine(to: b)
+            c.strokePath()
+        case .line, .arrow, .measure:
+            c.move(to: a)
+            c.addLine(to: b)
+            c.strokePath()
+            c.setLineDash(phase: 0, lengths: [])
+            func head(_ tip: CGPoint, _ tail: CGPoint) {
+                let angle = atan2(tail.y - tip.y, tail.x - tip.x)
+                let length = min(hypot(tip.y - tail.y, tip.x - tail.x) * 0.45, width * 5)
+                for theta in [angle - 0.48, angle + 0.48] {
+                    c.move(to: tip)
+                    c.addLine(to: CGPoint(x: tip.x + cos(theta) * length, y: tip.y + sin(theta) * length))
+                }
+                c.strokePath()
+            }
+            if mark.tool != .line { head(b, a) }
+            if mark.tool == .measure || (mark.tool == .arrow && style.doubleArrow) { head(a, b) }
+            if mark.tool == .measure {
+                let size = style.fontSize
+                let measurement = mark.measurementLabel
+                c.setShadow(offset: .zero, blur: width, color: CGColor(gray: 0, alpha: 0.7))
+                label(
+                    measurement.text, at: measurement.center, font: size,
+                    color: style.color.color, center: true, in: c)
+            }
+        case .text:
+            c.setShadow(offset: .zero, blur: width, color: CGColor(gray: 0, alpha: 0.45))
+            label(mark.text, at: a, font: style.fontSize, color: style.color.color, center: false, in: c)
+        case .number:
+            let radius = style.fontSize * 0.83
+            c.fillEllipse(
+                in: CGRect(x: a.x - radius, y: a.y - radius, width: radius * 2, height: radius * 2))
+            label(
+                mark.text, at: a, font: style.fontSize * min(1, 2.1 / CGFloat(max(1, mark.text.count))),
+                color: numberInk(on: style.color), center: true, in: c)
+        case .mask: c.fill(box.integral)
+        case .mosaic, .blur:
+            let clip = box.integral.intersection(CGRect(origin: .zero, size: source.captureSize))
+            guard !clip.isEmpty else { return }
+            guard let bitmap = c.makeImage() else { throw CaptureError.invalidImage }
+            let mosaic = mark.tool == .mosaic
+            let input = CIImage(cgImage: bitmap).cropped(to: clip).clampedToExtent()
+            let filtered = input.applyingFilter(
+                mosaic ? "CIPixellate" : "CIGaussianBlur",
+                parameters: [mosaic ? kCIInputScaleKey : kCIInputRadiusKey: max(1, style.strength)])
+            guard let part = filters.createCGImage(filtered, from: clip) else {
+                throw CaptureError.invalidImage
+            }
+            c.setBlendMode(.copy)
+            c.draw(part, in: clip)
+        case .spotlight:
+            c.addRect(CGRect(origin: .zero, size: source.captureSize))
+            c.addRect(box)
+            c.setFillColor(CGColor(gray: 0, alpha: style.opacity))
+            c.fillPath(using: .evenOdd)
+        case .lens:
+            let radius = style.strength * 5
+            let scale = style.magnification
+            c.strokeEllipse(
+                in: CGRect(
+                    x: a.x - radius / scale, y: a.y - radius / scale, width: radius * 2 / scale,
+                    height: radius * 2 / scale))
+            c.move(to: a)
+            c.addLine(to: b)
+            c.strokePath()
+            let circle = CGRect(x: b.x - radius, y: b.y - radius, width: radius * 2, height: radius * 2)
+            c.strokeEllipse(in: circle)
+            c.addEllipse(in: circle)
+            c.clip()
+            c.setFillColor(CGColor(gray: 0.2, alpha: 1))
+            c.fill(circle)
+            c.translateBy(x: b.x - a.x * scale, y: b.y - a.y * scale)
+            c.scaleBy(x: scale, y: scale)
+            c.draw(source, in: CGRect(origin: .zero, size: source.captureSize))
+        case .watermark:
+            guard let data = mark.watermark else { throw CaptureError.invalidImage }
+            c.setAlpha(style.opacity)
+            c.draw(try CaptureBitmap.image(data), in: box)
+        }
+    }
+}
+
+extension CaptureBeauty {
+    func outputSize(for image: CGSize) -> CGSize {
+        var w = image.width + padding * 2
+        var h = image.height + padding * 2
+        if ratio > 0 {
+            // Fixed presets use an exact integer multiple, even for odd crops.
+            for (x, y) in Self.aspectRatios where ratio == CGFloat(x) / CGFloat(y) {
+                let units = ceil(max(w / CGFloat(x), h / CGFloat(y)))
+                return CGSize(width: units * CGFloat(x), height: units * CGFloat(y))
+            }
+            if w / h < ratio { w = h * ratio } else { h = w / ratio }
+        }
+        return CGSize(width: ceil(w), height: ceil(h))
+    }
+
+    func render(_ image: CGImage) throws -> CGImage {
+        try draw(image, preview: false)
+    }
+
+    func preview(_ image: CGImage) throws -> CGImage {
+        // The panel is at most 715 pt wide, including the inspector. Keep the
+        // export limits even when the smaller preview would fit in memory.
+        try draw(image, preview: true)
+    }
+
+    private func draw(_ image: CGImage, preview: Bool) throws -> CGImage {
+        let (size, rect) = try layout(for: image.captureSize)
+        let scale = preview ? min(1, 960 / max(size.width, size.height)) : 1
+        let pixels = CGSize(
+            width: max(1, (size.width * scale).rounded()),
+            height: max(1, (size.height * scale).rounded()))
+        let context = try CaptureBitmap.context(pixels, space: image.colorSpace)
+        context.scaleBy(x: pixels.width / size.width, y: pixels.height / size.height)
+        if gradient,
+            let fill = CGGradient(
+                colorsSpace: CaptureBitmap.sRGB, colors: [background.color, second.color] as CFArray,
+                locations: [0, 1])
+        {
+            context.drawLinearGradient(
+                fill, start: CGPoint(x: 0, y: size.height), end: CGPoint(x: size.width, y: 0), options: [])
+        } else {
+            context.setFillColor(background.color)
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let r = min(radius, rect.width * 0.5, rect.height * 0.5)
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        if shadow > 0 {
+            context.saveGState()
+            // Draw only the exterior shadow. Its opaque casting shape must
+            // not cover the gradient behind transparent multi-screen gaps.
+            context.addRect(CGRect(origin: .zero, size: size))
+            context.addPath(path)
+            context.clip(using: .evenOdd)
+            context.setShadow(
+                offset: CGSize(width: 0, height: -shadow * scale * 0.3), blur: shadow * scale,
+                color: CGColor(gray: 0, alpha: 0.4))
+            context.setFillColor(background.color)
+            context.addPath(path)
+            context.fillPath()
+            context.restoreGState()
+        }
+        context.addPath(path)
+        context.clip()
+        context.draw(image, in: rect)
+        guard let output = context.makeImage() else { throw CaptureError.invalidImage }
+        return output
+    }
+}

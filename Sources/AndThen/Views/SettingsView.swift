@@ -1,0 +1,588 @@
+import AVFoundation
+import AppKit
+import SwiftUI
+import UserNotifications
+
+enum SettingsTab: String, CaseIterable {
+    case general = "通用"
+    case shortcuts = "快捷键"
+    case capture = "截取"
+    case ai = "AI 服务"
+    case privacy = "隐私"
+    case advanced = "高级"
+
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .shortcuts: "keyboard"
+        case .capture: "viewfinder"
+        case .ai: "bubble.left.and.bubble.right"
+        case .privacy: "hand.raised"
+        case .advanced: "slider.horizontal.3"
+        }
+    }
+
+    var height: CGFloat {
+        switch self {
+        case .general: 442
+        case .shortcuts: 566
+        case .capture: 504
+        case .ai: 478
+        case .privacy: 624
+        case .advanced: 500
+        }
+    }
+}
+
+@MainActor final class SettingsRoute: NSObject, ObservableObject, NSToolbarDelegate {
+    private weak var window: NSWindow?
+    private let defaults: UserDefaults
+    private static let storedTab = "AndThen.settingsTab"
+    @Published var tab: SettingsTab {
+        didSet {
+            guard tab != oldValue else { return }
+            defaults.set(tab.rawValue, forKey: Self.storedTab)
+            if tab != .shortcuts { showEditKeys = false }
+            updateWindow(animated: true)
+        }
+    }
+    @Published var showEditKeys = false
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        tab = defaults.string(forKey: Self.storedTab).flatMap(SettingsTab.init(rawValue:)) ?? .general
+    }
+
+    func editKeys() {
+        tab = .shortcuts
+        showEditKeys = true
+    }
+
+    static func ocrAvailable(fast: Bool) -> Bool {
+        guard let supported = try? RecognitionSettings.supportedLanguages(fast: fast) else { return false }
+        return !VisionImageReader(fast: fast).availableLanguages(in: supported).isEmpty
+    }
+
+    // Install the fixed preference toolbar before the window is first ordered
+    // front. Keep a single toolbar while SwiftUI replaces the individual forms.
+    func attach(to window: NSWindow) {
+        self.window = window
+        let bar = NSToolbar(identifier: "AndThenSettings")
+        bar.delegate = self
+        bar.allowsUserCustomization = false
+        bar.displayMode = .iconAndLabel
+        bar.allowsDisplayModeCustomization = false
+        window.styleMask.remove([.miniaturizable, .resizable, .fullSizeContentView])
+        window.toolbarStyle = .preference
+        window.toolbar = bar
+        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
+        updateWindow(animated: false)
+    }
+
+    private func updateWindow(animated: Bool) {
+        guard let window else { return }
+        window.title = tab.rawValue
+        window.toolbar?.selectedItemIdentifier = .init(tab.rawValue)
+        let bounds = window.screen?.visibleFrame ?? window.frame
+        let h = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: 630, height: tab.height))
+            .height
+        let size = CGSize(width: min(630, bounds.width), height: min(h, bounds.height))
+        let top = min(bounds.maxY, max(window.frame.maxY, bounds.minY + size.height))
+        let x = min(bounds.maxX - size.width, max(window.frame.minX, bounds.minX))
+        window.setFrame(
+            CGRect(origin: CGPoint(x: x, y: top - size.height), size: size), display: true,
+            animate: window.isVisible && animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsTab.allCases.map { .init($0.rawValue) }
+    }
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarAllowedItemIdentifiers(toolbar)
+    }
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarAllowedItemIdentifiers(toolbar)
+    }
+    func toolbar(
+        _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let tab = SettingsTab(rawValue: id.rawValue) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = tab.rawValue
+        item.image = NSImage(systemSymbolName: tab.icon, accessibilityDescription: tab.rawValue)
+        item.target = self
+        item.action = #selector(openTab(_:))
+        return item
+    }
+    @objc private func openTab(_ sender: NSToolbarItem) {
+        guard let tab = SettingsTab(rawValue: sender.itemIdentifier.rawValue) else { return }
+        window?.makeFirstResponder(nil)
+        self.tab = tab
+    }
+}
+
+@MainActor enum SettingsNotifications {
+    static let enabled = "AndThen.notifyCompletion"
+    private static let acknowledged = "AndThen.recordAcknowledged"
+
+    static func requestRecording(
+        _ prefs: Preferences,
+        confirm: @MainActor () -> Bool = askAboutRecording
+    ) {
+        let defaults = prefs.defaults
+        if !defaults.bool(forKey: acknowledged) {
+            guard confirm() else { return }
+            defaults.set(true, forKey: acknowledged)
+        }
+        prefs.record = true
+    }
+
+    static func firstLaunch(defaults: UserDefaults) -> Bool {
+        let alert = recordingPrompt()
+        alert.informativeText += "\n\n也可以用独立的临时资料库试用一次。自动记录默认关闭，录屏默认保存在临时目录。退出后不自动接回，系统可能清理临时文件。"
+        alert.addButton(withTitle: "本次使用临时资料库")
+        NSApp.activate(ignoringOtherApps: true)
+        let result = alert.runModal()
+        if result == .alertThirdButtonReturn { return true }
+        if result == .alertFirstButtonReturn {
+            defaults.set(true, forKey: acknowledged)
+            defaults.set(true, forKey: "record")
+        }
+        defaults.set(true, forKey: "askedAboutHistory")
+        return false
+    }
+    private static func askAboutRecording() -> Bool {
+        recordingPrompt().runModal() == .alertFirstButtonReturn
+    }
+    private static func recordingPrompt() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "自动记录剪贴板内容？"
+        alert.informativeText =
+            "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。"
+        alert.addButton(withTitle: "开启自动记录")
+        alert.addButton(withTitle: "暂不开启")
+        return alert
+    }
+
+    static func post(_ text: String, defaults: UserDefaults) {
+        guard defaults.bool(forKey: enabled), !NSApp.isActive,
+            Bundle.main.bundleIdentifier != nil
+        else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "AndThen"
+        content.body = text
+        UNUserNotificationCenter.current().add(
+            .init(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+}
+
+struct SettingsView: View {
+    let workspace: Workspace
+    @ObservedObject var route: SettingsRoute
+    @ObservedObject var prefs: Preferences
+    @ObservedObject var keys: ShortcutRegistry
+    @ObservedObject var ai: AIController
+    var body: some View {
+        Group {
+            switch route.tab {
+            case .general:
+                GeneralSettings(
+                    prefs: prefs, enableHistory: workspace.enableHistory,
+                    checkAccess: {
+                        if workspace.permissions.check(.accessibility) == .unavailable {
+                            workspace.openPermissions(.accessibility)
+                        }
+                    }, manageTemplates: ai.openTemplates,
+                    manageScripts: { workspace.scripts.open() })
+            case .shortcuts:
+                ShortcutSettings(route: route, keys: keys, ai: ai, capture: workspace.capture.preferences,
+                                 motion: workspace.pins.motionPreferences)
+            case .capture:
+                Form {
+                    Section("截图") {
+                        CaptureSettingsView(prefs: workspace.capture.preferences, onShortcuts: route.editKeys)
+                    }
+                    Section("录屏") {
+                        RecordingSettingsView(
+                            defaults: prefs.defaults, defaultFolder: workspace.trial ? workspace.store.root : nil)
+                    }
+                }.formStyle(.grouped)
+            case .ai: AISettingsView(controller: ai)
+            case .privacy:
+                PrivacySettings(
+                    prefs: prefs, permissions: workspace.permissions,
+                    openGuide: { workspace.openPermissions() },
+                    resumeRecording: { workspace.clipboard.resumeRecording() })
+            case .advanced:
+                AdapterSettings(recognition: prefs.recognition, busy: { workspace.busy },
+                                later: { workspace.settingsHost.close() }, restart: { workspace.restart() })
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .defaultAppStorage(prefs.defaults)
+    }
+}
+
+struct GeneralSettings: View {
+    @ObservedObject var prefs: Preferences
+    let enableHistory: () -> Void
+    let checkAccess: () -> Void
+    let manageTemplates: () -> Void
+    let manageScripts: () -> Void
+    @AppStorage(SettingsNotifications.enabled) private var notify = false
+    @State private var notificationIssue = ""
+    @State private var requesting = false
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(get: { prefs.record }, set: {
+                    if $0 { enableHistory() } else { prefs.record = false }
+                })) {
+                    Text("自动记录剪贴板")
+                    Text("普通复制也会长期保存在本机。可在「隐私」中排除应用。")
+                }
+                Toggle("选中文字时自动显示气泡", isOn: $prefs.bubble)
+                    .onChange(of: prefs.bubble) { _, enabled in
+                        if enabled { checkAccess() }
+                    }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("划词气泡的应用范围")
+                        Spacer()
+                        Picker("应用范围", selection: $prefs.selectionAppMode) {
+                            Text("黑名单").tag(SelectionAppMode.blocklist)
+                            Text("白名单").tag(SelectionAppMode.allowlist)
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }
+                    if prefs.selectionAppMode == .allowlist {
+                        ApplicationList(title: "仅在以下应用中自动显示气泡", ids: $prefs.allowedSelections,
+                                        emptyMessage: "白名单为空，不会自动显示气泡")
+                    } else {
+                        ApplicationList(title: "在以下应用中关闭气泡", ids: $prefs.ignoredSelections)
+                    }
+                }
+            }
+            Section {
+                LabeledContent("内容处理") {
+                    Button("提示词模板…", action: manageTemplates)
+                    Button("管理脚本…", action: manageScripts)
+                }
+                Toggle("后台录屏或 AI 回答完成时通知我", isOn: Binding(get: { notify }, set: setNotifications))
+                    .disabled(requesting)
+                if !notificationIssue.isEmpty {
+                    Text(notificationIssue).font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }.formStyle(.grouped)
+    }
+
+    private func setNotifications(_ enabled: Bool) {
+        notificationIssue = ""
+        guard enabled else {
+            notify = false
+            return
+        }
+        guard Bundle.main.bundleIdentifier != nil else {
+            notificationIssue = "请从应用程序中启动 AndThen 后再开启通知。"
+            return
+        }
+        requesting = true
+        Task { @MainActor in
+            defer { requesting = false }
+            do {
+                notify = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                if !notify { notificationIssue = "请在「系统设置」的「通知」中允许 AndThen 发送通知。" }
+            } catch { notificationIssue = error.localizedDescription }
+        }
+    }
+}
+
+private struct ApplicationList: View {
+    let title: String
+    @Binding var ids: Set<String>
+    var emptyMessage = "未排除任何应用"
+    @State private var selection = Set<String>()
+    @State private var failed = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.callout).foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                List(selection: $selection) {
+                    ForEach(ids.sorted(), id: \.self) { id in
+                        HStack(spacing: 6) {
+                            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(
+                                    width: 18, height: 18)
+                                Text(FileManager.default.displayName(atPath: url.path))
+                            } else {
+                                Text(id)
+                            }
+                        }.tag(id).help(id)
+                            .contextMenu {
+                                Button("移除") {
+                                    ids.remove(id)
+                                    selection.remove(id)
+                                }
+                            }
+                    }
+                }.listStyle(.plain).frame(height: 86)
+                    .overlay { if ids.isEmpty { Text(emptyMessage).font(.callout).foregroundStyle(.secondary) } }
+                    .onDeleteCommand(perform: remove)
+                Divider()
+                HStack(spacing: 2) {
+                    Button(action: add) { Image(systemName: "plus").frame(width: 26, height: 24) }
+                        .help("添加应用").accessibilityLabel("添加应用")
+                    Button(action: remove) { Image(systemName: "minus").frame(width: 26, height: 24) }
+                        .disabled(selection.isEmpty).help("移除所选应用").accessibilityLabel("移除所选应用")
+                    Spacer()
+                }.buttonStyle(.borderless).padding(.horizontal, 3).frame(height: 26)
+            }.background(.background, in: RoundedRectangle(cornerRadius: 7))
+                .clipShape(RoundedRectangle(cornerRadius: 7)).overlay(
+                    RoundedRectangle(cornerRadius: 7).stroke(.separator))
+            if failed { Text("部分应用没有可识别的标识符，未能添加。").font(.caption).foregroundStyle(.orange) }
+        }
+    }
+    private func remove() {
+        ids.subtract(selection)
+        selection = []
+    }
+    private func add() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        panel.prompt = "添加"
+        guard panel.runModal() == .OK else { return }
+        let added = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
+        failed = added.count != panel.urls.count
+        ids.formUnion(added)
+        selection = Set(added)
+    }
+}
+
+private struct ShortcutSettings: View {
+    @ObservedObject var route: SettingsRoute
+    @ObservedObject var keys: ShortcutRegistry
+    @ObservedObject var ai: AIController
+    let capture: CapturePreferences
+    let motion: PinMotionPreferences
+    @State private var showReset = false
+    private let cycle = GlobalAction.cycle.rawValue
+    var body: some View {
+        ScrollViewReader { proxy in
+            Form {
+                Section {
+                    if let issue = keys.issues["全局"] { Text(issue).foregroundStyle(.red) }
+                    ForEach(GlobalAction.allCases.filter { $0 != .cycle }, id: \.self) { action in
+                        row(action.rawValue, action.rawValue)
+                    }
+                    HStack {
+                        Text("点按后录入组合键，按 Delete 清除，Esc 取消。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("恢复默认…") { showReset = true }
+                    }
+                } header: {
+                    Text("全局快捷键")
+                }
+                Section {
+                    HStack {
+                        Toggle(
+                            "循环选择并粘贴",
+                            isOn: Binding(
+                                get: { keys.bindings[cycle] != nil },
+                                set: { on in
+                                    keys.assign(
+                                        cycle, on ? keys.cyclePreference ?? GlobalAction.defaultCycle : nil,
+                                        rememberCycle: !on)
+                                }))
+                        Spacer()
+                        if keys.bindings[cycle] == nil, let previous = keys.cyclePreference {
+                            Text("上次使用 \(previous.description)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        ShortcutPicker(registry: keys, id: cycle).frame(width: 120)
+                    }
+                    if let issue = keys.issues[cycle] { Text(issue).foregroundStyle(.red).font(.caption) }
+                    Text("设置快捷键即开启。按住修饰键，重复按主键切换，松开修饰键粘贴。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("贴窗") {
+                    PinMotionSettings(preferences: motion)
+                    Text("按住暂停键时，所有贴窗暂停移动并临时解除鼠标穿透。单独调过速度的贴窗保留自己的速度。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("截图与贴图标注") {
+                    CaptureEditKeysView(prefs: capture).id("editKeys")
+                }
+                if !ai.templates.isEmpty {
+                    Section("AI 模板") {
+                        ForEach(ai.templates) { template in
+                            row(template.name, GlobalAction.template(template.id))
+                        }
+                    }
+                }
+            }.formStyle(.grouped)
+                .onChange(of: route.showEditKeys, initial: true) { _, requested in
+                    guard requested else { return }
+                    DispatchQueue.main.async {
+                        guard route.showEditKeys, route.tab == .shortcuts else { return }
+                        proxy.scrollTo("editKeys", anchor: .center)
+                        route.showEditKeys = false
+                    }
+                }
+                .alert("恢复默认全局快捷键？", isPresented: $showReset) {
+                    Button("取消", role: .cancel) {}
+                    Button("恢复默认") { keys.reset() }
+                } message: {
+                    Text("恢复截图、专用复制和快速粘贴的默认组合，清除额外操作和 AI 模板的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。")
+                }
+        }
+    }
+    private func row(_ title: String, _ id: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).lineLimit(1).help(title)
+                Spacer()
+                ShortcutPicker(registry: keys, id: id).frame(width: 120).accessibilityLabel(title + "快捷键")
+            }
+            if let issue = keys.issues[id] { Text(issue).foregroundStyle(.red).font(.caption) }
+        }
+    }
+}
+
+struct PrivacySettings: View {
+    @ObservedObject var prefs: Preferences
+    @ObservedObject var permissions: Permissions
+    let openGuide: () -> Void
+    let resumeRecording: () -> Void
+    var body: some View {
+        Form {
+            Section {
+                AccessRows(permissions: permissions)
+            } header: {
+                HStack {
+                    Text("系统权限")
+                    Spacer()
+                    Button("打开权限引导…", action: openGuide).controlSize(.small)
+                }
+            }
+            Section("剪贴板记录") {
+                ApplicationList(title: "不记录以下应用的复制内容", ids: $prefs.ignoredCopies)
+                    .onChange(of: prefs.ignoredCopies) { resumeRecording() }
+                Text("专用复制仍可临时处理本次输入。主动发送的 AI 请求仍会保留历史。划词气泡请在「通用」中单独设置。")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.formStyle(.grouped)
+            .task { await permissions.monitor() }
+    }
+}
+
+struct AdapterSettings: View {
+    @ObservedObject var recognition: RecognitionSettings
+    let busy: () -> Bool
+    let later: () -> Void
+    let restart: () -> Void
+    @State private var showRestart = false
+
+    var body: some View {
+        Form {
+            Section("适配器") {
+                Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 13) {
+                    GridRow {
+                        Text("能力").frame(maxWidth: .infinity, alignment: .leading)
+                        Text("当前使用").frame(width: 153, alignment: .leading)
+                        Text("下次启动").frame(width: 150, alignment: .leading)
+                    }.font(.caption).foregroundStyle(.secondary)
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    GridRow {
+                        Text("本地 OCR")
+                        Text(recognition.current?.name ?? "不可用")
+                            .foregroundStyle(recognition.current == nil ? Color.orange : .primary)
+                        Picker("下次启动的 OCR", selection: Binding(get: { recognition.next.fast }, set: recognition.choose)) {
+                            Text("Vision 精确").tag(false)
+                            Text("Vision 快速").tag(true)
+                        }.labelsHidden().frame(width: 150)
+                    }
+                    fixed("主库", "SQLite")
+                    fixed("图片卷", "SQLite 分卷")
+                    fixed("全文检索", "相邻字符索引")
+                    fixed("截图与录屏", "ScreenCaptureKit")
+                    fixed("二维码识别", "Vision")
+                    fixed("二维码生成", "Core Image")
+                    fixed("AI 通信", "OpenAI 兼容")
+                }.padding(.vertical, 4)
+                if let rejected = recognition.rejected {
+                    warning("未保存「\(rejected.name)」。" + (rejected.issue ?? "")) {
+                        Button("重新选择") { recognition.choose(rejected.fast) }
+                    }
+                }
+                if let issue = recognition.next.issue {
+                    warning("「\(recognition.next.name)」不可用。" + issue) {
+                        Button("重新检查") { recognition.recheck() }
+                    }
+                }
+                if recognition.current == nil {
+                    if let previous = recognition.previous, let issue = previous.issue {
+                        Text("本次启动时「\(previous.name)」也未通过检查。" + issue)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("本次启动未启用 OCR。仍可保存图片、查找已有文字和识别二维码。")
+                        .font(.callout)
+                }
+                if recognition.warnAboutChinese {
+                    Text("这台 Mac 的快速识别不支持简体中文。需要识别中文时，请选「Vision 精确」。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                if recognition.needsRestart {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        let active = busy()
+                        HStack {
+                            if recognition.canUndo {
+                                Button(recognition.current != nil && !recognition.next.available && !recognition.startup.available
+                                       ? "恢复上次可用配置" : "撤销更改") { recognition.undo() }
+                            }
+                            Spacer()
+                            Button("稍后重启", action: later)
+                            Button("立即重启…") { showRestart = true }
+                                .disabled(!recognition.canRestart(busy: active))
+                        }
+                        if active {
+                            Text("请先完成或停止截图、录屏、导入、保存、资料库维护或 AI 回答。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } footer: {
+                Text("选项自动保存。通过检查后，下次启动 AndThen 时生效。已有识别文字继续保留。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped)
+            .alert("现在重启 AndThen？", isPresented: $showRestart) {
+                Button("稍后重启", role: .cancel) {}
+                Button("立即重启") { recognition.restartIfReady(busy: busy(), restart: restart) }
+            } message: {
+                Text("重启后将使用「\(recognition.next.name)」识别新图片，未关闭的贴窗会恢复。")
+            }
+    }
+
+    private func warning<Control: View>(_ message: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+            Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            control().controlSize(.small)
+        }
+    }
+
+    private func fixed(_ capability: String, _ implementation: String) -> some View {
+        GridRow {
+            Text(capability)
+            Text(implementation)
+            Text("不变").foregroundStyle(.secondary)
+        }
+    }
+}

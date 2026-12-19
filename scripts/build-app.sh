@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+configuration="${1:-release}"
+identity="${ANDTHEN_SIGN_IDENTITY:-}"
+if [[ -z "$identity" && -f .andthen-signing-identity ]]; then
+    identity="$(<.andthen-signing-identity)"
+    if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo "Invalid local signing certificate fingerprint." >&2
+        exit 1
+    fi
+fi
+swift build -c "$configuration" --product AndThen
+binary="$(swift build -c "$configuration" --show-bin-path)/AndThen"
+bundle="${ANDTHEN_OUTPUT_DIR:-$PWD/dist}/AndThen.app"
+# Check the linked binary as well as Info.plist. An older SDK marker can
+# select the compatibility appearance even on a new Mac.
+minimum="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
+if ! xcrun vtool -show-build "$binary" | awk -v expected="$minimum" '
+    $1 == "minos" { minos = $2 }
+    $1 == "sdk" { sdk = $2 }
+    END { exit !(minos == expected && minos + 0 >= 26 && sdk + 0 >= 26) }
+'; then
+    echo "Expected deployment target $minimum and macOS 26 or later for Liquid Glass." >&2
+    exit 1
+fi
+if ! otool -L "$binary" | grep -F '/AVKit.framework/' >/dev/null; then
+    echo "The app must link AVKit for inline recording playback." >&2
+    exit 1
+fi
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+install -m 755 "$binary" "$bundle/Contents/MacOS/AndThen"
+install -m 644 Resources/Info.plist "$bundle/Contents/Info.plist"
+plutil -lint "$bundle/Contents/Info.plist"
+codesign --force --sign "${identity:--}" --identifier app.hitomi.AndThen --timestamp=none "$bundle"
+codesign --verify --strict "$bundle"
+printf '%s\n' "$bundle"

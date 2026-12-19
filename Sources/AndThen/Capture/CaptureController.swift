@@ -1,0 +1,1207 @@
+import AppKit
+import SwiftUI
+
+@MainActor final class CaptureController: ObservableObject {
+    var onSave: ((CaptureDocument, CaptureAction) async throws -> Void)?
+    var onRecord: ((FrozenDesktop, CGRect, CaptureWindow?, @escaping (Bool) -> Void) throws -> Void)?
+    var onCopyText: ((String) throws -> Void)?
+    var onQR: ((CaptureDocument, [CaptureQR]) -> Void)?
+    var onMessage: ((String) -> Void)?
+    var onFreezeFailure: ((Error, Bool) -> Void)?
+    var pinWindowIDs: () -> [CGWindowID] = { [] }
+    var currentWindows: (() -> [CaptureWindow])?
+
+    private let reader: any CaptureImageReading
+    private let freezer: any DesktopFreezing
+    private let windowCapture: any WindowCapturing
+    private let defaults: UserDefaults
+    let preferences: CapturePreferences
+    private let beautyPreferences: CapturePreferences
+    private let lastKey = "capture.lastRegion"
+    private var session: UUID?
+    var isActive: Bool { session != nil }
+    private var desktop: FrozenDesktop?
+    private(set) var selection: CGRect?
+    private(set) var selectedWindow: CaptureWindow?
+    private(set) var preview: CGRect?
+    private(set) var hovered: CGRect?
+    private(set) var historical = false
+    private(set) var activeScreen: CaptureScreen?
+    private var scale: CGFloat = 1
+    let pinTransition = CapturePinTransition()
+    let thumbnail = WindowThumbnail()
+    private(set) var editorWindow: CaptureEditorWindow?
+    private var panels: [CapturePanel] = []
+    private var palette: CapturePanel?
+    private var beauty: CapturePanel?
+    private var loupe: CapturePanel?
+    private var shortcutMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var work: Task<Void, Never>?
+    private var suspended = false
+    private var suppressOption = false
+    private var suppressCommand = false
+    private var liveWindows: [CaptureWindow] = []
+    private var tracking: Task<Void, Never>?
+    @Published private(set) var liveWindowMode = false
+    @Published private(set) var capturingWindow = false
+    private var previousApp: NSRunningApplication?
+    private var retry: (document: CaptureDocument, revision: Int)?
+    private var recognition: Task<Void, Never>?
+    private var recognitionID: UUID?
+    private var rendering = false
+    private enum Drag {
+        case new(CGPoint, CaptureWindow?, live: Bool)
+        case move(CGPoint, CGRect)
+        case resize(CaptureHandle, CGRect, CGPoint)
+        case annotation
+    }
+    private var gesture: Drag?
+    @Published private(set) var canvas: MarkupCanvas?
+    @Published private(set) var includePins = true
+    @Published private(set) var picking = false
+    @Published private(set) var busy = false
+    @Published private(set) var status = ""
+    @Published private(set) var canExportOnly = false
+    var retryAvailable: Bool { retry != nil && retry?.revision == canvas?.revision }
+
+    init(
+        reader: any CaptureImageReading = VisionImageReader(), freezer: (any DesktopFreezing)? = nil,
+        defaults: UserDefaults = .standard, store: LibraryStore? = nil,
+        windowCapture: (any WindowCapturing)? = nil
+    ) {
+        self.reader = reader
+        self.freezer = freezer ?? ScreenKitFreezer()
+        self.windowCapture = windowCapture ?? ScreenKitWindowCapture()
+        self.defaults = defaults
+        self.preferences =
+            defaults === UserDefaults.standard ? .shared : CapturePreferences(defaults: defaults)
+        beautyPreferences = store.map { CapturePreferences(defaults: defaults, store: $0) } ?? preferences
+    }
+
+    func start(repeatLast: Bool = false, messageAfterFreeze: String? = nil) {
+        guard beginSession() else { return }
+        let token = session
+        suppressOption = NSEvent.modifierFlags.contains(.option)
+        suppressCommand = NSEvent.modifierFlags.contains(.command)
+        includePins = preferences.includePins
+        work = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let visiblePins = pinWindowIDs()
+                let scene = try await freezer.freeze(pinWindowIDs: visiblePins, includingPins: includePins)
+                guard session == token else { return }
+                guard Set(visiblePins) == Set(pinWindowIDs()) else { throw CaptureError.pinsUnavailable }
+                let pointer = NSEvent.mouseLocation
+                suppressCommand = suppressCommand && NSEvent.modifierFlags.contains(.command)
+                try prepareSelection(
+                    scene, repeatLast: repeatLast, pointer: pointer,
+                    includingPins: includePins, optionHeld: NSEvent.modifierFlags.contains(.option))
+                // A valid repeat is a direct copy. Install overlays only if
+                // manual selection or a retry is actually needed.
+                if !busy {
+                    present(scene)
+                    updateMode(NSEvent.modifierFlags)
+                    updateHover(pointer, animated: false)
+                }
+                if let messageAfterFreeze { message(messageAfterFreeze) }
+            } catch {
+                if session == token {
+                    cancel()
+                    if let onFreezeFailure {
+                        onFreezeFailure(error, repeatLast)
+                    } else {
+                        onMessage?(error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
+    private func beginSession() -> Bool {
+        guard !isActive else {
+            onMessage?("请先完成或取消当前截图。")
+            return false
+        }
+        pinTransition.finish()
+        thumbnail.dismiss()
+        session = UUID()
+        previousApp = NSWorkspace.shared.frontmostApplication
+        return true
+    }
+
+    func prepareSelection(
+        _ scene: FrozenDesktop, repeatLast: Bool, pointer: CGPoint,
+        includingPins: Bool, optionHeld: Bool = false
+    ) throws {
+        guard scene.displays.count > 0 else { throw CaptureError.screenUnavailable }
+        desktop = scene
+        includePins = includingPins
+        suppressOption = suppressOption && optionHeld
+        activeScreen = scene.screens.first { $0.frame.contains(pointer) } ?? scene.screens.first
+        if repeatLast {
+            if let data = defaults.data(forKey: lastKey),
+                let last = try? JSONDecoder().decode(CaptureRegion.self, from: data),
+                let rect = last.resolved(in: scene.screens)
+            {
+                do {
+                    try accept(rect)
+                    commit(.copy)
+                    return
+                } catch {
+                    message("无法截取上次区域，请重新框选。")
+                }
+            } else {
+                message("没有可复用的区域，或屏幕布局已改变，请重新框选。")
+            }
+        }
+        updateHover(pointer, option: optionHeld, animated: false)
+    }
+
+    func edit(_ document: CaptureDocument) {
+        guard beginSession() else { return }
+        do { try openEditor(MarkupCanvas(document: document)) } catch {
+            cancel()
+            onMessage?(error.localizedDescription)
+        }
+    }
+
+    func editThumbnail(_ document: CaptureDocument, on display: CaptureScreen) {
+        guard beginSession() else { return }
+        do {
+            let editor = try MarkupCanvas(document: document)
+            let screens = CaptureScreen.current
+            guard let screen = screens.first(where: { $0.identity == display.identity })
+                    ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
+                  let target = NSScreen.screens.first(where: { $0.frame == screen.frame })
+            else { throw CaptureError.screenUnavailable }
+            historical = true
+            activeScreen = screen
+            attach(editor)
+            let window = CaptureEditorWindow(owner: self, image: editor.base.captureSize, screen: target)
+            editorWindow = window
+            observeKeys()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } catch {
+            cancel()
+            onMessage?(error.localizedDescription)
+        }
+    }
+
+    func updateEditorFrame(_ frame: CGRect, on display: NSScreen?) {
+        guard historical, let canvas, !frame.isEmpty else { return }
+        selection = frame
+        scale = canvas.base.captureSize.width / frame.width
+        if let display, display.frame != activeScreen?.frame {
+            activeScreen = CaptureScreen.current.first { $0.frame == display.frame } ?? activeScreen
+        }
+        hideEditorLoupe()
+    }
+
+    func hideEditorLoupe() { loupe?.orderOut(nil) }
+
+    private func openEditor(_ editor: MarkupCanvas) throws {
+        guard
+            let screen = CaptureScreen.current.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                ?? CaptureScreen.current.first
+        else { throw CaptureError.screenUnavailable }
+        prepareEditor(editor, on: screen)
+        if let desktop { present(desktop) }
+    }
+
+    func prepareEditor(_ editor: MarkupCanvas, on screen: CaptureScreen) {
+        // When a display disappears, freeze the accepted pixels, never a
+        // transient drag or an in-flight sample from the old desktop.
+        invalidateRecognition()
+        gesture = nil
+        if editor.isDraggingMark { editor.cancelTool() }
+        preview = nil
+        picking = false
+        historical = true
+        selectedWindow = nil
+        activeScreen = screen
+        let size = editor.base.captureSize
+        scale = max(
+            size.width / (screen.frame.width * 0.9), size.height / (screen.frame.height * 0.75),
+            min(screen.scale, 1))
+        selection = CGRect(
+            x: screen.frame.midX - size.width / scale / 2, y: screen.frame.midY - size.height / scale / 2,
+            width: size.width / scale, height: size.height / scale)
+        desktop = FrozenDesktop(displays: [FrozenDisplay(screen: screen, image: editor.base)], windows: [])
+        attach(editor)
+    }
+
+    private func present(_ scene: FrozenDesktop) {
+        NSApp.activate(ignoringOtherApps: true)
+        panels = scene.displays.map { display in
+            let panel = CapturePanel(frame: display.screen.frame, level: 2)
+            panel.contentView = CaptureBackdrop(display: display, controller: self)
+            panel.orderFrontRegardless()
+            if display.screen.id == activeScreen?.id { panel.makeKey() }
+            return panel
+        }
+        observeKeys()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.layoutChanged() }
+        }
+        refreshBar()
+    }
+
+    private func observeKeys() {
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) {
+            [weak self] event in
+            MainActor.assumeIsolated { self?.key(event) == true } ? nil : event
+        }
+    }
+
+    private func layoutChanged() {
+        guard !busy, !suspended, isActive, layoutIsStale else { return }
+        invalidateRecognition()
+        if let canvas {
+            dismissPanels()
+            do {
+                try openEditor(canvas)
+                message("屏幕布局已变化，已固定原选区和标注。")
+            } catch {
+                cancel()
+                onMessage?(error.localizedDescription)
+            }
+        } else {
+            cancel()
+            start(messageAfterFreeze: "屏幕布局已变化，已重新冻结，请重新选择范围。")
+        }
+    }
+
+    private func dismissPanels(pinnedRegion: CGRect? = nil) {
+        editorWindow?.delegate = nil
+        editorWindow?.close()
+        editorWindow = nil
+        if liveWindowMode, !panels.isEmpty { NSCursor.arrow.set() }
+        tracking?.cancel()
+        tracking = nil
+        liveWindows = []
+        clearSnap()
+        if let shortcutMonitor {
+            NSEvent.removeMonitor(shortcutMonitor)
+            self.shortcutMonitor = nil
+        }
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
+        if let pinnedRegion, !panels.isEmpty {
+            pinTransition.start(
+                panels, selection: pinnedRegion,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            panels = []
+        }
+        for panel in panels + [palette, loupe, beauty].compactMap({ $0 }) {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+        panels = []
+        palette = nil
+        loupe = nil
+        beauty = nil
+    }
+
+    private func suspend() {
+        suspended = true
+        editorWindow?.orderOut(nil)
+        for panel in panels { panel.orderOut(nil) }
+        palette?.orderOut(nil)
+        loupe?.orderOut(nil)
+    }
+
+    private var layoutIsStale: Bool {
+        guard isActive, editorWindow == nil, let activeScreen else { return false }
+        let current = CaptureScreen.current
+        guard !current.isEmpty else { return false }
+        return !current.contains(activeScreen)
+            || (!historical && !CaptureScreen.sameLayout(desktop?.screens ?? [], current))
+    }
+
+    func resume() {
+        guard !busy else { return }
+        suspended = false
+        guard isActive else { return }
+        if layoutIsStale {
+            layoutChanged()
+            return
+        }
+        for panel in panels { panel.orderFrontRegardless() }
+        focusActiveScreen()
+        refreshBar()
+    }
+
+    private func focusActiveScreen() {
+        if let editorWindow { editorWindow.makeKeyAndOrderFront(nil); return }
+        let index = desktop?.screens.firstIndex { $0.id == activeScreen?.id }
+        if let index, panels.indices.contains(index) {
+            panels[index].makeKey()
+        } else {
+            panels.first?.makeKey()
+        }
+    }
+
+    func cancel() {
+        if capturingWindow {
+            work?.cancel()
+            capturingWindow = false
+            busy = false
+        }
+        finish(pinnedRegion: nil)
+    }
+
+    private func finish(pinnedRegion: CGRect?) {
+        guard !busy else { return }
+        session = nil
+        work?.cancel()
+        work = nil
+        invalidateRecognition()
+        dismissPanels(pinnedRegion: pinnedRegion)
+        desktop = nil
+        canvas = nil
+        retry = nil
+        selection = nil
+        selectedWindow = nil
+        preview = nil
+        gesture = nil
+        activeScreen = nil
+        status = ""
+        canExportOnly = false
+        picking = false
+        historical = false
+        liveWindowMode = false
+        suppressCommand = false
+        suspended = false
+        restorePreviousApp()
+    }
+
+    private func restorePreviousApp() {
+        if let previousApp, NSApp.isActive,
+            previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        {
+            previousApp.activate(options: [])
+        }
+        previousApp = nil
+    }
+
+    func outputSize(_ rect: CGRect) -> CGSize {
+        if historical, let canvas { return canvas.base.captureSize }
+        return desktop?.outputSize(rect) ?? .zero
+    }
+    private func redraw() { for panel in panels { panel.contentView?.needsDisplay = true } }
+    private func attach(_ editor: MarkupCanvas) {
+        editor.preferences = preferences
+        canvas = editor
+        var last = editor.revision
+        editor.onChange = { [weak self, weak editor] in
+            guard let self, let editor, self.canvas === editor else { return }
+            if editor.hasUnfinishedEdit { cancelPendingRecognition() }
+            if editor.revision != last {
+                last = editor.revision
+                invalidateRecognition()
+                retry = nil
+                canExportOnly = false
+                let nextStatus = editor.hasMasks ? "本地可编辑原图仍保留遮挡前的内容。" : ""
+                if nextStatus != status {
+                    status = nextStatus
+                    refreshBar()
+                }
+            }
+            if let selection {
+                editorWindow?.redraw()
+                for panel in panels {
+                    if let view = panel.contentView as? CaptureBackdrop,
+                        let piece = view.markupRedrawRect(for: selection)
+                    {
+                        view.setNeedsDisplay(piece)
+                    }
+                }
+            }
+        }
+        editor.onPickColor = { [weak self] in self?.togglePicker() }
+        editor.onError = { [weak self] error in self?.message(error) }
+    }
+
+    private func accept(_ rect: CGRect, toolbarScreen: CaptureScreen? = nil, window: CaptureWindow? = nil) throws {
+        guard let desktop, !rect.isEmpty else { throw CaptureError.invalidSelection }
+        let image = try desktop.crop(rect, includingPins: includePins)
+        let nextScale = desktop.scale(rect)
+        if let selection, let canvas {
+            let offset = desktop.markupOffset(from: selection, to: rect, outputScale: nextScale)
+            canvas.reframe(image: image, scale: nextScale / scale, offset: offset,
+                           remapMask: desktop.maskReframer(from: selection, to: rect))
+        } else {
+            attach(MarkupCanvas(image: image))
+        }
+        scale = nextScale
+        selectedWindow = window
+        canvas?.captureSource = window?.source ?? .frontmost
+        selection = rect
+        // At a shared edge the release screen can own the pointer but none
+        // of the pixels. Only infer placement when no screen was specified.
+        if let toolbarScreen {
+            activeScreen = toolbarScreen
+        } else if activeScreen?.frame.intersection(rect).isEmpty != false {
+            activeScreen = desktop.screens.max { a, b in
+                let left = a.frame.intersection(rect)
+                let right = b.frame.intersection(rect)
+                return left.width * left.height < right.width * right.height
+            }
+        }
+        hovered = nil
+        preview = nil
+        status = canvas?.hasMasks == true ? "本地可编辑原图仍保留遮挡前的内容。" : ""
+        refreshBar()
+        redraw()
+    }
+
+    private func point(_ event: NSEvent) -> CGPoint {
+        event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+    }
+    private func local(_ p: CGPoint) -> CGPoint {
+        guard let rect = selection, !rect.isEmpty, let size = canvas?.base.captureSize else { return .zero }
+        // Invert MarkupCanvas.drawImage's two independent axes, including
+        // any rounding of the crop's last row or column.
+        return CGPoint(
+            x: (p.x - rect.minX) * (size.width / rect.width),
+            y: (p.y - rect.minY) * (size.height / rect.height))
+    }
+    private func clearSnap() {
+        hovered = nil
+        showSnap(nil, animated: false)
+    }
+    private func updateMode(_ flags: NSEvent.ModifierFlags) {
+        if !flags.contains(.option) { suppressOption = false }
+        if !flags.contains(.command) { suppressCommand = false }
+        guard gesture == nil, !busy else { return }
+        setLiveMode(flags.contains(.command) && !suppressCommand
+                    && (!flags.contains(.option) || suppressOption) && selection == nil && !picking)
+    }
+
+    private func setLiveMode(_ live: Bool) {
+        guard live != liveWindowMode else { return }
+        tracking?.cancel()
+        tracking = nil
+        liveWindows = []
+        clearSnap()
+        liveWindowMode = live
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for panel in panels { (panel.contentView as? CaptureBackdrop)?.changeMode(live: live) }
+        CATransaction.commit()
+        if live {
+            liveWindows = currentWindows?() ?? desktop?.windows ?? []
+            if !panels.isEmpty {
+                tracking = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                        guard let self, liveWindowMode else { return }
+                        guard !busy, gesture == nil, let currentWindows else { continue }
+                        liveWindows = currentWindows()
+                        updateHover(NSEvent.mouseLocation)
+                    }
+                }
+            }
+        }
+        refreshBar()
+    }
+
+    private func target(at p: CGPoint) -> CaptureWindow? {
+        if !liveWindowMode { return desktop?.windowTarget(at: p, includingPins: includePins) }
+        guard activeScreen?.frame.contains(p) == true else { return nil }
+        return liveWindows.first { (includePins || !$0.isPin) && $0.frame.contains(p) }
+    }
+
+    private func updateHover(_ p: CGPoint, option: Bool? = nil, animated: Bool = true) {
+        guard selection == nil, gesture == nil else { return }
+        if activeScreen?.frame.contains(p) != true,
+           let screen = desktop?.displays.first(where: { $0.screen.frame.contains(p) })?.screen {
+            activeScreen = screen
+            refreshBar()
+        }
+        let skip = (option ?? NSEvent.modifierFlags.contains(.option)) && !suppressOption
+        let value = skip || picking ? nil : target(at: p)?.frame
+        guard !animated || hovered != value else { return }
+        hovered = value
+        showSnap(value, animated: animated && !picking && !skip)
+    }
+    private func showSnap(_ value: CGRect?, animated: Bool) {
+        guard !panels.isEmpty else { return }
+        if liveWindowMode {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for panel in panels { (panel.contentView as? CaptureBackdrop)?.highlight(value) }
+            CATransaction.commit()
+            return
+        }
+        let time = CACurrentMediaTime()
+        let motion = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let pixels = value.map(outputSize) ?? .zero
+        let controls = palette?.isVisible == true ? palette?.frame : nil
+        // Submit every display together, including nonanimated drag updates.
+        CATransaction.begin()
+        defer { CATransaction.commit() }
+        for panel in panels {
+            (panel.contentView as? CaptureBackdrop)?.snap.show(
+                value, pixels: pixels, at: time, animated: motion,
+                avoiding: controls, dimensionsOnly: selection != nil)
+        }
+    }
+    func hover(_ event: NSEvent) {
+        guard !busy else { return }
+        updateMode(event.modifierFlags)
+        let position = point(event)
+        if picking { showLoupe(at: position) }
+        else { updateHover(position, option: event.modifierFlags.contains(.option)) }
+    }
+    func begin(_ event: NSEvent) {
+        begin(at: point(event), clicks: event.clickCount, option: event.modifierFlags.contains(.option),
+              command: event.modifierFlags.contains(.command))
+    }
+    func begin(at p: CGPoint, clicks: Int = 1, option: Bool = false, command: Bool = false) {
+        guard !busy, !suspended, beauty == nil, gesture == nil else { return }
+        if picking {
+            sample(at: p)
+            return
+        }
+        // A pending OCR/QR result must not appear during an edit, including the
+        // modal text editor or a mask/crop drag that has not yet reached mouseUp.
+        cancelPendingRecognition()
+        if let rect = selection {
+            // Narrow windows have overlapping hit targets. A side handle must
+            // still resize just one axis when a corner is also within reach.
+            func distance(_ point: CGPoint) -> CGFloat { hypot(point.x - p.x, point.y - p.y) }
+            // Keep the larger grab area outside the crop. The inside must
+            // still accept a mask stroke or double-click on a tiny selection.
+            let drawing = canvas?.tool != .select || clicks >= 2
+            let insideRadius = drawing ? CaptureHandle.radius(in: rect) : CaptureHandle.radius(in: rect, limit: 7)
+            if !historical, let hit = CaptureHandle.points(rect).min(by: { distance($0.1) < distance($1.1) }),
+                distance(hit.1) <= (rect.contains(p) ? insideRadius : 7) {
+                gesture = .resize(hit.0, rect, p)
+                return
+            }
+            if rect.contains(p), let canvas {
+                if canvas.begin(at: local(p), clicks: clicks, pixelsPerPoint: scale) {
+                    gesture = canvas.isDraggingMark ? .annotation : nil
+                    return
+                }
+                if clicks == 2 {
+                    commit(.copy)
+                    return
+                }
+                if !historical { gesture = .move(p, rect) }
+                return
+            }
+        }
+        guard !historical else { return }
+        let live = selection == nil && command && !suppressCommand && !(option && !suppressOption)
+        setLiveMode(live)
+        // Lock the highlighted ID. A window that just disappeared must not
+        // silently redirect this click to a different application underneath.
+        updateHover(p, option: option, animated: false)
+        let window = hovered.flatMap { _ in target(at: p) }
+        gesture = .new(p, window, live: live)
+    }
+
+    func drag(_ event: NSEvent) {
+        drag(to: point(event), shift: event.modifierFlags.contains(.shift))
+    }
+    private func refreshCropPreview() {
+        // Before the first crop there are no annotations to repaint. Move
+        // only the cutout, outline and pixel count on the frozen backdrops.
+        if selection == nil {
+            hovered = nil
+            showSnap(preview, animated: false)
+        } else {
+            showSnap(preview ?? selection, animated: false)
+            if let palette { updateBarBackdrop(in: palette) }
+            redraw()
+        }
+    }
+    private static func canSelect(_ rect: CGRect) -> Bool {
+        rect.width >= 2 && rect.height >= 2
+    }
+
+    func drag(to p: CGPoint, shift: Bool = false) {
+        guard !busy, let gesture else { return }
+        let previous = preview
+        // AppKit points can land on a half-point Retina pixel. Keep the exact
+        // geometry for the pin and fade; FrozenDesktop quantizes the image
+        // boundaries once, in pixels, after resolving the participating screens.
+        switch gesture {
+        case .annotation:
+            canvas?.move(to: local(p), shift: shift)
+            return
+        case .new(let start, _, _):
+            let box = CGRect(x: start.x, y: start.y, width: p.x - start.x, height: p.y - start.y).standardized
+            // A valid 2 × 2 pt crop fits inside the click tolerance. Never
+            // expand it to the whole window, even on a coalesced mouseUp.
+            if !Self.canSelect(box) && hypot(box.width, box.height) < 3 {
+                if preview != nil {
+                    preview = nil
+                    refreshCropPreview()
+                }
+                return
+            }
+            if preview == nil {
+                setLiveMode(false)
+                self.gesture = .new(start, nil, live: false)
+            }
+            preview = box
+        case .move(let start, let rect):
+            let moved = rect.offsetBy(dx: p.x - start.x, dy: p.y - start.y)
+            preview = moved == rect ? nil : moved
+        case .resize(let handle, let rect, let start):
+            preview = p == start ? nil : handle.resizing(rect, to: p)
+        }
+        guard preview != previous else { return }
+        if previous == nil { palette?.orderOut(nil) }
+        refreshCropPreview()
+    }
+    func end(_ event: NSEvent) {
+        end(at: point(event), shift: event.modifierFlags.contains(.shift))
+    }
+    func end(at p: CGPoint, shift: Bool = false) {
+        guard let current = gesture else { return }
+        defer {
+            gesture = nil
+            if selection == nil, !panels.isEmpty, !busy {
+                updateMode(NSEvent.modifierFlags)
+                updateHover(p)
+            }
+        }
+        if case .annotation = current {
+            canvas?.end(at: local(p), shift: shift)
+            return
+        }
+        // AppKit can coalesce the last drag. The release point is authoritative.
+        drag(to: p, shift: shift)
+        var box = preview
+        var window: CaptureWindow?
+        if box == nil, case .new(_, let snap, let live) = current {
+            if live {
+                guard let snap, let screen = activeScreen else { message("请按住 ⌘ 单击可吸附的窗口。"); return }
+                captureWindow(snap, on: screen)
+                return
+            }
+            box = snap?.frame
+            window = snap
+        }
+        preview = nil
+        guard let box, Self.canSelect(box) else {
+            refreshCropPreview()
+            refreshBar()
+            return
+        }
+        let releasedOn = desktop?.screens.first { $0.frame.contains(p) }
+        do { try accept(box, toolbarScreen: releasedOn, window: window) } catch {
+            message(error.localizedDescription)
+            refreshCropPreview()
+        }
+    }
+
+    private func captureWindow(_ target: CaptureWindow, on screen: CaptureScreen) {
+        guard let onSave else { message("未连接资料库。"); return }
+        capturingWindow = true
+        busy = true
+        status = ""
+        palette?.orderOut(nil)
+        work = Task { [weak self, windowCapture] in
+            let progress = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                if self?.capturingWindow == true { self?.message("正在截取实时窗口… 按 Esc 取消") }
+            }
+            defer { progress.cancel() }
+            do {
+                let image = try await windowCapture.capture(target)
+                guard let self, !Task.isCancelled, capturingWindow else { return }
+                let png = try await Task.detached(priority: .userInitiated) {
+                    try CaptureBitmap.png(image)
+                }.value
+                guard !Task.isCancelled, capturingWindow else { return }
+                capturingWindow = false
+                var doc = CaptureDocument(original: png, composite: png, source: target.source, receipt: CaptureSaveReceipt())
+                var requested = false
+                let visible = !panels.isEmpty
+                dismissPanels()
+                liveWindowMode = false
+                desktop = nil
+                restorePreviousApp()
+                if visible {
+                    thumbnail.show(image, from: target.frame, on: screen) { [weak self] in
+                        // A click during a slow disk write waits for the exact
+                        // committed revision before entering the history editor.
+                        if doc.receipt != nil { requested = true } else { self?.editThumbnail(doc, on: screen) }
+                    }
+                }
+                do { try await onSave(doc, .windowCopy) }
+                catch { onMessage?(error.localizedDescription) }
+                doc.editOrigin = doc.receipt?.saved
+                doc.receipt = nil
+                busy = false
+                finish(pinnedRegion: nil)
+                if requested { editThumbnail(doc, on: screen) }
+            } catch {
+                guard let self, !Task.isCancelled, capturingWindow else { return }
+                capturingWindow = false
+                busy = false
+                if layoutIsStale { layoutChanged(); return }
+                updateMode(NSEvent.modifierFlags)
+                if !panels.isEmpty { updateHover(NSEvent.mouseLocation) }
+                message((error as? CaptureError)?.localizedDescription ?? "实时截窗失败，请重试或松开 ⌘ 使用冻结画面。")
+            }
+        }
+    }
+
+    private func key(_ event: NSEvent) -> Bool {
+        guard isActive, (!busy || capturingWindow), !suspended, canvas?.editingText != true, beauty == nil,
+            let window = event.window ?? NSApp.keyWindow,
+            panels.contains(where: { $0 === window }) || window === palette || window === editorWindow,
+            !(window.firstResponder is NSTextView)
+        else { return false }
+        if window === editorWindow, event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "w",
+           event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
+            window.performClose(nil)
+            return true
+        }
+        if event.type == .flagsChanged {
+            updateMode(event.modifierFlags)
+            if busy { return false }
+            updateHover(NSEvent.mouseLocation, option: event.modifierFlags.contains(.option))
+            return false
+        }
+        if event.keyCode == 53 {
+            escape()
+            return true
+        }
+        if busy || picking || gesture != nil { return false }
+        if canvas?.handleKey(event) == true { return true }
+        guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+            !event.isARepeat
+        else { return false }
+        if [36, 76].contains(event.keyCode), canvas != nil {
+            commit(.copy)
+            return true
+        }
+        if preferences.action(key: event.charactersIgnoringModifiers?.uppercased() ?? "") == "取色" {
+            togglePicker()
+            return true
+        }
+        return false
+    }
+
+    func escape(cancel all: Bool = false) {
+        if capturingWindow { cancel(); return }
+        guard !busy else { return }
+        if !all {
+            if picking {
+                togglePicker()
+                return
+            }
+            if gesture != nil {
+                gesture = nil
+                preview = nil
+                canvas?.cancelTool()
+                refreshBar()
+                refreshCropPreview()
+                if !panels.isEmpty {
+                    updateMode(NSEvent.modifierFlags)
+                    updateHover(NSEvent.mouseLocation)
+                }
+                return
+            }
+            if retryAvailable && !status.isEmpty {
+                clearMessage()
+                return
+            }
+            if let canvas, canvas.tool != .select || canvas.selected != nil {
+                canvas.cancelTool()
+                return
+            }
+        }
+        cancel()
+    }
+
+    func togglePins() {
+        guard !busy, !suspended, beauty == nil, gesture == nil, canvas?.editingText != true else { return }
+        guard !historical, let desktop, desktop.pinsAvailable else {
+            message("无法取得同一时刻的贴窗，请重新截图。")
+            return
+        }
+        includePins.toggle()
+        // Keep the current copy receipt, recognition and edit history when
+        // only the desktop outside the selected pixels changed.
+        if let selection, desktop.pinsAffectCrop(selection) {
+            do { try accept(selection, toolbarScreen: activeScreen, window: selectedWindow) } catch {
+                includePins.toggle()
+                message(error.localizedDescription)
+            }
+        }
+        if !panels.isEmpty {
+            if picking { showLoupe(at: NSEvent.mouseLocation) } else { updateHover(NSEvent.mouseLocation) }
+        }
+        redraw()
+    }
+
+    func togglePicker() {
+        guard desktop != nil || editorWindow != nil, !busy, !suspended, beauty == nil,
+            gesture == nil, canvas?.editingText != true
+        else { return }
+        cancelPendingRecognition()
+        picking.toggle()
+        updateMode(NSEvent.modifierFlags)
+        if picking {
+            clearSnap()
+            // Avoid the smaller picker controls, not the previous drawing bar.
+            refreshBar()
+            if !panels.isEmpty || editorWindow != nil { showLoupe(at: NSEvent.mouseLocation) }
+        } else {
+            loupe?.orderOut(nil)
+            if !panels.isEmpty { updateHover(NSEvent.mouseLocation) }
+            refreshBar()
+        }
+    }
+
+    private func pixel(_ p: CGPoint) -> (CGImage, CGPoint)? {
+        if historical {
+            guard let rect = selection, rect.contains(p), let canvas else { return nil }
+            // Map the fitted image like the frozen desktop. Checking the point
+            // before clamping keeps genuine outside clicks out of the last pixel.
+            let pt = local(p)
+            let size = canvas.base.captureSize
+            let x = min(size.width - 1, floor(pt.x))
+            let y = min(size.height - 1, floor(pt.y))
+            return (canvas.base, CGPoint(x: x, y: size.height - 1 - y))
+        }
+        guard let display = desktop?.displays.first(where: { $0.screen.frame.contains(p) }) else {
+            return nil
+        }
+        return (display.frame(includePins), display.pixel(p))
+    }
+
+    private func showLoupe(at p: CGPoint) {
+        guard let (image, position) = pixel(p),
+            let screen = desktop?.displays.first(where: { $0.screen.frame.contains(p) })?.screen.frame
+                ?? NSScreen.screens.first(where: { $0.frame.contains(p) })?.frame,
+            let frame = CaptureLoupeView.placement(
+                at: p, on: screen, avoiding: palette?.isVisible == true ? palette?.frame : nil)
+        else {
+            loupe?.orderOut(nil)
+            return
+        }
+        let panel = loupe ?? CapturePanel(frame: frame, level: 4)
+        let view =
+            panel.contentView as? CaptureLoupeView
+            ?? CaptureLoupeView(frame: CGRect(origin: .zero, size: panel.frame.size))
+        view.update(image, at: position)
+        if panel.contentView !== view { panel.contentView = view }
+        panel.ignoresMouseEvents = true
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+        loupe = panel
+    }
+
+    private func sample(at p: CGPoint) {
+        guard let (image, point) = pixel(p),
+            let color = CaptureBitmap.pixel(image, x: Int(point.x), yFromTop: Int(point.y))
+        else {
+            message("该位置没有可采样的像素。")
+            return
+        }
+        do {
+            guard let onCopyText else { throw CaptureError.copyFailed }
+            try onCopyText(color.hex)
+            if selection == nil {
+                cancel()
+                onMessage?("已复制 " + color.hex)
+            } else {
+                togglePicker()
+                message("已复制 " + color.hex)
+            }
+        } catch { message("未能写入剪贴板。颜色为 " + color.hex) }
+    }
+
+    private func message(_ value: String) {
+        status = value
+        refreshBar()
+    }
+    func clearMessage() {
+        status = ""
+        canExportOnly = false
+        refreshBar()
+    }
+
+    private func refreshBar() {
+        guard !panels.isEmpty, !suspended, !rendering, let display = activeScreen, session != nil else {
+            return
+        }
+        if liveWindowMode, status.isEmpty {
+            palette?.orderOut(nil)
+            return
+        }
+        rendering = true
+        defer { rendering = false }
+        let bounds =
+            NSScreen.screens.first(where: { $0.frame == display.frame })?.visibleFrame ?? display.frame
+        let panel = palette ?? CapturePanel(frame: .zero, level: 3)
+        panel.hasShadow = true
+        let bar = CaptureFloatingBar(owner: self, compact: bounds.width < 650)
+        let view: NSHostingView<CaptureFloatingBar>
+        if let hosted = panel.contentView as? NSHostingView<CaptureFloatingBar> {
+            view = hosted
+            hosted.rootView = bar
+        } else {
+            view = NSHostingView(rootView: bar)
+            panel.contentView = view
+        }
+        let frame = CaptureBarPlacement.fit(view, in: bounds, avoiding: selection)
+        panel.setFrame(frame, display: true)
+        updateBarBackdrop(in: panel)
+        panel.presentFloatingControls()
+        palette = panel
+        if let selection { showSnap(preview ?? selection, animated: false) }
+    }
+
+    // Dragging a crop can bring bright pixels under the stationary toolbar.
+    // Update only when crossing its bounds, without measuring the bar again.
+    private func updateBarBackdrop(in panel: CapturePanel) {
+        guard let host = panel.contentView as? NSHostingView<CaptureFloatingBar> else { return }
+        let dimmed = !historical && (preview ?? selection)?.intersects(panel.frame) == false
+        if host.rootView.overDimmedDesktop != dimmed { host.rootView.overDimmedDesktop = dimmed }
+    }
+
+    private func invalidateRecognition() {
+        recognitionID = nil
+        recognition?.cancel()
+        recognition = nil
+    }
+    private func cancelPendingRecognition() {
+        guard recognitionID != nil else { return }
+        invalidateRecognition()
+        clearMessage()
+    }
+    func recognize(qr: Bool) {
+        guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
+            !canvas.hasUnfinishedEdit
+        else { return }
+        invalidateRecognition()
+        let token = UUID()
+        recognitionID = token
+        let revision = canvas.revision
+        message(qr ? "正在识别二维码…" : "正在识别文字…")
+        recognition = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if recognitionID == token {
+                    recognitionID = nil
+                    recognition = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let document = try await canvas.encodedSnapshot()
+                guard recognitionID == token, canvas.revision == revision else { return }
+                if qr {
+                    let codes = try await reader.detectQR(document)
+                    guard recognitionID == token, canvas.revision == revision else { return }
+                    guard !codes.isEmpty else {
+                        message("没有识别到二维码。")
+                        return
+                    }
+                    guard let onQR else {
+                        message("二维码结果窗口暂不可用。")
+                        return
+                    }
+                    clearMessage()
+                    suspend()
+                    onQR(document, codes)
+                } else {
+                    let text = try await reader.recognizeText(document)
+                    guard recognitionID == token, canvas.revision == revision else { return }
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        message("未识别到文字，可调整选区后重试。")
+                        return
+                    }
+                    guard let onCopyText else {
+                        message("剪贴板暂不可用。")
+                        return
+                    }
+                    try onCopyText(text)
+                    message("已复制识别文字。")
+                }
+            } catch {
+                if recognitionID == token { message("识别或复制失败，选区已保留。" + error.localizedDescription) }
+            }
+        }
+    }
+
+    func chooseRecording() {
+        guard !busy, !suspended, !picking, !historical, beauty == nil, gesture == nil,
+              let desktop, let onRecord else { return }
+        guard let selection, let canvas else { message("请先框选区域或单击选中窗口。"); return }
+        guard !canvas.hasUnfinishedEdit else { message("请先完成当前标注。"); return }
+        if layoutIsStale { layoutChanged(); return }
+        cancelPendingRecognition()
+        // Keep the original canvas, including undo history, until the user
+        // confirms recording. Only unannotated desktop pixels reach the chooser.
+        let token = session
+        suspend()
+        do {
+            try onRecord(desktop, selection, selectedWindow) { [weak self] started in
+                guard let self, session == token, suspended else { return }
+                if started { finish(pinnedRegion: nil) } else { resume() }
+            }
+        } catch {
+            resume()
+            message(error.localizedDescription)
+        }
+    }
+
+    func commit(_ action: CaptureAction) {
+        guard let canvas, !busy, !suspended, !picking, beauty == nil, gesture == nil,
+            !canvas.hasUnfinishedEdit,
+            action != .retryCopy || retryAvailable
+        else { return }
+        guard let onSave else {
+            message("未连接资料库，选区已保留。")
+            return
+        }
+        cancelPendingRecognition()
+        busy = true
+        let retrying = retryAvailable && [.copy, .copyBeauty, .retryCopy].contains(action)
+        let revision = canvas.revision
+        work = Task { [weak self] in
+            guard let self else { return }
+            var document: CaptureDocument?
+            do {
+                guard canvas.revision == revision else { throw CancellationError() }
+                var value: CaptureDocument
+                if retrying, let retry {
+                    value = retry.document
+                    if action == .copy { value.beautified = nil }
+                } else {
+                    value = try await canvas.encodedSnapshot(beautify: action == .copyBeauty || action == .exportBeauty)
+                    if !historical { value.screenRect = selection }
+                    // A successful write followed by failed delivery leaves the editor open.
+                    // Further edits must compare against the generation actually committed.
+                    if action == .copy || action == .copyBeauty {
+                        value.receipt = CaptureSaveReceipt()
+                    }
+                }
+                document = value
+                if [.ai, .export, .exportBeauty].contains(action) { suspend() }
+                try await onSave(value, retrying ? .retryCopy : action)
+                rememberSelection()
+                busy = false
+                if action == .ai || action == .pin { previousApp = nil }
+                finish(pinnedRegion: action == .pin ? value.screenRect : nil)
+            } catch {
+                busy = false
+                // The catalog write succeeded even if copying failed. Record
+                // the original layout before any unplug recovery refits it.
+                if document != nil, error as? CaptureError == .copyFailed { rememberSelection() }
+                if isActive, panels.isEmpty, let desktop, !layoutIsStale { present(desktop) }
+                if suspended { resume() } else if layoutIsStale { layoutChanged() }
+                if error is CancellationError { return }
+                if let document, error as? CaptureError == .copyFailed {
+                    if let saved = document.receipt?.saved { canvas.editOrigin = saved }
+                    retry = (document, revision)
+                    canExportOnly = false
+                    message(CaptureError.copyFailed.localizedDescription)
+                } else if let exported = error as? CaptureExportError {
+                    canExportOnly = false
+                    message(exported.localizedDescription)
+                } else if canvas.editOrigin != nil, error as? InputFailure == .deleted {
+                    retry = nil
+                    canExportOnly = true
+                    message("原截图已删除或更改。当前画面已保留，可单独导出 PNG。")
+                } else {
+                    canExportOnly = true
+                    if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+                        message("空间不足，选区已保留。")
+                    } else {
+                        message("未完成保存，选区已保留。" + error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+    private func rememberSelection() {
+        guard !historical, let selection, let desktop else { return }
+        let region = CaptureRegion(rect: selection, screens: desktop.screens)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        if let data = try? encoder.encode(region), data != defaults.data(forKey: lastKey) {
+            defaults.set(data, forKey: lastKey)
+        }
+    }
+    func exportOnly() {
+        guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
+            !canvas.hasUnfinishedEdit else { return }
+        cancelPendingRecognition()
+        let dialog = NSSavePanel()
+        dialog.nameFieldStringValue = "AndThen.png"
+        dialog.allowedContentTypes = [.png]
+        suspend()
+        busy = true
+        guard dialog.runModal() == .OK, let url = dialog.url else {
+            busy = false
+            resume()
+            return
+        }
+        work = Task {
+            defer { busy = false; resume() }
+            do {
+                let bytes = try await canvas.encodedSnapshot().composite
+                try await ImageExport.writePNG(bytes, to: url)
+                message("仅导出 PNG，未保存可编辑记录。")
+            } catch { message("导出失败。" + error.localizedDescription) }
+        }
+    }
+    func openBeauty() {
+        guard let canvas, !busy, !picking, !suspended, gesture == nil, beauty == nil,
+            !canvas.hasUnfinishedEdit, let screen = activeScreen
+        else { return }
+        cancelPendingRecognition()
+        do {
+            let image = try canvas.rendered()
+            let size = CGSize(
+                width: min(715, screen.frame.width - 22), height: min(435, screen.frame.height - 36))
+            let frame = CGRect(
+                x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2,
+                width: size.width, height: size.height)
+            let panel = CapturePanel(frame: frame, level: 5)
+            let view = CaptureBeautyView(
+                source: image, options: canvas.beauty ?? CaptureBeauty(),
+                onCancel: { [weak self] in self?.closeBeauty() },
+                onOutput: { [weak self] options, action in
+                    self?.closeBeauty()
+                    canvas.beauty = options
+                    self?.commit(action)
+                }, preferences: beautyPreferences)
+            panel.contentView = NSHostingView(
+                rootView: view.frame(width: size.width, height: size.height).floatingGlass(radius: 22))
+            panel.hasShadow = true
+            beauty = panel
+            editorWindow?.ignoresMouseEvents = true
+            panels.forEach { $0.ignoresMouseEvents = true }
+            palette?.orderOut(nil)
+            panel.makeKeyAndOrderFront(nil)
+        } catch { message(error.localizedDescription) }
+    }
+    private func closeBeauty() {
+        beauty?.close()
+        beauty = nil
+        editorWindow?.ignoresMouseEvents = false
+        panels.forEach { $0.ignoresMouseEvents = false }
+        focusActiveScreen()
+        refreshBar()
+    }
+}

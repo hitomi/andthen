@@ -1,0 +1,51 @@
+# SwiftPM, Xcode and local application bundles
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+dist/
+*.app/
+*.dSYM/
+*.xcarchive/
+.DS_Store
+
+# Machine-local signing and credentials
+.andthen-signing-identity
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.key
+*.pfx
+*.cer
+*.crt
+*.der
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
+
+# Personal library, capture and test output
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.mp4
+*.mov
+*.log
+*.zip
+
+# Local design notes and prototypes
+/docs/
+/Web/
+node_modules/
