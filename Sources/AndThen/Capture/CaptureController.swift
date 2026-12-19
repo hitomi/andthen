@@ -1291,8 +1291,7 @@ import SwiftUI
         }
         cancelPendingRecognition()
         busy = true
-        let retrying = retryAvailable && (action == .retryCopy || action == .copy
-            || (action == .copyBeauty && retry?.document.beautified != nil))
+        let retrying = retryAvailable && (action == .retryCopy || action == .copy)
         let revision = canvas.revision
         work = Task { [weak self] in
             guard let self else { return }
@@ -1302,18 +1301,17 @@ import SwiftUI
                 var value: CaptureDocument
                 if retrying, let retry {
                     value = retry.document
-                    if action == .copy { value.beautified = nil }
                 } else {
-                    value = try await canvas.encodedSnapshot(beautify: action == .copyBeauty || action == .exportBeauty)
+                    value = try await canvas.encodedSnapshot()
                     if !historical { value.screenRect = selection }
                     // A successful write followed by failed delivery leaves the editor open.
                     // Further edits must compare against the generation actually committed.
-                    if action == .copy || action == .copyBeauty {
+                    if action == .copy {
                         value.receipt = CaptureSaveReceipt()
                     }
                 }
                 document = value
-                if [.ai, .export, .exportBeauty].contains(action) { suspend() }
+                if action == .ai || action == .export { suspend() }
                 try await onSave(value, retrying ? .retryCopy : action)
                 rememberSelection()
                 busy = false

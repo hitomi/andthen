@@ -110,16 +110,15 @@ final class SettingsTests: XCTestCase {
     @MainActor
     func testOCRChangesTakeEffectAfterRestartOnly() throws {
         try isolated { defaults in
-            let prefs = Preferences(defaults)
-            let initial = prefs.activeFastOCR
-            prefs.pendingFastOCR = !initial
-            XCTAssertEqual(prefs.activeFastOCR, initial)
-            let resumed = Preferences(defaults)
-            XCTAssertEqual(resumed.pendingFastOCR, !initial)
-            XCTAssertEqual(
-                resumed.activeFastOCR, SettingsRoute.ocrAvailable(fast: !initial) ? !initial : initial)
-            resumed.pendingFastOCR = initial
-            XCTAssertEqual(Preferences(defaults).pendingFastOCR, initial)
+            let prefs = Preferences(defaults).recognition
+            let initial = try XCTUnwrap(prefs.current).fast
+            prefs.choose(!initial)
+            XCTAssertEqual(prefs.current?.fast, initial)
+            let resumed = Preferences(defaults).recognition
+            XCTAssertEqual(resumed.next.fast, !initial)
+            XCTAssertEqual(resumed.current?.fast, resumed.startup.available ? !initial : initial)
+            resumed.choose(initial)
+            XCTAssertEqual(Preferences(defaults).recognition.next.fast, initial)
         }
     }
 

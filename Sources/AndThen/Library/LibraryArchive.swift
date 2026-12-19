@@ -143,11 +143,6 @@ extension LibraryStore {
         return try recheck(copy, renamedTo: final)
     }
 
-    @discardableResult
-    func copyVolume(id: UUID, to directory: URL, existingDirectory: Bool = false) throws -> URL {
-        try transfer(id: id, to: directory, move: false, existingDirectory: existingDirectory).file
-    }
-
     func prepareVolumeMove(_ volume: LibraryVolume, to folder: StorageSelection) throws -> VolumeMoveFiles {
         let source = try StorageSelection(volume.file, directory: false)
         try folder.check()
@@ -253,11 +248,6 @@ extension LibraryStore {
     func moveVolume(id: UUID, to directory: URL, confirmed: LibraryVolume? = nil,
                     verified: VolumeMoveFiles? = nil) throws -> URL {
         try transfer(id: id, to: directory, move: true, confirmed: confirmed, verified: verified).file
-    }
-
-    @discardableResult
-    func attachVolume(at file: URL, copyToLibrary: Bool = false) throws -> LibraryVolume {
-        try attachVolume(StorageSelection(file, directory: false), copyToLibrary: copyToLibrary, confirmed: nil)
     }
 
     func attachVolume(_ selection: StorageSelection, copyToLibrary: Bool, confirmed: LibraryVolume?) throws -> LibraryVolume {
@@ -537,11 +527,6 @@ extension LibraryStore {
 
     /// Restoring always creates a separate library. Each valid adjacent backup
     /// volume can be restored even if another is missing or fails verification.
-    static func restore(from snapshot: URL, to root: URL, existingParent: Bool = false,
-                        report: ((LibraryVolume, String) -> Void)? = nil) throws -> LibraryStore {
-        try restoreWithReport(from: snapshot, to: root, existingParent: existingParent, report: report).store
-    }
-
     static func restoreWithReport(from snapshot: URL, to root: URL, existingParent: Bool,
                                   report: ((LibraryVolume, String) -> Void)?) throws
         -> (store: LibraryStore, missingLocations: String?) {

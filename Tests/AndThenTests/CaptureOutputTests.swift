@@ -38,7 +38,6 @@ extension WorkspaceTests {
         canvas.undoStep()
         canvas.redoStep()
         XCTAssertEqual(canvas.editableMarks.count, 4)
-        canvas.beauty = CaptureBeauty(radius: 8, padding: 24)
         return canvas
     }
 
@@ -104,15 +103,22 @@ extension WorkspaceTests {
             owner.onSave = { try await output.save($0, action: $1, source: "合成屏幕") }
             defer { owner.onSave = nil }
             var ids = Set<UUID>()
-            for action in [CaptureAction.save, .export, .pin, .ai, .copy, .copyBeauty, .exportBeauty] {
+            let actions: [(CaptureAction, Bool)] = [
+                (.save, false), (.export, false), (.pin, false), (.ai, false), (.copy, false),
+                (.export, true), (.pin, true), (.ai, true), (.copy, true),
+            ]
+            for (action, framed) in actions {
                 let canvas = try selectMarkedCrop(owner)
+                let style = CaptureBeauty(radius: 8, padding: 24)
+                if framed { canvas.setFrameStyle(style) }
                 let expected = try canvas.snapshot()
                 let before = board.changeCount
-                let beauty = action == .copyBeauty || action == .exportBeauty
-                let delivered = beauty ? try CaptureBitmap.png(XCTUnwrap(canvas.beauty).render(canvas.rendered()))
-                                       : expected.composite
+                if framed {
+                    XCTAssertEqual(expected.composite, try CaptureBitmap.png(style.render(canvas.rendered())))
+                }
                 XCTAssertNotEqual(expected.composite, expected.original)
                 XCTAssertEqual(try CaptureBitmap.image(expected.original).captureSize, CGSize(width: 220, height: 160))
+                proposal = nil
                 owner.commit(action)
                 if action == .ai {
                     for _ in 0..<300 where proposal == nil { try await Task.sleep(for: .milliseconds(5)) }
@@ -134,17 +140,16 @@ extension WorkspaceTests {
                 XCTAssertEqual(try CaptureMarkup.decode(reopened.markup), try CaptureMarkup.decode(expected.markup))
                 XCTAssertTrue(ids.insert(item.id).inserted)
                 XCTAssertEqual(try w.store.items(kind: .capture).count, ids.count)
-                if action == .copy || action == .copyBeauty {
-                    XCTAssertEqual(board.data(forType: .png), delivered)
+                if action == .copy {
+                    XCTAssertEqual(board.data(forType: .png), expected.composite)
                 } else {
                     XCTAssertEqual(board.changeCount, before)
                 }
-                if action == .export || action == .exportBeauty { XCTAssertEqual(try Data(contentsOf: url), delivered) }
+                if action == .export { XCTAssertEqual(try Data(contentsOf: url), expected.composite) }
                 if action == .pin {
-                    let pin = try XCTUnwrap(w.pins.sessions.first)
+                    let pin = try XCTUnwrap(w.pins.sessions.first { $0.state.sourceID == item.id })
                     XCTAssertFalse(pin.panel.isVisible)
-                    XCTAssertEqual(pin.state.sourceID, item.id)
-                    XCTAssertEqual(pin.document?.composite, delivered)
+                    XCTAssertEqual(pin.document?.composite, expected.composite)
                 }
             }
         }
@@ -194,7 +199,9 @@ extension WorkspaceTests {
             let owner = w.capture
             owner.onSave = { try await output.save($0, action: $1, source: "合成屏幕") }
             for index in 1...2 {
-                let expected = try selectMarkedCrop(owner).snapshot()
+                let canvas = try selectMarkedCrop(owner)
+                canvas.setFrameStyle(CaptureBeauty(radius: 8, padding: 24))
+                let expected = try canvas.snapshot()
                 owner.commit(.copy)
                 try await awaitCapture(owner)
                 if index == 1 {

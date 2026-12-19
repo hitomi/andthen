@@ -401,7 +401,6 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         var copy = document
         copy.id = UUID()
         copy.screenRect = nil
-        copy.beautified = nil
         Task {
             do { try await onSave(copy); message("已另存为新截图") }
             catch { message(error.localizedDescription) }

@@ -37,13 +37,6 @@ protocol PinColorAdapter: Sendable {
 
 extension PinColorAdapter {
     var preservesAlpha: Bool { false }
-
-    func raster(_ source: CGImage, settings: PinSampling, markup: Data?) throws -> PinRaster {
-        try Task.checkCancellation()
-        let masks = try CaptureMarkup.decode(markup).masks(size: source.captureSize)
-        let pixels = settings.original ? source : try preview(source, settings: settings)
-        return try PinRaster(image: pixels, masks: masks, source: source, preservesAlpha: preservesAlpha)
-    }
 }
 
 /// A PNG can store its RGB channels independently of coverage. Converting it

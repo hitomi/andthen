@@ -165,7 +165,7 @@ private actor TipHandoffTransport: AITransport {
             XCTAssertFalse(s.quick)
             XCTAssertNil(panel.onClose)
             XCTAssertEqual(ai.activeDraftID, s.id)
-            XCTAssertEqual(ai.draftText(s.id), s.question)
+            XCTAssertEqual(ai.session(item: nil, draftID: s.id)?.question, s.question)
             XCTAssertNil(ai.makeQuickPanel(for: s))
             ai.request(s)
             XCTAssertEqual(s.review?.prompt, review.prompt)

@@ -58,11 +58,11 @@ private actor DeferredTextReader: CaptureImageReading {
     func testRejectedPreferenceDoesNotBecomeStartupMode() throws {
         let prefs = try defaults()
         let settings = Preferences(prefs) { fast in fast ? ["de-DE"] : ["zh-Hans"] }
-        settings.pendingFastOCR = true
-        XCTAssertFalse(settings.pendingFastOCR)
+        settings.recognition.choose(true)
+        XCTAssertFalse(settings.recognition.next.fast)
         XCTAssertEqual(settings.recognition.rejected?.fast, true)
         let reopened = Preferences(prefs) { _ in ["en-US"] }
-        XCTAssertFalse(reopened.activeFastOCR)
+        XCTAssertEqual(reopened.recognition.current?.fast, false)
     }
 
     func testSupersededWorkFinishesAllWaitersBeforeReaderReturns() async throws {

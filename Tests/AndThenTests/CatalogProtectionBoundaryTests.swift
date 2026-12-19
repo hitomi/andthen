@@ -82,9 +82,8 @@ import XCTest
             let url = catalog.store.root.appendingPathComponent("existing.png")
             let previous = try pixels(0.2)
             try previous.write(to: url)
-            var edit = doc
-            edit.editOrigin = CaptureEditRevision(item)
-            edit.beautified = try pixels(0.5)
+            let canvas = try MarkupCanvas(document: doc)
+            canvas.editOrigin = CaptureEditRevision(item)
             let output = CaptureOutput(catalog: catalog,
                 clipboard: ClipboardEngine(store: catalog.store, board: OutputBoard()),
                 chooseExport: {
@@ -95,17 +94,20 @@ import XCTest
                     try catalog.store.save(current)
                     return url
                 }, pin: { _ in XCTFail() }, presentAI: { _, _ in XCTFail() }, notice: { _ in })
-            for action in [CaptureAction.export, .exportBeauty] {
+            for framed in [false, true] {
+                if framed { canvas.setFrameStyle(CaptureBeauty(padding: 12)) }
                 do {
-                    try await output.save(edit, action: action, source: nil)
+                    try await output.save(canvas.snapshot(), action: .export, source: nil)
                     XCTFail("过期编辑不应覆盖文件")
                 } catch InputFailure.deleted {}
                 catch { XCTFail("不应先覆盖文件再提示资料库冲突：\(error)") }
                 XCTAssertEqual(try Data(contentsOf: url), previous)
             }
+            var edit = try canvas.snapshot()
             edit.id = UUID()
-            try await output.save(edit, action: .exportBeauty, source: nil)
-            XCTAssertEqual(try Data(contentsOf: url), edit.beautified)
+            try await output.save(edit, action: .export, source: nil)
+            XCTAssertNotEqual(edit.composite, doc.composite)
+            XCTAssertEqual(try Data(contentsOf: url), edit.composite)
             XCTAssertEqual(try catalog.store.items(kind: .capture).count, 2)
         }
     }

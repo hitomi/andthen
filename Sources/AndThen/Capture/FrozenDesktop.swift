@@ -222,9 +222,6 @@ struct FrozenDesktop {
     var windows: [CaptureWindow]
     var pinsAvailable = true
     var screens: [CaptureScreen] { displays.map(\.screen) }
-    func window(at point: CGPoint, includingPins: Bool) -> CGRect? {
-        windowTarget(at: point, includingPins: includingPins)?.frame
-    }
     func windowTarget(at point: CGPoint, includingPins: Bool) -> CaptureWindow? {
         guard screens.contains(where: { $0.frame.contains(point) }) else { return nil }
         return windows.first { (includingPins || !$0.isPin) && $0.frame.contains(point) }

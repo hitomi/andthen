@@ -804,7 +804,7 @@ extension InputCoordinatorTests {
             let newer = UsageEvent(action: .copy, app: "乙", payload: b.serialized)
             _ = try input.store.addClipboard(item, event: newer)
             let paste = UsageEvent(action: .paste, app: "乙")
-            _ = try input.store.recordUsage(id: first.id, event: paste)
+            try input.store.appendUsage(id: first.id, event: paste)
             XCTAssertNil(try input.store.copyEvent(id: first.id, eventID: paste.id))
             XCTAssertNil(try input.store.copyEvent(id: other.id, eventID: older.id))
             input.reload()

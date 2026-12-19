@@ -55,12 +55,36 @@ final class BeautyOutputTests: XCTestCase {
         let source = try image(124, 87)
         let data = try CaptureBitmap.png(source)
         let metadata = CaptureMarkup(beauty: CaptureBeauty(padding: 30, ratio: 1),
+                                     framedSourceSize: source.captureSize,
                                      sealedMasks: [CGRect(x: 0, y: 0, width: 0.2, height: 0.4)])
-        let doc = CaptureDocument(original: data, composite: data, markup: try metadata.encoded(), beautified: data)
-        XCTAssertThrowsError(try doc.beautifiedCopy())
+        let doc = CaptureDocument(original: data, composite: data, markup: try metadata.encoded())
+        XCTAssertThrowsError(try doc.flattenedMarkup())
     }
 
-    func testOrdinaryAndBeautifiedCopiesKeepLabelAndInheritedExclusionsWithoutEditableContent() throws {
+    @MainActor func testLegacyExportDoesNotReplaceTheEditableComposite() throws {
+        struct LegacyDocument: Encodable {
+            let id: UUID
+            let original, composite, markup, beautified: Data
+        }
+        let source = try image(124, 87)
+        let pixels = try CaptureBitmap.png(source)
+        let style = CaptureBeauty(padding: 20)
+        let legacy = LegacyDocument(id: UUID(), original: pixels, composite: pixels,
+                                    markup: try XCTUnwrap(CaptureMarkup(beauty: style).encoded()),
+                                    beautified: try CaptureBitmap.png(style.render(source)))
+        let data = try PropertyListEncoder().encode(legacy)
+        let doc = try PropertyListDecoder().decode(CaptureDocument.self, from: data)
+        XCTAssertEqual(doc.id, legacy.id)
+        XCTAssertEqual(doc.composite, pixels)
+        let canvas = try MarkupCanvas(document: doc)
+        XCTAssertNil(canvas.frameStyle)
+        XCTAssertEqual(canvas.beauty, style)
+        XCTAssertEqual(try canvas.snapshot().composite, pixels)
+        canvas.setFrameStyle(style)
+        XCTAssertEqual(try canvas.snapshot().composite, legacy.beautified)
+    }
+
+    @MainActor func testOrdinaryAndFramedCopiesKeepLabelAndInheritedExclusionsWithoutEditableContent() throws {
         let source = try image(317, 143)
         let point = CGPoint(x: 4, y: 66)
         let label = CaptureMark(tool: .text, start: point, end: point, text: "ABCD", style: CaptureStyle(fontSize: 20))
@@ -70,17 +94,20 @@ final class BeautyOutputTests: XCTestCase {
                                    sealedMasks: [CGRect(x: 0.75, y: 0.1, width: 0.12, height: 0.1)])
         let composite = try MarkupRenderer.render(source, markup)
         let original = try CaptureBitmap.png(source)
-        let doc = CaptureDocument(original: original, composite: try CaptureBitmap.png(composite),
-                                  markup: try markup.encoded(), beautified: try CaptureBitmap.png(options.render(composite)))
-        let ordinary = CaptureDocument(original: doc.composite, composite: doc.composite, markup: try doc.flattenedMarkup())
-        let beauty = try doc.beautifiedCopy()
-        for copy in [ordinary, beauty] {
+        let doc = CaptureDocument(original: original, composite: try CaptureBitmap.png(composite), markup: try markup.encoded())
+        let canvas = try MarkupCanvas(document: doc)
+        for framed in [false, true] {
+            if framed { canvas.setFrameStyle(options) }
+            let snapshot = try canvas.snapshot()
+            let copy = CaptureDocument(original: snapshot.composite, composite: snapshot.composite,
+                                       markup: try snapshot.flattenedMarkup())
             let metadata = try CaptureMarkup.decode(copy.markup)
             XCTAssertNil(metadata.beauty)
             XCTAssertTrue(metadata.marks.isEmpty)
             XCTAssertEqual(copy.original, copy.composite)
             XCTAssertNotEqual(copy.original, original)
             let clean = try RecognitionInput(copy)
+            XCTAssertEqual(clean.image.captureSize, framed ? options.outputSize(for: source.captureSize) : source.captureSize)
             let x = (clean.image.width - source.width + 1) / 2
             let y = (clean.image.height - source.height + 1) / 2
             func permitted(_ px: Int, _ py: Int) -> Bool {
@@ -94,7 +121,6 @@ final class BeautyOutputTests: XCTestCase {
             XCTAssertTrue(permitted(180, 70))
         }
         XCTAssertEqual(try CaptureMarkup.decode(doc.markup), markup)
-        XCTAssertEqual(try CaptureBitmap.image(ordinary.composite).captureSize, source.captureSize)
     }
 
     func testScaledPreviewMatchesOutputAtGradientShadowAndTransparentPixels() async throws {

@@ -83,13 +83,9 @@ extension LibraryStore {
         }
     }
 
-    private func copies(of id: String, checkFiles: Bool) throws -> [LibraryVolume] {
+    private func copies(of id: String) throws -> [LibraryVolume] {
         try catalogVolumes("JOIN locations l ON v.id=l.volume WHERE l.digest=? ORDER BY v.number DESC",
-                           [.text(id)], checkFiles: checkFiles)
-    }
-
-    func isImageOnline(id: String) throws -> Bool {
-        try locked { try copies(of: id, checkFiles: true).contains(where: \.online) }
+                           [.text(id)], checkFiles: false)
     }
 
     /// Missing/offline originals return nil. Corruption and permission errors are surfaced
@@ -112,7 +108,7 @@ extension LibraryStore {
                                   read: (LibraryVolume) throws -> T?) throws -> T? {
         try locked {
             var issue: Error?
-            for copy in try copies(of: id, checkFiles: false) where copy.issue == nil {
+            for copy in try copies(of: id) where copy.issue == nil {
                 do {
                     let header = try volumeAdapter.inspect(copy.file, recovering: false)
                     guard header.id == copy.id, versionMatches(header, version: copy.version, sealed: copy.sealed),
@@ -187,12 +183,12 @@ extension LibraryStore {
         return try catalogVolume(id)
     }
 
-    private func activeVolume(excluding digest: String? = nil) throws -> LibraryVolume? {
+    private func activeVolume(excluding digest: String) throws -> LibraryVolume? {
         try catalogVolumes("""
             WHERE v.sealed=0 AND NOT EXISTS(SELECT 1 FROM operations WHERE volume=v.id)
              AND NOT EXISTS(SELECT 1 FROM locations WHERE volume=v.id AND digest=?)
             ORDER BY v.number DESC
-            """, [SQLValue(digest)]).first {
+            """, [.text(digest)]).first {
                 !reservedVolumes.contains($0.id) && !$0.externalSource && $0.online
                     && $0.file.deletingLastPathComponent().standardizedFileURL.path == root.path
             }
@@ -308,14 +304,6 @@ extension LibraryStore {
         try beginSeal(volume)
         try finishMaintenance(volume)
         return try catalogVolume(volume.id)
-    }
-
-    @discardableResult
-    func sealVolume() throws -> LibraryVolume? {
-        try locked {
-            guard let volume = try activeVolume(), volume.count > 0 else { return nil }
-            return try seal(volume)
-        }
     }
 
     @discardableResult

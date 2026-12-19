@@ -43,7 +43,7 @@ final class QRGenerationTests: XCTestCase {
         XCTAssertNil(model.current)
         model.input = QRRequest(text: "恢复输出", side: 256)
         await model.update()
-        XCTAssertEqual(model.current?.size, 256)
+        XCTAssertEqual(model.current?.request.side, 256)
         model.input.text = String(repeating: "海", count: 778)
         XCTAssertNil(model.current)
         XCTAssertNil(model.target)
@@ -94,14 +94,14 @@ final class QRGenerationTests: XCTestCase {
         field.insertText("海", replacementRange: field.markedRange())
         XCTAssertFalse(model.composing)
         try await waitForOutput()
-        XCTAssertEqual(model.current?.source, "海")
+        XCTAssertEqual(model.current?.request.text, "海")
         field.setMarkedText("an", selectedRange: NSRange(location: 2, length: 0),
                             replacementRange: NSRange(location: 0, length: 1))
         XCTAssertNil(model.current)
         field.unmarkText()
         XCTAssertFalse(model.composing)
         try await waitForOutput()
-        XCTAssertEqual(model.current?.source, "an")
+        XCTAssertEqual(model.current?.request.text, "an")
         XCTAssertFalse(panel.isVisible)
     }
 }

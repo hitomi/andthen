@@ -49,31 +49,29 @@ import Foundation
             }
             return
         }
-        if action == .export || action == .exportBeauty {
-            let bytes = action == .exportBeauty ? doc.beautified : doc.composite
-            guard let bytes else { throw CaptureError.invalidImage }
+        if action == .export {
             let url = try chooseExport()
             // The save panel may outlive the revision the editor opened.
             // An independent copy uses a fresh ID and can still be exported.
             if let origin = doc.editOrigin, origin.id == doc.id {
                 try origin.checkRevision(in: catalog.store)
             }
-            try await ImageExport.writePNG(bytes, to: url)
+            try await ImageExport.writePNG(doc.composite, to: url)
         }
         if action == .retryCopy {
             try (doc.receipt?.saved ?? doc.editOrigin)?.checkRevision(in: catalog.store)
         } else {
             do { _ = try await catalog.save(doc, source: source) }
             catch {
-                if action == .export || action == .exportBeauty {
+                if action == .export {
                     throw CaptureExportError(reason: error)
                 }
                 throw error
             }
         }
         switch action {
-        case .copy, .copyBeauty, .retryCopy:
-            do { try clipboard.copyImage(doc.beautified == nil ? doc : doc.beautifiedCopy()) } catch {
+        case .copy, .retryCopy:
+            do { try clipboard.copyImage(doc) } catch {
                 throw CaptureError.copyFailed
             }
         case .pin: pin(doc)

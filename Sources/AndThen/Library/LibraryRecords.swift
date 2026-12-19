@@ -421,25 +421,12 @@ extension LibraryStore {
         }
     }
 
-    @discardableResult
-    func recordUsage(id: UUID, event: UsageEvent) throws -> LibraryItem {
-        try recordUsage(id: id, event: event) {
-            guard let stored = try lookup(id: id) else { throw LibraryError.missingRecord }
-            return stored
-        }
-    }
-
     func appendUsage(id: UUID, event: UsageEvent) throws {
-        try recordUsage(id: id, event: event) { () }
-    }
-
-    private func recordUsage<T>(id: UUID, event: UsageEvent, result: () throws -> T) throws -> T {
         try locked {
             try recordTransaction {
                 guard try db.scalar("SELECT EXISTS(SELECT 1 FROM records WHERE id=?)", [.text(id.uuidString)]) != 0
                 else { throw LibraryError.missingRecord }
                 try appendEvent(event, itemID: id)
-                return try result()
             }
         }
     }
@@ -459,8 +446,6 @@ extension LibraryStore {
             }
         }
     }
-
-    func delete(id: UUID) throws { try delete(ids: [id]) }
 
     /// Preview counts by original, not by the number of selected records. Re-check
     /// references in the delete transaction and again before purging each volume.

@@ -10,7 +10,7 @@ final class QRReaderBoundaryTests: XCTestCase {
     /// "COAST" is a version 1 code. Strip the quiet zone so a one-pixel mask
     /// really covers a finder, rather than a white pixel beside it.
     private func scene(width: Int, height: Int, symbols: [CGRect]) throws -> CaptureDocument {
-        let art = try QRArtwork(text: "COAST", side: 310).preview
+        let art = try CaptureBitmap.image(QRArtwork(text: "COAST", side: 310).png)
         let origin = try XCTUnwrap((0..<155).first { CaptureBitmap.pixel(art, x: $0, yFromTop: $0)?.hex == "#000000" })
         let side = art.width - 2 * origin
         let code = try XCTUnwrap(art.cropping(to: CGRect(x: origin, y: origin, width: side, height: side)))

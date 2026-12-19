@@ -30,7 +30,7 @@ final class FrozenPixelBoundaryTests: XCTestCase {
         let rect = CGRect(x: -14.5, y: 12, width: 2.5, height: 2.5)
         let window = CaptureWindow(id: 99, frame: rect, isPin: false)
         let scene = FrozenDesktop(displays: [pixels], windows: [window])
-        let snap = try XCTUnwrap(scene.window(at: CGPoint(x: -14, y: 13), includingPins: false))
+        let snap = try XCTUnwrap(scene.windowTarget(at: CGPoint(x: -14, y: 13), includingPins: false)?.frame)
         let image = try scene.crop(snap, includingPins: false)
         XCTAssertEqual(image.captureSize, CGSize(width: 3, height: 3))
         for x in 0..<3 {

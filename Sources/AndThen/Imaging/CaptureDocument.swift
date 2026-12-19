@@ -11,7 +11,6 @@ struct CaptureDocument: Codable, Sendable {
     var composite: Data
     var markup: Data? = nil
     var screenRect: CGRect? = nil
-    var beautified: Data? = nil
 
     // Keep attribution in the editor, never in a clipboard or pin payload.
     // A window without an identifiable owner must not inherit the frontmost app.
@@ -27,7 +26,7 @@ struct CaptureDocument: Codable, Sendable {
     var editOrigin: CaptureEditRevision?
     var receipt: CaptureSaveReceipt?
     private enum CodingKeys: CodingKey {
-        case id, original, composite, markup, screenRect, beautified
+        case id, original, composite, markup, screenRect
     }
 }
 
@@ -55,7 +54,7 @@ struct CaptureEditRevision: Equatable, Sendable {
 }
 
 enum CaptureAction: Equatable {
-    case save, copy, windowCopy, pin, ai, export, retryCopy, copyBeauty, exportBeauty
+    case save, copy, windowCopy, pin, ai, export, retryCopy
 }
 
 enum CaptureError: LocalizedError, Equatable {
@@ -530,15 +529,6 @@ struct CaptureMarkup: Codable, Equatable, Sendable {
     func recognitionMasks(size: CGSize) -> [CGRect] {
         projectedMasks(size: size, recognition: true)
     }
-
-    fileprivate func flattened(in rect: CGRect, canvas: CGSize) throws -> Data? {
-        let areas = recognitionMasks(size: rect.size).map { zone in
-            CGRect(x: (zone.minX + rect.minX) / canvas.width,
-                   y: (canvas.height - zone.maxY - rect.minY) / canvas.height,
-                   width: zone.width / canvas.width, height: zone.height / canvas.height)
-        }
-        return try CaptureMarkup(sealedMasks: areas).encoded()
-    }
 }
 
 extension CaptureDocument {
@@ -549,19 +539,13 @@ extension CaptureDocument {
             return try CaptureMarkup(sealedMasks: editor.sealedMasks).encoded()
         }
         let size = try CaptureBitmap.image(composite).captureSize
-        return try editor.flattened(in: CGRect(origin: .zero, size: size), canvas: size)
-    }
-}
-
-extension CaptureDocument {
-    func beautifiedCopy() throws -> CaptureDocument {
-        let editor = try CaptureMarkup.decode(markup)
-        guard let beautified, let options = editor.beauty else { throw CaptureError.invalidImage }
-        let base = try CaptureBitmap.image(composite).captureSize
-        let layout = try options.layout(for: base)
-        guard try CaptureBitmap.image(beautified).captureSize == layout.size else { throw CaptureError.invalidImage }
-        return CaptureDocument(
-            original: beautified, composite: beautified,
-            markup: try editor.flattened(in: layout.source, canvas: layout.size))
+        if let source = editor.framedSourceSize {
+            guard try editor.frameStyle?.layout(for: source).size == size else { throw CaptureError.invalidImage }
+        }
+        let areas = editor.recognitionMasks(size: size).map { zone in
+            CGRect(x: zone.minX / size.width, y: (size.height - zone.maxY) / size.height,
+                   width: zone.width / size.width, height: zone.height / size.height)
+        }
+        return try CaptureMarkup(sealedMasks: areas).encoded()
     }
 }

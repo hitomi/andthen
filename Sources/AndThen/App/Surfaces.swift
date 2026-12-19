@@ -215,11 +215,6 @@ enum SelectionAppMode: String {
     let recognition: RecognitionSettings
     var recognitionReader: any CaptureImageReading { recognition.reader }
     var recognitionStartupMessage: String? { recognition.startupMessage }
-    var pendingFastOCR: Bool {
-        get { recognition.next.fast }
-        set { recognition.savePreference(newValue) }
-    }
-    var activeFastOCR: Bool { recognition.current?.fast == true }
 
     init(_ defaults: UserDefaults = .standard, recognitionProbe: RecognitionSettings.Probe? = nil) {
         self.defaults = defaults

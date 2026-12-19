@@ -37,9 +37,9 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(CaptureBitmap.pixel(capture, x: 48, yFromTop: 129)?.hex, "#0000FF")
         XCTAssertNil(CaptureBitmap.pixel(capture, x: 218, yFromTop: 125))
         XCTAssertNil(CaptureBitmap.pixel(capture, x: 90, yFromTop: 157))
-        XCTAssertNil(scene.window(at: CGPoint(x: 96, y: -18), includingPins: true))
-        XCTAssertEqual(scene.window(at: CGPoint(x: 5, y: 9), includingPins: true)?.width, 36)
-        XCTAssertEqual(scene.window(at: CGPoint(x: 5, y: 9), includingPins: false), main.frame)
+        XCTAssertNil(scene.windowTarget(at: CGPoint(x: 96, y: -18), includingPins: true))
+        XCTAssertEqual(scene.windowTarget(at: CGPoint(x: 5, y: 9), includingPins: true)?.frame.width, 36)
+        XCTAssertEqual(scene.windowTarget(at: CGPoint(x: 5, y: 9), includingPins: false)?.frame, main.frame)
         let selection = CGRect(x: -5, y: 0, width: 40, height: 20)
         let last = CaptureRegion(rect: selection, screens: scene.screens)
         XCTAssertEqual(last.resolved(in: scene.screens), selection)
@@ -214,19 +214,18 @@ extension CaptureTests {
         let covered = try await reader.recognizeText(doc)
         XCTAssertEqual(covered, "")
     }
-    func testBeautyMapsPrivacyBoundariesAndRasterEffects() throws {
+    @MainActor func testBeautyMapsPrivacyBoundariesAndRasterEffects() throws {
         let original = try image(300, 200, red)
         let effects = CaptureMarkup(
             marks: [
                 CaptureMark(tool: .blur, start: CGPoint(x: 20, y: 10), end: CGPoint(x: 30, y: 80)),
                 CaptureMark(tool: .mosaic, start: CGPoint(x: 230, y: 120), end: CGPoint(x: 290, y: 190)),
             ], beauty: CaptureBeauty(padding: 50, shadow: 0, ratio: 1))
-        let composite = try MarkupRenderer.render(original, effects)
-        let doc = CaptureDocument(
-            original: try CaptureBitmap.png(original), composite: try CaptureBitmap.png(composite),
-            markup: try effects.encoded(),
-            beautified: try CaptureBitmap.png(XCTUnwrap(effects.beauty).render(composite)))
-        let baked = try doc.beautifiedCopy()
+        let png = try CaptureBitmap.png(original)
+        let canvas = try MarkupCanvas(document: CaptureDocument(original: png, composite: png, markup: try effects.encoded()))
+        canvas.setFrameStyle(effects.beauty)
+        let doc = try canvas.snapshot()
+        let baked = CaptureDocument(original: doc.composite, composite: doc.composite, markup: try doc.flattenedMarkup())
         let recognition = try RecognitionInput(baked)
         XCTAssertEqual(recognition.image.captureSize, CGSize(width: 400, height: 400))
         XCTAssertFalse(recognition.permits(CGRect(x: 0.18, y: 0.30, width: 0.04, height: 0.02)))

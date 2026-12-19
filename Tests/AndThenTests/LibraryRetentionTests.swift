@@ -77,7 +77,7 @@ final class LibraryRetentionTests: XCTestCase {
             let next = try store.saveWithImages(LibraryItem(kind: .clipboard), image: data)
             XCTAssertEqual(first.id, next.id)
         }
-        for _ in 1...5 { try store.recordUsage(id: first.id, event: UsageEvent(action: .paste)) }
+        for _ in 1...5 { try store.appendUsage(id: first.id, event: UsageEvent(action: .paste)) }
         let history = try store.usageMetadata(id: first.id)
         XCTAssertEqual(history.filter { $0.action == .copy }.count, 10)
         XCTAssertEqual(history.filter { $0.action == .paste }.count, 5)
@@ -98,7 +98,7 @@ final class LibraryRetentionTests: XCTestCase {
         let store = try LibraryStore(root: root)
         let a = try store.addClipboard(LibraryItem(kind: .clipboard, text: "中文！Ａ https://example.com/"))
         try store.addClipboard(LibraryItem(kind: .clipboard, text: "中文!a 中文"))
-        try store.recordUsage(id: a.id, event: UsageEvent(action: .paste))
+        try store.appendUsage(id: a.id, event: UsageEvent(action: .paste))
         let image = try store.saveWithImages(LibraryItem(kind: .capture, ocr: "中文！Ａ"), image: Data([1]))
         let baseline = try queries.map { try store.items(query: $0).map(\.id) }
         let replacement = try LibraryStore(root: root, searchAdapter: ScanSearch())

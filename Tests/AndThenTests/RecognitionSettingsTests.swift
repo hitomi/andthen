@@ -70,8 +70,8 @@ final class RecognitionSettingsTests: XCTestCase {
         setup.restartIfReady(busy: false) { attempts += 1 }
         XCTAssertFalse(setup.next.available)
         XCTAssertEqual(attempts, 0)
-        XCTAssertTrue(prefs.pendingFastOCR)
-        XCTAssertFalse(prefs.activeFastOCR)
+        XCTAssertTrue(prefs.recognition.next.fast)
+        XCTAssertEqual(prefs.recognition.current?.fast, false)
         prefs.bubble = true
         prefs.record = true
         XCTAssertTrue(defaults.bool(forKey: "record") && defaults.bool(forKey: "bubble"))
@@ -81,7 +81,7 @@ final class RecognitionSettingsTests: XCTestCase {
         setup.recheck()
         setup.restartIfReady(busy: false) { attempts += 1 }
         XCTAssertEqual(attempts, 1)
-        XCTAssertFalse(prefs.activeFastOCR, "重启回调并不代表新进程已运行")
+        XCTAssertEqual(prefs.recognition.current?.fast, false, "重启回调并不代表新进程已运行")
         XCTAssertFalse(defaults.bool(forKey: "lastFastRecognition"))
         let next = Preferences(defaults) { _ in ["en-US"] }
         XCTAssertTrue(try XCTUnwrap(next.recognitionReader as? VisionImageReader).fast)
@@ -92,7 +92,7 @@ final class RecognitionSettingsTests: XCTestCase {
     @MainActor func testFailedChoiceDoesNotReplaceASavedPreferenceOrBlockCancellation() throws {
         let prefs = try Preferences(isolated()) { fast in fast ? ["fr-FR"] : ["zh-Hans"] }
         prefs.recognition.choose(true)
-        XCTAssertFalse(prefs.pendingFastOCR)
+        XCTAssertFalse(prefs.recognition.next.fast)
         XCTAssertFalse(prefs.recognition.needsRestart)
         XCTAssertEqual(prefs.recognition.rejected?.fast, true)
         XCTAssertFalse(prefs.recognition.rejected?.available ?? true)
@@ -173,7 +173,7 @@ final class RecognitionSettingsTests: XCTestCase {
         prefs.recognition.choose(true)
         TrialSettings.finish(root: root, resuming: root)
         let reloaded = Preferences(try XCTUnwrap(TrialSettings.open(root: root))) { _ in ["en-US"] }
-        XCTAssertTrue(reloaded.activeFastOCR)
+        XCTAssertEqual(reloaded.recognition.current?.fast, true)
         TrialSettings.finish(root: root, resuming: nil)
         XCTAssertNil(TrialSettings.open(root: root)?.object(forKey: "fastRecognition"))
         XCTAssertEqual(another.string(forKey: "marker"), "其他试用库")
@@ -181,13 +181,17 @@ final class RecognitionSettingsTests: XCTestCase {
         XCTAssertNil(TrialSettings.open(root: directory))
     }
 
-    func testVisionRejectsUnavailableConfiguredLanguageButAllowsPartialMatches() async throws {
-        let fast = try await RecognitionSettings.supportedLanguages(fast: true)
-        let accurate = try await RecognitionSettings.supportedLanguages(fast: false)
-        let fastAvailable = await SettingsRoute.ocrAvailable(fast: true)
-        let accurateAvailable = await SettingsRoute.ocrAvailable(fast: false)
-        XCTAssertEqual(!VisionImageReader(fast: true).availableLanguages(in: fast).isEmpty, fastAvailable)
-        XCTAssertEqual(!VisionImageReader(fast: false).availableLanguages(in: accurate).isEmpty, accurateAvailable)
+    @MainActor func testVisionRejectsUnavailableConfiguredLanguageButAllowsPartialMatches() async throws {
+        for fast in [true, false] {
+            let defaults = try isolated()
+            defaults.set(fast, forKey: "fastRecognition")
+            let languages = try RecognitionSettings.supportedLanguages(fast: fast)
+            let expected = VisionImageReader(fast: fast).availableLanguages(in: languages)
+            let startup = RecognitionSettings(defaults: defaults).startup
+            XCTAssertEqual(startup.fast, fast)
+            XCTAssertEqual(startup.languages, expected)
+            XCTAssertEqual(startup.available, !expected.isEmpty)
+        }
         let reader = VisionImageReader(languages: ["zh-Hans", "en_US"])
         XCTAssertEqual(reader.availableLanguages(in: ["en-US", "fr-FR"]), ["en-US"])
         XCTAssertEqual(reader.availableLanguages(in: ["en-US", "zh-Hans"]), ["zh-Hans", "en-US"])

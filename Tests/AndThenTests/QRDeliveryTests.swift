@@ -82,7 +82,7 @@ extension WorkspaceTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(view.isCurrent(view.model))
-        XCTAssertTrue(view.model.current?.source.utf8.elementsEqual(source.utf8) == true)
+        XCTAssertTrue(view.model.current?.request.text.utf8.elementsEqual(source.utf8) == true)
         return view
     }
 
@@ -98,7 +98,7 @@ extension WorkspaceTests {
                 for session in w.pins.sessions { w.pins.close(session) }
             }
             let expected = try XCTUnwrap(view.model.current)
-            XCTAssertEqual(expected.size, 512)
+            XCTAssertEqual(expected.request.side, 512)
             XCTAssertEqual(board.changeCount, count)
             XCTAssertTrue(try w.store.items().isEmpty)
             let exported = w.store.root.appendingPathComponent("二维码.png")

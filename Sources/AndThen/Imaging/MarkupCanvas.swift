@@ -66,16 +66,7 @@ import Combine
     var canRedo: Bool { !future.isEmpty }
     var hasMasks: Bool { !markup.masks(size: base.captureSize).isEmpty }
     var visibleMasks: [CGRect] { visibleMarkup(markup).masks(size: base.captureSize) }
-    var beauty: CaptureBeauty? {
-        get { markup.beauty }
-        set {
-            guard markup.beauty != newValue else { return }
-            markup.beauty = newValue
-            if newValue == nil { markup.framedSourceSize = nil }
-            revision += 1
-            redraw()
-        }
-    }
+    var beauty: CaptureBeauty? { markup.beauty }
     var frameStyle: CaptureBeauty? { markup.frameStyle }
     var outputSize: CGSize { frameStyle?.outputSize(for: base.captureSize) ?? base.captureSize }
 
@@ -153,7 +144,7 @@ import Combine
             try cached ?? (visible.marks.isEmpty ? base : MarkupRenderer.render(base, visible))
         }
 
-        func encode(beautify: Bool = false) throws -> CaptureDocument {
+        func encode() throws -> CaptureDocument {
             let source = try original ?? CaptureBitmap.png(base)
             let rendered = try annotatedImage()
             let composite: Data
@@ -165,16 +156,12 @@ import Combine
             var doc = CaptureDocument(id: id, original: source, composite: composite, markup: try visible.encoded())
             doc.editOrigin = editOrigin
             doc.source = captureSource
-            if beautify {
-                guard let options = visible.beauty else { throw CaptureError.invalidImage }
-                doc.beautified = try CaptureBitmap.png(options.render(rendered))
-            }
             return doc
         }
 
-        @concurrent func encodeInBackground(beautify: Bool) async throws -> CaptureDocument {
+        @concurrent func encodeInBackground() async throws -> CaptureDocument {
             try Task.checkCancellation()
-            return try encode(beautify: beautify)
+            return try encode()
         }
     }
 
@@ -190,9 +177,9 @@ import Combine
         return doc
     }
 
-    func encodedSnapshot(beautify: Bool = false) async throws -> CaptureDocument {
+    func encodedSnapshot() async throws -> CaptureDocument {
         let version = revision
-        let doc = try await frozenFrame.encodeInBackground(beautify: beautify)
+        let doc = try await frozenFrame.encodeInBackground()
         try Task.checkCancellation()
         guard version == revision, !hasUnfinishedEdit else { throw CancellationError() }
         original = doc.original

@@ -37,8 +37,10 @@ final class QRScanInteractionTests: XCTestCase {
         context.interpolationQuality = .none
         context.setFillColor(CGColor(red: 0.78, green: 0.88, blue: 0.90, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 680, height: 560))
-        context.draw(try QRArtwork(text: link, side: 240).preview, in: CGRect(x: 30, y: 290, width: 240, height: 240))
-        context.draw(try QRArtwork(text: "海岸🌊", side: 240).preview, in: CGRect(x: 405, y: 25, width: 240, height: 240))
+        let first = try CaptureBitmap.image(QRArtwork(text: link, side: 240).png)
+        let second = try CaptureBitmap.image(QRArtwork(text: "海岸🌊", side: 240).png)
+        context.draw(first, in: CGRect(x: 30, y: 290, width: 240, height: 240))
+        context.draw(second, in: CGRect(x: 405, y: 25, width: 240, height: 240))
         let data = try CaptureBitmap.png(XCTUnwrap(context.makeImage()))
         return CaptureDocument(original: data, composite: data)
     }

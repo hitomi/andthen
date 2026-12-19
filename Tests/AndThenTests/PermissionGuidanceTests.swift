@@ -47,7 +47,7 @@ import XCTest
         XCTAssertNil(guide.targetID)
         XCTAssertNil(guide.targetName)
         XCTAssertEqual(guide.label(.accessibility), "管理控制权限…")
-        guide.act(.accessibility)
+        guide.command(for: .accessibility)()
         XCTAssertTrue(probe.requests.isEmpty)
         XCTAssertEqual(probe.opened, [.accessibility])
     }
@@ -55,7 +55,8 @@ import XCTest
     func testGrantThenRevocationDoesNotSuggestRestartBeforeNextRequest() {
         let probe = GuidanceProbe()
         let guide = Permissions(probe)
-        guide.act(.screen)
+        guide.refresh()
+        guide.command(for: .screen)()
         XCTAssertTrue(guide.needsRestartOption)
         probe.screen = .allowed
         guide.refresh()
@@ -71,7 +72,7 @@ import XCTest
         let guide = Permissions(probe)
         guide.refresh()
         XCTAssertTrue(probe.requests.isEmpty)
-        guide.act(.paste)
+        guide.command(for: .paste)()
         XCTAssertEqual(guide.state[.paste], .system)
         XCTAssertNotNil(guide.message)
         XCTAssertEqual(probe.requests.map(\.0), [.paste])
@@ -111,11 +112,11 @@ import XCTest
         guide.selectTarget("app.notes", name: "海岸旅行手记 · Coastal Notes for Mac 外勤资料整理版")
         guide.focus = .accessibility
         guide.refresh()
-        guide.act(.accessibility)
+        guide.command(for: .accessibility)()
         XCTAssertEqual(probe.requests.first?.1, "app.notes")
         try await inspect(guide, name: "target")
         probe.opens = false
-        guide.act(.accessibility)
+        guide.command(for: .accessibility)()
         try await inspect(guide, name: "failed", dark: true)
         probe.allowed.insert("app.notes")
         guide.refresh()

@@ -14,8 +14,8 @@ final class QRPresentationTests: XCTestCase {
         bitmap.fill(CGRect(x: 0, y: 0, width: 920, height: 420))
         bitmap.interpolationQuality = .none
         for (index, text) in [coast, second].enumerated() {
-            let code = try QRArtwork(text: text, side: 360)
-            bitmap.draw(code.preview, in: CGRect(x: 50 + index * 460, y: 30, width: 360, height: 360))
+            let image = try CaptureBitmap.image(QRArtwork(text: text, side: 360).png)
+            bitmap.draw(image, in: CGRect(x: 50 + index * 460, y: 30, width: 360, height: 360))
         }
         let png = try CaptureBitmap.png(XCTUnwrap(bitmap.makeImage()))
         return CaptureDocument(original: png, composite: png)
@@ -39,16 +39,22 @@ final class QRPresentationTests: XCTestCase {
             XCTAssertEqual(code.document.composite, code.png)
             XCTAssertEqual(code.document.original, code.png)
             XCTAssertNil(code.document.markup)
-            XCTAssertEqual(code.preview.bitsPerPixel, 8)
-            XCTAssertEqual(code.preview.width, side)
-            let data = try XCTUnwrap(code.preview.dataProvider?.data)
-            let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+            let image = try CaptureBitmap.image(code.png)
+            XCTAssertEqual(image.colorSpace?.model, .monochrome)
+            XCTAssertEqual(image.bitsPerPixel, 8)
+            XCTAssertEqual(image.width, side)
+            XCTAssertEqual(image.height, side)
+            let bytes = try XCTUnwrap(image.dataProvider?.data) as Data
+            let stride = image.bytesPerRow
+            guard stride >= side, bytes.count >= stride * side else {
+                return XCTFail("二维码像素数据不完整")
+            }
             var black = 0
             var gray = 0
             var margin = side
             for y in 0..<side {
                 for x in 0..<side {
-                    switch bytes[y * code.preview.bytesPerRow + x] {
+                    switch bytes[y * stride + x] {
                     case 255: break
                     case 0:
                         black += 1

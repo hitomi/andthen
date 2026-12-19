@@ -743,7 +743,8 @@ extension IntelligenceTests {
         let volume = try XCTUnwrap(c.store.sealVolume())
         let detached = root.appendingPathComponent("unplugged")
         try FileManager.default.moveItem(at: volume.file, to: detached)
-        XCTAssertFalse(try c.store.isImageOnline(id: imageID))
+        XCTAssertFalse(try XCTUnwrap(c.store.volumes().first { $0.id == volume.id }).online)
+        XCTAssertNil(try c.store.image(id: imageID))
 
         let source = AIInput(
             text: item.ocr, origin: "OCR", app: "受限应用", ocr: item.ocr,

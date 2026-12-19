@@ -36,7 +36,6 @@ enum SQLValue {
     case integer(Int64), real(Double), text(String), blob(Data), null
 
     init(_ string: String?) { self = string.map(Self.text) ?? .null }
-    init(_ data: Data?) { self = data.map(Self.blob) ?? .null }
     init(_ date: Date?) { self = date.map { .real($0.timeIntervalSince1970) } ?? .null }
 }
 
@@ -188,8 +187,6 @@ final class LibrarySQLite {
     }
 
     deinit { sqlite3_close_v2(handle) }
-
-    var insertedID: Int64 { sqlite3_last_insert_rowid(handle) }
 
     private func check(_ result: Int32) throws {
         guard result == SQLITE_OK else {

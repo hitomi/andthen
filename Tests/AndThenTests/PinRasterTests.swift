@@ -3,6 +3,16 @@ import XCTest
 
 @testable import AndThen
 
+// Build the sample buffer independently of window and preview state.
+extension PinColorAdapter {
+    func raster(_ source: CGImage, settings: PinSampling, markup: Data?) throws -> PinRaster {
+        try Task.checkCancellation()
+        let masks = try CaptureMarkup.decode(markup).masks(size: source.captureSize)
+        let pixels = settings.original ? source : try preview(source, settings: settings)
+        return try PinRaster(image: pixels, masks: masks, source: source, preservesAlpha: preservesAlpha)
+    }
+}
+
 final class PinRasterTests: XCTestCase {
     private let adapter = PinColorSync()
     private let profiles = URL(fileURLWithPath: "/System/Library/ColorSync/Profiles")

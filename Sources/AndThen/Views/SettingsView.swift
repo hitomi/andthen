@@ -57,11 +57,6 @@ enum SettingsTab: String, CaseIterable {
         showEditKeys = true
     }
 
-    static func ocrAvailable(fast: Bool) -> Bool {
-        guard let supported = try? RecognitionSettings.supportedLanguages(fast: fast) else { return false }
-        return !VisionImageReader(fast: fast).availableLanguages(in: supported).isEmpty
-    }
-
     // Install the fixed preference toolbar before the window is first ordered
     // front. Keep a single toolbar while SwiftUI replaces the individual forms.
     func attach(to window: NSWindow) {

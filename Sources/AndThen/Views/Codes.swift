@@ -23,11 +23,8 @@ struct QRRequest: Equatable, Sendable {
 struct QRArtwork: Equatable, Sendable {
     private static let renderer = CIContext(options: [.cacheIntermediates: false])
     let png: Data
-    let preview: CGImage
     let symbol: CGImage
     let request: QRRequest
-    var size: Int { request.side }
-    var source: String { request.text }
     var document: CaptureDocument { CaptureDocument(original: png, composite: png) }
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.request == rhs.request && lhs.png == rhs.png }
 
@@ -72,7 +69,6 @@ struct QRArtwork: Equatable, Sendable {
         context.draw(symbol, in: CGRect(x: margin, y: margin, width: width, height: width))
         guard let result = context.makeImage() else { throw CaptureError.invalidImage }
         try Task.checkCancellation()
-        preview = result
         // Rows within a module are identical. A fixed PNG Up filter avoids
         // probing every predictor on every row of the 2048 px editing path.
         let bytes = NSMutableData()

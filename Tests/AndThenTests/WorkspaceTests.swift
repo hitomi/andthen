@@ -330,8 +330,8 @@ private struct WorkspaceTestTransport: AITransport {
                 LibraryItem(kind: .clipboard, source: first.app, url: first.url, ocr: "测试"),
                 image: QRArtwork(text: "测试", side: 256).png, event: first)
             let unknown = UsageEvent(action: .copy, date: first.date, payload: Data([1]))
-            try w.store.recordUsage(id: original.id, event: unknown)
-            try w.store.recordUsage(id: original.id, event: UsageEvent(action: .paste, app: "编辑器"))
+            try w.store.appendUsage(id: original.id, event: unknown)
+            try w.store.appendUsage(id: original.id, event: UsageEvent(action: .paste, app: "编辑器"))
             let model = w.library
             model.navigate(.clipboard, id: original.id)
             try await loaded(model)

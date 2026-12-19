@@ -84,7 +84,7 @@ final class QRCodeOutputTests: XCTestCase {
             model.input = QRRequest(text: text, side: size)
             view.layoutSubtreeIfNeeded()
             for _ in 0..<150 where model.current == nil { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertEqual(model.current?.size, size)
+            XCTAssertEqual(model.current?.request.side, size)
             XCTAssertFalse(panel.isVisible)
             view.layoutSubtreeIfNeeded()
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(frame.width) * scale,

@@ -391,7 +391,6 @@ final class AIController: ObservableObject {
         if id == activeDraftID { activeDraftID = nil }
         updateDrafts()
     }
-    func draftText(_ id: UUID) -> String { sessions[id]?.question ?? "" }
     func pinAction(for session: AISession) -> ((String) -> Void)? {
         guard let onPin, let id = session.conversation?.id else { return nil }
         return { [weak self, weak session] text in

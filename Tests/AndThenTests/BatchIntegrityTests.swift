@@ -48,7 +48,7 @@ final class BatchIntegrityTests: XCTestCase {
         return try CaptureBitmap.png(XCTUnwrap(ctx.makeImage()))
     }
 
-    func testUpdatedRedactionCannotExportOldCompositeEvenWhenShared() throws {
+    func testUpdatedRedactionCannotExportOldCompositeEvenWhenShared() async throws {
         let data = try png(0.3)
         let first = try store.saveWithImages(LibraryItem(kind: .capture, title: "已编辑"), image: data)
         try store.saveWithImages(LibraryItem(kind: .clipboard), image: data)
@@ -57,28 +57,35 @@ final class BatchIntegrityTests: XCTestCase {
         edited.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 1, height: 1)]).encoded()
         try store.saveWithImages(edited, image: png(0.1), original: data)
         XCTAssertNotNil(try store.image(id: XCTUnwrap(first.imageID)))
-        XCTAssertThrowsError(try BatchSelection.export(first, into: folder, store: store))
+        do {
+            _ = try await BatchExporter(folder: folder, store: store).write(first)
+            XCTFail("不应导出遮挡前的旧图")
+        } catch LibraryError.conflict {}
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
     }
 
-    func testTruncatedImageIsReportedWithoutWritingAFile() throws {
+    func testTruncatedImageIsReportedWithoutWritingAFile() async throws {
         let data = try png(0.5)
         let broken = try store.saveWithImages(LibraryItem(kind: .capture), image: Data(data.prefix(32)))
-        XCTAssertThrowsError(try BatchSelection.export(broken, into: folder, store: store))
+        do {
+            _ = try await BatchExporter(folder: folder, store: store).write(broken)
+            XCTFail("不应导出截断的图片")
+        } catch LibraryError.invalid {}
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
     }
 
-    func testJPEGFileAliasesDoNotAppendDuplicateExtension() throws {
+    func testJPEGFileAliasesDoNotAppendDuplicateExtension() async throws {
         let encoded = NSMutableData()
         let destination = try XCTUnwrap(
             CGImageDestinationCreateWithData(encoded, UTType.jpeg.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try CaptureBitmap.image(png(0.5)), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let exporter = BatchExporter(folder: folder, store: store)
         for ext in ["jpeg", "jpg"] {
             let name = "海边-\(ext)"
             let item = try store.saveWithImages(
                 LibraryItem(kind: .capture, title: name + "." + ext), image: encoded as Data)
-            let file = try BatchSelection.export(item, into: folder, store: store)
+            let file = try await exporter.write(item)
             XCTAssertEqual(file.deletingPathExtension().lastPathComponent, name)
             XCTAssertEqual(try Data(contentsOf: file), encoded as Data)
         }

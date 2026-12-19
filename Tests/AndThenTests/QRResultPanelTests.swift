@@ -176,7 +176,8 @@ final class QRResultPanelTests: XCTestCase {
         scene.setFillColor(CGColor(gray: 0.9, alpha: 1))
         scene.fill(CGRect(x: 0, y: 0, width: 480, height: 200))
         scene.interpolationQuality = .none
-        scene.draw(try QRArtwork(text: link, side: 256).preview, in: CGRect(x: 12, y: 128, width: 48, height: 48))
+        let image = try CaptureBitmap.image(QRArtwork(text: link, side: 256).png)
+        scene.draw(image, in: CGRect(x: 12, y: 128, width: 48, height: 48))
         let preview = ScanPreview(
             image: try XCTUnwrap(scene.makeImage()),
             codes: [CaptureQR(payload: link, bounds: region), CaptureQR(payload: "海岸", bounds: .zero)],

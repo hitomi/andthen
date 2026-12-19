@@ -60,7 +60,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(again.events.map(\.id), [later.id, earlier.id])
         _ = try library.addClipboard(first, event: earlier)
         let paste = UsageEvent(action: .paste, date: date.addingTimeInterval(10), app: "Mail")
-        _ = try library.recordUsage(id: a.id, event: paste)
+        try library.appendUsage(id: a.id, event: paste)
         let reopened = try store()
         let clips = try reopened.items(kind: .clipboard)
         XCTAssertEqual(clips.map(\.text), ["A", "B"])
@@ -74,7 +74,7 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertTrue(metadata.allSatisfy { $0.payload == nil })
         try library.delete(id: a.id)
         XCTAssertEqual(try library.db.scalar("SELECT count(*) FROM formats"), 0)
-        XCTAssertThrowsError(try library.recordUsage(id: a.id, event: paste))
+        XCTAssertThrowsError(try library.appendUsage(id: a.id, event: paste))
     }
 
     func testClipboardBytesAndFileOrderAreDistinct() throws {

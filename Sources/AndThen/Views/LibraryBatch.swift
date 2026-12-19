@@ -101,22 +101,13 @@ struct BatchSelection: Sendable {
         }
     }
 
-    static func export(_ item: LibraryItem, into folder: URL, store: LibraryStore) throws -> URL {
-        var suffixes = [String: Int]()
-        // Standalone callers can supply an image volume reference without a
-        // catalog row. A gallery batch always requires the live row.
-        return try export(item, into: StorageSelection(folder, directory: true), store: store,
-                          requireRecord: false, suffixes: &suffixes)
-    }
-
     fileprivate static func export(_ item: LibraryItem, into folder: StorageSelection, store: LibraryStore,
-                                   requireRecord: Bool, suffixes: inout [String: Int]) throws -> URL {
+                                   suffixes: inout [String: Int]) throws -> URL {
         try Task.checkCancellation()
         try folder.check()
         guard let id = item.imageID else { throw LibraryError.invalid("不是图片记录。") }
         let data = try store.locked {
-            let current = try store.item(id: item.id, withEvents: false)
-            if requireRecord || current != nil { try check(item, against: current) }
+            try check(item, against: store.item(id: item.id, withEvents: false))
             guard let bytes = try store.image(id: id) else {
                 throw LibraryError.invalid(try offline(id, store: store))
             }
@@ -169,7 +160,7 @@ actor BatchExporter {
     }
 
     func write(_ item: LibraryItem) throws -> URL {
-        try BatchSelection.export(item, into: destination.get(), store: store, requireRecord: true, suffixes: &suffixes)
+        try BatchSelection.export(item, into: destination.get(), store: store, suffixes: &suffixes)
     }
 }
 

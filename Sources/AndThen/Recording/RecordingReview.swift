@@ -16,12 +16,8 @@ enum RecordingReviewResult: Sendable {
         }
     }
 
-    static func inspect(_ url: URL, delays: [Duration]) async -> Self {
-        await inspect(url, delays: delays, deadline: .seconds(8))
-    }
-
     static func inspect(
-        _ url: URL, delays: [Duration], deadline: Duration,
+        _ url: URL, delays: [Duration], deadline: Duration = .seconds(8),
         read: @escaping @Sendable (URL) async -> RecordingArtifact? = { await finalized($0) }
     ) async -> Self {
         guard !Task.isCancelled, deadline > .zero else { return .timedOut }

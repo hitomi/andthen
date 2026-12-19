@@ -118,12 +118,6 @@ import Vision
         restart()
     }
 
-    func savePreference(_ fast: Bool) {
-        // Programmatic preference changes follow the same validation and
-        // rollback rules as the advanced pane.
-        choose(fast)
-    }
-
     private func save(_ value: Check) {
         defaults.set(value.fast, forKey: Self.desiredKey)
         rejected = nil

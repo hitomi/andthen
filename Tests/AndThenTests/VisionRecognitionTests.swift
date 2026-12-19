@@ -34,11 +34,11 @@ final class VisionRecognitionTests: XCTestCase {
                 (970, 480, 290, "https://example.invalid/?x=1&city=上海"),
                 (430, 40, 310, "South 0042"),
             ] {
-                let code = try QRArtwork(text: text, side: side)
+                let code = try CaptureBitmap.image(QRArtwork(text: text, side: side).png)
                 ctx.saveGState()
                 ctx.translateBy(x: CGFloat(x + side / 2), y: CGFloat(y + side / 2))
                 if y == 40 { ctx.rotate(by: .pi / 2) }
-                ctx.draw(code.preview, in: CGRect(x: -side / 2, y: -side / 2, width: side, height: side))
+                ctx.draw(code, in: CGRect(x: -side / 2, y: -side / 2, width: side, height: side))
                 ctx.restoreGState()
             }
         }
@@ -130,9 +130,9 @@ final class VisionRecognitionTests: XCTestCase {
     }
 
     func testBlackQRWithTransparentQuietZone() async throws {
-        let code = try QRArtwork(text: "TRANSPARENT 42", side: 400)
+        let code = try CaptureBitmap.image(QRArtwork(text: "TRANSPARENT 42", side: 400).png)
         let doc = try document(CGSize(width: 400, height: 400), transparent: true) { ctx in
-            ctx.draw(code.preview, in: CGRect(x: 0, y: 0, width: 400, height: 400))
+            ctx.draw(code, in: CGRect(x: 0, y: 0, width: 400, height: 400))
             let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
             for y in 0..<400 {
                 for x in 0..<400 {

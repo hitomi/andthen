@@ -45,7 +45,7 @@ final class FrozenDesktopGeometryTests: XCTestCase {
         let scene = FrozenDesktop(
             displays: [try display(left, green)],
             windows: [CaptureWindow(id: 2, frame: window, isPin: false)])
-        let area = try XCTUnwrap(scene.window(at: CGPoint(x: -1, y: -4), includingPins: false))
+        let area = try XCTUnwrap(scene.windowTarget(at: CGPoint(x: -1, y: -4), includingPins: false)?.frame)
         let result = try scene.crop(area, includingPins: false)
         XCTAssertEqual(result.captureSize, CGSize(width: 4, height: 7))
         XCTAssertEqual(result.captureSize, scene.outputSize(area))
@@ -112,9 +112,9 @@ extension FrozenDesktopGeometryTests {
                     }
                 }
             }
-            XCTAssertNil(scene.window(at: CGPoint(x: 10, y: -2), includingPins: false))
-            XCTAssertNil(scene.window(at: CGPoint(x: 1, y: -5.5), includingPins: true))
-            XCTAssertEqual(scene.window(at: CGPoint(x: -0.5, y: -5.5), includingPins: true), window)
+            XCTAssertNil(scene.windowTarget(at: CGPoint(x: 10, y: -2), includingPins: false))
+            XCTAssertNil(scene.windowTarget(at: CGPoint(x: 1, y: -5.5), includingPins: true))
+            XCTAssertEqual(scene.windowTarget(at: CGPoint(x: -0.5, y: -5.5), includingPins: true)?.frame, window)
         }
     }
 

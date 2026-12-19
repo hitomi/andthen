@@ -209,11 +209,6 @@ enum AccessStatus: String {
         }
     }
 
-    func act(_ kind: AccessKind) {
-        _ = check(kind)
-        guard let offered = step(kind) else { return }
-        perform(offered, for: kind)
-    }
     private func perform(_ offered: Step, for kind: AccessKind) {
         focus = kind
         message = nil

@@ -49,7 +49,7 @@ final class IntelligenceBatchTests: XCTestCase {
         XCTAssertThrowsError(try BatchSelection.add(["X"], to: UUID(), store: store))
     }
 
-    func testExportUsesCompositeWithoutOverwritingOrFallback() throws {
+    func testExportUsesCompositeWithoutOverwritingOrFallback() async throws {
         let store = try LibraryStore(root: root)
         let rep = try XCTUnwrap(
             NSBitmapImageRep(
@@ -62,18 +62,27 @@ final class IntelligenceBatchTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let existing = folder.appendingPathComponent("风景.png")
         try original.write(to: existing)
-        var item = LibraryItem(
-            kind: .capture, title: "风景.png", imageID: try store.putImage(composite),
-            originalID: try store.putImage(original), thumbnail: composite)
-        let export = try BatchSelection.export(item, into: folder, store: store)
+        let originalID = try store.putImage(original)
+        try store.sealVolume()
+        var item = try store.saveWithImages(
+            LibraryItem(kind: .capture, title: "风景.png", originalID: originalID, thumbnail: composite),
+            image: composite)
+        let exporter = BatchExporter(folder: folder, store: store)
+        let export = try await exporter.write(item)
         XCTAssertEqual(export.lastPathComponent, "风景 (2).png")
         XCTAssertEqual(try Data(contentsOf: export), composite)
         XCTAssertEqual(try Data(contentsOf: existing), original)
         item.title = "../../名称"
-        let escaped = try BatchSelection.export(item, into: folder, store: store)
+        let escaped = try await exporter.write(item)
         XCTAssertEqual(escaped.deletingLastPathComponent().standardizedFileURL, folder.standardizedFileURL)
-        item.imageID = "missing"
-        XCTAssertThrowsError(try BatchSelection.export(item, into: folder, store: store))
+        let volume = try XCTUnwrap(store.sealVolume())
+        try FileManager.default.moveItem(at: volume.file, to: root.appendingPathComponent("offline"))
+        XCTAssertEqual(try store.image(id: originalID), original)
+        XCTAssertNil(try store.image(id: XCTUnwrap(item.imageID)))
+        do {
+            _ = try await exporter.write(item)
+            XCTFail("合成图离线时不应回退到原图或缩略图")
+        } catch LibraryError.invalid {}
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 3)
     }
 }
