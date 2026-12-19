@@ -23,29 +23,9 @@ enum ImageProtection {
     let reader: any CaptureImageReading
     private let startupIssue: (any Error)?
     private(set) var saving = 0
-    private struct Target: Equatable, Sendable {
-        let id: UUID
-        let version: Int
-        let imageID: String
-        let markup: Data?
-
-        func matches(_ item: LibraryItem) -> Bool {
-            id == item.id && version == item.version && imageID == item.imageID && markup == item.markup
-        }
-
-        func current(in store: LibraryStore) throws -> LibraryItem {
-            try Task.checkCancellation()
-            guard let current = try store.item(id: id, withEvents: false), matches(current) else {
-                throw InputFailure.deleted
-            }
-            try Task.checkCancellation()
-            return current
-        }
-    }
-
     private struct Job {
         let token = UUID()
-        let target: Target
+        let target: RecognitionTarget
         let force: Bool
         var task: Task<String, Error>?
         var callbacks: [(Result<String, Error>) -> Void]
@@ -57,7 +37,7 @@ enum ImageProtection {
     @ObservationIgnored private var running = 0
     @ObservationIgnored private var stopped = false
     private var jobs: [UUID: Job] = [:]
-    private var failures: [UUID: (target: Target, message: String)] = [:]
+    private var failures: [UUID: (target: RecognitionTarget, message: String)] = [:]
 
     enum RecognitionStatus: Equatable {
         case pending, queued, recognizing, empty, recognized, failed(String)
@@ -130,35 +110,8 @@ enum ImageProtection {
                         && !masked.contains(where: { $0.intersects(mark.contentBounds) })
                 }.map(\.text)
             let thumbnail = doc.composite.thumbnail()
-            return try store.locked {
-                let existing = try store.item(id: doc.id, withEvents: false)
-                guard existing?.kind == nil || existing?.kind == .capture else { throw InputFailure.deleted }
-                if let origin = doc.editOrigin, origin.id == doc.id,
-                    existing.map(CaptureEditRevision.init) != origin {
-                    throw InputFailure.deleted
-                }
-                if let existing, existing.imageID == images.imageID, existing.originalID == images.originalID,
-                   existing.markup == doc.markup {
-                    // A retry can repair missing bytes without creating a new image generation.
-                    return try store.saveWithImages(existing, images: images, unchangedCapture: true)
-                }
-                let date = Date()
-                var record =
-                    existing
-                    ?? LibraryItem(
-                        id: doc.id, kind: .capture,
-                        title: title ?? ("截图 " + date.formatted(.dateTime.month().day().hour().minute().second())),
-                        created: date, lastUsed: date, source: source)
-                record.searchTerms = terms
-                record.markup = doc.markup
-                record.thumbnail = thumbnail
-                record.ocr = nil
-                if existing != nil {
-                    guard record.version < Int.max else { throw InputFailure.deleted }
-                    record.version += 1
-                }
-                return try store.saveWithImages(record, images: images)
-            }
+            return try store.saveCapture(doc, images: images, title: title, source: source,
+                                         terms: terms, thumbnail: thumbnail)
         }.value
         doc.receipt?.saved = CaptureEditRevision(item)
         recognize(item, pixels: doc.composite, force: false, completion: nil)
@@ -185,7 +138,7 @@ enum ImageProtection {
         // worker and a permanent per-item error for every incoming picture.
         if startupIssue != nil, !force, completion == nil { return }
         let id = item.id
-        let target = Target(id: id, version: item.version, imageID: imageID, markup: item.markup)
+        let target = RecognitionTarget(id: id, version: item.version, imageID: imageID, markup: item.markup)
         if let current = jobs[id] {
             guard current.target.version <= target.version else {
                 completion?(.failure(InputFailure.deleted))
@@ -216,7 +169,7 @@ enum ImageProtection {
         start(target, pixels: pixels, force: force, completion: completion)
     }
 
-    private func start(_ target: Target, pixels: Data?, force: Bool,
+    private func start(_ target: RecognitionTarget, pixels: Data?, force: Bool,
                        completion: ((Result<String, Error>) -> Void)?) {
         guard !stopped else {
             completion?(.failure(CancellationError()))
@@ -253,15 +206,8 @@ enum ImageProtection {
             guard let data = try pixels ?? store.image(id: target.imageID) else { throw InputFailure.unavailable }
             let document = CaptureDocument(id: id, original: data, composite: data, markup: target.markup)
             let text = try await reader.recognizeText(document)
-            return try store.locked {
-                let latest = try target.current(in: store)
-                if latest.ocr?.utf8.elementsEqual(text.utf8) != true {
-                    guard try store.updateOCR(id: id, version: target.version, text: text) else {
-                        throw InputFailure.deleted
-                    }
-                }
-                return text
-            }
+            try store.commitRecognition(text, for: target)
+            return text
         }
         jobs[id]?.task = worker
         let token = job.token

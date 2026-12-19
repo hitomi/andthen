@@ -1,5 +1,18 @@
 import AppKit
 import SwiftUI
+import AndThenCore
+
+private extension ClipboardCategory {
+    var label: String {
+        switch self {
+        case .all: String(localized: "全部")
+        case .text: String(localized: "文本")
+        case .image: String(localized: "图片")
+        case .files: String(localized: "文件")
+        case .favorites: String(localized: "收藏")
+        }
+    }
+}
 
 extension LibraryItem {
     // Two-line previews preserve indentation. One-line menus normalize it.
@@ -29,7 +42,7 @@ extension LibraryItem {
         guard let first = paths.first else { return nil }
         // Use only the stored name, even for an unavailable volume.
         let name = inputSummary((first as NSString).lastPathComponent, limit: 180)
-        return paths.count == 1 ? name : "\(name) 等 \(paths.count) 项"
+        return paths.count == 1 ? name : String(localized: "\(name) 等 \(paths.count) 项")
     }
 
     static func inputSummary(_ text: String, limit: Int) -> String {
@@ -37,7 +50,7 @@ extension LibraryItem {
         let compact = prefix.drop(while: \.isWhitespace).prefix(limit)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if !compact.isEmpty { return compact }
-        return prefix.endIndex == text.endIndex ? "空白文本" : "以空白开头的文本"
+        return prefix.endIndex == text.endIndex ? String(localized: "空白文本") : String(localized: "以空白开头的文本")
     }
 }
 
@@ -49,7 +62,7 @@ private struct ClipboardScrollTarget: Equatable {
     let pinned: Bool
     let searching: Bool
     let query: String
-    let filter: String
+    let filter: ClipboardCategory
 
     @MainActor init(_ input: InputCoordinator) {
         id = input.selected
@@ -156,7 +169,7 @@ struct QuickMenu: View {
                             Spacer(minLength: 0)
                         }
                         if cycle == nil {
-                            ToolbarIconButton("打开历史详情，检查内容与粘贴格式", "clock.arrow.circlepath") {
+                            ToolbarIconButton(String(localized: "打开历史详情，检查内容与粘贴格式"), "clock.arrow.circlepath") {
                                 input.history(input.active?.id, keep: true)
                             }.accessibilityLabel("历史详情")
                         }
@@ -208,7 +221,7 @@ struct PasteProgress: View {
     }
 
     private var summary: some View {
-        Text(verbatim: caption ?? "此项已删除或变更，已暂停")
+        Text(verbatim: caption ?? String(localized: "此项已删除或变更，已暂停"))
             .lineLimit(caption == nil ? 2 : 1)
     }
 
@@ -216,7 +229,7 @@ struct PasteProgress: View {
         guard caption != nil else { return nil }
         // A late focus loss can leave the requested item on the pasteboard.
         // Keep that outcome visible alongside the manual-copy controls.
-        return failure ?? (blocked ? "原目标不可用" : nil)
+        return failure ?? (blocked ? String(localized: "原目标不可用") : nil)
     }
 
     @ViewBuilder private var reason: some View {
@@ -302,7 +315,7 @@ struct HistoryView: View {
     @FocusState private var focused: Bool
     private func controls(compact: Bool) -> some View {
         HStack(spacing: compact ? 8 : 12) {
-            ToolbarIconButton("关闭历史", "xmark.circle.fill") { input.close() }
+            ToolbarIconButton(String(localized: "关闭历史"), "xmark.circle.fill") { input.close() }
             if !compact { Text("剪贴板历史").font(.headline).fixedSize() }
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -323,10 +336,10 @@ struct HistoryView: View {
                 .background(.quaternary.opacity(0.55), in: Capsule())
             Spacer(minLength: 0)
             Picker("筛选历史", selection: $input.filter) {
-                ForEach(["全部", "文本", "图片", "文件", "收藏"], id: \.self) { Text($0) }
+                ForEach(ClipboardCategory.allCases, id: \.self) { Text($0.label).tag($0) }
             }.labelsHidden().frame(width: compact ? 76 : 100)
             Button(input.plans == nil ? "多选" : "取消多选") { input.plans = input.plans == nil ? [] : nil }
-            ToolbarMenu("更多", symbol: "ellipsis.circle") {
+            ToolbarMenu(String(localized: "更多"), symbol: "ellipsis.circle") {
                 if input.historyFiltered {
                     Button("删除当前筛选结果…", role: .destructive) { input.clearHistory(.matches) }
                         .disabled(input.snapshot.isEmpty)
@@ -409,31 +422,31 @@ struct HistoryView: View {
     @ViewBuilder private func detail(_ item: LibraryItem, compact: Bool) -> some View {
         let e = input.event(item)
         HStack(spacing: compact ? 3 : 6) {
-            ToolbarIconButton(item.pinned == nil ? "置顶" : "取消置顶",
+            ToolbarIconButton(item.pinned == nil ? String(localized: "置顶") : String(localized: "取消置顶"),
                               item.pinned == nil ? "arrow.up.to.line" : "arrow.down.from.line",
                               action: input.historyAction(for: item) { $0.mark($1, star: false) })
-            ToolbarIconButton(item.favorite ? "取消收藏" : "收藏", item.favorite ? "heart.fill" : "heart",
+            ToolbarIconButton(item.favorite ? String(localized: "取消收藏") : String(localized: "收藏"), item.favorite ? "heart.fill" : "heart",
                               action: input.historyAction(for: item) { $0.mark($1, star: true) })
             Spacer(minLength: 0)
             if item.filePaths.isEmpty {
-                ToolbarIconButton("贴屏", "pin", action: input.historyCommand(.pin, for: item))
+                ToolbarIconButton(String(localized: "贴屏"), "pin", action: input.historyCommand(.pin, for: item))
                 if item.imageID != nil {
-                    ToolbarIconButton("AI 模板", "sparkles", action: input.historyCommand(.ai(nil), for: item))
+                    ToolbarIconButton(String(localized: "AI 模板"), "sparkles", action: input.historyCommand(.chooseAI, for: item))
                 } else {
-                    ToolbarIconButton("保存为笔记", "square.and.pencil", action: input.historyCommand(.note, for: item))
+                    ToolbarIconButton(String(localized: "保存为笔记"), "square.and.pencil", action: input.historyCommand(.note, for: item))
                 }
-                ToolbarIconButton(item.imageID == nil ? "生成二维码" : "识别二维码", "qrcode",
+                ToolbarIconButton(item.imageID == nil ? String(localized: "生成二维码") : String(localized: "识别二维码"), "qrcode",
                                   action: input.historyCommand(.qr, for: item))
             } else {
                 if item.isVideo {
-                    ToolbarIconButton("贴视频", "pin", action: input.historyCommand(.pin, for: item))
+                    ToolbarIconButton(String(localized: "贴视频"), "pin", action: input.historyCommand(.pin, for: item))
                 }
-                ToolbarMenu("处理完整路径文本") {
+                ToolbarMenu(String(localized: "处理完整路径文本")) {
                     ClipboardPathActions(files: item.filePaths) { input.historyCommand($0, for: item) }
                 } label: { Text("路径操作") }
             }
             if input.plans == nil {
-                ToolbarIconButton("删除记录", "trash", action: input.historyAction(for: item) { $0.remove = [$1.id] })
+                ToolbarIconButton(String(localized: "删除记录"), "trash", action: input.historyAction(for: item) { $0.remove = [$1.id] })
             }
         }.padding(.horizontal, compact ? 12 : 18)
             .padding(.top, compact ? 10 : 16)
@@ -443,7 +456,8 @@ struct HistoryView: View {
                     HistoryRecommendations(input: input, item: item).id(item.id)
                 }
                 ClipboardPreview(
-                    item: item, store: input.store, event: e, plain: input.plainIDs.contains(item.id))
+                    item: item, store: input.store, reader: input.prefs.recognitionReader,
+                    event: e, plain: input.plainIDs.contains(item.id))
                 if input.plans != nil && e?.hasOriginalFormat == true { formatSelector(item) }
                 if !item.filePaths.isEmpty {
                     Button("复制路径", action: input.historyCommand(.copyText(item.text), for: item))
@@ -457,8 +471,8 @@ struct HistoryView: View {
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
                     : AnyLayout(HStackLayout(spacing: 12))
                 dates {
-                    Text("首次创建  " + item.created.formatted())
-                    Text("最近使用  " + item.lastUsed.formatted())
+                    Text(String(localized: "首次创建  ") + item.created.formatted())
+                    Text(String(localized: "最近使用  ") + item.lastUsed.formatted())
                 }.font(.caption).foregroundStyle(.secondary)
                 LazyVStack(spacing: 1) {
                     ForEach(item.events) { ev in
@@ -482,7 +496,7 @@ struct HistoryView: View {
                                     HStack {
                                         Text(ev.action == .copy ? "复制" : "粘贴")
                                         if let app = ev.app { Text(app).help(app) }
-                                        Text(ev.format ?? "").foregroundStyle(.secondary)
+                                        Text(ev.format.flatMap(ClipboardFormat.init(rawValue:)).map { L10n.text($0.rawValue) } ?? ev.format ?? "").foregroundStyle(.secondary)
                                         Spacer(minLength: 0)
                                     }
                                     Text(ev.date, format: .dateTime.year().month().day().hour().minute().second())
@@ -578,7 +592,7 @@ struct HistoryView: View {
             Button("设置直接粘贴权限…") { input.requestAccessibility() }.buttonStyle(.link)
                 .help("开启后，请从原输入位置重新打开历史。")
         } else {
-            Text(input.hasSequence ? "请先结束当前队列" : input.canPaste ? input.targetName : "没有可用的粘贴目标")
+            Text(input.hasSequence ? String(localized: "请先结束当前队列") : input.canPaste ? input.targetName : String(localized: "没有可用的粘贴目标"))
             .lineLimit(2).font(.caption).foregroundStyle(.secondary)
         }
     }

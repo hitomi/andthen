@@ -61,6 +61,7 @@ final class AISession: ObservableObject, Identifiable {
     var destinationChanged = false
     var lastCheckpoint = Date()
     fileprivate var pendingAnswer = ""
+    fileprivate var progressWrite: Task<Void, Never>?
     fileprivate var flushTask: Task<Void, Never>?
 
     init(id: UUID = UUID(), input: AIInput, template: AITemplate, targetID: UUID?) {
@@ -70,7 +71,7 @@ final class AISession: ObservableObject, Identifiable {
         self.targetID = targetID
     }
     var history: [AITurn] { conversation?.turns ?? [] }
-    var title: String { conversation?.title ?? (template.isFree ? "新对话" : template.name) }
+    var title: String { conversation?.title ?? (template.isFree ? String(localized: "新对话") : template.displayName) }
     var context: [AITurn] {
         history.filter { $0.status == .complete && $0.hasAnswerText && !excluded.contains($0.id) }
     }
@@ -108,7 +109,7 @@ final class AISession: ObservableObject, Identifiable {
     var summary: AIDraftSummary {
         let text =
             [question, input.text ?? "", fields[.text] ?? "", input.images.first?.title ?? ""]
-            .first(where: { !$0.isEmpty }) ?? "尚未发送"
+            .first(where: { !$0.isEmpty }) ?? String(localized: "尚未发送")
         return AIDraftSummary(id: id, title: title, text: text, created: created)
     }
     func values(language: String) -> [AITemplate.Field: String] {
@@ -180,7 +181,7 @@ final class AIController: ObservableObject {
                     settings.templates[i].parameters = translation.parameters
                 }
             }
-        } catch { issue = "无法读取 AI 设置。请核对资料库。" }
+        } catch { issue = String(localized: "无法读取 AI 设置。请核对资料库。") }
         templates = orderedTemplates()
         recoverInterrupted()
     }
@@ -196,14 +197,14 @@ final class AIController: ObservableObject {
                 }
                 _ = try store.save(conversation.record(merging: item))
             }
-        } catch { issue = "未能完全标记上次中断的调用，请检查资料库是否可写。" }
+        } catch { issue = String(localized: "未能完全标记上次中断的调用，请检查资料库是否可写。") }
     }
     private func orderedTemplates() -> [AITemplate] {
         settings.templates.filter(\.pinned) + settings.templates.filter { !$0.pinned }
     }
 
     func saveSettings(_ new: AISettings) throws {
-        guard !new.language.aiTrimmed.isEmpty else { throw AIError("请填写目标语言。") }
+        guard !new.language.aiTrimmed.isEmpty else { throw AIError(String(localized: "请填写目标语言。")) }
         for service in new.services { try service.validate(services: new.services) }
         try store.setValue(JSONEncoder().encode(new), namespace: "ai", key: preferencesKey)
         let previous = settings
@@ -230,13 +231,13 @@ final class AIController: ObservableObject {
             guard !s.busy else { continue }
             if s.review != nil {
                 s.review = nil
-                s.error = "设置已更新，请重新核对后提交。"
+                s.error = String(localized: "设置已更新，请重新核对后提交。")
             }
             guard s.conversation == nil else { continue }
             guard
                 let item = s.template.isFree ? s.template : new.templates.first(where: { $0.id == s.template.id })
             else {
-                s.error = "模板已删除，请重新选择。"
+                s.error = String(localized: "模板已删除，请重新选择。")
                 continue
             }
             if item != s.template || previous.preferred(item) != new.preferred(item) || s.targetID == nil {
@@ -256,7 +257,7 @@ final class AIController: ObservableObject {
 
     func saveService(_ service: AIService, key: String?, removeKey: Bool = false) throws {
         try service.validate(services: settings.services)
-        guard let endpoint = service.endpoint else { throw AIError("服务地址无效。") }
+        guard let endpoint = service.endpoint else { throw AIError(String(localized: "服务地址无效。")) }
         var updated = settings
         let old = updated.services.first(where: { $0.id == service.id })
         if let i = updated.services.firstIndex(where: { $0.id == service.id }) {
@@ -275,7 +276,7 @@ final class AIController: ObservableObject {
             updated.defaultModelID = updated.services.first?.models.first?.id
         }
         if let key, !key.isEmpty {
-            guard !key.contains(where: \.isNewline) else { throw AIError("密钥中不能包含换行。") }
+            guard !key.contains(where: \.isNewline) else { throw AIError(String(localized: "密钥中不能包含换行。")) }
         }
         let replacement = removeKey || key?.isEmpty != false ? nil : key
         if let oldURL = old?.endpoint, oldURL != endpoint {
@@ -309,7 +310,7 @@ final class AIController: ObservableObject {
         try credentials.write(key, serviceID: serviceID, endpoint: endpoint)
         do { try commit() } catch {
             do { try credentials.write(previous, serviceID: serviceID, endpoint: endpoint) } catch {
-                throw AIError("未能保存设置或还原钥匙串，请重新设置此服务的密钥。")
+                throw AIError(String(localized: "未能保存设置或还原钥匙串，请重新设置此服务的密钥。"))
             }
             throw error
         }
@@ -322,7 +323,7 @@ final class AIController: ObservableObject {
         // A direct template shortcut starts with no picker, but it must apply
         // the same address review as choosing that template from the picker.
         s.destinationChanged = settings.changesAddress(from: settings.defaultModelID, to: s.targetID)
-        if templateID != nil && template.isFree { s.error = "模板已删除，请重新选择。" }
+        if templateID != nil && template.isFree { s.error = String(localized: "模板已删除，请重新选择。") }
         sessions[s.id] = s
         return s
     }
@@ -406,6 +407,7 @@ final class AIController: ObservableObject {
             tasks.removeValue(forKey: id)?.work.cancel()
             runningIDs.remove(id)
             sessions[id]?.flushTask?.cancel()
+            sessions[id]?.progressWrite?.cancel()
             sessions[id]?.busy = false
             windows[id]?.close()
             sessions.removeValue(forKey: id)
@@ -569,7 +571,7 @@ final class AIController: ObservableObject {
         guard let next = settings.target(id) else {
             s.template = item
             s.targetID = id
-            s.error = "指定的模型已不可用，请重新选择。"
+            s.error = String(localized: "指定的模型已不可用，请重新选择。")
             return
         }
         let old = settings.target(s.targetID)
@@ -586,7 +588,7 @@ final class AIController: ObservableObject {
         let context = s.context
         s.review = AIReview(
             target: next, template: item, prompt: prompt, history: context, sources: sources(s, context),
-            reason: "切换服务", switching: true, revision: revision, draftRevision: s.draftRevision)
+            reason: String(localized: "切换服务"), switching: true, revision: revision, draftRevision: s.draftRevision)
     }
     private func sources(_ s: AISession, _ history: [AITurn]) -> [String] {
         Array(Set(history.flatMap(\.sources) + s.input.sourceApps + [s.input.app].compactMap { $0 }))
@@ -601,7 +603,7 @@ final class AIController: ObservableObject {
         let snapshot = readClipboard()
         guard sessions[s.id] === s, s.review == nil else { return nil }
         guard revision == settingsVersion, s.draftRevision == draftVersion else {
-            s.error = "输入或设置已变更，请重试。"
+            s.error = String(localized: "输入或设置已变更，请重试。")
             return nil
         }
         return snapshot
@@ -612,7 +614,7 @@ final class AIController: ObservableObject {
             s.input.text == nil, s.input.beforeSend == nil, let snapshot = clipboardSnapshot(for: s)
         else { return }
         guard let text = snapshot.text, !text.aiTrimmed.isEmpty else {
-            s.error = "剪贴板没有纯文字。"
+            s.error = String(localized: "剪贴板没有纯文字。")
             return
         }
         s.error = nil
@@ -621,16 +623,16 @@ final class AIController: ObservableObject {
     }
 
     func blockingReason(_ s: AISession) -> String? {
-        if s.unsaved { return "回答尚未写入资料库，请重试保存。" }
+        if s.unsaved { return String(localized: "回答尚未写入资料库，请重试保存。") }
         guard let id = s.targetID, let target = settings.target(id) else {
-            return settings.targets.isEmpty ? "请先在设置中添加 AI 服务。" : "模型不可用，请重新选择。"
+            return settings.targets.isEmpty ? String(localized: "请先在设置中添加 AI 服务。") : String(localized: "模型不可用，请重新选择。")
         }
         do {
             let prompt: AIPrompt
             if s.conversation == nil {
-                guard s.template.isFree || templates.contains(s.template) else { return "当前模板已更改或删除，请重新选择。" }
+                guard s.template.isFree || templates.contains(s.template) else { return String(localized: "当前模板已更改或删除，请重新选择。") }
                 if s.input.images.count > 1 && !s.template.allows(s.input) {
-                    return "请选择含 {{image}} 且不含 {{ocr}} 的模板，以便按顺序发送全部图片。"
+                    return String(localized: "请选择含 {{image}} 且不含 {{ocr}} 的模板，以便按顺序发送全部图片。")
                 }
                 var values = s.values(language: settings.language)
                 // Validate the smallest possible non-empty text before the
@@ -638,7 +640,7 @@ final class AIController: ObservableObject {
                 values[.clipboard] = "\u{fffc}"
                 prompt = try s.template.expand(values: values, images: s.input.images, arguments: s.arguments)
             } else {
-                if s.question.aiTrimmed.isEmpty { return "请输入追问。" }
+                if s.question.aiTrimmed.isEmpty { return String(localized: "请输入追问。") }
                 prompt = AIPrompt(before: s.question)
             }
             try validate(target, history: s.context, prompt: prompt)
@@ -648,10 +650,10 @@ final class AIController: ObservableObject {
     private func validate(_ target: AITarget, history: [AITurn], prompt: AIPrompt) throws {
         let images = history.reduce(prompt.images.count) { $0 + $1.prompt.images.count }
         guard images <= target.model.maxImages else {
-            throw AIError("包含 \(images) 张图片，所选模型\(target.model.capability)。请调整素材、上下文或模型。")
+            throw AIError(String(localized: "包含 \(images) 张图片，所选模型\(target.model.capability)。请调整素材、上下文或模型。"))
         }
         let count = history.reduce(prompt.characterCount) { $0 + $1.prompt.characterCount + $1.answer.count }
-        guard count <= target.model.contextCharacters else { throw AIError("超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。") }
+        guard count <= target.model.contextCharacters else { throw AIError(String(localized: "超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。")) }
     }
 
     func request(_ s: AISession, retry: AITurn? = nil) {
@@ -661,13 +663,13 @@ final class AIController: ObservableObject {
             if retry == nil, let problem = blockingReason(s) { throw AIError(problem) }
             s.awaitingParameters = false
             if let retry, !s.history.contains(retry) || retry.status == .running {
-                throw AIError("只能重试当前会话中已结束的调用。")
+                throw AIError(String(localized: "只能重试当前会话中已结束的调用。"))
             }
             guard var target = settings.target(retry?.target.id ?? s.targetID) else {
-                throw AIError("原模型已不可用，请重新选择。")
+                throw AIError(String(localized: "原模型已不可用，请重新选择。"))
             }
             if let retry, retry.target.url != target.url || retry.target.model.name != target.model.name {
-                throw AIError("原服务地址或模型已经更改，无法按旧快照重试。请用原文新建对话。")
+                throw AIError(String(localized: "原服务地址或模型已经更改，无法按旧快照重试。请用原文新建对话。"))
             }
             if let retry {
                 target.directAnswer = retry.target.directAnswer
@@ -681,7 +683,7 @@ final class AIController: ObservableObject {
                     s.history.filter { previous.context.contains($0.id) && $0.status == .complete }
                 } ?? s.context
             if let retry, context.map(\.id) != retry.context {
-                throw AIError("原调用上下文不完整，无法按快照重试。请使用原文新建对话。")
+                throw AIError(String(localized: "原调用上下文不完整，无法按快照重试。请使用原文新建对话。"))
             }
             var apps = retry?.sources ?? sources(s, context)
             let prompt: AIPrompt
@@ -705,24 +707,24 @@ final class AIController: ObservableObject {
                 }
                 .map(\.id))
             var reason = ""
-            if !trusted.contains(target.address) { reason = "首次使用此地址" }
-            if s.destinationChanged { reason = "核对服务地址" }
+            if !trusted.contains(target.address) { reason = String(localized: "首次使用此地址") }
+            if s.destinationChanged { reason = String(localized: "核对服务地址") }
             if let switched = s.switched, switched.target.url != target.url || switched.prompt != prompt {
-                reason = "核对变更后的输入"
+                reason = String(localized: "核对变更后的输入")
             }
             if s.history.last(where: { $0.retryOf == nil })?.target.url != target.url && s.conversation != nil
                 && s.switched?.target.url != target.url
             {
-                reason = "核对服务地址"
+                reason = String(localized: "核对服务地址")
             }
             if retry == nil && s.conversation == nil
                 && s.template.fields.contains(where: { [.clipboard, .url].contains($0) })
             {
-                reason = "核对引用内容"
+                reason = String(localized: "核对引用内容")
             }
-            if prompt.images.count > 1 { reason = "确认图片与顺序" }
-            if !extra.isEmpty { reason = "确认新增上下文" }
-            if retry != nil { reason = "确认重试" }
+            if prompt.images.count > 1 { reason = String(localized: "确认图片与顺序") }
+            if !extra.isEmpty { reason = String(localized: "确认新增上下文") }
+            if retry != nil { reason = String(localized: "确认重试") }
             let plan = AIReview(
                 target: target, template: s.template, prompt: prompt, history: context, sources: apps,
                 retryOf: retry?.id, reason: reason, foreign: extra, revision: revision, draftRevision: s.draftRevision,
@@ -735,12 +737,12 @@ final class AIController: ObservableObject {
         guard sessions[s.id] === s, let plan = s.review, !s.busy else { return }
         if plan.revision != revision {
             s.review = nil
-            s.error = "设置已变更，请重新核对。"
+            s.error = String(localized: "设置已变更，请重新核对。")
             return
         }
         if plan.draftRevision != s.draftRevision {
             s.review = nil
-            s.error = "输入已变更，请重新核对。"
+            s.error = String(localized: "输入已变更，请重新核对。")
             return
         }
         if plan.switching {
@@ -766,11 +768,11 @@ final class AIController: ObservableObject {
             let sourceID = image.data == nil ? image.id : nil
             if let sourceID, let cached = loaded[sourceID] { return cached }
             guard let bytes = try image.data ?? sourceID.flatMap({ try store.image(id: $0) }) else {
-                throw AIError("「\(image.title)」\(image.offlineLabel(in: store))。请接回图片卷、移除此图或缩小上下文。")
+                throw AIError(String(localized: "「\(image.title)」\(image.offlineLabel(in: store))。请接回图片卷、移除此图或缩小上下文。"))
             }
             // A valid volume checksum does not imply a complete image.
             guard CaptureBitmap.readableType(of: bytes) != nil else {
-                throw AIError("「\(image.title)」图片损坏或无法读取，未发送请求。请检查原件后重试。")
+                throw AIError(String(localized: "「\(image.title)」图片损坏或无法读取，未发送请求。请检查原件后重试。"))
             }
             let wire = try AIRequest.wireImage(bytes, title: image.title)
             let result: Snapshot = (wire.converted ? nil : sourceID, wire.data)
@@ -781,7 +783,7 @@ final class AIController: ObservableObject {
         // for context without rewriting that historical turn.
         for turn in request.history {
             for image in turn.prompt.images {
-                guard let id = image.id else { throw AIError("历史图片缺少原件标识，请缩小上下文。") }
+                guard let id = image.id else { throw AIError(String(localized: "历史图片缺少原件标识，请缩小上下文。")) }
                 request.images[id] = try snapshot(image).bytes
             }
         }
@@ -842,7 +844,7 @@ final class AIController: ObservableObject {
                 }
                 let request = try await Self.prepare(plan, store: store)
                 try Task.checkCancellation()
-                guard plan.revision == revision else { throw AIError("设置有变，请核对服务和输入后重试。") }
+                guard plan.revision == revision else { throw AIError(String(localized: "设置有变，请核对服务和输入后重试。")) }
                 var conversation =
                     s.conversation ?? AIConversation(id: s.id, origin: s.input.origin, template: plan.template)
                 let first = conversation.turns.isEmpty
@@ -851,10 +853,10 @@ final class AIController: ObservableObject {
                     retryOf: plan.retryOf, sources: plan.sources)
                 conversation.turns.append(turn)
                 // No credential access or network I/O until the running record is durable.
-                do { try persist(conversation, firstSource: plan.source) } catch let error as AIError {
+                do { try store.saveConversation(conversation, firstSource: plan.source) } catch let error as AIError {
                     throw error
                 } catch {
-                    throw AIError("无法保存调用历史，未发送请求。" + error.localizedDescription)
+                    throw AIError(String(localized: "无法保存调用历史，未发送请求。") + error.localizedDescription)
                 }
                 s.conversation = conversation
                 s.lastCheckpoint = Date()
@@ -891,7 +893,7 @@ final class AIController: ObservableObject {
                     } else {
                         let message =
                             (error as? AIError)?.message
-                            ?? (error is DecodingError ? "无法解析服务响应，请核对接口格式。" : "连接服务失败，请检查网络和服务地址。")
+                            ?? (error is DecodingError ? String(localized: "无法解析服务响应，请核对接口格式。") : String(localized: "连接服务失败，请检查网络和服务地址。"))
                         finish(s, turn: turnID, .failed, message)
                     }
                 }
@@ -900,21 +902,13 @@ final class AIController: ObservableObject {
                 if !Task.isCancelled {
                     s.error = error.localizedDescription
                 } else if s.conversation == nil && s.tipOnly {
-                    s.error = "已停止，未发送请求。"
+                    s.error = String(localized: "已停止，未发送请求。")
                 }
             }
         }
         tasks[s.id] = (turnID, work)
     }
 
-    private func persist(_ conversation: AIConversation, firstSource: AIInput? = nil) throws {
-        try store.locked {
-            try firstSource?.verifySource(in: store, template: conversation.template)
-            let existing = try store.item(id: conversation.id)
-            guard existing != nil || firstSource != nil else { throw AIError("该会话已删除。") }
-            _ = try store.save(conversation.record(merging: existing))
-        }
-    }
     private func append(_ fragment: String, session s: AISession, turn: UUID) {
         guard !fragment.isEmpty, !Task.isCancelled, isCurrent(s, turn: turn),
             let index = s.conversation?.turns.indices.last,
@@ -933,7 +927,7 @@ final class AIController: ObservableObject {
             guard let self, let s, self.isCurrent(s, turn: turn) else { return }
             s.flushTask = nil
             self.flushAnswer(s)
-            if Date().timeIntervalSince(s.lastCheckpoint) >= 4 { self.checkpoint(s) }
+            if Date().timeIntervalSince(s.lastCheckpoint) >= 4 { self.saveProgress(s) }
         }
     }
     private func flushAnswer(_ s: AISession) {
@@ -944,16 +938,36 @@ final class AIController: ObservableObject {
             s.pendingAnswer = ""
         }
     }
+    private func saveProgress(_ s: AISession) {
+        guard s.progressWrite == nil, let conversation = s.conversation else { return }
+        s.lastCheckpoint = Date()
+        s.progressWrite = Task { [weak s, store] in
+            do {
+                try await store.saveProgress(conversation)
+                guard let s, !Task.isCancelled else { return }
+                s.unsaved = false
+                s.error = nil
+            } catch {
+                guard let s, !Task.isCancelled else { return }
+                s.unsaved = true
+                s.error = String(localized: "回答尚未写入资料库，请释放空间后重试保存。")
+            }
+            s?.progressWrite = nil
+        }
+    }
+
     func checkpoint(_ s: AISession) {
         guard sessions[s.id] === s, let conversation = s.conversation else { return }
+        s.progressWrite?.cancel()
+        s.progressWrite = nil
         s.lastCheckpoint = Date()
         do {
-            try persist(conversation)
+            try store.saveConversation(conversation)
             s.unsaved = false
             s.error = nil
         } catch {
             s.unsaved = true
-            s.error = "回答尚未写入资料库，请释放空间后重试保存。"
+            s.error = String(localized: "回答尚未写入资料库，请释放空间后重试保存。")
         }
     }
 
@@ -962,7 +976,7 @@ final class AIController: ObservableObject {
         for s in sessions.values where s.unsaved && !s.busy {
             checkpoint(s)
             if s.unsaved {
-                s.error = "回答仍未保存，已取消退出。请检查资料库和可用空间后重试保存。"
+                s.error = String(localized: "回答仍未保存，已取消退出。请检查资料库和可用空间后重试保存。")
                 if failed == nil { failed = s.id }
             }
         }
@@ -982,7 +996,7 @@ final class AIController: ObservableObject {
         // only after flushing the final buffered chunk and never trim the text.
         let blank = status == .complete && s.conversation?.turns[index].hasAnswerText != true
         s.conversation?.turns[index].status = blank ? .failed : status
-        s.conversation?.turns[index].failure = blank ? "服务没有返回文字内容。" : error
+        s.conversation?.turns[index].failure = blank ? String(localized: "服务没有返回文字内容。") : error
         checkpoint(s)
         if status == .complete, !blank, !(windows[s.id] is AITextPanel) { onCompleted?() }
     }

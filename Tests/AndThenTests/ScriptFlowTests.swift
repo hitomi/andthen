@@ -81,7 +81,7 @@ extension ScriptFlowTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let controller = ScriptController(store: try LibraryStore(root: root), runner: try runner())
         let original = String(repeating: "沿海的松林👋🏽\r\ne\u{301}", count: 4000)
-        let editor = controller.editor(original, script: "Base64 编码")
+        let editor = controller.editor(original, script: UserScript.encodeBase64.id)
         func waitForResult() async throws -> String {
             try await waitUntil(timeout: .seconds(4)) { !editor.running }
             return try XCTUnwrap(editor.output, editor.error ?? "")

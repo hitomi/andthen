@@ -63,11 +63,11 @@ struct LibraryBrowser: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: gallery ? 15 : 3) {
                     if !model.drafts.isEmpty {
-                        header("草稿")
+                        header(String(localized: "草稿"))
                         ForEach(model.drafts) { draft in
                             HStack {
                                 Image(systemName: "square.and.pencil")
-                                Text(draft.title.isEmpty ? "新对话" : draft.title).lineLimit(2)
+                                Text(draft.title.isEmpty ? String(localized: "新对话") : draft.title).lineLimit(2)
                                 Spacer()
                                 Button {
                                     model.workspace.ai.discardDraft(draft.id)
@@ -246,10 +246,10 @@ struct LibraryBrowser: View {
         .padding(.top, gallery ? 10 : 13).padding(.bottom, gallery ? 0 : 3).padding(.leading, gallery ? 0 : 8)
     }
     private func dayTitle(_ date: Date) -> String {
-        if calendar.isDateInToday(date) { return "今天" }
-        if calendar.isDateInYesterday(date) { return "昨天" }
+        if calendar.isDateInToday(date) { return String(localized: "今天") }
+        if calendar.isDateInYesterday(date) { return String(localized: "昨天") }
         return date.formatted(
-            .dateTime.year().month(.wide).day().weekday(.wide).locale(Locale(identifier: "zh_CN")))
+            .dateTime.year().month(.wide).day().weekday(.wide))
     }
     private func records(_ indices: [Int], in page: LibraryPage) -> some View {
         let items = page.items
@@ -508,10 +508,10 @@ private struct LibraryTile: View {
 extension FrozenBatch {
     static func checked(items: [LibraryItem], chosen: Set<UUID>, unsaved: Set<UUID>, mode: BatchMode) throws -> FrozenBatch {
         guard chosen.isDisjoint(with: unsaved) else {
-            throw LibraryError.conflict("所选笔记尚未保存，草稿已保留。请先保存再批量处理。")
+            throw LibraryError.conflict(String(localized: "所选笔记尚未保存，草稿已保留。请先保存再批量处理。"))
         }
         guard !chosen.isEmpty, Set(items.map(\.id)) == chosen else {
-            throw LibraryError.conflict("所选记录已变化，请重新选择。")
+            throw LibraryError.conflict(String(localized: "所选记录已变化，请重新选择。"))
         }
         return FrozenBatch(items: items, mode: mode)
     }
@@ -527,9 +527,9 @@ struct BatchBar: View {
                 Text("\(model.state.chosen.count)").fixedSize()
             }.font(.callout.weight(.medium)).monospacedDigit()
                 .accessibilityLabel("已选 \(model.state.chosen.count) 项")
-            ToolbarMenu("批量操作") {
+            ToolbarMenu(String(localized: "批量操作")) {
                 ForEach(BatchMode.allCases, id: \.self) { mode in
-                    Button(mode.rawValue) {
+                    Button(L10n.text(mode.rawValue)) {
                         let chosen = model.state.chosen
                         for id in chosen where model.draftNotes[id] != nil { model.flush(id) }
                         do {
@@ -543,8 +543,8 @@ struct BatchBar: View {
                 }
             } label: { Text("批量操作") }
             Divider().frame(height: 16)
-            ToolbarIconButton("删除所选项", "trash") { model.requestDelete(model.selected) }
-            ToolbarIconButton("结束多选", "xmark.circle") { model.select(model.state.focus) }
+            ToolbarIconButton(String(localized: "删除所选项"), "trash") { model.requestDelete(model.selected) }
+            ToolbarIconButton(String(localized: "结束多选"), "xmark.circle") { model.select(model.state.focus) }
         }.buttonStyle(.plain).padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6).floatingToolbar(radius: 22)
     }
 }

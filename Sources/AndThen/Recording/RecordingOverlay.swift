@@ -85,23 +85,17 @@ enum RecordingPlacement {
 }
 
 struct RecordingSetupBar: View {
-    @Bindable var draft: RecordingDraft
-    let screen: CaptureScreen
-    let bounds: CGRect
-    let ownerPID: pid_t?
+    let setup: RecordingSetup
+    @ObservedObject var commands: RecordingCommands
     let onMessage: (String) -> Void
     let onCancel: () -> Void
-    let onStart: (RecordingPlan, URL) -> Void
-
-    private var plan: RecordingPlan? {
-        var owners: [CGWindowID: pid_t] = [:]
-        if let id = draft.window?.id, let ownerPID { owners[id] = ownerPID }
-        return draft.plan(for: screen, bounds: bounds, owners: owners)
-    }
+    private var screen: CaptureScreen { setup.screen }
+    private var draft: RecordingDraft { setup.draft }
+    private var plan: RecordingPlan? { setup.plan() }
 
     private var target: some View {
         HStack(spacing: 3) {
-            ToolbarIconButton("返回截图", "chevron.backward", shortcut: "Esc", action: onCancel)
+            ToolbarIconButton(String(localized: "返回截图"), "chevron.backward", shortcut: "Esc", action: onCancel)
                 .keyboardShortcut(.cancelAction)
             if let plan {
                 let pixels = plan.outputPixels
@@ -124,26 +118,22 @@ struct RecordingSetupBar: View {
         }
     }
 
-    private func begin() {
-        if let plan { draft.begin(plan, onStart: onStart) }
-    }
-
     private var controls: some View {
         HStack(spacing: 3) {
             Group {
-                ToolbarIconButton("系统声音", draft.system ? "speaker.wave.2.fill" : "speaker.slash", selected: draft.system) {
+                ToolbarIconButton(String(localized: "系统声音"), draft.system ? "speaker.wave.2.fill" : "speaker.slash", selected: draft.system) {
                     draft.system.toggle()
                 }
-                ToolbarIconButton(draft.denied ? "打开麦克风设置…" : "麦克风",
+                ToolbarIconButton(draft.denied ? String(localized: "打开麦克风设置…") : String(localized: "麦克风"),
                                   draft.denied ? "mic.badge.xmark" : draft.mic ? "mic.fill" : "mic.slash",
                                   selected: draft.mic) {
                     draft.toggleInlineMic(onMessage: onMessage)
                 }.disabled(draft.requesting != nil)
-                ToolbarIconButton("录制光标", draft.showsCursor ? "cursorarrow" : "cursorarrow.slash",
+                ToolbarIconButton(String(localized: "录制光标"), draft.showsCursor ? "cursorarrow" : "cursorarrow.slash",
                                   selected: draft.showsCursor) {
                     draft.showsCursor.toggle()
                 }
-                ToolbarIconButton("包含贴窗", draft.include ? "pin.fill" : "pin.slash", selected: draft.include) {
+                ToolbarIconButton(String(localized: "包含贴窗"), draft.include ? "pin.fill" : "pin.slash", selected: draft.include) {
                     draft.include.toggle()
                 }
                 ToolbarIconButton(draft.folderError ?? draft.destination.path, draft.folderError == nil ? "folder" : "folder.badge.questionmark") {
@@ -151,9 +141,8 @@ struct RecordingSetupBar: View {
                 }
                 .accessibilityLabel("更改本次录屏的保存位置")
             }.disabled(draft.checking != nil)
-            RecordingSnapshotButton(draft: draft, plan: plan)
-                .disabled(draft.checking != nil)
-            Button(action: begin) {
+            RecordingSnapshotButton(commands: commands)
+            Button(action: commands.toggleRecording) {
                 HStack(spacing: 5) {
                     Group {
                         if draft.checking != nil { ProgressView().controlSize(.small) }
@@ -163,8 +152,8 @@ struct RecordingSetupBar: View {
                 }
             }
             .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.red)
-            .modifier(RecordingToggleShortcut(shortcuts: draft.recordingShortcuts, title: "开始录制", action: begin))
-            .disabled(plan == nil || draft.requesting != nil || draft.checking != nil)
+            .toolbarTooltip(String(localized: "开始录制"), shortcut: commands.toggle?.description ?? "")
+            .disabled(!commands.canToggle)
             .padding(.leading, 3)
         }
     }
@@ -188,7 +177,7 @@ struct RecordingSetupBar: View {
             if let message { onMessage(message) }
         }
         .onChange(of: draft.denied) { _, denied in
-            if denied { onMessage(RecordingIssue.mic.localizedDescription + "再点麦克风可打开系统设置。") }
+            if denied { onMessage(RecordingIssue.mic.localizedDescription + String(localized: "再点麦克风可打开系统设置。")) }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             draft.checkMic()
@@ -196,80 +185,20 @@ struct RecordingSetupBar: View {
     }
 }
 
-/// Each bar gets its own channel, so a closing chooser cannot respond to
-/// shortcuts intended for the recording that replaces it.
-@MainActor final class RecordingShortcuts: ObservableObject {
-    @Published var snapshot: Shortcut?
-    @Published var toggle: Shortcut?
-    let snapshotPresses = PassthroughSubject<Void, Never>()
-    let togglePresses = PassthroughSubject<Void, Never>()
-}
-
-struct RecordingToggleShortcut: ViewModifier {
-    @Environment(\.isEnabled) private var enabled
-    @ObservedObject var shortcuts: RecordingShortcuts
-    let title: String
-    let action: () -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .toolbarTooltip(title, shortcut: shortcuts.toggle?.description ?? "")
-            .onReceive(shortcuts.togglePresses) { if enabled { action() } }
-    }
-}
-
 struct RecordingSnapshotButton: View {
-    private enum Phase { case ready, capturing, saved }
-    @State private var state = Phase.ready
-    @Environment(\.isEnabled) private var enabled
-    @ObservedObject private var shortcut: RecordingShortcuts
-    private let action: (() async -> Bool)?
-
-    init(shortcut: RecordingShortcuts, action: @escaping () async -> Bool) {
-        self.shortcut = shortcut
-        self.action = action
-    }
-
-    init(draft: RecordingDraft, plan: RecordingPlan?) {
-        shortcut = draft.recordingShortcuts
-        if let plan, let snapshot = draft.onSnapshot {
-            action = { await snapshot(plan) }
-        } else {
-            action = nil
-        }
-    }
-
-    private func takeSnapshot() {
-        guard enabled, let action, state != .capturing else { return }
-        state = .capturing
-        Task.immediate { state = await action() ? .saved : .ready }
-    }
+    @ObservedObject var commands: RecordingCommands
 
     var body: some View {
-        ToolbarIconButton("截取当前范围并保存到资料库", state == .saved ? "checkmark" : "camera",
-                          selected: state == .saved, shortcut: shortcut.snapshot?.description ?? "",
-                          action: takeSnapshot)
-        .disabled(action == nil || state == .capturing)
-        .onReceive(shortcut.snapshotPresses) { takeSnapshot() }
-        .task(id: state) {
-            guard state == .saved else { return }
-            try? await Task.sleep(for: .milliseconds(850))
-            if !Task.isCancelled, state == .saved { state = .ready }
-        }
+        ToolbarIconButton(String(localized: "截取当前范围并保存到资料库"), commands.saved ? "checkmark" : "camera",
+                          selected: commands.saved, shortcut: commands.snapshot?.description ?? "",
+                          action: commands.takeSnapshot)
+            .disabled(!commands.canSnapshot)
     }
-}
-
-@MainActor @Observable final class RecordingProgress {
-    let recordingShortcuts = RecordingShortcuts()
-    var status = "准备录制…"
-    var saving = false
-    var canSnapshot = false
 }
 
 struct RecordingStopBar: View {
     let progress: RecordingProgress
-    let snapshot: () async -> Bool
-    let stop: () -> Void
+    @ObservedObject var commands: RecordingCommands
 
     var body: some View {
         HStack(spacing: 8) {
@@ -279,9 +208,8 @@ struct RecordingStopBar: View {
             }.frame(width: 16, height: 16)
             Text(verbatim: progress.status).font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1).frame(width: 119, alignment: .leading)
-            RecordingSnapshotButton(shortcut: progress.recordingShortcuts, action: snapshot)
-                .disabled(progress.saving || !progress.canSnapshot)
-            Button(action: stop) {
+            RecordingSnapshotButton(commands: commands)
+            Button(action: commands.toggleRecording) {
                 Label("停止", systemImage: "stop.fill")
                     .font(.callout.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 12).frame(height: 30)
@@ -289,8 +217,8 @@ struct RecordingStopBar: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .modifier(RecordingToggleShortcut(shortcuts: progress.recordingShortcuts, title: "停止录制", action: stop))
-            .disabled(progress.saving)
+            .toolbarTooltip(String(localized: "停止录制"), shortcut: commands.toggle?.description ?? "")
+            .disabled(!commands.canToggle)
         }
         .padding(.leading, 13).padding(.trailing, 5).frame(height: 40)
         .floatingToolbar(radius: 20)

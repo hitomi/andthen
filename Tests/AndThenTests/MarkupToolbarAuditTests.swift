@@ -105,8 +105,8 @@ import XCTest
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = CapturePreferences(defaults: defaults)
-        XCTAssertNil(prefs.bind("矩形", to: "H"))
-        XCTAssertNil(prefs.bind("文字", to: ""))
+        XCTAssertNil(prefs.bind(.tool(.rectangle), to: "H"))
+        XCTAssertNil(prefs.bind(.tool(.text), to: ""))
         let buffer = try CaptureBitmap.context(CGSize(width: 300, height: 180))
         let canvas = MarkupCanvas(image: try XCTUnwrap(buffer.makeImage()))
         canvas.tool = .mosaic

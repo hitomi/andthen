@@ -116,7 +116,7 @@ extension SettingsWindowTests {
             XCTAssertEqual(reopened.toolbarTools(compact: false), [.text, .rectangle, .oval, .arrow, .pen, .mask])
             for tool in CaptureTool.allCases { reopened.setIncluded(tool, false) }
             XCTAssertTrue(CapturePreferences(defaults: defaults).toolbarTools(compact: false).isEmpty)
-            XCTAssertEqual(reopened.action(key: "T"), "文字")
+            XCTAssertEqual(reopened.action(key: "T"), .tool(.text))
             defaults.set(["选择", "未知", "选择", "矩形", "矩形"], forKey: "capture.tools")
             XCTAssertEqual(CapturePreferences(defaults: defaults).tools, [.select, .rectangle])
         }

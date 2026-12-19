@@ -3,13 +3,13 @@ import Carbon.HIToolbox
 import ImageIO
 
 extension UsageEvent {
-    var hasOriginalFormat: Bool { action == .copy && (payload != nil || format == "原格式") }
+    var hasOriginalFormat: Bool { action == .copy && (payload != nil || format == ClipboardFormat.rich.rawValue) }
 }
 
 extension ContentAction {
     var usesAI: Bool {
         switch self {
-        case .ai, .followUp(.ai, _): true
+        case .chooseAI, .followUp(.ai, _): true
         default: false
         }
     }
@@ -31,7 +31,10 @@ struct PasteContent: Sendable {
     var imageDocument: CaptureDocument? {
         image.map { CaptureDocument(original: $0, composite: $0, markup: masks) }
     }
-    var format: String { image != nil ? "图片" : !files.isEmpty ? "文件" : formats.isEmpty ? "纯文本" : "原格式" }
+    var format: String {
+        let kind: ClipboardFormat = image != nil ? .image : !files.isEmpty ? .files : formats.isEmpty ? .plain : .rich
+        return kind.rawValue
+    }
     var serialized: Data? { formats.isEmpty ? nil : try? PropertyListEncoder().encode(formats) }
     var summary: String {
         if let image { return image.pixelDescription }
@@ -153,12 +156,12 @@ extension LibraryItem {
     var recentCopy: UsageEvent? { events.first { $0.action == .copy } }
     var caption: String {
         if kind != .clipboard {
-            return title.isEmpty ? (text.isEmpty ? "未命名笔记" : String(text.prefix(75))) : title
+            return title.isEmpty ? (text.isEmpty ? String(localized: "未命名笔记") : String(text.prefix(75))) : title
         }
         if !filePaths.isEmpty {
             return filePaths.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、")
         }
-        if imageID != nil { return searchTerms.first ?? "图片" }
+        if imageID != nil { return searchTerms.first ?? String(localized: "图片") }
         return text
     }
     func document(in store: LibraryStore) throws -> CaptureDocument {
@@ -178,7 +181,7 @@ extension Data {
         guard let src = CGImageSourceCreateWithData(self as CFData, nil),
             let attrs = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
             let w = attrs[kCGImagePropertyPixelWidth], let h = attrs[kCGImagePropertyPixelHeight]
-        else { return "图片" }
+        else { return String(localized: "图片") }
         return "\(w) × \(h) px"
     }
 }
@@ -679,7 +682,7 @@ private extension Set where Element == String {
                 action: sent ? .paste : .copy, app: sent ? target?.name : "AndThen", format: value.format,
                 payload: sent ? nil : value.serialized)
             do { try store.appendUsage(id: item.id, event: event) } catch {
-                onMessage("操作已发出，无法保存使用时间。" + error.localizedDescription)
+                onMessage(String(localized: "操作已发出，无法保存使用时间。") + error.localizedDescription)
             }
         }
         if let failure { throw failure }
@@ -712,7 +715,7 @@ private extension Set where Element == String {
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    self?.onMessage("剪贴板记录未保存。" + error.localizedDescription)
+                    self?.onMessage(String(localized: "剪贴板记录未保存。") + error.localizedDescription)
                 }
             }
         }

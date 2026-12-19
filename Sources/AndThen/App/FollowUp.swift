@@ -1,6 +1,17 @@
 import Combine
 import Foundation
 
+extension AITemplate {
+    var displayName: String {
+        if isFree || Self.defaults.contains(self) { return L10n.text(name) }
+        return name
+    }
+}
+
+extension UserScript {
+    var displayName: String { Self.defaults.contains(self) ? L10n.text(name) : name }
+}
+
 /// Keep the definition shown to the user, not just its (editable) display name.
 enum FollowUpAction: Identifiable, Equatable {
     case ai(AITemplate)
@@ -18,12 +29,21 @@ enum FollowUpAction: Identifiable, Equatable {
         case .script(let item): item.name
         }
     }
-    func singleChoice(language: String?) -> ActionParameter? {
-        let fields: [ActionParameter]
+    var displayName: String {
         switch self {
-        case .ai(let item): fields = item.inputs(language: language)
-        case .script(let item): fields = item.parameters ?? []
+        case .ai(let item): item.displayName
+        case .script(let item): item.displayName
         }
+    }
+    func parameters(language: String?) -> [ActionParameter] {
+        switch self {
+        case .ai(let item): item.inputs(language: language)
+        case .script(let item): item.parameters ?? []
+        }
+    }
+
+    func singleChoice(language: String?) -> ActionParameter? {
+        let fields = parameters(language: language)
         guard fields.count == 1, fields.first?.kind == .choice else { return nil }
         return fields.first
     }
@@ -31,7 +51,7 @@ enum FollowUpAction: Identifiable, Equatable {
     var typeName: String {
         switch self {
         case .ai: "AI"
-        case .script: "本地脚本"
+        case .script: String(localized: "本地脚本")
         }
     }
     var symbol: String {
@@ -47,15 +67,16 @@ enum FollowUpAction: Identifiable, Equatable {
     fileprivate var isDefault: Bool {
         switch self {
         case .ai(let item): item.pinned
-        case .script(let item): UserScript.defaultToolbarNames.contains(item.name)
+        case .script(let item): UserScript.defaultToolbarIDs.contains(item.id)
         }
     }
-    func accepts(_ input: AIInput) -> Bool {
+    func accepts(_ value: PasteContent) -> Bool {
         switch self {
         case .ai(let template):
-            return (input.images.isEmpty || template.fields.contains(.image)) && template.allows(input)
+            return template.allows(text: value.isText, imageCount: value.image == nil ? 0 : 1,
+                                   ocr: nil, requireImageField: true)
         case .script(let script):
-            return script.enabled && input.images.isEmpty && input.text != nil
+            return script.enabled && value.isText
         }
     }
 }
@@ -66,23 +87,21 @@ struct FollowUpList {
     var all: [FollowUpAction] { toolbar + other }
 
     func recommended(_ suggestion: ContentSuggestion?) -> [FollowUpAction] {
-        guard case .script(let name) = suggestion else { return [] }
-        let names = name == "整理 JSON" ? [name, "压缩 JSON"] : [name]
-        return names.compactMap { name in
-            all.first {
-                if case .script(let item) = $0 { return item.enabled && item.name == name }
-                return false
-            }
+        guard case .script(let id) = suggestion else { return [] }
+        let ids = id == UserScript.formatJSON.id ? [id, UserScript.compactJSON.id] : [id]
+        // Never promote arbitrary code with a built-in name, even after a replacement.
+        return ids.compactMap { id in
+            guard let original = UserScript.defaults.first(where: { $0.id == id }),
+                  all.contains(.script(original)) else { return nil }
+            return .script(original)
         }
     }
 
     func applicable(to value: PasteContent, suggestion: ContentSuggestion? = nil) -> Self {
         guard value.files.isEmpty else { return Self() }
-        let input = AIInput(text: value.isText ? value.text : nil,
-                            images: value.image.map { [AIImage(data: $0)] } ?? [])
         let first = value.isText ? recommended(suggestion) : []
         let seen = Set(first.map(\.id))
-        func eligible(_ item: FollowUpAction) -> Bool { !seen.contains(item.id) && item.accepts(input) }
+        func eligible(_ item: FollowUpAction) -> Bool { !seen.contains(item.id) && item.accepts(value) }
         return Self(toolbar: first + toolbar.filter(eligible), other: other.filter(eligible))
     }
 }
@@ -104,7 +123,7 @@ struct FollowUpList {
             }
         } catch {
             readable = false
-            issue = "无法读取后续操作顺序，已临时显示默认布局。"
+            issue = String(localized: "无法读取后续操作顺序，已临时显示默认布局。")
         }
         subscription = ai.$templates.combineLatest(scripts.$scripts).sink { [weak self] templates, scripts in
             guard let self else { return }
@@ -147,6 +166,6 @@ struct FollowUpList {
             order = ids
             issue = nil
             refresh()
-        } catch { issue = "未能保存后续操作顺序。请检查资料库后重试。" }
+        } catch { issue = String(localized: "未能保存后续操作顺序。请检查资料库后重试。") }
     }
 }

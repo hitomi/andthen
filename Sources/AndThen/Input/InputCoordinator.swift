@@ -1,3 +1,4 @@
+import AndThenCore
 import AppKit
 import Carbon.HIToolbox
 import Combine
@@ -117,9 +118,9 @@ enum InputKeyPolicy {
 
 enum ContentAction {
     case followUp(FollowUpAction, arguments: [String: String]? = nil)
-    case ai(UUID?)
+    case chooseAI
     case pin, qr
-    case script(String?)
+    case chooseScript
     case note, history, copy
     case copyText(String)
     case open(URL)
@@ -134,6 +135,8 @@ struct ContentSource {
     var anchor: CGRect? = nil
     var copyEventID: UUID? = nil
     var sourceApps: [String] = []
+    enum Entry { case content, shortcut }
+    var entry: Entry = .content
 }
 
 @MainActor final class InputCoordinator: ObservableObject {
@@ -192,7 +195,7 @@ struct ContentSource {
         let request: PastePlan
     }
     private(set) var plainRetry: PlainRetry?
-    @Published var filter = "全部" {
+    @Published var filter: ClipboardCategory = .all {
         didSet {
             guard filter != oldValue, mode == .history else { return }
             resetResults()
@@ -214,12 +217,13 @@ struct ContentSource {
     @Published var remove: Set<UUID> = [] {
         didSet { if remove.isEmpty { clearing = nil } }
     }
-    var historyFiltered: Bool { filter != "全部" || !LibrarySearchText.query(query).isEmpty }
+    var historyFilter: ClipboardFilter { ClipboardFilter(query: query, category: filter) }
+    var historyFiltered: Bool { historyFilter.isFiltered }
     @Published var current: ContentSource?
     private var anchor: CGRect = .zero
     private var copying = false
     private var sending = false
-    var targetName: String { target?.name ?? "原输入位置" }
+    var targetName: String { target?.name ?? String(localized: "原输入位置") }
     var canDisableSelection: Bool {
         guard let bundle = target?.bundle, !bundle.isEmpty else { return false }
         return allowsSelection(in: bundle)
@@ -313,7 +317,7 @@ struct ContentSource {
     func clearHistory(_ scope: ClipboardClear.Scope) {
         guard mode == .history, remove.isEmpty, !sending else { return }
         do {
-            let request = try store.clipboardClear(scope, query: query, category: filter)
+            let request = try store.clipboardClear(scope, filter: historyFilter)
             guard !request.ids.isEmpty else { reload(); return }
             clearing = request
             remove = request.ids
@@ -708,6 +712,24 @@ struct ContentSource {
         guard let text, let current = target.selectedText else { return false }
         return text.utf8.elementsEqual(current.utf8)
     }
+    func shortcutSource(from target: (any PasteDestination)?, anchor: CGRect? = nil) -> ContentSource {
+        close()
+        var source = ContentSource(value: PasteContent(), origin: "快捷键", anchor: anchor, entry: .shortcut)
+        guard let target else { return source }
+        let text = target.selectedText
+        let url = target.documentURL
+        // A browser can replace the selection without changing the focused
+        // element or exposing a range. Never bind that URL to stale text.
+        if let text, target.selectedText?.utf8.elementsEqual(text.utf8) != true {
+            return source
+        }
+        guard target.isCurrent else { return source }
+        source.value.text = text ?? ""
+        source.app = target.name
+        source.url = url
+        return source
+    }
+
     func special() {
         guard !copying else { return }
         let previous = mode == .selection && target?.isCurrent == true ? anchor : nil
@@ -789,7 +811,7 @@ struct ContentSource {
         selected = nil
         eventIDs = [:]
         plainIDs = []
-        filter = "全部"
+        filter = .all
         searching = false
     }
     func prepareMenu(cycle: Shortcut?) throws {
@@ -817,11 +839,11 @@ struct ContentSource {
         let t = InputTarget.pasteTarget(panel: popup)
         close()
         guard let t else {
-            notice.show("没有可用的粘贴目标。可从菜单栏打开剪贴板历史。")
+            notice.show(String(localized: "没有可用的粘贴目标。可从菜单栏打开剪贴板历史。"))
             return
         }
         guard sequence == nil else {
-            notice.show("请先完成或取消当前粘贴队列。")
+            notice.show(String(localized: "请先完成或取消当前粘贴队列。"))
             return
         }
         do {
@@ -836,7 +858,7 @@ struct ContentSource {
             }
             guard !snapshot.isEmpty else {
                 close()
-                notice.show("暂无剪贴板历史")
+                notice.show(String(localized: "暂无剪贴板历史"))
                 return
             }
             popup.show(
@@ -905,7 +927,7 @@ struct ContentSource {
             if pendingHistoryCopy == pending {
                 pendingHistoryCopy = nil
                 needsSelection = true
-                if failure == nil { failure = "未找到本次复制记录，请重新选择。" }
+                if failure == nil { failure = String(localized: "未找到本次复制记录，请重新选择。") }
             }
         }
     }
@@ -979,7 +1001,7 @@ struct ContentSource {
     }
     func planTitle(_ plan: PastePlan) -> String {
         let row = snapshot.first(where: { $0.id == plan.id }) ?? (try? store.item(id: plan.id, withEvents: false))
-        guard let row, row.version == plan.version else { return "此项已删除或变更" }
+        guard let row, row.version == plan.version else { return String(localized: "此项已删除或变更") }
         return row.inputSummary
     }
     func queueAction(_ action: @escaping (InputCoordinator) -> Void) -> () -> Void {
@@ -1009,7 +1031,7 @@ struct ContentSource {
             return
         }
         guard indices.contains(entry.id) else {
-            failure = "请先清除搜索或筛选，再预览这一项。"
+            failure = String(localized: "请先清除搜索或筛选，再预览这一项。")
             return
         }
         failure = nil
@@ -1299,8 +1321,8 @@ struct ContentSource {
         var errorText = sequence.failure
         do { caption = try p.caption(in: store) }
         catch {
-            caption = "暂时无法读取当前项"
-            errorText = "请检查资料库后重试。"
+            caption = String(localized: "暂时无法读取当前项")
+            errorText = String(localized: "请检查资料库后重试。")
         }
         let blocked = !t.isCurrent
         sequenceBlocked = blocked
@@ -1328,7 +1350,7 @@ struct ContentSource {
         do {
             let (x, value) = try content(p)
             try engine.send(value, from: x, to: nil)
-            notice.show("已复制")
+            notice.show(String(localized: "已复制"))
         } catch { notice.show(error.localizedDescription) }
     }
     func act(_ action: ContentAction, _ item: LibraryItem) {
@@ -1387,8 +1409,8 @@ struct ContentSource {
         do {
             try preservePins?(remove)
             if let clearing {
-                guard clearing.ids == remove, clearing.query == query, clearing.category == filter else {
-                    throw LibraryError.conflict("筛选条件已变化，请重新确认删除范围。")
+                guard clearing.ids == remove, clearing.filter == historyFilter else {
+                    throw LibraryError.conflict(String(localized: "筛选条件已变化，请重新确认删除范围。"))
                 }
                 try store.clearClipboard(clearing)
             } else {

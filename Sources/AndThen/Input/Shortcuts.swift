@@ -26,7 +26,7 @@ struct Shortcut: Codable, Hashable, CustomStringConvertible {
             24: "=", 25: "9", 26: "7", 27: "-", 28: "8", 29: "0", 30: "]", 31: "O", 32: "U", 33: "[", 34: "I",
             35: "P", 37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\", 43: ",", 44: "/", 45: "N",
             46: "M",
-            47: ".", 49: "空格", 50: "`", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
+            47: ".", 49: String(localized: "空格"), 50: "`", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
             98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
         ]
         return names[code] ?? ""
@@ -39,9 +39,10 @@ struct Shortcut: Codable, Hashable, CustomStringConvertible {
     var valid: Bool {
         !name.isEmpty && modifiers & UInt32(controlKey | cmdKey | optionKey) != 0
             && modifiers & ~Self.modifierBits == 0
+            && !(code == kVK_Space && modifiers == cmdKey)
             && ![
                 "⌘C", "⌘V", "⇧⌘V", "⌥⇧⌘V", "⌘A", "⌘F", "⌘Z", "⇧⌘Z", "⌘X", "⌘B", "⌘I", "⌘U",
-                "⌘Q", "⌘W", "⌘,", "⌘H", "⌘M", "⌘S", "⌘空格", "⌃Z", "⌃⇧Z",
+                "⌘Q", "⌘W", "⌘,", "⌘H", "⌘M", "⌘S", "⌃Z", "⌃⇧Z",
             ].contains(description)
     }
     static let modifierBits = UInt32(controlKey | cmdKey | optionKey | shiftKey)
@@ -53,7 +54,9 @@ struct Shortcut: Codable, Hashable, CustomStringConvertible {
     }
 }
 
+// Raw values are the stable v1 preference keys, including for pending relaunches.
 enum GlobalAction: String, CaseIterable {
+    var label: String { L10n.text(rawValue) }
     case capture = "截图"
     case special = "专用复制"
     case paste = "快速粘贴"
@@ -142,7 +145,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
         guard let saved = defaults.object(forKey: key) else { return GlobalAction.defaults }
         guard let data = saved as? Data,
               let rows = try? JSONDecoder().decode([String: SavedBinding].self, from: data) else {
-            issues["全局"] = "无法读取已存的快捷键。请重新录入或恢复默认。"
+            issues["全局"] = String(localized: "无法读取已存的快捷键。请重新录入或恢复默认。")
             return [:]
         }
         var result = [String: Shortcut]()
@@ -150,10 +153,28 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             if let shortcut = row.shortcut {
                 result[id] = shortcut
             } else {
-                issues[id] = "无法读取这个快捷键，请重新录入或清除。"
+                issues[id] = String(localized: "无法读取这个快捷键，请重新录入或清除。")
             }
         }
         return result
+    }
+
+    // A newer build may own additional actions. Do not register them or
+    // drop their opaque payload when changing an unrelated shortcut.
+    private func saveBindings() {
+        do {
+            let encoded = try JSONEncoder().encode(configured)
+            if let saved = defaults.data(forKey: key),
+               let rows = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
+               var current = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
+                for (id, value) in rows where !GlobalAction.recognizes(id) { current[id] = value }
+                defaults.set(try JSONSerialization.data(withJSONObject: current), forKey: key)
+            } else {
+                defaults.set(encoded, forKey: key)
+            }
+        } catch {
+            issues["全局"] = String(localized: "无法保存快捷键。")
+        }
     }
 
     func start() {
@@ -170,7 +191,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
                 GetApplicationEventTarget(), shortcutHandler, events.count, &events,
                 Unmanaged.passUnretained(self).toOpaque(), &handler)
             guard status == noErr else {
-                issues["全局"] = "不能安装快捷键处理器（\(status)）"
+                issues["全局"] = String(localized: "不能安装快捷键处理器（\(status)）")
                 return
             }
         }
@@ -197,7 +218,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
         var failures: [String] = []
         for id in GlobalAction.recordingControls {
             if enabled, running, let spec = configured[id] {
-                if !register(id, spec), let issue = issues[id] { failures.append(id + "：" + issue) }
+                if !register(id, spec), let issue = issues[id] { failures.append((GlobalAction(rawValue: id)?.label ?? id) + "：" + issue) }
             } else {
                 release(id)
             }
@@ -269,7 +290,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     }
     @discardableResult private func register(_ id: String, _ spec: Shortcut) -> Bool {
         guard spec.valid else {
-            issues[id] = "请包含 ⌘、⌥ 或 ⌃，并避开常用编辑键。"
+            issues[id] = String(localized: "请包含 ⌘、⌥ 或 ⌃，并避开常用编辑键。")
             return false
         }
         if bindings[id] == spec {
@@ -277,11 +298,11 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             return true
         }
         guard !bindings.values.contains(spec) else {
-            issues[id] = "\(spec) 已绑定其他操作。"
+            issues[id] = String(localized: "\(spec.description) 已绑定其他操作。")
             return false
         }
         guard let ref = acquire(spec) else {
-            issues[id] = "无法注册 \(spec)，请检查系统和其他应用的快捷键。"
+            issues[id] = String(localized: "无法注册 \(spec.description)，请检查系统和其他应用的快捷键。")
             return false
         }
         if !recordingMode, GlobalAction.recordingControls.contains(id) {
@@ -299,9 +320,9 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
     }
     func buttonTitle(_ id: String) -> String {
         if let shortcut = bindings[id] { return shortcut.description }
-        guard let saved = configured[id], saved.valid else { return "未设置" }
+        guard let saved = configured[id], saved.valid else { return String(localized: "未设置") }
         if !recordingMode, GlobalAction.recordingControls.contains(id) { return saved.description }
-        return "\(saved) 未启用"
+        return String(localized: "\(saved.description) 未启用")
     }
 
     func assign(_ id: String, _ value: Shortcut?, rememberCycle: Bool = false) {
@@ -311,8 +332,8 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             // Otherwise it can reclaim a new binding when the app restarts.
             if bindings[id] != value,
                let owner = configured.first(where: { $0.key != id && $0.value == value }) {
-                let name = GlobalAction(rawValue: owner.key)?.rawValue ?? "后续操作"
-                issues[id] = "\(value) 已分配给「\(name)」，请先清除原绑定。"
+                let name = GlobalAction(rawValue: owner.key)?.label ?? String(localized: "后续操作")
+                issues[id] = String(localized: "\(value.description) 已分配给「\(name)」，请先清除原绑定。")
                 return
             }
             guard register(id, value) else { return }
@@ -325,8 +346,8 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             defaults.set(cyclePreference.flatMap { try? JSONEncoder().encode($0) }, forKey: key + ".cycle")
         }
         configured[id] = value
-        defaults.set(try? JSONEncoder().encode(configured), forKey: key)
         issues["全局"] = nil
+        saveBindings()
     }
     /// The first publication may be a fallback after a library load error.
     /// Only remove IDs observed disappearing from a successful settings edit.
@@ -339,7 +360,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
             issues[action] = nil
             if configured.removeValue(forKey: action) != nil { changed = true }
         }
-        if changed { defaults.set(try? JSONEncoder().encode(configured), forKey: key) }
+        if changed { saveBindings() }
     }
     func reset() {
         guard running else { return }
@@ -356,7 +377,7 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
                 acquired.append(ref)
             } else {
                 acquired.forEach { $0.cancel() }
-                issues[action] = "无法恢复 \(spec)，已保留现有快捷键。"
+                issues[action] = String(localized: "无法恢复 \(spec.description)，已保留现有快捷键。")
                 return
             }
         }
@@ -378,15 +399,16 @@ private let shortcutHandler: EventHandlerUPP = { _, event, context in
 struct ShortcutPicker: NSViewRepresentable {
     @ObservedObject var registry: ShortcutRegistry
     let id: String
+    let label: String
     final class Recorder: NSButton {
         var handle: ((Shortcut?) -> Void)?
-        var display = "未设置"
+        var display = String(localized: "未设置")
         private(set) var recording = false
         override var acceptsFirstResponder: Bool { true }
         @objc func begin() {
             guard !recording, let window, window.makeFirstResponder(self) else { return }
             recording = true
-            title = "键入组合键"
+            title = String(localized: "键入组合键")
             // AppKit can retain the first responder while settings is behind
             // another window. Never accept the next keystroke after returning.
             NotificationCenter.default.addObserver(self, selector: #selector(windowResigned),
@@ -454,6 +476,6 @@ struct ShortcutPicker: NSViewRepresentable {
         nsView.display = registry.buttonTitle(id)
         if !nsView.recording { nsView.title = nsView.display }
         nsView.handle = { registry.assign(id, $0) }
-        nsView.setAccessibilityLabel(id + "快捷键")
+        nsView.setAccessibilityLabel(label)
     }
 }

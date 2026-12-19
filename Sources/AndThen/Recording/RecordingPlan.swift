@@ -21,10 +21,10 @@ struct RecordingAudio: Equatable {
     var mic = false
     var label: String {
         switch (system, mic) {
-        case (true, true): return "系统 + 麦克风"
-        case (true, false): return "系统声音"
-        case (false, true): return "麦克风"
-        case (false, false): return "静音"
+        case (true, true): return String(localized: "系统 + 麦克风")
+        case (true, false): return String(localized: "系统声音")
+        case (false, true): return String(localized: "麦克风")
+        case (false, false): return String(localized: "静音")
         }
     }
 }
@@ -33,17 +33,17 @@ enum RecordingIssue: LocalizedError {
     case missing, moved, area, mic, target, folder, stream, privacy, busy, reference, snapshotTimeout
     var errorDescription: String? {
         switch self {
-        case .busy: return "已有录屏任务，请先完成当前录屏。"
-        case .reference: return "贴窗不能作为独立录制窗口，请拖动框选区域。"
-        case .missing: return "目标显示器已断开或显示参数已变化。"
-        case .moved: return "窗口已移出原录制范围。"
-        case .area: return "请在一块屏幕内选择至少 16 × 16 点的区域。"
-        case .mic: return "未获麦克风权限，已关闭麦克风，仍可使用系统声音或静音录制。"
-        case .target: return "窗口已关闭、最小化或无法访问。"
-        case .folder: return "无法写入录屏目录，请在「设置 → 截取」中选择可用目录。"
-        case .stream: return "无法完成录制，请检查磁盘空间和屏幕录制权限。"
-        case .snapshotTimeout: return "获取画面超时，请重试。"
-        case .privacy: return "无法确认录屏中应包含的窗口，请重新选择录制范围。"
+        case .busy: return String(localized: "已有录屏任务，请先完成当前录屏。")
+        case .reference: return String(localized: "贴窗不能作为独立录制窗口，请拖动框选区域。")
+        case .missing: return String(localized: "目标显示器已断开或显示参数已变化。")
+        case .moved: return String(localized: "窗口已移出原录制范围。")
+        case .area: return String(localized: "请在一块屏幕内选择至少 16 × 16 点的区域。")
+        case .mic: return String(localized: "未获麦克风权限，已关闭麦克风，仍可使用系统声音或静音录制。")
+        case .target: return String(localized: "窗口已关闭、最小化或无法访问。")
+        case .folder: return String(localized: "无法写入录屏目录，请在「设置 → 截取」中选择可用目录。")
+        case .stream: return String(localized: "无法完成录制，请检查磁盘空间和屏幕录制权限。")
+        case .snapshotTimeout: return String(localized: "获取画面超时，请重试。")
+        case .privacy: return String(localized: "无法确认录屏中应包含的窗口，请重新选择录制范围。")
         }
     }
 }
@@ -151,7 +151,7 @@ struct RecordingPlan {
         settings.excludesCurrentProcessAudio = true
         settings.sampleRate = 48000
         settings.channelCount = 2
-        settings.streamName = "AndThen · " + kind.rawValue
+        settings.streamName = "AndThen · " + L10n.text(kind.rawValue)
         if kind == .region || (kind == .window && includePins) { settings.sourceRect = sourceRect }
         if kind == .window {
             settings.ignoreShadowsSingleWindow = true
@@ -417,12 +417,12 @@ struct RecordingArtifact: Sendable {
 
     func audioWarning(_ expected: RecordingAudio) -> String? {
         guard expected.mic || expected.system else {
-            if !audioRanges.isEmpty { return "静音录制中检测到音轨，请检查视频。" }
-            return audioIssue == nil ? nil : "视频可播放，但无法确认录制是否静音。"
+            if !audioRanges.isEmpty { return String(localized: "静音录制中检测到音轨，请检查视频。") }
+            return audioIssue == nil ? nil : String(localized: "视频可播放，但无法确认录制是否静音。")
         }
-        if audioIssue == .unavailable { return "视频可播放，但部分音轨未启用或不可读，请检查声音。" }
-        guard !audioRanges.isEmpty else { return "视频可播放，但未检测到所选声音的音轨。" }
-        if audioIssue == .gap { return "视频可播放，但音轨中有缺失片段，请检查声音。" }
+        if audioIssue == .unavailable { return String(localized: "视频可播放，但部分音轨未启用或不可读，请检查声音。") }
+        guard !audioRanges.isEmpty else { return String(localized: "视频可播放，但未检测到所选声音的音轨。") }
+        if audioIssue == .gap { return String(localized: "视频可播放，但音轨中有缺失片段，请检查声音。") }
         // Compare media timestamps in the shared file timeline, allowing AAC
         // priming and normal capture startup latency. Never trim the original.
         if !Self.usable(videoRange) || audioRanges.contains(where: { range in
@@ -430,7 +430,7 @@ struct RecordingArtifact: Sendable {
                 || CMTimeAbsoluteValue(range.start - videoRange.start) > Self.tolerance
                 || CMTimeAbsoluteValue(range.end - videoRange.end) > Self.tolerance
         }) {
-            return "视频可播放，但音轨与画面起止时间不一致，请检查同步。"
+            return String(localized: "视频可播放，但音轨与画面起止时间不一致，请检查同步。")
         }
         return nil
     }

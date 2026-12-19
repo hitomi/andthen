@@ -55,8 +55,12 @@ import XCTest
             draft.kind = .window
             let rect = screen.frame.insetBy(dx: 8, dy: 40)
             draft.window = CaptureWindow(id: 3, frame: rect, isPin: false, ownerPID: 100)
-            let setup = RecordingSetupBar(draft: draft, screen: screen, bounds: rect, ownerPID: 100,
-                                          onMessage: { _ in }, onCancel: {}, onStart: { _, _ in XCTFail() })
+            let bitmap = try XCTUnwrap(CaptureBitmap.context(CGSize(width: 1, height: 1)).makeImage())
+            let scene = FrozenDesktop(displays: [FrozenDisplay(screen: screen, image: bitmap)],
+                                      windows: [try XCTUnwrap(draft.window)])
+            let target = RecordingSetup(draft: draft, desktop: scene, owners: [3: 100], initial: 0)
+            let commands = RecordingCommands(.preview(target, start: { _, _ in XCTFail() }, snapshot: { _ in false }))
+            let setup = RecordingSetupBar(setup: target, commands: commands, onMessage: { _ in }, onCancel: {})
             let panel = ToolPanel()
             let host = NSHostingView(rootView: setup.fixedSize())
             let initial = host.fittingSize

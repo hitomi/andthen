@@ -22,8 +22,8 @@ import XCTest
     func testPickerUsesDisplayedCustomKeyWhenCanvasIsNotFirstResponder() async throws {
         let (owner, editor) = try makeScene()
         defer { owner.cancel() }
-        XCTAssertNil(owner.preferences.bind("马赛克", to: "Q"))
-        XCTAssertNil(owner.preferences.bind("矩形", to: ""))
+        XCTAssertNil(owner.preferences.bind(.tool(.mosaic), to: "Q"))
+        XCTAssertNil(owner.preferences.bind(.tool(.rectangle), to: ""))
         editor.tool = .rectangle
         editor.begin(at: CGPoint(x: 10, y: 10), clicks: 1)
         editor.end(at: CGPoint(x: 50, y: 60), shift: false)

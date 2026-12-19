@@ -109,12 +109,12 @@ extension IntelligenceScriptTests {
         let c = ScriptController(store: try LibraryStore(root: root), runner: runner)
         let initial = UserScript(name: "处理", code: "return input.trim()")
         try c.commit([initial])
-        let missing = c.editor("原文", script: "已删除的脚本")
+        let missing = c.editor("原文", script: UUID())
         XCTAssertNotNil(missing.error)
         missing.run()
         XCTAssertFalse(missing.running)
         XCTAssertEqual(missing.input, "原文")
-        let stale = c.editor("原文", script: initial.name)
+        let stale = c.editor("原文", script: initial.id)
         var disabled = initial
         disabled.enabled = false
         try c.commit([disabled])
@@ -122,7 +122,7 @@ extension IntelligenceScriptTests {
         XCTAssertFalse(stale.running)
         XCTAssertFalse(stale.save())
         XCTAssertEqual(c.scripts, [disabled])
-        let off = c.editor("原文", script: initial.name)
+        let off = c.editor("原文", script: initial.id)
         off.run()
         XCTAssertNotNil(off.error)
         let calls = await runner.calls

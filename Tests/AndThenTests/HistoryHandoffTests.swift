@@ -39,8 +39,8 @@ extension WorkspaceTests {
             XCTAssertEqual(input.plan(active), choice)
             XCTAssertEqual(try input.content(input.plan(active)).1.formats, rich.formats)
             var captured: AIInput?
-            input.onAction = { _, source in captured = try? w.aiMaterial(source) }
-            input.historyCommand(.ai(nil), for: active)()
+            input.onAction = { _, source in captured = try? w.runner.aiMaterial(source) }
+            input.historyCommand(.chooseAI, for: active)()
             XCTAssertEqual(captured?.app, copy.app)
             XCTAssertEqual(captured?.url, copy.url)
             XCTAssertEqual(captured?.text, rich.text)
@@ -54,7 +54,7 @@ extension WorkspaceTests {
             let item = try w.store.saveWithImages(.init(kind: .clipboard, ocr: "e\u{301}"),
                                                   image: QRArtwork(text: "海岸", side: 256).png)
             let source = ContentSource(value: PasteContent(), item: item, origin: "剪贴板")
-            let material = try w.aiMaterial(source)
+            let material = try w.runner.aiMaterial(source)
             let ocr = AITemplate(name: "整理", body: "{{ocr}}")
             let image = AITemplate(name: "看图", body: "{{image}}")
             XCTAssertNoThrow(try material.verifySource(in: w.store, template: ocr))
@@ -71,7 +71,7 @@ extension WorkspaceTests {
             var item = try w.store.saveWithImages(.init(kind: .clipboard, ocr: "示例"),
                                                   image: QRArtwork(text: "海岸", side: 256).png)
             let source = ContentSource(value: PasteContent(), item: item, origin: "剪贴板")
-            let material = try w.aiMaterial(source)
+            let material = try w.runner.aiMaterial(source)
             let volume = try XCTUnwrap(w.store.sealVolume())
             let offline = w.store.root.appendingPathComponent("offline")
             try FileManager.default.moveItem(at: volume.file, to: offline)
@@ -83,7 +83,7 @@ extension WorkspaceTests {
             _ = try w.store.save(item)
             XCTAssertThrowsError(try material.verifySource(in: w.store, template: ocr))
             XCTAssertThrowsError(try material.verifySource(in: w.store, template: .init(body: "{{image}}")))
-            XCTAssertThrowsError(try w.aiMaterial(source))
+            XCTAssertThrowsError(try w.runner.aiMaterial(source))
         }
     }
 
@@ -181,7 +181,7 @@ extension WorkspaceTests {
         try await withWorkspace { w, _ in
             let row = try w.store.saveWithImages(.init(kind: .clipboard),
                 image: QRArtwork(text: "行程", side: 256).png)
-            var input = try w.aiMaterial(.init(value: PasteContent(), item: row, origin: "专用复制"))
+            var input = try w.runner.aiMaterial(.init(value: PasteContent(), item: row, origin: "专用复制"))
             input.ocr = "当日有效"
             input.temporaryOCR = true
             let template = AITemplate(body: "{{ocr}}")

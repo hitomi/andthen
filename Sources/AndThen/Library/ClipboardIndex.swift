@@ -1,3 +1,4 @@
+import AndThenCore
 import Foundation
 
 struct ClipboardClear {
@@ -11,8 +12,7 @@ struct ClipboardClear {
         let eventCount: Int64
     }
     let scope: Scope
-    let query: String
-    let category: String
+    let filter: ClipboardFilter
     fileprivate let entries: [Entry]
     let ids: Set<UUID>
     var orderedIDs: [UUID] { entries.reversed().map(\.id) }
@@ -52,31 +52,31 @@ extension LibraryStore {
         }
     }
 
-    private func clipboardSelection(_ term: String, category: String, args: inout [SQLValue]) -> String {
+    private func clipboardSelection(_ filter: ClipboardFilter, args: inout [SQLValue]) -> String {
         var sql = " FROM records r JOIN ranking k ON k.item=r.id WHERE r.kind='clipboard' "
-        switch category {
-        case "收藏": sql += " AND json_extract(CAST(r.body AS TEXT),'$.favorite') = 1"
-        case "文本": sql += " AND r.fingerprint LIKE 'text:%'"
-        case "文件": sql += " AND r.fingerprint LIKE 'files:%'"
-        case "图片": sql += " AND r.fingerprint LIKE 'image:%'"
-        default: break
+        switch filter.category {
+        case .favorites: sql += " AND json_extract(CAST(r.body AS TEXT),'$.favorite') = 1"
+        case .text: sql += " AND r.fingerprint LIKE 'text:%'"
+        case .files: sql += " AND r.fingerprint LIKE 'files:%'"
+        case .image: sql += " AND r.fingerprint LIKE 'image:%'"
+        case .all: break
         }
-        return sql + " " + searchAdapter.predicate(term, parameters: &args)
+        return sql + " " + searchAdapter.predicate(filter.term, parameters: &args)
     }
 
     /// Freeze menu order independently from the live ranking. Resolve only the
     /// pages being displayed, so opening a menu never reads all rich formats.
-    func clipboardIDs(query: String = "", category: String = "全部", history: Bool = false, limit: Int? = nil) throws
+    func clipboardIDs(query: String = "", category: ClipboardCategory = .all, history: Bool = false, limit: Int? = nil) throws
         -> [UUID]
     {
         try locked {
             if let limit, limit <= 0 { return [] }
-            let term = LibrarySearchText.query(query)
-            if let limit, !history, category == "全部", term.isEmpty {
+            let filter = ClipboardFilter(query: query, category: category)
+            if let limit, !history, !filter.isFiltered {
                 return try recentClipboardIDs(db, limit: limit)
             }
             var args = [SQLValue]()
-            var sql = "SELECT r.id" + clipboardSelection(term, category: category, args: &args)
+            var sql = "SELECT r.id" + clipboardSelection(filter, args: &args)
             sql +=
                 history ? " ORDER BY k.pinned DESC,k.used DESC,r.rowid DESC" : " ORDER BY k.used DESC,r.rowid DESC"
             if let limit {
@@ -95,14 +95,11 @@ extension LibraryStore {
     }
 
     // Capture the entire scope without materializing rich formats or timelines.
-    func clipboardClear(_ scope: ClipboardClear.Scope, query: String, category: String) throws -> ClipboardClear {
+    func clipboardClear(_ scope: ClipboardClear.Scope, filter: ClipboardFilter) throws -> ClipboardClear {
         try locked {
-            let term = LibrarySearchText.query(query)
-            let filtered = category != "全部" || !term.isEmpty
-            guard scope == .all || filtered else { throw LibraryError.conflict("请先筛选剪贴板历史。") }
+            guard scope == .all || filter.isFiltered else { throw LibraryError.conflict(String(localized: "请先筛选剪贴板历史。")) }
             var args = [SQLValue]()
-            let selection = clipboardSelection(scope == .all ? "" : term,
-                                               category: scope == .all ? "全部" : category, args: &args)
+            let selection = clipboardSelection(scope == .all ? ClipboardFilter() : filter, args: &args)
             // A delayed or same-timestamp copy may append an event without
             // advancing lastUsed. Count index entries, never load the payloads.
             let fields = """
@@ -116,12 +113,12 @@ extension LibraryStore {
                                      eventCount: row.integer(5))
             }
             var outside = 0
-            if scope == .all && filtered {
+            if scope == .all && filter.isFiltered {
                 var params = [SQLValue]()
-                let matches = clipboardSelection(term, category: category, args: &params)
+                let matches = clipboardSelection(filter, args: &params)
                 outside = rows.count - Int(try db.scalar("SELECT COUNT(*)" + matches, params))
             }
-            return ClipboardClear(scope: scope, query: query, category: category, entries: rows,
+            return ClipboardClear(scope: scope, filter: filter, entries: rows,
                                   ids: Set(rows.lazy.map(\.id)), outside: outside,
                                   favorites: rows.count(where: \.favorite), pinned: rows.count(where: \.pinned),
                                   revision: recordRevision)
@@ -131,9 +128,9 @@ extension LibraryStore {
     func clearClipboard(_ request: ClipboardClear) throws {
         try locked {
             if request.revision != recordRevision {
-                let live = try clipboardClear(request.scope, query: request.query, category: request.category)
+                let live = try clipboardClear(request.scope, filter: request.filter)
                 guard live.entries == request.entries, live.outside == request.outside else {
-                    throw LibraryError.conflict("剪贴板历史已变化，请重新确认删除范围。")
+                    throw LibraryError.conflict(String(localized: "剪贴板历史已变化，请重新确认删除范围。"))
                 }
             }
             try delete(ids: Array(request.ids))

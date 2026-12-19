@@ -530,9 +530,9 @@ extension WorkspaceTests {
                 LibraryItem(kind: .clipboard, text: "用户登录超时 100%_", favorite: true, pinned: Date()))
             for i in 0..<68 { try w.store.addClipboard(LibraryItem(kind: .clipboard, text: "事件 \(i)")) }
             XCTAssertEqual(try w.store.clipboardIDs(query: "  录超  "), [old.id])
-            XCTAssertEqual(try w.store.clipboardIDs(query: "  %_  ", category: "文本"), [old.id])
-            XCTAssertEqual(try w.store.clipboardIDs(category: "收藏"), [old.id])
-            XCTAssertEqual(try w.store.clipboardIDs(category: "图片"), [])
+            XCTAssertEqual(try w.store.clipboardIDs(query: "  %_  ", category: .text), [old.id])
+            XCTAssertEqual(try w.store.clipboardIDs(category: .favorites), [old.id])
+            XCTAssertEqual(try w.store.clipboardIDs(category: .image), [])
             XCTAssertEqual(try w.store.clipboardIDs(history: true).first, old.id)
             XCTAssertEqual(try w.store.clipboardIDs().last, old.id)
             w.input.mode = .history
@@ -579,8 +579,8 @@ extension WorkspaceTests {
     }
     func testSuggestionsAndSafePlacement() {
         XCTAssertEqual(ContentSuggestion.detect("#ff0088"), .rgb("rgb(255, 0, 136)"))
-        XCTAssertEqual(ContentSuggestion.detect("{\"a\":true}"), .script("整理 JSON"))
-        XCTAssertEqual(ContentSuggestion.detect("SGVsbG8="), .script("Base64 解码"))
+        XCTAssertEqual(ContentSuggestion.detect("{\"a\":true}"), .script(UserScript.formatJSON.id))
+        XCTAssertEqual(ContentSuggestion.detect("SGVsbG8="), .script(UserScript.decodeBase64.id))
         XCTAssertEqual(ContentSuggestion.detect("1700000000"), .time(Date(timeIntervalSince1970: 1_700_000_000)))
         XCTAssertNotNil(ContentSuggestion.detect("hi@example.org"))
         XCTAssertNotNil(ContentSuggestion.detect("https://example.org"))
@@ -829,8 +829,8 @@ extension WorkspaceTests {
             let page = try filter.read(w.store, section: .images, count: 5, through: nil)
             XCTAssertEqual(page.missing[image.id], [volume.number])
             var material: AIInput?
-            w.input.onAction = { _, source in material = try? w.aiMaterial(source) }
-            w.input.act(.ai(nil), image)
+            w.input.onAction = { _, source in material = try? w.runner.aiMaterial(source) }
+            w.input.act(.chooseAI, image)
             let value = try XCTUnwrap(material)
             XCTAssertNil(value.images.first?.data)
             XCTAssertEqual(value.ocr, "登录超时")

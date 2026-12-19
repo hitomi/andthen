@@ -102,13 +102,13 @@ import Darwin
                 return store
             } catch {
                 let alert = NSAlert()
-                alert.messageText = "无法打开资料库"
+                alert.messageText = String(localized: "无法打开资料库")
                 alert.informativeText =
-                    dir.path + "\n" + error.localizedDescription + "\n原有文件将保留。可重试、选择已有资料库或选择空文件夹新建。"
-                alert.addButton(withTitle: "重试")
-                alert.addButton(withTitle: "选择文件夹…")
-                alert.addButton(withTitle: "退出")
-                if previous != nil && previous != dir { alert.addButton(withTitle: "返回上次可用资料库") }
+                    dir.path + "\n" + error.localizedDescription + String(localized: "\n原有文件将保留。可重试、选择已有资料库或选择空文件夹新建。")
+                alert.addButton(withTitle: String(localized: "重试"))
+                alert.addButton(withTitle: String(localized: "选择文件夹…"))
+                alert.addButton(withTitle: String(localized: "退出"))
+                if previous != nil && previous != dir { alert.addButton(withTitle: String(localized: "返回上次可用资料库")) }
                 NSApp.activate(ignoringOtherApps: true)
                 let choice = alert.runModal()
                 switch choice {
@@ -173,7 +173,7 @@ import Darwin
         func key(_ action: GlobalAction, _ symbol: String, to parent: NSMenu = menu) {
             let id = action.rawValue
             let hint = w.keys.bindings[id].map { "      " + $0.description } ?? ""
-            add(id + hint, symbol, to: parent) { w.fire(id) }
+            add(action.label + hint, symbol, to: parent) { w.fire(id) }
         }
         func submenu(_ title: String, _ symbol: String) -> NSMenu {
             let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
@@ -184,50 +184,50 @@ import Darwin
         }
 
         switch recording {
-        case .recording(let stop): add("停止录制", "stop.circle.fill", stop)
+        case .recording(let stop): add(String(localized: "停止录制"), "stop.circle.fill", stop)
         case .saving:
-            menu.addItem(withTitle: "正在保存录屏…", action: nil, keyEquivalent: "").isEnabled = false
+            menu.addItem(withTitle: String(localized: "正在保存录屏…"), action: nil, keyEquivalent: "").isEnabled = false
         case .idle: break
         }
         if warning {
-            add("查看录屏提示", "exclamationmark.triangle") { w.openLibrary(.recordings) }
+            add(String(localized: "查看录屏提示"), "exclamationmark.triangle") { w.openLibrary(.recordings) }
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        add(w.trial ? "临时资料库" : "资料库", "books.vertical") { w.openLibrary() }
+        add(w.trial ? String(localized: "临时资料库") : String(localized: "资料库"), "books.vertical") { w.openLibrary() }
         menu.addItem(.separator())
         key(.capture, "viewfinder")
         if case .idle = recording { key(.record, "record.circle") }
-        add("剪贴板历史", "clock") { w.input.history() }
+        add(String(localized: "剪贴板历史"), "clock") { w.input.history() }
 
-        let pins = submenu("贴窗", "pin")
+        let pins = submenu(String(localized: "贴窗"), "pin")
         key(.pin, "pin", to: pins)
-        add("贴视频…", "video", to: pins) { w.pins.chooseVideo() }
+        add(String(localized: "贴视频…"), "video", to: pins) { w.pins.chooseVideo() }
         pins.addItem(.separator())
         key(.visibility, "eye", to: pins)
-        add("管理贴窗", "square.stack", to: pins) { w.pins.manage() }
+        add(String(localized: "管理贴窗"), "square.stack", to: pins) { w.pins.manage() }
 
-        let more = submenu("更多工具", "ellipsis.circle")
+        let more = submenu(String(localized: "更多工具"), "ellipsis.circle")
         key(.previous, "rectangle.dashed", to: more)
         key(.special, "doc.on.doc", to: more)
         key(.paste, "clipboard", to: more)
-        add("生成二维码…", "qrcode", to: more) { w.generate() }
+        add(String(localized: "生成二维码…"), "qrcode", to: more) { w.generate() }
         more.addItem(.separator())
-        add("后续操作", LibrarySection.followUps.icon, to: more) { w.openLibrary(.followUps) }
-        add("AI 调用历史", "bubble.left.and.bubble.right", to: more) { w.openLibrary(.conversations) }
+        add(String(localized: "后续操作"), LibrarySection.followUps.icon, to: more) { w.openLibrary(.followUps) }
+        add(String(localized: "AI 调用历史"), "bubble.left.and.bubble.right", to: more) { w.openLibrary(.conversations) }
         more.addItem(.separator())
-        add("权限与访问…", "hand.raised", to: more) { w.openPermissions() }
+        add(String(localized: "权限与访问…"), "hand.raised", to: more) { w.openPermissions() }
         if w.trial {
-            add("在访达中查看临时资料库", "folder", to: more) { NSWorkspace.shared.open(w.store.root) }
+            add(String(localized: "在访达中查看临时资料库"), "folder", to: more) { NSWorkspace.shared.open(w.store.root) }
         }
 
         menu.addItem(.separator())
         if w.prefs.record {
-            add("暂停剪贴板记录", "pause.circle") { w.prefs.record = false }
+            add(String(localized: "暂停剪贴板记录"), "pause.circle") { w.prefs.record = false }
         } else {
-            add("开启剪贴板记录", "play.circle") { if !w.prefs.record { w.enableHistory() } }
+            add(String(localized: "开启剪贴板记录"), "play.circle") { if !w.prefs.record { w.enableHistory() } }
         }
-        add("设置…", "gearshape") { w.openSettings() }
-        add("退出 AndThen") { NSApp.terminate(nil) }
+        add(String(localized: "设置…"), "gearshape") { w.openSettings() }
+        add(String(localized: "退出 AndThen")) { NSApp.terminate(nil) }
     }
 
     @objc private func runItem(_ sender: NSMenuItem) {
@@ -250,42 +250,42 @@ import Darwin
             return m
         }
         let app = group("AndThen")
-        app.addItem(withTitle: "关于 AndThen", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: String(localized: "关于 AndThen"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "设置…", action: #selector(settings), keyEquivalent: ",").target = self
+        app.addItem(withTitle: String(localized: "设置…"), action: #selector(settings), keyEquivalent: ",").target = self
         app.addItem(.separator())
-        let services = NSMenu(title: "服务")
+        let services = NSMenu(title: String(localized: "服务"))
         app.addItem(withTitle: services.title, action: nil, keyEquivalent: "").submenu = services
         NSApp.servicesMenu = services
         app.addItem(.separator())
-        app.addItem(withTitle: "隐藏 AndThen", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        app.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: String(localized: "隐藏 AndThen"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: String(localized: "隐藏其他"), action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
             .keyEquivalentModifierMask = [.command, .option]
-        app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(withTitle: String(localized: "全部显示"), action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "退出 AndThen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        let file = group("文件")
-        file.addItem(withTitle: "截图…", action: #selector(takeScreenshot), keyEquivalent: "").target = self
-        file.addItem(withTitle: "录屏…", action: #selector(recordScreen), keyEquivalent: "").target = self
-        file.addItem(withTitle: "贴视频…", action: #selector(pinVideo), keyEquivalent: "").target = self
-        file.addItem(withTitle: "生成二维码…", action: #selector(generateCode), keyEquivalent: "").target = self
+        app.addItem(withTitle: String(localized: "退出 AndThen"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = group(String(localized: "文件"))
+        file.addItem(withTitle: String(localized: "截图…"), action: #selector(takeScreenshot), keyEquivalent: "").target = self
+        file.addItem(withTitle: String(localized: "录屏…"), action: #selector(recordScreen), keyEquivalent: "").target = self
+        file.addItem(withTitle: String(localized: "贴视频…"), action: #selector(pinVideo), keyEquivalent: "").target = self
+        file.addItem(withTitle: String(localized: "生成二维码…"), action: #selector(generateCode), keyEquivalent: "").target = self
         file.addItem(.separator())
-        file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        let edit = group("编辑")
+        file.addItem(withTitle: String(localized: "关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = group(String(localized: "编辑"))
         for (title, name, key) in [
-            ("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"), ("复制", "copy:", "c"),
-            ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a"),
+            (String(localized: "撤销"), "undo:", "z"), (String(localized: "重做"), "redo:", "Z"), (String(localized: "剪切"), "cut:", "x"), (String(localized: "复制"), "copy:", "c"),
+            (String(localized: "粘贴"), "paste:", "v"), (String(localized: "全选"), "selectAll:", "a"),
         ] {
             edit.addItem(withTitle: title, action: Selector(name), keyEquivalent: key)
         }
-        let window = group("窗口")
-        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        window.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        let window = group(String(localized: "窗口"))
+        window.addItem(withTitle: String(localized: "最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: String(localized: "缩放"), action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         window.addItem(.separator())
-        window.addItem(withTitle: "资料库", action: #selector(showLibrary), keyEquivalent: "").target = self
-        window.addItem(withTitle: "管理贴窗", action: #selector(showPins), keyEquivalent: "").target = self
+        window.addItem(withTitle: String(localized: "资料库"), action: #selector(showLibrary), keyEquivalent: "").target = self
+        window.addItem(withTitle: String(localized: "管理贴窗"), action: #selector(showPins), keyEquivalent: "").target = self
         window.addItem(.separator())
-        window.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        window.addItem(withTitle: String(localized: "前置全部窗口"), action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         NSApp.windowsMenu = window
         NSApp.mainMenu = main
     }

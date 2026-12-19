@@ -1,3 +1,4 @@
+import AndThenCore
 import AppKit
 import XCTest
 @testable import AndThen
@@ -102,7 +103,7 @@ final class SearchIntegrityTests: TemporaryRootTestCase {
         _ = try store.addClipboard(LibraryItem(kind: .clipboard, text: "中文", favorite: true))
         for history in [true, false] {
             for query in ["", "  文  "] {
-                for category in ["全部", "收藏", "文本"] {
+                for category in [ClipboardCategory.all, .favorites, .text] {
                     XCTAssertTrue(try store.clipboardIDs(query: query, category: category, history: history, limit: -1).isEmpty)
                 }
             }

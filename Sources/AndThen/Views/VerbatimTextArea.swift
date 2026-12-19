@@ -81,7 +81,7 @@ struct VerbatimTextArea: NSViewRepresentable {
         editor.isAutomaticTextCompletionEnabled = false
         editor.textContainerInset = inset
         editor.font = font
-        editor.setAccessibilityLabel(label ?? (code ? "JavaScript 正文" : readOnly ? "输出" : "输入"))
+        editor.setAccessibilityLabel(label ?? (code ? String(localized: "JavaScript 正文") : readOnly ? String(localized: "输出") : String(localized: "输入")))
         editor.delegate = context.coordinator
         if !readOnly, insertion != nil || styleText != nil {
             insertion?.editor = editor

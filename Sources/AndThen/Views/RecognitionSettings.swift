@@ -11,7 +11,7 @@ import Vision
         let fast: Bool
         let languages: [String]
         let issue: String?
-        var name: String { fast ? "Vision 快速" : "Vision 精确" }
+        var name: String { fast ? String(localized: "Vision 快速") : String(localized: "Vision 精确") }
         var available: Bool { issue == nil }
     }
 
@@ -58,7 +58,7 @@ import Vision
             let languages = try probe(fast)
             let supported = VisionImageReader(fast: fast).availableLanguages(in: languages)
             return Check(fast: fast, languages: supported,
-                         issue: supported.isEmpty ? "系统未提供此模式所需的中文或英文识别语言。" : nil)
+                         issue: supported.isEmpty ? String(localized: "系统未提供此模式所需的中文或英文识别语言。") : nil)
         } catch {
             return Check(fast: fast, languages: [], issue: error.localizedDescription)
         }
@@ -71,8 +71,8 @@ import Vision
 
     var startupMessage: String? {
         guard !startup.available else { return nil }
-        let outcome = current.map { "已沿用「" + $0.name + "」。" } ?? "本次 OCR 不可用。"
-        return "「" + startup.name + "」启动失败。" + outcome + "请查看「设置 → 高级」。"
+        let outcome = current.map { String(localized: "已沿用「\($0.name)」。") } ?? String(localized: "本次 OCR 不可用。")
+        return String(localized: "「\(startup.name)」启动失败。\(outcome)请查看「设置 → 高级」。")
     }
 
     var warnAboutChinese: Bool {
@@ -140,6 +140,6 @@ struct UnavailableTextReader: CaptureImageReading {
     }
 
     struct Unavailable: LocalizedError {
-        var errorDescription: String? { "本地 OCR 不可用，请在「设置」的「高级」面板检查识别模式。" }
+        var errorDescription: String? { String(localized: "本地 OCR 不可用，请在「设置」的「高级」面板检查识别模式。") }
     }
 }

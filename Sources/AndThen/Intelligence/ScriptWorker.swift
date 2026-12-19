@@ -159,9 +159,9 @@ enum ScriptWorker {
 
     private static func run(_ job: ScriptJob) -> ScriptResult {
         guard job.code.utf8.count <= codeLimit, job.inputSize <= outputLimit else {
-            return ScriptResult(error: "输入或脚本过长。")
+            return ScriptResult(error: String(localized: "输入或脚本过长。"))
         }
-        guard let context = JSContext() else { return ScriptResult(error: "无法启动 JavaScriptCore。") }
+        guard let context = JSContext() else { return ScriptResult(error: String(localized: "无法启动 JavaScriptCore。")) }
         context.evaluateScript(prelude)
         // Preserve the original function scope for scripts declaring their own local params.
         var arguments: [Any] = [job.text]
@@ -171,20 +171,20 @@ enum ScriptWorker {
         if let error = context.exception { return exception(error) }
         let value = function?.call(withArguments: arguments)
         if let error = context.exception { return exception(error) }
-        guard let value, value.isString else { return ScriptResult(error: "脚本应通过 return 返回一段文字。") }
+        guard let value, value.isString else { return ScriptResult(error: String(localized: "脚本应通过 return 返回一段文字。")) }
         guard let string = JSValueToStringCopy(context.jsGlobalContextRef, value.jsValueRef, nil) else {
-            return ScriptResult(error: "无法读取脚本结果。")
+            return ScriptResult(error: String(localized: "无法读取脚本结果。"))
         }
         defer { JSStringRelease(string) }
         let length = JSStringGetLength(string)
-        guard length <= outputLimit else { return ScriptResult(error: "脚本输出超过 4 MiB。") }
+        guard length <= outputLimit else { return ScriptResult(error: String(localized: "脚本输出超过 4 MiB。")) }
         if length == 0 { return ScriptResult(text: "") }
         // JS strings may contain unpaired UTF-16 surrogates. Do not silently
         // replace them with U+FFFD before the result reaches a second script.
         guard let raw = JSStringGetCharactersPtr(string),
             let text = String(validating: UnsafeBufferPointer(start: raw, count: length), as: UTF16.self)
-        else { return ScriptResult(error: "脚本结果不是有效的 Unicode 文字。") }
-        guard text.utf8.count <= outputLimit else { return ScriptResult(error: "脚本输出超过 4 MiB。") }
+        else { return ScriptResult(error: String(localized: "脚本结果不是有效的 Unicode 文字。")) }
+        guard text.utf8.count <= outputLimit else { return ScriptResult(error: String(localized: "脚本输出超过 4 MiB。")) }
         return ScriptResult(text: text)
     }
     private static func exception(_ value: JSValue) -> ScriptResult {
@@ -192,15 +192,15 @@ enum ScriptWorker {
         // millions of combining characters, so a Character prefix is not a cap.
         guard let context = value.context,
             let string = JSValueToStringCopy(context.jsGlobalContextRef, value.jsValueRef, nil)
-        else { return ScriptResult(error: "脚本异常，无法读取错误信息。") }
+        else { return ScriptResult(error: String(localized: "脚本异常，无法读取错误信息。")) }
         defer { JSStringRelease(string) }
         let length = JSStringGetLength(string)
         guard let raw = JSStringGetCharactersPtr(string), length > 0 else {
-            return ScriptResult(error: "脚本抛出了空异常。")
+            return ScriptResult(error: String(localized: "脚本抛出了空异常。"))
         }
         let prefix = String(
             decoding: UnsafeBufferPointer(start: raw, count: min(720, length)), as: UTF16.self)
-        return ScriptResult(error: "脚本异常 · " + prefix + (length > 720 ? "…" : ""))
+        return ScriptResult(error: String(localized: "脚本异常 · ") + prefix + (length > 720 ? "…" : ""))
     }
 }
 
@@ -226,12 +226,12 @@ struct ScriptRunner: ScriptExecuting {
     var timeout: TimeInterval = 3
 
     func execute(_ job: ScriptJob) async -> ScriptResult {
-        guard !Task.isCancelled else { return ScriptResult(error: "已停止。") }
+        guard !Task.isCancelled else { return ScriptResult(error: String(localized: "已停止。")) }
         guard job.code.utf8.count <= ScriptWorker.codeLimit else {
-            return ScriptResult(error: "脚本超过 128 KiB。")
+            return ScriptResult(error: String(localized: "脚本超过 128 KiB。"))
         }
         guard job.inputSize <= ScriptWorker.outputLimit else {
-            return ScriptResult(error: "输入超过 4 MiB。")
+            return ScriptResult(error: String(localized: "输入超过 4 MiB。"))
         }
         let worker = ScriptProcess()
         return await withTaskCancellationHandler {
@@ -243,7 +243,7 @@ struct ScriptRunner: ScriptExecuting {
                 }
             }
         } onCancel: {
-            worker.interrupt("已停止。")
+            worker.interrupt(String(localized: "已停止。"))
         }
     }
     private func runProcess(_ worker: ScriptProcess, _ job: ScriptJob) -> ScriptResult {
@@ -262,7 +262,7 @@ struct ScriptRunner: ScriptExecuting {
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         timer.schedule(deadline: .now() + timeout)
-        timer.setEventHandler { worker.interrupt("脚本超时，已终止运行。") }
+        timer.setEventHandler { worker.interrupt(String(localized: "脚本超时，已终止运行。")) }
         timer.resume()
         defer {
             timer.cancel()
@@ -284,15 +284,15 @@ struct ScriptRunner: ScriptExecuting {
             var packet = Data()
             while let part = try reader.read(upToCount: 65536), !part.isEmpty {
                 packet.append(part)
-                if packet.count > ScriptWorker.maximumWireSize { return ScriptResult(error: "脚本输出过长。") }
+                if packet.count > ScriptWorker.maximumWireSize { return ScriptResult(error: String(localized: "脚本输出过长。")) }
             }
             process.waitUntilExit()
             if let message = worker.interruption { return ScriptResult(error: message) }
             if process.terminationStatus == ScriptWorker.memoryExit {
-                return ScriptResult(error: "脚本超出内存限制。")
+                return ScriptResult(error: String(localized: "脚本超出内存限制。"))
             }
-            guard process.terminationStatus == 0 else { return ScriptResult(error: "脚本进程异常退出。") }
+            guard process.terminationStatus == 0 else { return ScriptResult(error: String(localized: "脚本进程异常退出。")) }
             return try JSONDecoder().decode(ScriptResult.self, from: packet)
-        } catch { return ScriptResult(error: worker.interruption ?? "无法运行脚本进程或读取结果。") }
+        } catch { return ScriptResult(error: worker.interruption ?? String(localized: "无法运行脚本进程或读取结果。")) }
     }
 }

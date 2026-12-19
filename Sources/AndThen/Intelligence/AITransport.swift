@@ -25,14 +25,14 @@ struct AIKeychain: AICredentials {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data,
             let key = String(data: data, encoding: .utf8)
-        else { throw AIError("钥匙串读取失败，请检查访问权限。") }
+        else { throw AIError(String(localized: "钥匙串读取失败，请检查访问权限。")) }
         return key
     }
     func write(_ key: String?, serviceID: UUID, endpoint: URL) throws {
         var search = query(serviceID, endpoint)
         guard let key, !key.isEmpty else {
             let status = SecItemDelete(search as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw AIError("钥匙串内的密钥未能移除。") }
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw AIError(String(localized: "钥匙串内的密钥未能移除。")) }
             return
         }
         let attributes = [kSecValueData as String: Data(key.utf8)]
@@ -42,7 +42,7 @@ struct AIKeychain: AICredentials {
             search[kSecValueData as String] = Data(key.utf8)
             status = SecItemAdd(search as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw AIError("钥匙串写入失败，密钥没有保存。") }
+        guard status == errSecSuccess else { throw AIError(String(localized: "钥匙串写入失败，密钥没有保存。")) }
     }
 }
 
@@ -70,9 +70,9 @@ struct AIRequest: Sendable {
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
             CGImageSourceGetCount(source) == 1,
             let destination = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil)
-        else { throw AIError("「\(title)」图片格式不受支持，请先转换为 PNG 或 JPEG。") }
+        else { throw AIError(String(localized: "「\(title)」图片格式不受支持，请先转换为 PNG 或 JPEG。")) }
         CGImageDestinationAddImageFromSource(destination, source, 0, nil)
-        guard CGImageDestinationFinalize(destination) else { throw AIError("无法转换「\(title)」，请检查原件。") }
+        guard CGImageDestinationFinalize(destination) else { throw AIError(String(localized: "无法转换「\(title)」，请检查原件。")) }
         return (encoded as Data, "image/png", true)
     }
 
@@ -83,7 +83,7 @@ struct AIRequest: Sendable {
             if !prompt.before.isEmpty { parts.append(["type": "text", "text": prompt.before]) }
             for image in prompt.images {
                 try Task.checkCancellation()
-                guard let id = image.id, let bytes = images[id] else { throw AIError("缺少图片原件，已停止提交。") }
+                guard let id = image.id, let bytes = images[id] else { throw AIError(String(localized: "缺少图片原件，已停止提交。")) }
                 let part = try Self.wireImage(bytes, title: image.title)
                 parts.append([
                     "type": "image_url", "image_url": ["url": "data:\(part.mime);base64," + part.data.base64EncodedString()],
@@ -128,12 +128,12 @@ struct AIHTTPTransport: AITransport {
     static func check(_ code: Int) throws {
         switch code {
         case 200..<300: break
-        case 300..<400: throw AIError("已拒绝地址重定向。请在设置里填写最终服务地址。")
-        case 401, 403: throw AIError("认证失败，请在设置中检查 API Key。")
-        case 408, 504: throw AIError("服务响应超时，请稍后重试。")
-        case 404, 400, 415, 422: throw AIError("模型或请求格式不受支持，请核对模型名、图片数量和输入长度。")
-        case 429: throw AIError("服务限流，请稍后再试。")
-        default: throw AIError("服务暂时不可用（HTTP \(code)）。")
+        case 300..<400: throw AIError(String(localized: "已拒绝地址重定向。请在设置里填写最终服务地址。"))
+        case 401, 403: throw AIError(String(localized: "认证失败，请在设置中检查 API Key。"))
+        case 408, 504: throw AIError(String(localized: "服务响应超时，请稍后重试。"))
+        case 404, 400, 415, 422: throw AIError(String(localized: "模型或请求格式不受支持，请核对模型名、图片数量和输入长度。"))
+        case 429: throw AIError(String(localized: "服务限流，请稍后再试。"))
+        default: throw AIError(String(localized: "服务暂时不可用（HTTP \(code)）。"))
         }
     }
 
@@ -176,9 +176,9 @@ struct AIHTTPTransport: AITransport {
         func checkedChoice() throws -> Choice? {
             if let failure = error ?? choices?.first?.error {
                 if let status = failure.status { try AIHTTPTransport.check(status) }
-                throw AIError("服务处理失败，请核对模型与输入后重试。")
+                throw AIError(String(localized: "服务处理失败，请核对模型与输入后重试。"))
             }
-            guard let choices else { throw AIError("无法解析服务响应，请核对接口格式。") }
+            guard let choices else { throw AIError(String(localized: "无法解析服务响应，请核对接口格式。")) }
             return choices.first
         }
     }
@@ -197,7 +197,7 @@ struct AIHTTPTransport: AITransport {
         if let key = try credentials.key(serviceID: request.target.serviceID, endpoint: request.target.url),
             !key.isEmpty
         {
-            guard !key.contains(where: \.isNewline) else { throw AIError("密钥格式不正确，请重新输入。") }
+            guard !key.contains(where: \.isNewline) else { throw AIError(String(localized: "密钥格式不正确，请重新输入。")) }
             post.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         }
         try Task.checkCancellation()
@@ -213,9 +213,9 @@ struct AIHTTPTransport: AITransport {
         defer { session.invalidateAndCancel() }
         do {
             let (bytes, response) = try await session.bytes(for: post)
-            guard let http = response as? HTTPURLResponse else { throw AIError("未收到有效的 HTTP 响应。") }
+            guard let http = response as? HTTPURLResponse else { throw AIError(String(localized: "未收到有效的 HTTP 响应。")) }
             if request.target.directAnswer == true, [400, 422].contains(http.statusCode) {
-                throw AIError("服务拒绝了请求。请检查模型和输入。若不支持直接回答，请在 AI 服务中改回「服务默认」并新建会话。")
+                throw AIError(String(localized: "服务拒绝了请求。请检查模型和输入。若不支持直接回答，请在 AI 服务中改回「服务默认」并新建会话。"))
             }
             try Self.check(http.statusCode)
             try await read(bytes, receive: receive)
@@ -223,8 +223,8 @@ struct AIHTTPTransport: AITransport {
             try Task.checkCancellation()
             if let network = error as? URLError {
                 switch network.code {
-                case .timedOut: throw AIError("服务响应超时，请稍后重试。")
-                case .networkConnectionLost: throw AIError("连接中断，已保留收到的片段。")
+                case .timedOut: throw AIError(String(localized: "服务响应超时，请稍后重试。"))
+                case .networkConnectionLost: throw AIError(String(localized: "连接中断，已保留收到的片段。"))
                 default: break
                 }
             }
@@ -240,7 +240,7 @@ struct AIHTTPTransport: AITransport {
         var received = false
         var streaming = false
         var first = true
-        let malformed = AIError("无法解析服务响应，请核对接口格式。")
+        let malformed = AIError(String(localized: "无法解析服务响应，请核对接口格式。"))
         for try await var line in bytes.lines {
             try Task.checkCancellation()
             if first && line.first == "\u{FEFF}" { line.removeFirst() }
@@ -251,7 +251,7 @@ struct AIHTTPTransport: AITransport {
             }
             if line.hasPrefix("event:") {
                 if line.dropFirst(6).trimmingCharacters(in: .whitespaces) == "error" {
-                    throw AIError("服务处理失败，已保留收到的片段。")
+                    throw AIError(String(localized: "服务处理失败，已保留收到的片段。"))
                 }
                 continue
             }
@@ -287,7 +287,7 @@ struct AIHTTPTransport: AITransport {
                 try Task.checkCancellation()
             }
             if let reason = choice.finish_reason {
-                guard reason == "stop" else { throw AIError("回答未完整生成，已保留收到的片段。") }
+                guard reason == "stop" else { throw AIError(String(localized: "回答未完整生成，已保留收到的片段。")) }
                 finished = true
             }
         }
@@ -301,11 +301,11 @@ struct AIHTTPTransport: AITransport {
                 try Task.checkCancellation()
             }
             if let reason = choice?.finish_reason, reason != "stop" {
-                throw AIError("回答未完整生成，已保留收到的片段。")
+                throw AIError(String(localized: "回答未完整生成，已保留收到的片段。"))
             }
             finished = true
         }
-        guard received else { throw AIError("服务没有返回文字内容。") }
-        guard finished else { throw AIError("连接中断，已保留收到的片段。") }
+        guard received else { throw AIError(String(localized: "服务没有返回文字内容。")) }
+        guard finished else { throw AIError(String(localized: "连接中断，已保留收到的片段。")) }
     }
 }

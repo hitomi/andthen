@@ -1,71 +1,46 @@
+import AndThenCore
 import Foundation
 
-struct ActionParameter: Identifiable, Codable, Equatable, Sendable {
-    enum Kind: String, Codable, CaseIterable, Sendable {
-        case choice, text, toggle
-        var label: String {
-            switch self {
-            case .choice: "下拉选项"
-            case .text: "文字"
-            case .toggle: "开关"
-            }
-        }
+typealias ActionParameter = AndThenCore.ActionParameter
+
+extension ActionParameter {
+    // A runtime override can add a custom language. Never translate custom
+    // options or change the value inserted in the actual request.
+    private var languageField: Self? {
+        guard let original = AITemplate.defaults.first?.parameters?.first,
+              id == original.id, key == original.key, kind == original.kind, label == original.label,
+              defaultSource == original.defaultSource, options.starts(with: original.options) else { return nil }
+        return original
     }
 
-    var id = UUID()
-    var key: String
-    var label: String
-    var kind: Kind
-    var options: [String] = []
-    var defaultValue = ""
-    enum DefaultSource: String, Codable, Sendable {
-        case targetLanguage
+    var displayLabel: String { languageField == nil ? label : L10n.text(label) }
+    func displayOption(_ option: String) -> String {
+        languageField?.options.contains(option) == true ? L10n.text(option) : option
     }
-    var defaultSource: DefaultSource?
+}
 
-    var token: String { "{{param." + key + "}}" }
-    var scriptExpression: String { "params." + key }
-
-    static func validate(_ fields: [Self]) throws {
-        guard Set(fields.map(\.key)).count == fields.count, Set(fields.map(\.id)).count == fields.count else {
-            throw AIError("参数标识不能重复。")
-        }
-        for field in fields {
-            guard !field.label.aiTrimmed.isEmpty else { throw AIError("请填写参数名称。") }
-            guard field.key.wholeMatch(of: #/[A-Za-z_][A-Za-z0-9_]*/#) != nil, field.key != "__proto__" else {
-                throw AIError("参数标识请使用英文字母、数字和下划线，不能以数字开头。")
-            }
-            switch field.kind {
-            case .choice:
-                guard !field.options.isEmpty, field.options.allSatisfy({ !$0.aiTrimmed.isEmpty }),
-                      Set(field.options).count == field.options.count, field.options.contains(field.defaultValue)
-                else { throw AIError("请填写不重复的选项，并选择默认值。") }
-            case .toggle:
-                guard ["true", "false"].contains(field.defaultValue) else { throw AIError("请选择开关默认值。") }
-            case .text: break
-            }
+extension ActionParameter.Kind {
+    var label: String {
+        switch self {
+        case .choice: String(localized: "下拉选项")
+        case .text: String(localized: "文字")
+        case .toggle: String(localized: "开关")
         }
     }
+}
 
-    static func values(_ fields: [Self], overrides: [String: String], preview: Bool = false) throws -> [String: String] {
-        try validate(fields)
-        var result = [String: String]()
-        for field in fields {
-            var value = overrides[field.key] ?? field.defaultValue
-            switch field.kind {
-            case .choice:
-                guard field.options.contains(value) else { throw AIError("请重新选择「\(field.label)」。") }
-            case .toggle:
-                guard value == "true" || value == "false" else { throw AIError("请重新设置「\(field.label)」。") }
-            case .text:
-                if value.aiTrimmed.isEmpty {
-                    guard preview else { throw AIError("请填写「\(field.label)」。") }
-                    value = "〔待补充\(field.label)〕"
-                }
-            }
-            result[field.key] = value
+extension ActionParameter.Issue: @retroactive LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .duplicate: String(localized: "参数标识不能重复。")
+        case .missingLabel: String(localized: "请填写参数名称。")
+        case .invalidKey: String(localized: "参数标识请使用英文字母、数字和下划线，不能以数字开头。")
+        case .invalidOptions: String(localized: "请填写不重复的选项，并选择默认值。")
+        case .invalidDefault: String(localized: "请选择开关默认值。")
+        case .invalidChoice(let label): String(localized: "请重新选择「\(label)」。")
+        case .invalidToggle(let label): String(localized: "请重新设置「\(label)」。")
+        case .required(let label): String(localized: "请填写「\(label)」。")
+        case .unknownOverride: String(localized: "参数已变更，请重新选择。")
         }
-        guard overrides.keys.allSatisfy({ result[$0] != nil }) else { throw AIError("参数已变更，请重新选择。") }
-        return result
     }
 }

@@ -97,7 +97,7 @@ struct AISettingsView: View {
                     }
                 }
                 .disabled(settings.targets.isEmpty && settings.defaultModelID == nil)
-                .help(target.map { $0.label + " · " + $0.model.capability } ?? "选择未指定模型的模板使用的默认模型")
+                .help(target.map { $0.label + " · " + $0.model.capability } ?? String(localized: "选择未指定模型的模板使用的默认模型"))
                 HStack {
                     TextField("目标语言", text: $language)
                         .onSubmit(applyLanguage)
@@ -181,17 +181,17 @@ struct AIServiceEditor: View {
     }
     private var modelHint: String {
         switch preset {
-        case .ollama: "本机模型名，如 qwen3.5:0.8b"
-        case .openRouter: "提供方/模型名"
-        case nil: "服务提供的模型名"
+        case .ollama: String(localized: "本机模型名，如 qwen3.5:0.8b")
+        case .openRouter: String(localized: "提供方/模型名")
+        case nil: String(localized: "服务提供的模型名")
         }
     }
     private var keyHint: String {
-        if let old, old.endpoint == service.endpoint { return "留空保留同一地址的密钥" }
+        if let old, old.endpoint == service.endpoint { return String(localized: "留空保留同一地址的密钥") }
         switch preset {
-        case .ollama: return "本机服务可留空"
-        case .openRouter: return "输入 OpenRouter API Key"
-        case nil: return "无认证服务可留空"
+        case .ollama: return String(localized: "本机服务可留空")
+        case .openRouter: return String(localized: "输入 OpenRouter API Key")
+        case nil: return String(localized: "无认证服务可留空")
         }
     }
 
@@ -327,7 +327,7 @@ struct AIServiceEditor: View {
             next.models[i].name = next.models[i].name.aiTrimmed
             if let rawValue = limits[next.models[i].id] {
                 guard let value = Int(rawValue.aiTrimmed), value > 0 else {
-                    throw AIError("第 \(i + 1) 个模型的上下文字符上限必须为正整数。")
+                    throw AIError(String(localized: "第 \(i + 1) 个模型的上下文字符上限必须为正整数。"))
                 }
                 next.models[i].contextCharacters = value
             }
@@ -407,15 +407,15 @@ struct TemplateEditor: View {
 
     private var preview: String {
         let data: [AITemplate.Field: String] = [
-            .text: "A morning by the sea.", .ocr: "沿海步道", .input: "如何裁切？", .app: "Safari", .url: "https://example.org/",
-            .clipboard: "日落 18:25", .language: controller.settings.language,
+            .text: "A morning by the sea.", .ocr: String(localized: "沿海步道"), .input: String(localized: "如何裁切？"), .app: "Safari", .url: "https://example.org/",
+            .clipboard: String(localized: "日落 18:25"), .language: controller.settings.language,
         ]
-        return (try? current.expand(values: data, images: [AIImage(title: "海岸")], arguments: arguments, preview: true).text) ?? "请先修正变量"
+        return (try? current.expand(values: data, images: [AIImage(title: String(localized: "海岸"))], arguments: arguments, preview: true).text) ?? String(localized: "请先修正变量")
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            FollowUpEditorHeader(title: "AI 模板", toggle: "AI 列表置顶", isOn: $draft.current.pinned,
+            FollowUpEditorHeader(title: String(localized: "AI 模板"), toggle: String(localized: "AI 列表置顶"), isOn: $draft.current.pinned,
                                  canSave: dirty && problem == nil) { _ = draft.save(in: controller) }
                 .disabled(composing).padding([.top, .horizontal], 14)
             ScrollView { editor.padding(.horizontal, 14).padding(.vertical, 11) }
@@ -431,14 +431,14 @@ struct TemplateEditor: View {
             }
             Picker("目标模型", selection: $draft.current.modelID) {
                 let target = controller.settings.target(controller.settings.defaultModelID)
-                Text(target.map { "默认 · " + $0.label } ?? "跟随默认模型").tag(UUID?.none)
+                Text(target.map { String(localized: "默认 · ") + $0.label } ?? String(localized: "跟随默认模型")).tag(UUID?.none)
                 if let id = current.modelID, controller.settings.target(id) == nil { Text("模型已不可用").tag(Optional(id)) }
                 ForEach(controller.settings.targets) { target in
                     Text(target.label + " · " + target.model.capability).tag(Optional(target.id))
                 }
             }
             .truncationMode(.middle)
-            .help(controller.settings.target(controller.settings.preferred(current))?.label ?? "选择使用的模型")
+            .help(controller.settings.target(controller.settings.preferred(current))?.label ?? String(localized: "选择使用的模型"))
             if let warning = current.defaultWarning(controller.settings) {
                 Label { Text(warning) } icon: {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -454,7 +454,7 @@ struct TemplateEditor: View {
             let id = current.id
             VerbatimTextArea(
                 text: Binding(get: { current.body }, set: { if id == current.id { draft.current.body = $0 } }),
-                label: "模板正文", inset: .init(width: 6, height: 8),
+                label: String(localized: "模板正文"), inset: .init(width: 6, height: 8),
                 composing: Binding(get: { composing }, set: { if id == current.id { draft.composing = $0 } }),
                 insertion: insertion)
                 .id(current.id)

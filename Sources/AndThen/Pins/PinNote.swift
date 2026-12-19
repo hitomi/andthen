@@ -116,7 +116,7 @@ struct PinNote: View {
         let text = session.state.text ?? ""
         if session.editingNote {
             VerbatimTextArea(text: Binding(get: { session.state.text ?? "" }, set: { session.editNote($0) }),
-                             label: "编辑 Markdown 笔记", inset: .zero, fontSize: session.state.fontSize,
+                             label: String(localized: "编辑 Markdown 笔记"), inset: .zero, fontSize: session.state.fontSize,
                              composing: $session.composingNote, insertion: session.noteInsertion)
                 .focused($focused).onAppear { focused = true }
         } else {

@@ -153,9 +153,9 @@ final class QuickNavigationTests: XCTestCase {
                 LibraryItem(kind: .clipboard, text: "收藏的海岸", favorite: true))
             let other = try input.store.addClipboard(LibraryItem(kind: .clipboard, text: "松树"))
             input.prepareHistory(other.id)
-            input.filter = "收藏"
+            input.filter = .favorites
             XCTAssertEqual(input.active?.id, favorite.id)
-            input.filter = "全部"
+            input.filter = .all
             XCTAssertEqual(input.active?.id, favorite.id)
             input.query = " 松树 "
             input.refresh()

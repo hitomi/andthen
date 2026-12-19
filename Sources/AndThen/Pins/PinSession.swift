@@ -31,7 +31,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     @Published var choosingRegion = false
     @Published var dragBox: CGRect?
     @Published private(set) var sampleSelectionRevision = 0
-    @Published var sourceName = "按 sRGB 预览"
+    @Published var sourceName = String(localized: "按 sRGB 预览")
     @Published var moving = false
     let motionPreferences: PinMotionPreferences
     @Published var customMotionSpeed: Double?
@@ -88,15 +88,15 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     var title: String {
         if let video = state.video { return video.url.lastPathComponent }
         if let text = state.text { return String(text.prefix(48)) }
-        return "贴图 \(imageNumber)"
+        return String(localized: "贴图 \(imageNumber)")
     }
 
     var colorSource: String {
-        if state.sampling.original { return "原图" }
+        if state.sampling.original { return String(localized: "原图") }
         switch state.sampling.effect {
-        case .proof: return "ICC 预览"
-        case .gray: return "灰度预览"
-        case .original: return "当前预览"
+        case .proof: return String(localized: "ICC 预览")
+        case .gray: return String(localized: "灰度预览")
+        case .original: return String(localized: "当前预览")
         }
     }
 
@@ -539,7 +539,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
                 owner?.showSampling(self)
             }, onCanvasReady: { [weak self] canvas in
                 self?.attachEditor(canvas)
-            }), title: "标注贴图", size: CGSize(width: 760, height: 530), min: CGSize(width: 390, height: 280)) {
+            }), title: String(localized: "标注贴图"), size: CGSize(width: 760, height: 530), min: CGSize(width: 390, height: 280)) {
                 [weak self] in
                 guard let self else { return }
                 endEditing()
@@ -587,7 +587,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         guard !shutdownStarted, let document else { throw CaptureError.invalidImage }
         guard editing else { return document }
         guard let editCanvas, !editCanvas.hasUnfinishedEdit else {
-            throw LibraryError.conflict("请先完成当前标注，再使用贴图。")
+            throw LibraryError.conflict(String(localized: "请先完成当前标注，再使用贴图。"))
         }
         return try editCanvas.snapshot()
     }
@@ -686,7 +686,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
             }
             display = preview.display
             guard sampling else { return }
-            sourceName = preview.sourceSpace.flatMap { NSColorSpace(cgColorSpace: $0)?.localizedName } ?? "按 sRGB 预览"
+            sourceName = preview.sourceSpace.flatMap { NSColorSpace(cgColorSpace: $0)?.localizedName } ?? String(localized: "按 sRGB 预览")
             raster = preview.raster
             referenceThumbnail = preview.thumbnail
             refreshPalette()
@@ -746,7 +746,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func chooseProfile(generation: Int? = nil) {
         guard acceptsInspectorAction(generation) else { return }
         let dialog = NSOpenPanel()
-        dialog.title = "选择 ICC 软打样配置"
+        dialog.title = String(localized: "选择 ICC 软打样配置")
         dialog.allowedContentTypes = ["icc", "icm"].compactMap { UTType(filenameExtension: $0) }
         dialog.allowsMultipleSelection = false
         if dialog.runModal() == .OK, acceptsInspectorAction(generation), let path = dialog.url {
@@ -806,7 +806,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func add(_ p: PinSample) {
         guard canUseColors else { return }
         guard raster?.color(at: p) != nil else {
-            owner?.message("不能从遮挡或透明区域取色。")
+            owner?.message(String(localized: "不能从遮挡或透明区域取色。"))
             return
         }
         state.sampling.points.append(p)
@@ -879,7 +879,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         let canvas = editCanvas
         let revision = canvas?.revision
         guard !editing || canvas?.hasUnfinishedEdit == false else {
-            owner?.message("请先完成当前标注，再使用贴图。")
+            owner?.message(String(localized: "请先完成当前标注，再使用贴图。"))
             return
         }
         weak let sampler = raster
@@ -887,11 +887,11 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         let colors = palette ? self.palette : []
         if palette && (choosingRegion || colors.isEmpty) { return }
         do {
-            let destination = try choose(palette ? "AndThen 色板" : "AndThen 贴图")
+            let destination = try choose(palette ? String(localized: "AndThen 色板") : String(localized: "AndThen 贴图"))
             guard !shutdownStarted else { return }
             guard canvas === editCanvas, revision == canvas?.revision, canvas?.hasUnfinishedEdit != true,
                   self.document?.composite == document.composite, self.document?.markup == document.markup else {
-                owner?.message("贴图已更改，请重新导出。")
+                owner?.message(String(localized: "贴图已更改，请重新导出。"))
                 return
             }
             let data: Data
@@ -900,7 +900,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
                 guard canUseColors, !choosingRegion, sampler === raster, current.automatic == settings.automatic,
                       current.labelPalette == settings.labelPalette, current.region == settings.region,
                       current.points == settings.points, colors == self.palette else {
-                    owner?.message("色板已更改，请重新导出。")
+                    owner?.message(String(localized: "色板已更改，请重新导出。"))
                     return
                 }
                 data = try palettePNG()
@@ -955,10 +955,10 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func checkpoint() throws {
         guard !shutdownStarted else { return }
         rememberVideo()
-        if composingNote { throw LibraryError.conflict("请先完成笔记输入。") }
+        if composingNote { throw LibraryError.conflict(String(localized: "请先完成笔记输入。")) }
         if editing, let editCanvas {
             guard !editCanvas.hasUnfinishedEdit else {
-                throw LibraryError.conflict("请先完成正在输入或拖动的标注。")
+                throw LibraryError.conflict(String(localized: "请先完成正在输入或拖动的标注。"))
             }
             if editCanvas.revision > 0, savedDraftRevision != editCanvas.revision {
                 let snapshot = try currentImage()

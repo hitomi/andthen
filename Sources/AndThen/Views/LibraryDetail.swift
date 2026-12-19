@@ -16,8 +16,8 @@ extension LibraryItem {
 private struct MissingOriginals: LocalizedError {
     let numbers: [Int]
     var errorDescription: String? {
-        guard !numbers.isEmpty else { return "未找到原件位置，请在存储管理中检查图片卷。" }
-        return "原件离线，请接回图片卷 " + numbers.map { String(format: "#%03d", $0) }.joined(separator: "、")
+        guard !numbers.isEmpty else { return String(localized: "未找到原件位置，请在存储管理中检查图片卷。") }
+        return String(localized: "原件离线，请接回图片卷 ") + numbers.map { String(format: "#%03d", $0) }.joined(separator: "、")
     }
 }
 
@@ -129,7 +129,7 @@ extension LibraryModel {
             }
             if case .copy = action, current.kind == .clipboard {
                 try workspace.clipboard.send(value, from: current, to: nil)
-                workspace.notice.show("已复制")
+                workspace.notice.show(String(localized: "已复制"))
                 return
             }
             workspace.process(action, source: current.librarySource(value))
@@ -149,7 +149,7 @@ extension LibraryModel {
                 do {
                     try ImageExport.png(
                         CaptureBitmap.png(CaptureBitmap.image(doc.composite)),
-                        name: current.kind == .capture ? current.title : "图片")
+                        name: current.kind == .capture ? current.title : String(localized: "图片"))
                 } catch is CancellationError {}
             }
         }
@@ -187,38 +187,38 @@ struct LibraryActions: View {
     }
     @ViewBuilder private var actions: some View {
         if model.section.gallery && item.isVideo && model.quickVideo == nil {
-            icon("快速播放", "play.fill") { model.playVideo(item) }
+            icon(String(localized: "快速播放"), "play.fill") { model.playVideo(item) }
         }
         if picture && unavailable {
-            icon("查看详情", "info.circle") { model.revealInspector(item) }
-            icon("AI 模板", "sparkles") { model.perform(.ai(nil), item) }
+            icon(String(localized: "查看详情"), "info.circle") { model.revealInspector(item) }
+            icon(String(localized: "AI 模板"), "sparkles") { model.perform(.chooseAI, item) }
         } else if readable {
-            icon("复制", "doc.on.doc") { model.perform(.copy, item, plain: plain) }
+            icon(String(localized: "复制"), "doc.on.doc") { model.perform(.copy, item, plain: plain) }
             if !files {
-                icon("贴屏", "pin") { model.perform(.pin, item) }
+                icon(String(localized: "贴屏"), "pin") { model.perform(.pin, item) }
                 if picture {
-                    icon("编辑标注", "pencil.tip") { model.imageAction(item, .edit) }
-                    icon("取色", "eyedropper") { model.imageAction(item, .sample) }
+                    icon(String(localized: "编辑标注"), "pencil.tip") { model.imageAction(item, .edit) }
+                    icon(String(localized: "取色"), "eyedropper") { model.imageAction(item, .sample) }
                 }
-                icon(picture ? "识别二维码" : "生成二维码", "qrcode") { model.perform(.qr, item) }
-                if picture { icon("AI 模板", "sparkles") { model.perform(.ai(nil), item) } }
+                icon(picture ? String(localized: "识别二维码") : String(localized: "生成二维码"), "qrcode") { model.perform(.qr, item) }
+                if picture { icon(String(localized: "AI 模板"), "sparkles") { model.perform(.chooseAI, item) } }
             } else {
                 if PinController.singleVideo(in: item.filePaths) != nil {
-                    icon("贴视频", "pin") { model.perform(.pin, item) }
+                    icon(String(localized: "贴视频"), "pin") { model.perform(.pin, item) }
                 }
-                icon("复制路径", "link") { model.copyText(item.filePaths.joined(separator: "\n")) }
+                icon(String(localized: "复制路径"), "link") { model.copyText(item.filePaths.joined(separator: "\n")) }
             }
         } else {
-            if item.kind == .recording { icon("贴屏", "pin") { model.perform(.pin, item) } }
-            icon("打开", "arrow.up.right.square") { model.open(item) }
+            if item.kind == .recording { icon(String(localized: "贴屏"), "pin") { model.perform(.pin, item) } }
+            icon(String(localized: "打开"), "arrow.up.right.square") { model.open(item) }
         }
         Divider().frame(height: 16).padding(.horizontal, 4)
         if item.kind != .recording {
-            icon(item.favorite ? "取消收藏" : "收藏", item.favorite ? "star.fill" : "star") {
+            icon(item.favorite ? String(localized: "取消收藏") : String(localized: "收藏"), item.favorite ? "star.fill" : "star") {
                 model.mutate(item.id) { $0.favorite.toggle() }
             }
         }
-        ToolbarMenu("更多操作") {
+        ToolbarMenu(String(localized: "更多操作")) {
             if picture && !unavailable {
                 Button("导出 PNG…") { model.imageAction(item, .export) }
                 Button("重新识别文字") { model.recognize(item) }
@@ -247,7 +247,7 @@ extension LibraryModel {
         workspace.catalog.recognize(item, force: true) { [weak self] result in
             guard let self, active.map(LibraryPictureRequest.init) == request else { return }
             switch result {
-            case .success(let text): workspace.notice.show(text.isEmpty ? "没有识别到文字" : "已更新识别文字")
+            case .success(let text): workspace.notice.show(text.isEmpty ? String(localized: "没有识别到文字") : String(localized: "已更新识别文字"))
             case .failure(is CancellationError): break
             case .failure(let e): self.error = e.localizedDescription
             }
@@ -313,7 +313,7 @@ struct LibraryDetail: View {
                                                     .frame(height: 62)
                                                 Text(hex).font(.system(.caption, design: .monospaced))
                                             }
-                                        }.buttonStyle(.plain).help("复制 " + hex)
+                                        }.buttonStyle(.plain).help(String(localized: "复制 ") + hex)
                                     }
                                 }
                             }
@@ -332,7 +332,8 @@ struct LibraryDetail: View {
                             Color.clear.frame(height: 1)
                         } else {
                             ClipboardPreview(
-                                item: item, store: model.store, event: loadedCopy?.id == copy?.id ? loadedCopy : nil,
+                                item: item, store: model.store, reader: model.workspace.catalog.reader,
+                                event: loadedCopy?.id == copy?.id ? loadedCopy : nil,
                                 plain: plain
                             )
                             .id(item.imageID == nil ? 0 : model.volumeGeneration)
@@ -434,8 +435,8 @@ struct LibraryInspector: View {
                 }
                 if item.kind != .clipboard { Text(item.caption).lineLimit(3).font(.title3.bold()) }
                 if let source = item.sourceApp(for: model.event(item)) { Text(source).textSelection(.enabled) }
-                Text("首次创建  " + item.created.formatted())
-                Text("上次使用  " + item.lastUsed.formatted())
+                Text(String(localized: "首次创建  ") + item.created.formatted())
+                Text(String(localized: "上次使用  ") + item.lastUsed.formatted())
                 if let message = model.offlineText(item.id) {
                     Label(message, systemImage: "externaldrive.badge.exclamationmark")
                     Button("重新检查") { model.volumesChanged() }
@@ -482,7 +483,7 @@ struct LibraryInspector: View {
                                             ? "clipboard"
                                             : event.id == effectiveID ? "checkmark.circle.fill" : "circle")
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text((event.action == .paste ? "粘贴" : "复制") + "  " + (event.app ?? ""))
+                                        Text((event.action == .paste ? String(localized: "粘贴") : String(localized: "复制")) + "  " + (event.app ?? ""))
                                         Text(event.date.formatted(date: .numeric, time: .standard))
                                             .foregroundStyle(.secondary)
                                         if let url = event.url { Text(url).lineLimit(3).font(.caption) }
@@ -562,7 +563,7 @@ extension ThumbnailDecoder {
         let decoded = decodeOriginal(bytes, maxPixels: maxPixels)
         try request.checkRevision(in: store)
         try request.checkAvailability(in: store)
-        guard let decoded else { throw LibraryError.invalid("原图无法解码，请检查图片文件。") }
+        guard let decoded else { throw LibraryError.invalid(String(localized: "原图无法解码，请检查图片文件。")) }
         return decoded
     }
 }
@@ -627,7 +628,7 @@ private struct GalleryPicture: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
                         if let message {
-                            FloatingFeedback(text: message, action: "重新检查", perform: model.volumesChanged)
+                            FloatingFeedback(text: message, action: String(localized: "重新检查"), perform: model.volumesChanged)
                                 .padding(12)
                         }
                     }
@@ -677,12 +678,12 @@ struct LibraryPreview: View {
             if let item = model.active, item.id == model.preview {
                 VStack(spacing: 14) {
                     HStack {
-                        control("关闭预览", "xmark") { model.preview = nil }
+                        control(String(localized: "关闭预览"), "xmark") { model.preview = nil }
                         Text(item.caption).font(.headline).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         HStack(spacing: 8) {
-                            control("上一张", "chevron.left") { model.stepPreview(-1) }
-                            control("下一张", "chevron.right") { model.stepPreview(1) }
+                            control(String(localized: "上一张"), "chevron.left") { model.stepPreview(-1) }
+                            control(String(localized: "下一张"), "chevron.right") { model.stepPreview(1) }
                         }
                     }
                     let request = LibraryPictureRequest(item)
@@ -718,7 +719,7 @@ struct LibraryRemoval: Identifiable {
     let clipboard: ClipboardClear?
 
     var title: String {
-        clipboard == nil ? "删除 \(records.count) 条记录？" : "清空全部 \(records.count) 条剪贴板历史？"
+        clipboard == nil ? String(localized: "删除 \(records.count) 条记录？") : String(localized: "清空全部 \(records.count) 条剪贴板历史？")
     }
 }
 
@@ -753,7 +754,7 @@ struct RemovalView: View {
         var body: some View {
             Text(caption).lineLimit(1).task(id: id) {
                 caption = await Task.detached {
-                    guard let item = try? store.item(id: id) else { return "记录已移除" }
+                    guard let item = try? store.item(id: id) else { return String(localized: "记录已移除") }
                     return String(item.caption.prefix(110)) + " · " + item.created.formatted()
                 }.value
             }

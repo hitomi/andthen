@@ -1,0 +1,6 @@
+[
+  {"steps": [], "confirm": "copyImage"},
+  {"steps": ["copyFailed"], "confirm": "copyImage"},
+  {"steps": ["copyText", "edit"], "confirm": "saveOnly"},
+  {"steps": ["copyText", "copyFailed"], "confirm": "saveOnly"}
+]

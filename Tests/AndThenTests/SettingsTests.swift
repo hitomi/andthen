@@ -142,12 +142,12 @@ extension SettingsTests {
             XCTAssertTrue(capture.includePins)
             capture.includePins = false
             capture.tools = [.mask, .text, .select]
-            XCTAssertNil(capture.bind("取色", to: "P"))
+            XCTAssertNil(capture.bind(.picker, to: "P"))
             capture.presets["海岸"] = CaptureBeauty(gradient: true, padding: 24, ratio: 1)
             let reopened = CapturePreferences(defaults: defaults)
             XCTAssertEqual(reopened.tools, [.mask, .text, .select])
             XCTAssertFalse(reopened.includePins)
-            XCTAssertEqual(reopened.action(key: "P"), "取色")
+            XCTAssertEqual(reopened.action(key: "P"), .picker)
             XCTAssertEqual(reopened.presets["海岸"]?.padding, 24)
             reopened.presets.removeValue(forKey: "海岸")
             XCTAssertNil(CapturePreferences(defaults: defaults).presets["海岸"])

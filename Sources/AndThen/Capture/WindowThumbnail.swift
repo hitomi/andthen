@@ -67,7 +67,7 @@ import AppKit
                                   target: self, action: #selector(WindowThumbnail.clicked))
             button.isBordered = false
             button.imageScaling = .scaleProportionallyUpOrDown
-            button.setAccessibilityLabel("编辑窗口截图")
+            button.setAccessibilityLabel(String(localized: "编辑窗口截图"))
             panel.setFrame(target, display: false)
             panel.contentView = button
             panel.ignoresMouseEvents = false

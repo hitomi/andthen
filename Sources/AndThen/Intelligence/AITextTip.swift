@@ -78,7 +78,7 @@ struct AITextTip: TextTipContent {
                     Divider().frame(height: 14).padding(.horizontal, 3)
                     answerActions
                     expand
-                    icon("关闭", "xmark", action: dismiss)
+                    icon(String(localized: "关闭"), "xmark", action: dismiss)
                 }
                 .padding(.horizontal, 6).padding(.vertical, 4)
             } else {
@@ -88,7 +88,7 @@ struct AITextTip: TextTipContent {
                         review(plan)
                     } else if session.awaitingParameters && !controller.settings.targets.isEmpty {
                         ParameterPrompt(definitions: session.template.inputs(language: controller.settings.language),
-                                        values: $session.arguments, limit: heightLimit, error: session.error, title: "发送") {
+                                        values: $session.arguments, limit: heightLimit, error: session.error, title: String(localized: "发送")) {
                             if active(), session.awaitingParameters { controller.request(session) }
                         }
                     } else if session.awaitingParameters {
@@ -123,16 +123,16 @@ struct AITextTip: TextTipContent {
 
     @ViewBuilder private var answerActions: some View {
         let id = session.history.last?.id
-        icon("复制回答", "doc.on.doc", shortcut: "⇧⌘C") {
+        icon(String(localized: "复制回答"), "doc.on.doc", shortcut: "⇧⌘C") {
             if let turn = actionableTurn, turn.id == id { controller.onCopy?(turn.answer) }
         }
-        icon("贴屏", "pin") {
+        icon(String(localized: "贴屏"), "pin") {
             if let turn = actionableTurn, turn.id == id { controller.pinAction(for: session)?(turn.answer) }
         }
     }
 
     private var expand: some View {
-        icon("展开完整对话", "arrow.up.right", shortcut: "⌘↩") { controller.expand(session) }
+        icon(String(localized: "展开完整对话"), "arrow.up.right", shortcut: "⌘↩") { controller.expand(session) }
     }
 
     private var choices: some View {
@@ -144,16 +144,16 @@ struct AITextTip: TextTipContent {
                     guard active() else { return }
                     controller.runTextAction(template, in: session, askForParameters: true)
                 } label: {
-                    Text(template.name).lineLimit(1).frame(maxWidth: labelWidth).fixedSize()
+                    Text(template.displayName).lineLimit(1).frame(maxWidth: labelWidth).fixedSize()
                         .padding(.horizontal, 8).frame(height: 30).contentShape(Rectangle())
                 }.buttonStyle(FloatingActionStyle())
-                    .help(template.name + " · " + controller.settings.destinationLabel(for: template))
+                    .help(template.displayName + " · " + controller.settings.destinationLabel(for: template))
             }
             Divider().frame(height: 14).padding(.horizontal, 3)
-            icon("自由提问与更多模板", "ellipsis") {
+            icon(String(localized: "自由提问与更多模板"), "ellipsis") {
                 controller.showQuickEditor(session)
             }
-            icon("关闭", "xmark", action: dismiss)
+            icon(String(localized: "关闭"), "xmark", action: dismiss)
         }
         .font(.system(size: 13, weight: .medium))
         .padding(.horizontal, 7).padding(.vertical, 4)
@@ -191,7 +191,7 @@ struct AITextTip: TextTipContent {
                     }
                 }
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-                icon("停止生成", "stop.fill") {
+                icon(String(localized: "停止生成"), "stop.fill") {
                     guard session.busy, !stopping, visibleTurn?.id == runningID else { return }
                     controller.stop(session)
                     // A committed turn ends immediately. Preparation may still be unwinding.
@@ -200,14 +200,14 @@ struct AITextTip: TextTipContent {
             } else if session.review == nil {
                 if actionableTurn != nil { answerActions }
                 if let retryTurn {
-                    icon("按原快照重试", "arrow.clockwise", shortcut: "⌘R") {
+                    icon(String(localized: "按原快照重试"), "arrow.clockwise", shortcut: "⌘R") {
                         guard self.retryTurn?.id == retryTurn.id else { return }
                         controller.request(session, retry: retryTurn)
                     }
                 }
             }
             expand
-            icon("关闭", "xmark", action: dismiss)
+            icon(String(localized: "关闭"), "xmark", action: dismiss)
         }
     }
 
@@ -297,7 +297,7 @@ private extension AITurn {
 
     var tipFailure: String? {
         if let failure, !failure.aiTrimmed.isEmpty { return failure }
-        if status == .complete && !hasAnswerText { return "服务没有返回文字内容。" }
+        if status == .complete && !hasAnswerText { return String(localized: "服务没有返回文字内容。") }
         return nil
     }
 }

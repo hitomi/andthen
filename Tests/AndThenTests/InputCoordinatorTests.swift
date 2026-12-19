@@ -137,7 +137,7 @@ final class InputCoordinatorTests: XCTestCase {
             try input.store.updateDetails(id: hidden.id) { $0.pinned = Date() }
             let other = try input.store.addClipboard(LibraryItem(kind: .clipboard, text: "山顶", favorite: true))
             let note = try input.store.save(LibraryItem(kind: .note, text: "海边"))
-            input.filter = "收藏"
+            input.filter = .favorites
             input.updateQuery(" 海边 ")
             let selection = try XCTUnwrap(input.active?.id)
             XCTAssertLessThan(input.visible.count, rows.count)
@@ -150,7 +150,7 @@ final class InputCoordinatorTests: XCTestCase {
             input.remove = []
             XCTAssertNil(input.clearing)
             XCTAssertEqual(input.active?.id, selection)
-            XCTAssertEqual(input.filter, "收藏")
+            XCTAssertEqual(input.filter, .favorites)
             XCTAssertEqual(input.query, " 海边 ")
             input.clearHistory(.matches)
             XCTAssertEqual(input.remove, Set(rows.map(\.id)))
@@ -206,7 +206,7 @@ final class InputCoordinatorTests: XCTestCase {
             }
             _ = try input.store.addClipboard(LibraryItem(kind: .clipboard, text: "海岸"))
             input.pinCount = { _ in 3 }
-            input.filter = "文本"
+            input.filter = .text
             input.clearHistory(.all)
             XCTAssertEqual(input.clearing?.outside, 5)
             XCTAssertFalse(try input.store.deletionSummary(ids: input.remove).isEmpty)
@@ -230,13 +230,13 @@ final class InputCoordinatorTests: XCTestCase {
                         guard case .pin = action else { return XCTFail() }
                         XCTAssertEqual(source.value.files, [path])
                     } else {
-                        guard case .ai(nil) = action else { return XCTFail() }
+                        guard case .chooseAI = action else { return XCTFail() }
                         XCTAssertEqual(source.value.text, path)
                         XCTAssertNil(source.value.image)
                     }
                     received = true
                 }
-                input.historyCommand(video ? .pin : .ai(nil), for: current)()
+                input.historyCommand(video ? .pin : .chooseAI, for: current)()
                 XCTAssertTrue(received)
             }
             XCTAssertEqual(board.count, 0)
@@ -252,7 +252,7 @@ final class InputCoordinatorTests: XCTestCase {
             input.eventIDs[image.id] = earlier.id
             var received: ContentSource?
             input.onAction = { _, source in received = source }
-            input.act(.ai(nil), image)
+            input.act(.chooseAI, image)
             XCTAssertEqual(received?.item?.id, image.id)
             XCTAssertEqual(received?.item?.ocr, "可检索")
             XCTAssertNil(received?.value.image)
@@ -904,7 +904,7 @@ extension InputCoordinatorTests {
             input.close()
             input.onAction = { _, _ in XCTFail("已收起气泡的回调必须失效") }
             let source = ContentSource(value: PasteContent(text: "旧选文"), origin: "划词", anchor: .zero)
-            input.dispatch(.ai(nil), source)
+            input.dispatch(.chooseAI, source)
             XCTAssertEqual(board.count, 0)
             XCTAssertEqual(board.readCount, 0)
         }

@@ -10,13 +10,13 @@ enum BatchMode: String, CaseIterable, Sendable {
 
     func problem(_ item: LibraryItem) -> String? {
         switch self {
-        case .tag: return item.kind == .recording ? "录屏不支持标签" : nil
+        case .tag: return item.kind == .recording ? String(localized: "录屏不支持标签") : nil
         case .merge:
             guard item.kind != .recording, item.imageID == nil, item.filePaths.isEmpty, !item.text.isEmpty else {
-                return "没有可合并的纯文本"
+                return String(localized: "没有可合并的纯文本")
             }
             return nil
-        case .export, .ai: return item.imageID?.isEmpty == false ? nil : "不是图片记录"
+        case .export, .ai: return item.imageID?.isEmpty == false ? nil : String(localized: "不是图片记录")
         }
     }
 }
@@ -48,33 +48,18 @@ struct BatchSelection: Sendable {
 
     func merged(separator: String) throws -> String {
         guard !items.isEmpty, items.allSatisfy({ BatchMode.merge.problem($0) == nil }) else {
-            throw LibraryError.invalid("请先移除没有纯文本的记录。")
+            throw LibraryError.invalid(String(localized: "请先移除没有纯文本的记录。"))
         }
         return items.map(\.text).joined(separator: separator)
     }
 
     func images() throws -> [AIImage] {
-        guard !items.isEmpty else { throw LibraryError.invalid("请先选择图片记录。") }
+        guard !items.isEmpty else { throw LibraryError.invalid(String(localized: "请先选择图片记录。")) }
         return try items.map { item in
-            guard let id = item.imageID, !id.isEmpty else { throw LibraryError.invalid("请先移除非图片记录。") }
+            guard let id = item.imageID, !id.isEmpty else { throw LibraryError.invalid(String(localized: "请先移除非图片记录。")) }
             return AIImage(
-                id: id, title: item.title.isEmpty ? "图片" : item.title,
+                id: id, title: item.title.isEmpty ? String(localized: "图片") : item.title,
                 sourceRecordID: item.id, sourceVersion: item.version, sourceMarkup: item.markup)
-        }
-    }
-
-    static func offline(_ id: String, store: LibraryStore) throws -> String {
-        let volumes = try store.volumeNumbers(imageID: id)
-        return volumes.isEmpty ? "原图缺失" : "原图离线，请接回卷 " + volumes.map(String.init).joined(separator: "、")
-    }
-
-    /// An old composite can remain readable after a redaction, particularly
-    /// if another clipboard entry refers to the same image bytes.
-    private static func check(_ snapshot: LibraryItem, against latest: LibraryItem?) throws {
-        guard let latest else { throw LibraryError.missingRecord }
-        guard latest.kind == snapshot.kind, latest.version == snapshot.version,
-              latest.imageID == snapshot.imageID, latest.markup == snapshot.markup else {
-            throw LibraryError.conflict("图片已修改，请重新选择后再处理。")
         }
     }
 
@@ -85,9 +70,9 @@ struct BatchSelection: Sendable {
         for item in items where !completed.contains(item.id) {
             guard let id = item.imageID, !id.isEmpty else { continue }
             do {
-                try Self.check(item, against: store.item(id: item.id, withEvents: false))
+                try store.checkExport(item)
                 if let numbers = try availability.missingVolumes(for: [id], in: store) {
-                    issues[item.id] = numbers.isEmpty ? "原图缺失" : "原图离线，请接回卷 " + numbers.map(String.init).joined(separator: "、")
+                    issues[item.id] = numbers.isEmpty ? String(localized: "原图缺失") : String(localized: "原图离线，请接回卷 ") + numbers.map(String.init).joined(separator: "、")
                 }
             } catch { issues[item.id] = error.localizedDescription }
         }
@@ -105,17 +90,10 @@ struct BatchSelection: Sendable {
                                    suffixes: inout [String: Int]) throws -> URL {
         try Task.checkCancellation()
         try folder.check()
-        guard let id = item.imageID else { throw LibraryError.invalid("不是图片记录。") }
-        let data = try store.locked {
-            try check(item, against: store.item(id: item.id, withEvents: false))
-            guard let bytes = try store.image(id: id) else {
-                throw LibraryError.invalid(try offline(id, store: store))
-            }
-            return bytes
-        }
+        let data = try store.exportBytes(for: item)
         guard let fileType = CaptureBitmap.readableType(of: data),
             let preferred = fileType.preferredFilenameExtension
-        else { throw LibraryError.invalid("无法识别图片格式。") }
+        else { throw LibraryError.invalid(String(localized: "无法识别图片格式。")) }
         let forbidden = CharacterSet(charactersIn: "/:").union(.controlCharacters)
         var name = item.title.components(separatedBy: forbidden).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
@@ -129,7 +107,7 @@ struct BatchSelection: Sendable {
         }
         name = String(name.prefix(70))
         while name.utf8.count > 215 { name.removeLast() }
-        if name.isEmpty { name = "图片" }
+        if name.isEmpty { name = String(localized: "图片") }
         let key = name + "." + ext
         var number = suffixes[key] ?? 1
         while number <= 100_000 {
@@ -143,7 +121,7 @@ struct BatchSelection: Sendable {
                 return url
             } catch CocoaError.fileWriteFileExists { number += 1 }
         }
-        throw LibraryError.invalid("同名文件过多，请改选目录。")
+        throw LibraryError.invalid(String(localized: "同名文件过多，请改选目录。"))
     }
 }
 
@@ -198,7 +176,7 @@ struct LibraryBatch: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(mode.rawValue).font(.title2.bold())
+                Text(L10n.text(mode.rawValue)).font(.title2.bold())
                 Text("\(items.count) 条").foregroundStyle(.secondary)
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
@@ -255,7 +233,7 @@ struct LibraryBatch: View {
         }.padding(20).frame(width: 558, height: mode == .merge ? 555 : 450)
             .floatingFeedback(message, progress: busy) { message = "" }
             .floatingFeedback(pending.count < items.count && results.isEmpty && message.isEmpty
-                ? (ordered ? "请先移除不适用的条目。" : "将跳过不适用的记录，结果逐条显示。") : nil,
+                ? (ordered ? String(localized: "请先移除不适用的条目。") : String(localized: "将跳过不适用的记录，结果逐条显示。")) : nil,
                 persistent: true)
             .task { await inspect() }.interactiveDismissDisabled(busy)
             .onChange(of: separator) { updatePreview() }
@@ -270,7 +248,7 @@ struct LibraryBatch: View {
                 LibraryThumbnail(bytes: bytes, maxPixels: 92).frame(width: 46, height: 40)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title.isEmpty ? (item.imageID == nil ? "无标题" : "图片") : title).lineLimit(1)
+                Text(verbatim: title.isEmpty ? (item.imageID == nil ? String(localized: "无标题") : String(localized: "图片")) : title).lineLimit(1)
                 if let result = results[item.id] {
                     Text(result).foregroundStyle(.green).lineLimit(2).help(result)
                 } else if let problem {
@@ -322,7 +300,7 @@ struct LibraryBatch: View {
                 Button("显示目录") {
                     do {
                         try directory.check()
-                        if !NSWorkspace.shared.open(directory.url) { message = "无法显示导出目录。" }
+                        if !NSWorkspace.shared.open(directory.url) { message = String(localized: "无法显示导出目录。") }
                     } catch { message = error.localizedDescription }
                 }.disabled(busy)
             }
@@ -332,7 +310,7 @@ struct LibraryBatch: View {
                 panel.canChooseFiles = false
                 panel.canCreateDirectories = true
                 panel.allowsMultipleSelection = false
-                panel.prompt = "导出"
+                panel.prompt = String(localized: "导出")
                 busy = true
                 panel.begin { result in
                     busy = false
@@ -366,7 +344,7 @@ struct LibraryBatch: View {
                     guard let merged else { return }
                     do {
                         try workspace.clipboard.copyText(merged)
-                        message = "已复制合并文本。"
+                        message = String(localized: "已复制合并文本。")
                     } catch { message = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)
             }.disabled(!ready || merged == nil)
@@ -411,24 +389,24 @@ struct LibraryBatch: View {
         busy = true
         Task {
             for (i, item) in records.enumerated() {
-                message = "正在处理 \(i+1) / \(records.count)"
+                message = String(localized: "正在处理 \(i+1) / \(records.count)")
                 do {
                     let result: String
                     if let exporter {
                         let file = try await exporter.write(item)
                         directory = try exporter.destination.get()
-                        result = "已导出 · " + file.lastPathComponent
+                        result = String(localized: "已导出 · ") + file.lastPathComponent
                     } else {
                         try await Task.detached(priority: .userInitiated) {
                             try BatchSelection.add(tags, to: item.id, store: store)
                         }.value
-                        result = "标签已添加"
+                        result = String(localized: "标签已添加")
                     }
                     issues[item.id] = nil
                     results[item.id] = result
                 } catch { issues[item.id] = error.localizedDescription }
             }
-            message = "成功 \(results.count) 条，失败 \(issues.count) 条，跳过 \(items.count-results.count-issues.count) 条。"
+            message = String(localized: "成功 \(results.count) 条，失败 \(issues.count) 条，跳过 \(items.count-results.count-issues.count) 条。")
             busy = false
         }
     }
@@ -446,7 +424,7 @@ struct LibraryBatch: View {
                     _ = try store.save(note)
                 }.value
                 noteSaved = true
-                message = "已保存为新笔记。"
+                message = String(localized: "已保存为新笔记。")
             } catch { message = error.localizedDescription }
         }
     }

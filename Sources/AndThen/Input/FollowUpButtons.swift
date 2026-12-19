@@ -10,19 +10,19 @@ struct FollowUpButtons: View {
 
     private func description(_ item: FollowUpAction) -> String {
         if case .ai(let template) = item, let destination = input.templateDestination(template.id) {
-            return item.name + " · AI · " + destination
+            return item.displayName + " · AI · " + destination
         }
-        return item.name + " · " + item.typeName
+        return item.displayName + " · " + item.typeName
     }
 
     @ViewBuilder private func choices(_ field: ActionParameter, for item: FollowUpAction) -> some View {
-        Section(field.label) {
+        Section(field.displayLabel) {
             ForEach(field.options, id: \.self) { option in
                 Button(action: command(.followUp(item, arguments: [field.key: option]))) {
                     if option == field.defaultValue {
-                        Label(option, systemImage: "checkmark")
+                        Label(field.displayOption(option), systemImage: "checkmark")
                     } else {
-                        Text(verbatim: option)
+                        Text(verbatim: field.displayOption(option))
                     }
                 }
             }
@@ -32,7 +32,7 @@ struct FollowUpButtons: View {
     private func label(_ item: FollowUpAction) -> some View {
         HStack(spacing: 4) {
             Image(systemName: item.symbol).font(.system(size: 12, weight: .medium))
-            Text(verbatim: item.name).lineLimit(1).frame(maxWidth: 116)
+            Text(verbatim: item.displayName).lineLimit(1).frame(maxWidth: 116)
         }.padding(.horizontal, 4).frame(height: 30).contentShape(Rectangle())
     }
 
@@ -45,7 +45,7 @@ struct FollowUpButtons: View {
                     Button(action: command(.followUp(item))) { label(item) }.toolbarTooltip(description(item))
                 }
             }
-            .accessibilityLabel(item.typeName + "，" + item.name)
+            .accessibilityLabel(item.typeName + "，" + item.displayName)
         }
     }
 
@@ -62,7 +62,7 @@ struct FollowUpButtons: View {
                 }
             }
         }
-        Button("更多 AI 选项…", systemImage: "sparkles", action: command(.ai(nil)))
+        Button("更多 AI 选项…", systemImage: "sparkles", action: command(.chooseAI))
         Button("管理后续操作…", systemImage: "slider.horizontal.3", action: manage ?? input.manageFollowUps)
     }
 }
@@ -81,7 +81,7 @@ struct FollowUpStrip: View {
                 let buttons = FollowUpButtons(input: input, list: list, shown: count, manage: manage, command: command)
                 HStack(spacing: 4) {
                     buttons
-                    ToolbarMenu("更多后续操作") { buttons.overflow }
+                    ToolbarMenu(String(localized: "更多后续操作")) { buttons.overflow }
                 }.fixedSize()
             }
         }

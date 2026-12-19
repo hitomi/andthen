@@ -1,0 +1,12 @@
+[
+  {"key":"tone","kind":"choice","options":["简体中文","English"],"defaultValue":"简体中文","value":"English","expected":"English"},
+  {"key":"_flag2","kind":"toggle","defaultValue":"false","value":"true","expected":"true"},
+  {"key":"prefix","kind":"text","value":"{{clipboard}}\n\"","expected":"{{clipboard}}\n\""},
+  {"key":"__proto__","kind":"text","value":"hello","error":"invalidKey"},
+  {"key":"constructor","kind":"text","value":"kept","expected":"kept","windowsError":"invalidKey"},
+  {"key":"prototype","kind":"text","value":"kept","expected":"kept","windowsError":"invalidKey"},
+  {"key":"1field","kind":"text","value":"hello","error":"invalidKey"},
+  {"key":"blank","kind":"text","value":" \n","error":"required"},
+  {"key":"choice","kind":"choice","options":["A","B"],"defaultValue":"A","value":"C","error":"invalidChoice"},
+  {"key":"flag","kind":"toggle","defaultValue":"false","value":"yes","error":"invalidToggle"}
+]

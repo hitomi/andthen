@@ -39,7 +39,7 @@ import SwiftUI
             if let draft = comments[id] {
                 guard latest.comment.utf8.elementsEqual(draft.base.utf8) ||
                       latest.comment.utf8.elementsEqual(draft.text.utf8) else {
-                    throw LibraryError.conflict("其他操作已更新备注。草稿仍保留，可先复制，再撤销改动以查看新备注。")
+                    throw LibraryError.conflict(String(localized: "其他操作已更新备注。草稿仍保留，可先复制，再撤销改动以查看新备注。"))
                 }
                 latest.comment = draft.text
             }

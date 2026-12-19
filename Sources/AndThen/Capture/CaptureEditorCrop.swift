@@ -110,16 +110,16 @@ struct CaptureCropActions: View {
     let owner: CaptureController
 
     var body: some View {
-        ToolbarIconButton("恢复完整图片", "arrow.counterclockwise", action: {
+        ToolbarIconButton(String(localized: "恢复完整图片"), "arrow.counterclockwise", action: {
             crop.reset()
             owner.editorWindow?.redraw()
         }).disabled(crop.rect == crop.full)
         Text("\(Int(crop.rect.width)) × \(Int(crop.rect.height)) px")
             .monospacedDigit().font(.callout).foregroundStyle(.secondary)
         Spacer()
-        Button("取消", action: owner.cancelCrop).toolbarTooltip("取消裁剪", shortcut: "Esc")
+        Button("取消", action: owner.cancelCrop).toolbarTooltip(String(localized: "取消裁剪"), shortcut: "Esc")
         Button("应用裁剪", action: owner.applyCrop)
             .buttonStyle(.borderedProminent)
-            .toolbarTooltip("应用裁剪", shortcut: "↵")
+            .toolbarTooltip(String(localized: "应用裁剪"), shortcut: "↵")
     }
 }

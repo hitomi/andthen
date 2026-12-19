@@ -1,0 +1,11 @@
+{
+  "query": "reference",
+  "count": 65,
+  "repeatIndex": 4,
+  "events": [
+    {"app": "Browser", "url": "https://example.invalid/a"},
+    {"app": "Editor", "url": ""}
+  ],
+  "beforeRefresh": "conflict",
+  "remainingAfterRefresh": ["reference note", "other"]
+}

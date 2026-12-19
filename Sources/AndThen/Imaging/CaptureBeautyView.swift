@@ -95,11 +95,11 @@ struct CaptureBeautyView: View {
     }
 
     private static let colors: [(String, CaptureColor, CaptureColor)] = [
-        ("雾蓝", CaptureBeauty().background, CaptureBeauty().second),
-        ("薄荷", .init(red: 0.82, green: 0.96, blue: 0.87), .init(red: 0.29, green: 0.68, blue: 0.72)),
-        ("暮紫", .init(red: 0.94, green: 0.83, blue: 1), .init(red: 0.46, green: 0.52, blue: 0.92)),
-        ("杏色", .init(red: 1, green: 0.93, blue: 0.71), .init(red: 1, green: 0.59, blue: 0.51)),
-        ("墨色", .init(red: 0.26, green: 0.28, blue: 0.33), .init(red: 0.07, green: 0.08, blue: 0.10))
+        (String(localized: "雾蓝"), CaptureBeauty().background, CaptureBeauty().second),
+        (String(localized: "薄荷"), .init(red: 0.82, green: 0.96, blue: 0.87), .init(red: 0.29, green: 0.68, blue: 0.72)),
+        (String(localized: "暮紫"), .init(red: 0.94, green: 0.83, blue: 1), .init(red: 0.46, green: 0.52, blue: 0.92)),
+        (String(localized: "杏色"), .init(red: 1, green: 0.93, blue: 0.71), .init(red: 1, green: 0.59, blue: 0.51)),
+        (String(localized: "墨色"), .init(red: 0.26, green: 0.28, blue: 0.33), .init(red: 0.07, green: 0.08, blue: 0.10))
     ]
 
     private var palette: some View {
@@ -149,7 +149,7 @@ struct CaptureBeautyView: View {
                         }
                     }
                 } label: {
-                    Text(prefs.presets[key] == nil ? "选取预设" : key).lineLimit(1).truncationMode(.middle)
+                    Text(prefs.presets[key] == nil ? String(localized: "选取预设") : key).lineLimit(1).truncationMode(.middle)
                 }
             }
             if enabled {
@@ -162,7 +162,7 @@ struct CaptureBeautyView: View {
         .floatingFeedback(prefs.presetsAvailable ? prefs.presetIssue : nil)
         .overlay(alignment: .top) {
             if !prefs.presetsAvailable, let issue = prefs.presetIssue {
-                FloatingFeedback(text: issue, action: "重新读取预设", perform: prefs.loadPresets).padding(12)
+                FloatingFeedback(text: issue, action: String(localized: "重新读取预设"), perform: prefs.loadPresets).padding(12)
             }
         }
     }
@@ -191,9 +191,9 @@ struct CaptureBeautyView: View {
                     ColorPicker("终点", selection: swatch(\.second), supportsOpacity: false)
                 }
             }
-            slider("边距", \.padding, 320)
-            slider("圆角", \.radius, 120)
-            slider("阴影", \.shadow, 100)
+            slider(String(localized: "边距"), \.padding, 320)
+            slider(String(localized: "圆角"), \.radius, 120)
+            slider(String(localized: "阴影"), \.shadow, 100)
             Divider()
             HStack {
                 TextField("预设名称", text: $name)

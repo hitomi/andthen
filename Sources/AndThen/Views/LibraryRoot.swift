@@ -7,9 +7,9 @@ extension LibraryModel {
     var selectionHint: String? {
         guard !loading, state.chosen.isEmpty, !page.items.isEmpty else { return nil }
         switch section {
-        case .notes: return "选择一条笔记"
-        case .clipboard: return "选择一条剪贴板记录"
-        case .recordings: return "选择一段录屏"
+        case .notes: return String(localized: "选择一条笔记")
+        case .clipboard: return String(localized: "选择一条剪贴板记录")
+        case .recordings: return String(localized: "选择一段录屏")
         default: return nil
         }
     }
@@ -30,16 +30,16 @@ struct LibraryRoot: View {
                     set: { if let value = $0, value != model.section { model.navigate(value) } })
             ) {
                 ForEach(LibrarySection.allCases.prefix(3), id: \.self) { section in
-                    Label(section.rawValue, systemImage: section.icon).tag(section)
+                    Label(section.label, systemImage: section.icon).tag(section)
                 }
                 Section("内容") {
                     ForEach(LibrarySection.allCases.dropFirst(3).filter(\.browsesRecords), id: \.self) { section in
-                        Label(section.rawValue, systemImage: section.icon).tag(section)
+                        Label(section.label, systemImage: section.icon).tag(section)
                     }
                 }
                 Section {
                     ForEach([LibrarySection.followUps, .storage], id: \.self) { section in
-                        Label(section.rawValue, systemImage: section.icon).tag(section)
+                        Label(section.label, systemImage: section.icon).tag(section)
                     }
                 }
             }.listStyle(.sidebar).controlSize(.large)
@@ -51,7 +51,7 @@ struct LibraryRoot: View {
                             Label("设置", systemImage: "gearshape")
                         }
                         Spacer()
-                        ToolbarMenu("更多工具", symbol: "ellipsis.circle") {
+                        ToolbarMenu(String(localized: "更多工具"), symbol: "ellipsis.circle") {
                             Button("导入图片…") { model.importImages() }
                             Button("新建笔记") { model.newNote() }
                             Button("新建对话") { model.navigate(.conversations, id: ai.newDraft()) }
@@ -60,8 +60,8 @@ struct LibraryRoot: View {
                             Menu("清空一类历史") {
                                 ForEach(ItemKind.allCases, id: \.self) { kind in
                                     Button(
-                                        LibrarySection.category(LibraryItem(kind: kind)).rawValue
-                                            + (kind == .capture ? "（仅截图）" : "") + "…"
+                                        kind == .capture ? String(localized: "图片（仅截图）…")
+                                            : LibrarySection.category(LibraryItem(kind: kind)).label + "…"
                                     ) { model.requestClear(kind) }
                                 }
                             }
@@ -108,7 +108,7 @@ struct LibraryRoot: View {
                         }
                 }
             }
-            .navigationTitle(model.section.rawValue)
+            .navigationTitle(model.section.label)
             .toolbar { tools }
         }
         .onChange(of: ai.drafts.map(\.id)) { _, _ in if model.section == .conversations { model.reload() } }
@@ -265,7 +265,7 @@ struct LibraryRoot: View {
                     } else {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     }
-                    TextField("搜索" + model.section.rawValue, text: $model.state.filter.query)
+                    TextField("搜索\(model.section.label)", text: $model.state.filter.query)
                         .focused($searching).textFieldStyle(.plain)
                     if !model.state.filter.query.isEmpty {
                         Button {
@@ -303,8 +303,9 @@ struct LibraryFilters: View {
             }
             if model.section == .conversations {
                 Picker("调用状态", selection: $model.state.filter.status) {
-                    ForEach(["", "生成中", "已完成", "已停止", "失败", "已中断"], id: \.self) {
-                        Text($0.isEmpty ? "全部" : $0).tag($0)
+                    Text("全部").tag(nil as AITurn.Status?)
+                    ForEach(AITurn.Status.allCases, id: \.self) { status in
+                        Text(status.label).tag(Optional(status))
                     }
                 }
             }
@@ -346,9 +347,9 @@ enum ClipboardEmptyState {
 
     var message: String {
         switch self {
-        case .denied: "请先允许 AndThen 读取剪贴板。"
-        case .paused: "在「设置 → 通用」开启自动记录后，复制的内容会保存在这里。"
-        case .recording: "自动记录已开启。试着复制一段文字或一张图片。"
+        case .denied: String(localized: "请先允许 AndThen 读取剪贴板。")
+        case .paused: String(localized: "在「设置 → 通用」开启自动记录后，复制的内容会保存在这里。")
+        case .recording: String(localized: "自动记录已开启。试着复制一段文字或一张图片。")
         }
     }
 
@@ -394,9 +395,9 @@ struct LibraryEmpty: View {
         }
     }
     private func placeholder(filtered: Bool) -> some View {
-        let noMatches = model.section == .conversations ? "没有匹配的对话" : "没有匹配的记录"
+        let noMatches = model.section == .conversations ? String(localized: "没有匹配的对话") : String(localized: "没有匹配的记录")
         return ContentUnavailableView {
-            Label(filtered ? noMatches : "还没有内容", systemImage: filtered ? "magnifyingglass" : model.section.icon)
+            Label(filtered ? noMatches : String(localized: "还没有内容"), systemImage: filtered ? "magnifyingglass" : model.section.icon)
         } actions: {
             if filtered {
                 Button("清除搜索和筛选") { model.state.filter = LibraryFilter() }

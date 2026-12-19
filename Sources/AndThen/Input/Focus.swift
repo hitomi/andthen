@@ -27,20 +27,20 @@ enum InputFailure: LocalizedError {
     case copiedOnly, clipboardChanged, originalFormat
     var errorDescription: String? {
         switch self {
-        case .accessibility: return "尚未取得目标应用的控制权限。可在 AndThen 的「权限与访问」中设置。"
-        case .noTarget: return "原输入位置已关闭或失去焦点。可从剪贴板历史仅复制。"
-        case .noCopy: return "复制期间剪贴板再次变化，或来源与当前应用不符。请重试。"
-        case .copyTimeout: return "没有检测到新的复制内容，请确认原应用允许复制。"
-        case .copyIncomplete: return "剪贴板已更新，但未收到可读内容，请稍后重试。"
-        case .sensitive: return "已跳过受保护的内容。"
-        case .unsupported: return "没有可用的文字、图片或文件引用。"
-        case .clipboard: return "剪贴板写入失败，请重试。"
-        case .originalFormat: return "这次复制的原格式缺失或损坏，请切换到纯文本。"
-        case .unavailable: return "无法读取原件。请接回对应卷或检查文件权限。"
-        case .deleted: return "记录已删除或版本发生变化。"
-        case .noSelection: return "请选择需要处理的文字。"
-        case .copiedOnly: return "已复制，请手动粘贴。"
-        case .clipboardChanged: return "剪贴板已被其他内容替换，未粘贴。"
+        case .accessibility: return String(localized: "尚未取得目标应用的控制权限。可在 AndThen 的「权限与访问」中设置。")
+        case .noTarget: return String(localized: "原输入位置已关闭或失去焦点。可从剪贴板历史仅复制。")
+        case .noCopy: return String(localized: "复制期间剪贴板再次变化，或来源与当前应用不符。请重试。")
+        case .copyTimeout: return String(localized: "没有检测到新的复制内容，请确认原应用允许复制。")
+        case .copyIncomplete: return String(localized: "剪贴板已更新，但未收到可读内容，请稍后重试。")
+        case .sensitive: return String(localized: "已跳过受保护的内容。")
+        case .unsupported: return String(localized: "没有可用的文字、图片或文件引用。")
+        case .clipboard: return String(localized: "剪贴板写入失败，请重试。")
+        case .originalFormat: return String(localized: "这次复制的原格式缺失或损坏，请切换到纯文本。")
+        case .unavailable: return String(localized: "无法读取原件。请接回对应卷或检查文件权限。")
+        case .deleted: return String(localized: "记录已删除或版本发生变化。")
+        case .noSelection: return String(localized: "请选择需要处理的文字。")
+        case .copiedOnly: return String(localized: "已复制，请手动粘贴。")
+        case .clipboardChanged: return String(localized: "剪贴板已被其他内容替换，未粘贴。")
         }
     }
 }

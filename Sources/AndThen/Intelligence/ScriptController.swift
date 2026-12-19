@@ -13,29 +13,29 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
             && lhs.parameters == rhs.parameters && lhs.code.utf8.elementsEqual(rhs.code.utf8)
     }
 
-    static let defaultToolbarNames: Set<String> = ["Base64 编码", "Base64 解码"]
-    // Unsaved built-ins must retain their identity across launches for toolbar order and shortcuts.
-    static let defaults = [
-        UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000101")!,
-                   name: "Base64 编码", code: "return base64.encode(input)"),
-        UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000102")!,
-                   name: "Base64 解码", code: "return base64.decode(input)"),
-        UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000103")!,
-                   name: "整理 JSON", code: "return json.format(input)"),
-        UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000104")!,
-                   name: "压缩 JSON", code: "return json.compact(input)"),
-        UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000105")!,
-                   name: "去除首尾空白", code: "return input.trim()"),
-    ]
+    // Persisted across launches, independent of display language and user edits.
+    static let encodeBase64 = UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000101")!,
+        name: "Base64 编码", code: "return base64.encode(input)")
+    static let decodeBase64 = UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000102")!,
+        name: "Base64 解码", code: "return base64.decode(input)")
+    static let formatJSON = UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000103")!,
+        name: "整理 JSON", code: "return json.format(input)")
+    static let compactJSON = UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000104")!,
+        name: "压缩 JSON", code: "return json.compact(input)")
+    static let trim = UserScript(id: UUID(uuidString: "00000000-0000-4000-8000-000000000105")!,
+        name: "去除首尾空白", code: "return input.trim()")
+    static let defaults = [encodeBase64, decodeBase64, formatJSON, compactJSON, trim]
+    static let defaultToolbarIDs: Set<UUID> = [encodeBase64.id, decodeBase64.id]
+
     func validate(in list: [UserScript]) throws {
-        guard !name.aiTrimmed.isEmpty else { throw AIError("请填写脚本名称。") }
+        guard !name.aiTrimmed.isEmpty else { throw AIError(String(localized: "请填写脚本名称。")) }
         let trimmed = name.aiTrimmed
         guard !list.contains(where: { $0.id != id && $0.name.aiTrimmed == trimmed }) else {
-            throw AIError("已存在同名脚本。")
+            throw AIError(String(localized: "已存在同名脚本。"))
         }
-        guard !code.aiTrimmed.isEmpty else { throw AIError("请填写 JavaScript 正文。") }
+        guard !code.aiTrimmed.isEmpty else { throw AIError(String(localized: "请填写 JavaScript 正文。")) }
         try ActionParameter.validate(parameters ?? [])
-        if code.utf8.count > ScriptWorker.codeLimit { throw AIError("脚本超过 128 KiB。") }
+        if code.utf8.count > ScriptWorker.codeLimit { throw AIError(String(localized: "脚本超过 128 KiB。")) }
     }
 }
 
@@ -63,17 +63,16 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
             } else {
                 scripts = UserScript.defaults
             }
-        } catch { self.error = "无法读取脚本资料。请检查资料库后重试。" }
+        } catch { self.error = String(localized: "无法读取脚本资料。请检查资料库后重试。") }
     }
-    func editor(_ text: String? = nil, script: String? = nil) -> ScriptEditor {
-        let match =
-            scripts.first(where: { $0.name == script }) ?? scripts.first(where: { $0.enabled })
-            ?? scripts.first
+    func editor(_ text: String? = nil, script: UUID? = nil) -> ScriptEditor {
+        let match: UserScript?
+        if let script { match = scripts.first { $0.id == script } }
+        else { match = scripts.first(where: { $0.enabled }) ?? scripts.first }
         let editor = ScriptEditor(
-            controller: self, script: match ?? UserScript(), text: text ?? "", runner: runner)
-        if let requested = script, match?.name != requested {
-            editor.select(UserScript(code: ""))
-            editor.error = "找不到「\(requested)」，请重新选择脚本。"
+            controller: self, script: match ?? UserScript(code: ""), text: text ?? "", runner: runner)
+        if script != nil && match == nil {
+            editor.error = String(localized: "找不到脚本，请重新选择脚本。")
         }
         return editor
     }
@@ -81,13 +80,13 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         ScriptEditor(controller: self, script: script, text: "", runner: runner)
     }
 
-    func open(_ text: String, script: String? = nil, near anchor: CGRect? = nil,
+    func open(_ text: String, script: UUID? = nil, near anchor: CGRect? = nil,
               arguments: [String: String]? = nil) {
         makeTip(text, script: script, near: anchor ?? CGRect(origin: NSEvent.mouseLocation, size: .zero),
                 arguments: arguments).present()
     }
 
-    func makeTip(_ text: String, script: String?, near anchor: CGRect, visibleFrame: CGRect? = nil,
+    func makeTip(_ text: String, script: UUID?, near anchor: CGRect, visibleFrame: CGRect? = nil,
                  arguments: [String: String]? = nil) -> TextTipPanel {
         dismissTip()
         onWillShowTip?()
@@ -128,7 +127,7 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         let window = ScriptWindow(
             contentRect: NSRect(x: 0, y: 0, width: 720, height: 570),
             styleMask: [.titled, .resizable, .miniaturizable, .closable], backing: .buffered, defer: false)
-        window.title = "处理文字"
+        window.title = String(localized: "处理文字")
         window.editor = model
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ScriptEditorView(model: model, controller: self))
@@ -164,13 +163,13 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         }
     }
     func commit(_ list: [UserScript]) throws {
-        guard error == nil else { throw AIError("脚本资料尚未正确载入，不能覆盖。") }
+        guard error == nil else { throw AIError(String(localized: "脚本资料尚未正确载入，不能覆盖。")) }
         try validate(list)
         try store.setValue(JSONEncoder().encode(list), namespace: "scripts", key: "library")
         scripts = list
     }
     private func validate(_ list: [UserScript]) throws {
-        guard Set(list.map(\.id)).count == list.count else { throw AIError("脚本标识重复。") }
+        guard Set(list.map(\.id)).count == list.count else { throw AIError(String(localized: "脚本标识重复。")) }
         for value in list { try value.validate(in: list) }
     }
     func cancelAll() {
@@ -195,7 +194,7 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
             choice = decide(editor)
         } else {
             let name = draft.name.aiTrimmed
-            choice = .ask(name.isEmpty ? "是否保存新脚本？" : "是否保存对「\(name.prefix(48))」的修改？")
+            choice = .ask(name.isEmpty ? String(localized: "是否保存新脚本？") : String(localized: "是否保存对「\(name.prefix(48))」的修改？"))
         }
         guard !composing, editor.script == draft else { return false }
         switch choice {
@@ -302,7 +301,7 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         baseline = item
         wasSaved = controller.scripts.contains(where: { $0.id == item.id })
     }
-    private static let staleMessage = "此脚本已在其他窗口更新或删除，请重新选择。"
+    private static let staleMessage = String(localized: "此脚本已在其他窗口更新或删除，请重新选择。")
     func runSelected(_ item: UserScript) {
         guard !closed, !running, !composing else { return }
         guard item.enabled, controller.scripts.contains(item) else {
@@ -325,11 +324,11 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         reset()
         guard checkCurrent() else { return }
         guard !script.code.aiTrimmed.isEmpty else {
-            error = "请先选择脚本或填写 JavaScript 正文。"
+            error = String(localized: "请先选择脚本或填写 JavaScript 正文。")
             return
         }
         guard script.enabled else {
-            error = "脚本已停用。"
+            error = String(localized: "脚本已停用。")
             return
         }
         var request = ScriptJob(code: script.code, text: input)
@@ -365,7 +364,7 @@ struct UserScript: Identifiable, Codable, Equatable, Sendable {
         guard id == nil || outputID == id, !running, checkCurrent(), let output else { return }
         if let next {
             guard next.enabled, controller.scripts.contains(next) else {
-                error = "下一项脚本已停用或发生变化，请重新选择。"
+                error = String(localized: "下一项脚本已停用或发生变化，请重新选择。")
                 return
             }
             select(next)
@@ -451,14 +450,14 @@ struct ScriptEditorView: View {
         VStack(alignment: .leading, spacing: 11) {
             Group {
                 if embedded {
-                    FollowUpEditorHeader(title: "本地脚本", toggle: "启用", isOn: model.field(\.script.enabled),
+                    FollowUpEditorHeader(title: String(localized: "本地脚本"), toggle: String(localized: "启用"), isOn: model.field(\.script.enabled),
                                          canSave: validation == nil && (model.isDirty || !exists)) { model.save() }
                 } else {
                     HStack {
                         Menu {
                             ForEach(controller.scripts) { script in
                                 Button { choose(script) } label: {
-                                    let title = script.name + (script.enabled ? "" : " · 已停用")
+                                    let title = script.displayName + (script.enabled ? "" : String(localized: " · 已停用"))
                                     if model.script.id == script.id { Label(title, systemImage: "checkmark") }
                                     else { Text(verbatim: title) }
                                 }
@@ -547,11 +546,11 @@ struct ScriptEditorView: View {
                         if !embedded, let result = model.output, ScriptPreview.isLong(result) { sizeLabel(result) }
                         Spacer()
                         if model.output != nil {
-                            ToolbarMenu("接续处理") {
+                            ToolbarMenu(String(localized: "接续处理")) {
                                 Button("用作输入") { continueWith(nil, resultID: resultID) }
                                 Divider()
                                 ForEach(controller.scripts.filter(\.enabled)) { script in
-                                    Button("运行「\(script.name)」") { choose(script, chain: resultID) }
+                                    Button("运行「\(script.displayName)」") { choose(script, chain: resultID) }
                                 }
                             } label: { Text("接续处理") }
                         }
@@ -562,7 +561,7 @@ struct ScriptEditorView: View {
                             VerbatimTextArea(text: .constant(result), readOnly: true,
                                              inset: NSSize(width: 5, height: 8), readOnlyID: resultID).scriptField()
                         } else {
-                            outputText(result.isEmpty ? "（空字符串）" : preview.text).id(resultID).scriptField()
+                            outputText(result.isEmpty ? String(localized: "（空字符串）") : preview.text).id(resultID).scriptField()
                         }
                         if preview.shortened {
                             Button(showingFullOutput ? "收起全文" : "预览开头 · 查看全文") {
@@ -592,7 +591,7 @@ struct ScriptEditorView: View {
                     ProgressView().controlSize(.small)
                     Button("停止") {
                         model.cancel()
-                        model.error = "已停止。"
+                        model.error = String(localized: "已停止。")
                     }.keyboardShortcut(.cancelAction)
                 } else {
                     Button(model.parameters.isEmpty ? "试运行" : "试运行…", systemImage: "play.fill") {
@@ -606,7 +605,7 @@ struct ScriptEditorView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("试运行参数").font(.headline)
                             ParameterPrompt(definitions: model.parameters, values: model.field(\.arguments),
-                                            limit: 330, error: model.error, title: "运行") {
+                                            limit: 330, error: model.error, title: String(localized: "运行")) {
                                 model.run()
                                 if model.running { showingParameters = false }
                             }
@@ -635,11 +634,11 @@ struct ScriptEditorView: View {
     }
     private var outputActions: some View {
         HStack(spacing: 10) {
-            action("复制", "doc.on.doc", controller.onCopy)
-            action("贴屏", "pin", controller.onPin)
-            action("存笔记", "square.and.pencil", controller.onNote)
-            action("二维码", "qrcode", controller.onQR)
-            action("AI 模板…", "bubble.left.and.bubble.right", controller.onAI)
+            action(String(localized: "复制"), "doc.on.doc", controller.onCopy)
+            action(String(localized: "贴屏"), "pin", controller.onPin)
+            action(String(localized: "存笔记"), "square.and.pencil", controller.onNote)
+            action(String(localized: "二维码"), "qrcode", controller.onQR)
+            action(String(localized: "AI 模板…"), "bubble.left.and.bubble.right", controller.onAI)
         }.font(.callout)
     }
     private func action(_ title: String, _ image: String, _ destination: ((String) -> Void)?) -> some View {
@@ -657,11 +656,11 @@ struct ScriptEditorView: View {
         }
     }
     private var placeholder: String {
-        if model.composing { return "请先完成输入法选字。" }
-        if model.running { return "正在运行…" }
-        if model.error != nil { return "尚无输出。" }
-        if !model.script.enabled { return "启用脚本后可试运行。" }
-        return "按 ⌘↩ 试运行，结果将在这里显示。"
+        if model.composing { return String(localized: "请先完成输入法选字。") }
+        if model.running { return String(localized: "正在运行…") }
+        if model.error != nil { return String(localized: "尚无输出。") }
+        if !model.script.enabled { return String(localized: "启用脚本后可试运行。") }
+        return String(localized: "按 ⌘↩ 试运行，结果将在这里显示。")
     }
     private func sizeLabel(_ value: String) -> some View {
         Text("\((value.utf8.count + 1023) / 1024) KiB")

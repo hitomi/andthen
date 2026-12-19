@@ -24,7 +24,7 @@ enum SettingsTab: String, CaseIterable {
 
     var height: CGFloat {
         switch self {
-        case .general: 442
+        case .general: 518
         case .shortcuts: 566
         case .capture: 504
         case .ai: 478
@@ -76,7 +76,7 @@ enum SettingsTab: String, CaseIterable {
 
     private func updateWindow(animated: Bool) {
         guard let window else { return }
-        window.title = tab.rawValue
+        window.title = L10n.text(tab.rawValue)
         window.toolbar?.selectedItemIdentifier = .init(tab.rawValue)
         let bounds = window.screen?.visibleFrame ?? window.frame
         let h = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: 630, height: tab.height))
@@ -104,8 +104,8 @@ enum SettingsTab: String, CaseIterable {
     ) -> NSToolbarItem? {
         guard let tab = SettingsTab(rawValue: id.rawValue) else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.label = tab.rawValue
-        item.image = NSImage(systemSymbolName: tab.icon, accessibilityDescription: tab.rawValue)
+        item.label = L10n.text(tab.rawValue)
+        item.image = NSImage(systemSymbolName: tab.icon, accessibilityDescription: L10n.text(tab.rawValue))
         item.target = self
         item.action = #selector(openTab(_:))
         return item
@@ -135,8 +135,8 @@ enum SettingsTab: String, CaseIterable {
 
     static func firstLaunch(defaults: UserDefaults) -> Bool {
         let alert = recordingPrompt()
-        alert.informativeText += "\n\n也可以用独立的临时资料库试用一次。自动记录默认关闭，录屏默认保存在临时目录。退出后不自动接回，系统可能清理临时文件。"
-        alert.addButton(withTitle: "本次使用临时资料库")
+        alert.informativeText += String(localized: "\n\n也可以用独立的临时资料库试用一次。自动记录默认关闭，录屏默认保存在临时目录。退出后不自动接回，系统可能清理临时文件。")
+        alert.addButton(withTitle: String(localized: "本次使用临时资料库"))
         NSApp.activate(ignoringOtherApps: true)
         let result = alert.runModal()
         if result == .alertThirdButtonReturn { return true }
@@ -152,11 +152,11 @@ enum SettingsTab: String, CaseIterable {
     }
     private static func recordingPrompt() -> NSAlert {
         let alert = NSAlert()
-        alert.messageText = "自动记录剪贴板内容？"
+        alert.messageText = String(localized: "自动记录剪贴板内容？")
         alert.informativeText =
-            "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。"
-        alert.addButton(withTitle: "开启自动记录")
-        alert.addButton(withTitle: "暂不开启")
+            String(localized: "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。")
+        alert.addButton(withTitle: String(localized: "开启自动记录"))
+        alert.addButton(withTitle: String(localized: "暂不开启"))
         return alert
     }
 
@@ -228,10 +228,22 @@ struct GeneralSettings: View {
     let manageFollowUps: () -> Void
     @AppStorage(SettingsNotifications.enabled) private var notify = false
     @AppStorage(PinController.doubleClickFoldKey) private var foldOnDoubleClick = true
+    @State private var language: InterfaceLanguage?
     @State private var notificationIssue = ""
     @State private var requesting = false
     var body: some View {
         Form {
+            Section {
+                Picker("界面语言", selection: Binding(
+                    get: { language ?? InterfaceLanguage.current(in: prefs.defaults) },
+                    set: { language = $0; $0.save(in: prefs.defaults) }
+                )) {
+                    Text("跟随系统").tag(InterfaceLanguage.system)
+                    Text(verbatim: "简体中文").tag(InterfaceLanguage.simplifiedChinese)
+                    Text(verbatim: "English").tag(InterfaceLanguage.english)
+                }
+                Text("下次启动时生效，不影响文字识别或翻译目标语言。").font(.callout).foregroundStyle(.secondary)
+            }
             Section {
                 Toggle(isOn: Binding(get: { prefs.record }, set: {
                     if $0 { enableHistory() } else { prefs.record = false }
@@ -253,10 +265,10 @@ struct GeneralSettings: View {
                         }.pickerStyle(.segmented).labelsHidden().fixedSize()
                     }
                     if prefs.selectionAppMode == .allowlist {
-                        ApplicationList(title: "仅在以下应用中自动显示气泡", ids: $prefs.allowedSelections,
-                                        emptyMessage: "白名单为空，不会自动显示气泡")
+                        ApplicationList(title: String(localized: "仅在以下应用中自动显示气泡"), ids: $prefs.allowedSelections,
+                                        emptyMessage: String(localized: "白名单为空，不会自动显示气泡"))
                     } else {
-                        ApplicationList(title: "在以下应用中关闭气泡", ids: $prefs.ignoredSelections)
+                        ApplicationList(title: String(localized: "在以下应用中关闭气泡"), ids: $prefs.ignoredSelections)
                     }
                 }
             }
@@ -284,7 +296,7 @@ struct GeneralSettings: View {
             return
         }
         guard Bundle.main.bundleIdentifier != nil else {
-            notificationIssue = "请从应用程序中启动 AndThen 后再开启通知。"
+            notificationIssue = String(localized: "请从应用程序中启动 AndThen 后再开启通知。")
             return
         }
         requesting = true
@@ -292,7 +304,7 @@ struct GeneralSettings: View {
             defer { requesting = false }
             do {
                 notify = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
-                if !notify { notificationIssue = "请在「系统设置」的「通知」中允许 AndThen 发送通知。" }
+                if !notify { notificationIssue = String(localized: "请在「系统设置」的「通知」中允许 AndThen 发送通知。") }
             } catch { notificationIssue = error.localizedDescription }
         }
     }
@@ -301,7 +313,7 @@ struct GeneralSettings: View {
 private struct ApplicationList: View {
     let title: String
     @Binding var ids: Set<String>
-    var emptyMessage = "未排除任何应用"
+    var emptyMessage = String(localized: "未排除任何应用")
     @State private var selection = Set<String>()
     @State private var failed = false
     var body: some View {
@@ -352,7 +364,7 @@ private struct ApplicationList: View {
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowsMultipleSelection = true
-        panel.prompt = "添加"
+        panel.prompt = String(localized: "添加")
         guard panel.runModal() == .OK else { return }
         let added = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
         failed = added.count != panel.urls.count
@@ -375,7 +387,7 @@ private struct ShortcutSettings: View {
             Form {
                 Section {
                     ForEach(GlobalAction.allCases.filter { $0 != .cycle }, id: \.self) { action in
-                        row(action.rawValue, action.rawValue, detail: shortcutDetail(action))
+                        row(action.label, id: action.rawValue, detail: shortcutDetail(action))
                     }
                     HStack {
                         Text("点按后录入组合键，按 Delete 清除，Esc 取消。")
@@ -401,7 +413,7 @@ private struct ShortcutSettings: View {
                         if keys.bindings[cycle] == nil, let previous = keys.cyclePreference {
                             Text("上次使用 \(previous.description)").font(.caption).foregroundStyle(.secondary)
                         }
-                        picker(cycle, title: "循环选择并粘贴")
+                        picker(cycle, title: String(localized: "循环选择并粘贴"))
                     }
                     Text("设置快捷键即开启。按住修饰键，重复按主键切换，松开修饰键粘贴。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -417,7 +429,7 @@ private struct ShortcutSettings: View {
                 if !catalog.list.all.isEmpty {
                     Section("后续操作") {
                         ForEach(catalog.list.all.filter(\.enabled)) { action in
-                            row(action.name, action.id, symbol: action.symbol)
+                            row(action.displayName, id: action.id, symbol: action.symbol)
                         }
                     }
                 }
@@ -446,13 +458,13 @@ private struct ShortcutSettings: View {
     }
     private func shortcutDetail(_ action: GlobalAction) -> String? {
         switch action {
-        case .toggleRecording: "选好录屏范围后，按一次开始录制，再按一次停止并保存。"
-        case .recordingSnapshot: "仅在准备录屏和录制期间生效，截图直接保存到资料库。"
+        case .toggleRecording: String(localized: "选好录屏范围后，按一次开始录制，再按一次停止并保存。")
+        case .recordingSnapshot: String(localized: "仅在准备录屏和录制期间生效，截图直接保存到资料库。")
         default: nil
         }
     }
 
-    private func row(_ title: String, _ id: String, symbol: String? = nil, detail: String? = nil) -> some View {
+    private func row(_ title: String, id: String, symbol: String? = nil, detail: String? = nil) -> some View {
         HStack {
             if let symbol { Image(systemName: symbol).foregroundStyle(.secondary) }
             VStack(alignment: .leading, spacing: 2) {
@@ -474,7 +486,7 @@ private struct ShortcutSettings: View {
                     .buttonStyle(.plain).toolbarTooltip(issue)
                 }
             }
-            ShortcutPicker(registry: keys, id: id).frame(width: 120).accessibilityLabel(title + "快捷键")
+            ShortcutPicker(registry: keys, id: id, label: String(localized: "\(title)快捷键")).frame(width: 120)
         }
     }
 }
@@ -496,7 +508,7 @@ struct PrivacySettings: View {
                 }
             }
             Section("剪贴板记录") {
-                ApplicationList(title: "不记录以下应用的复制内容", ids: $prefs.ignoredCopies)
+                ApplicationList(title: String(localized: "不记录以下应用的复制内容"), ids: $prefs.ignoredCopies)
                     .onChange(of: prefs.ignoredCopies) { resumeRecording() }
                 Text("专用复制仍可临时处理本次输入。主动发送的 AI 请求仍会保留历史。划词气泡请在「通用」中单独设置。")
                     .font(.callout).foregroundStyle(.secondary)
@@ -526,34 +538,34 @@ struct AdapterSettings: View {
                     Divider().gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         Text("本地 OCR")
-                        Text(recognition.current?.name ?? "不可用")
+                        Text(recognition.current?.name ?? String(localized: "不可用"))
                             .foregroundStyle(recognition.current == nil ? Color.orange : .primary)
                         Picker("下次启动的 OCR", selection: Binding(get: { recognition.next.fast }, set: recognition.choose)) {
                             Text("Vision 精确").tag(false)
                             Text("Vision 快速").tag(true)
                         }.labelsHidden().frame(width: 150)
                     }
-                    fixed("主库", "SQLite")
-                    fixed("图片卷", "SQLite 分卷")
-                    fixed("全文检索", "相邻字符索引")
-                    fixed("截图与录屏", "ScreenCaptureKit")
-                    fixed("二维码识别", "Vision")
-                    fixed("二维码生成", "Core Image")
-                    fixed("AI 通信", "OpenAI 兼容")
+                    fixed(String(localized: "主库"), "SQLite")
+                    fixed(String(localized: "图片卷"), String(localized: "SQLite 分卷"))
+                    fixed(String(localized: "全文检索"), String(localized: "相邻字符索引"))
+                    fixed(String(localized: "截图与录屏"), "ScreenCaptureKit")
+                    fixed(String(localized: "二维码识别"), "Vision")
+                    fixed(String(localized: "二维码生成"), "Core Image")
+                    fixed(String(localized: "AI 通信"), String(localized: "OpenAI 兼容"))
                 }.padding(.vertical, 4)
                 if let rejected = recognition.rejected {
-                    warning("未保存「\(rejected.name)」。" + (rejected.issue ?? "")) {
+                    warning(String(localized: "未保存「\(rejected.name)」。") + (rejected.issue ?? "")) {
                         Button("重新选择") { recognition.choose(rejected.fast) }
                     }
                 }
                 if let issue = recognition.next.issue {
-                    warning("「\(recognition.next.name)」不可用。" + issue) {
+                    warning(String(localized: "「\(recognition.next.name)」不可用。") + issue) {
                         Button("重新检查") { recognition.recheck() }
                     }
                 }
                 if recognition.current == nil {
                     if let previous = recognition.previous, let issue = previous.issue {
-                        Text("本次启动时「\(previous.name)」也未通过检查。" + issue)
+                        Text(String(localized: "本次启动时「\(previous.name)」也未通过检查。") + issue)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Text("本次启动未启用 OCR。仍可保存图片、查找已有文字和识别二维码。")

@@ -73,7 +73,7 @@ extension LibraryStore {
             case 0: result.thumbnail = data
             case 1: result.markup = data
             case 2: result.metadata = data
-            default: throw LibraryError.incompatible("未知的记录附件")
+            default: throw LibraryError.incompatible(String(localized: "未知的记录附件"))
             }
         }
         if withEvents {
@@ -95,7 +95,7 @@ extension LibraryStore {
                             if formats[hash] == nil { unreadable.insert(hash) }
                         }
                         event.payload = formats[hash]
-                        if event.payload == nil { event.format = "原格式" }
+                        if event.payload == nil { event.format = ClipboardFormat.rich.rawValue }
                     }
                     return event
                 }
@@ -256,7 +256,7 @@ extension LibraryStore {
                 """, [.text(id.uuidString), .text(eventID.uuidString)]) { row in
                     var body = try JSONDecoder().decode(UsageEvent.self, from: row.data(0))
                     if !row.isNull(1) { body.payload = Self.verifiedFormat(row.data(1), hash: row.string(2)) }
-                    if !row.isNull(2), body.payload == nil { body.format = "原格式" }
+                    if !row.isNull(2), body.payload == nil { body.format = ClipboardFormat.rich.rawValue }
                     return body
                 }.first
             return event?.action == .copy ? event : nil
@@ -268,7 +268,7 @@ extension LibraryStore {
             $0.string(0)
         }.first
         if let existing {
-            guard existing == itemID.uuidString else { throw LibraryError.conflict("使用事件已属于其他记录。") }
+            guard existing == itemID.uuidString else { throw LibraryError.conflict(String(localized: "使用事件已属于其他记录。")) }
             return
         }
         var body = event
@@ -288,8 +288,8 @@ extension LibraryStore {
     /// updated rows. Re-ranking a clipboard item never touches its image or FTS row.
     private func write(_ item: LibraryItem, previous: LibraryItem?) throws {
         if let previous {
-            guard item.kind == previous.kind else { throw LibraryError.conflict("不支持改变记录类型。") }
-            guard item.version >= previous.version else { throw LibraryError.conflict("记录已更新，请重新打开。") }
+            guard item.kind == previous.kind else { throw LibraryError.conflict(String(localized: "不支持改变记录类型。")) }
+            guard item.version >= previous.version else { throw LibraryError.conflict(String(localized: "记录已更新，请重新打开。")) }
         }
         var body = item
         let key = SQLValue.text(item.id.uuidString)
@@ -380,7 +380,7 @@ extension LibraryStore {
                                  result: (UUID) throws -> T) throws -> T {
         try locked {
             try recordTransaction {
-                guard item.kind == .clipboard else { throw LibraryError.invalid("只能添加剪贴板记录。") }
+                guard item.kind == .clipboard else { throw LibraryError.invalid(String(localized: "只能添加剪贴板记录。")) }
                 let fingerprint = try clipboardKey(item)
                 let found = try db.rows(Self.recordsQuery + " WHERE r.fingerprint=?", [.text(fingerprint)]) {
                     try rowItem($0, withEvents: false)
@@ -398,7 +398,7 @@ extension LibraryStore {
                         } else if found.markup == nil {
                             entry.markup = item.markup
                         } else if item.markup != nil {
-                            throw LibraryError.conflict("无法安全合并图片的遮挡区域。")
+                            throw LibraryError.conflict(String(localized: "无法安全合并图片的遮挡区域。"))
                         }
                     }
                     if entry.markup != found.markup {
@@ -463,13 +463,13 @@ extension LibraryStore {
                 """, [.text(selection)]) { ($0.string(0), try $0.uuid(1), $0.integer(2) != 0) }
             let shared = Set(rows.filter(\.2).map(\.0))
             var lines = [String]()
-            if !shared.isEmpty { lines.append("\(shared.count) 张图片仍被其他记录使用，保留所有副本。") }
+            if !shared.isEmpty { lines.append(String(localized: "\(shared.count) 张图片仍被其他记录使用，保留所有副本。")) }
             let pending = Dictionary(grouping: rows.filter { !$0.2 }, by: \.1)
             let sources = try pending.keys.map { try catalogVolume($0) }.sorted { $0.number < $1.number }
             for volume in sources {
-                let status = !volume.online ? "需接回核对" : volume.externalSource ? "保留只读源卷" :
-                    volume.file.deletingLastPathComponent().standardizedFileURL.path == root.path ? "本机" : "外部目录"
-                lines.append("\(volume.name)（\(status)）· \(pending[volume.id]?.count ?? 0) 份原件将待清理。")
+                let status = !volume.online ? String(localized: "需接回核对") : volume.externalSource ? String(localized: "保留只读源卷") :
+                    volume.file.deletingLastPathComponent().standardizedFileURL.path == root.path ? String(localized: "本机") : String(localized: "外部目录")
+                lines.append(String(localized: "\(volume.name)（\(status)）· \(pending[volume.id]?.count ?? 0) 份原件将待清理。"))
             }
             return lines.joined(separator: "\n")
         }

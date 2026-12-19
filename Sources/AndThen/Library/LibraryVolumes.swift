@@ -23,18 +23,18 @@ extension LibraryStore {
             let version = Int(row.integer(8))
             var issue: String?
             switch row.string(13) {
-            case "awaiting": issue = "缺卷，待接回核对"
-            case "rejected": issue = "恢复副本未通过校验，待重新关联"
+            case "awaiting": issue = String(localized: "缺卷，待接回核对")
+            case "rejected": issue = String(localized: "恢复副本未通过校验，待重新关联")
             default: break
             }
             let sealed = row.integer(3) != 0
             if checkFiles && issue == nil {
                 do {
                     let info = try volumeAdapter.inspect(url, recovering: false)
-                    if info.id != id { issue = "卷标识不匹配" }
-                    else if !versionMatches(info, version: version, sealed: sealed) || info.target != row.integer(7) { issue = "卷版本不匹配" }
-                    else if info.count != row.integer(4) || info.bytes != row.integer(5) { issue = "卷内容已变化，请核对" }
-                } catch LibraryError.offline { issue = "离线" }
+                    if info.id != id { issue = String(localized: "卷标识不匹配") }
+                    else if !versionMatches(info, version: version, sealed: sealed) || info.target != row.integer(7) { issue = String(localized: "卷版本不匹配") }
+                    else if info.count != row.integer(4) || info.bytes != row.integer(5) { issue = String(localized: "卷内容已变化，请核对") }
+                } catch LibraryError.offline { issue = String(localized: "离线") }
                 catch { issue = error.localizedDescription }
             }
             return LibraryVolume(
@@ -71,7 +71,7 @@ extension LibraryStore {
 
     func catalogVolume(_ id: UUID, checkFile: Bool = true) throws -> LibraryVolume {
         guard let result = try catalogVolumes("WHERE v.id=?", [.text(id.uuidString)], checkFiles: checkFile).first else {
-            throw LibraryError.invalid("找不到图片卷。")
+            throw LibraryError.invalid(String(localized: "找不到图片卷。"))
         }
         return result
     }
@@ -113,7 +113,7 @@ extension LibraryStore {
                     let header = try volumeAdapter.inspect(copy.file, recovering: false)
                     guard header.id == copy.id, versionMatches(header, version: copy.version, sealed: copy.sealed),
                           header.target == copy.targetBytes else {
-                        throw LibraryError.conflict("\(copy.name) 的标识或版本不匹配。")
+                        throw LibraryError.conflict(String(localized: "\(copy.name) 的标识或版本不匹配。"))
                     }
                     if let result = try read(copy) { return result }
                     issue = LibraryError.damaged(copy.name)
@@ -123,14 +123,14 @@ extension LibraryStore {
             }
             if let issue {
                 guard receivingOriginal else { throw issue }
-                reportIssue("原件 \(id.prefix(12)) 的旧副本暂不可用。\(issue.localizedDescription)")
+                reportIssue(String(localized: "原件 \(id.prefix(12)) 的旧副本暂不可用。\(issue.localizedDescription)"))
             }
             return nil
         }
     }
 
     func register(_ volume: LibraryVolume, _ info: ImageVolumeHeader, checksum: String?) throws {
-        guard info.id == volume.id, info.target == volume.targetBytes else { throw LibraryError.conflict("卷标识与资料库不一致。") }
+        guard info.id == volume.id, info.target == volume.targetBytes else { throw LibraryError.conflict(String(localized: "卷标识与资料库不一致。")) }
         try db.run("""
             UPDATE volumes SET sealed=?,version=?,created=?,modified=?,count=?,bytes=?,reusable=?,target=?,checksum=?
             WHERE id=?
@@ -164,7 +164,7 @@ extension LibraryStore {
         let now = Date()
         var status = stat()
         guard lstat(file.path, &status) != 0, errno == ENOENT else {
-            throw LibraryError.conflict("卷文件已存在，请先核对并关联。")
+            throw LibraryError.conflict(String(localized: "卷文件已存在，请先核对并关联。"))
         }
         try LibrarySQLite.requireNoJournals(at: file)
         try db.transaction {
@@ -196,7 +196,7 @@ extension LibraryStore {
 
     @discardableResult
     func putImage(_ data: Data) throws -> String {
-        guard !data.isEmpty else { throw LibraryError.invalid("不能保存空图片。") }
+        guard !data.isEmpty else { throw LibraryError.invalid(String(localized: "不能保存空图片。")) }
         let id = LibraryDigest.hash(data)
         return try locked {
             if try verifyImageCopy(id: id, receivingOriginal: true) { return id }
@@ -215,7 +215,7 @@ extension LibraryStore {
             if let active = current {
                 do { try requirePrivateFile(active.file) }
                 catch {
-                    reportIssue("\(active.name) 已停止写入，将使用新卷。\(error.localizedDescription)")
+                    reportIssue(String(localized: "\(active.name) 已停止写入，将使用新卷。\(error.localizedDescription)"))
                     current = nil
                 }
             }
@@ -247,7 +247,7 @@ extension LibraryStore {
         let sealed = try locked { () -> LibraryVolume? in
             let volume = try catalogVolume(id, checkFile: false)
             guard !reservedVolumes.contains(id) else {
-                throw LibraryError.conflict("此卷仍有未完成的操作，请稍后重试。")
+                throw LibraryError.conflict(String(localized: "此卷仍有未完成的操作，请稍后重试。"))
             }
             guard volume.sealed else {
                 // An open volume can change during verification.
@@ -255,7 +255,7 @@ extension LibraryStore {
                 return nil
             }
             guard try db.scalar("SELECT count(*) FROM operations WHERE volume=?", [.text(id.uuidString)]) == 0
-            else { throw LibraryError.conflict("此卷仍有未完成的操作，请稍后重试。") }
+            else { throw LibraryError.conflict(String(localized: "此卷仍有未完成的操作，请稍后重试。")) }
             reservedVolumes.insert(id)
             return volume
         }
@@ -268,16 +268,16 @@ extension LibraryStore {
         let info = try volumeAdapter.inspect(file, recovering: false)
         guard info.id == volume.id, info.version == volume.version, info.sealed == volume.sealed,
               info.target == volume.targetBytes else {
-            throw LibraryError.conflict("卷标识或版本不匹配。")
+            throw LibraryError.conflict(String(localized: "卷标识或版本不匹配。"))
         }
         guard info.count == volume.count, info.bytes == volume.bytes,
               !volume.sealed || volume.checksum != nil else {
-            throw LibraryError.damaged("卷大小、图片数量或封卷校验值与主库不符。")
+            throw LibraryError.damaged(String(localized: "卷大小、图片数量或封卷校验值与主库不符。"))
         }
         try volumeAdapter.verify(file, volume: volume.id)
         let known = try knownImages(volume)
         guard known == Set(try volumeAdapter.contents(file).map(\.imageID)) else {
-            throw LibraryError.damaged("卷目录与主库不一致。")
+            throw LibraryError.damaged(String(localized: "卷目录与主库不一致。"))
         }
         if let digest = volume.checksum, try LibraryDigest.file(file) != digest {
             throw LibraryError.damaged(volume.name)
@@ -313,7 +313,7 @@ extension LibraryStore {
             guard confirmed == nil || confirmed == volume, !reservedVolumes.contains(id),
                   volume.online, !volume.sealed, !volume.externalSource, volume.count > 0,
                   volume.file.deletingLastPathComponent().standardizedFileURL.path == root.path else {
-                throw LibraryError.conflict("所选卷当前无法封存，请刷新后核对。")
+                throw LibraryError.conflict(String(localized: "所选卷当前无法封存，请刷新后核对。"))
             }
             try beginSeal(volume)
             reservedVolumes.insert(id)
@@ -330,7 +330,7 @@ extension LibraryStore {
         try locked {
             guard reservedVolumes.contains(volume.id), !volume.sealed, !volume.externalSource,
                   volume.file.deletingLastPathComponent().standardizedFileURL.path == root.path else {
-                throw LibraryError.conflict("所选卷当前无法封存，请刷新后核对。")
+                throw LibraryError.conflict(String(localized: "所选卷当前无法封存，请刷新后核对。"))
             }
             try beginSeal(volume)
         }
@@ -365,12 +365,12 @@ extension LibraryStore {
     func purgePending(volumeID: UUID, confirmed: Set<String>? = nil, confirmedVolume: LibraryVolume? = nil) throws -> Int {
         let (ids, version) = try locked {
             guard !reservedVolumes.contains(volumeID) else {
-                throw LibraryError.conflict("正在复制或校验此卷，请稍后维护。")
+                throw LibraryError.conflict(String(localized: "正在复制或校验此卷，请稍后维护。"))
             }
             _ = try catalogVolume(volumeID, checkFile: false)
             let ids = try pendingDeletionIDs(volumeID: volumeID)
             if let confirmed, ids != confirmed {
-                throw LibraryError.conflict("待清理的图片已变化，请重新确认。")
+                throw LibraryError.conflict(String(localized: "待清理的图片已变化，请重新确认。"))
             }
             return (ids, try db.scalar("PRAGMA data_version"))
         }
@@ -383,17 +383,17 @@ extension LibraryStore {
             SELECT EXISTS(SELECT 1 FROM (\(Self.unindexedImages)) missing
                 WHERE EXISTS(SELECT 1 FROM pending_deletion p WHERE p.volume=? AND p.digest=missing.digest))
             """, [.text(volumeID.uuidString)]) == 0 else {
-            throw LibraryError.damaged("待清理的原件仍有记录引用，已停止清理。请仅备份主库并恢复到独立目录核对。")
+            throw LibraryError.damaged(String(localized: "待清理的原件仍有记录引用，已停止清理。请仅备份主库并恢复到独立目录核对。"))
         }
         return try locked {
             let volume = try catalogVolume(volumeID, checkFile: confirmedVolume != nil)
             guard confirmedVolume == nil || confirmedVolume == volume,
                   try db.scalar("PRAGMA data_version") == version,
                   try pendingDeletionIDs(volumeID: volumeID) == ids else {
-                throw LibraryError.conflict("卷或待清理的图片已变化，请重新确认。")
+                throw LibraryError.conflict(String(localized: "卷或待清理的图片已变化，请重新确认。"))
             }
             guard try ids.isDisjoint(with: pendingImageIDs()) else {
-                throw LibraryError.conflict("尚未完成的记录仍需这些原件，请先恢复图片写入。")
+                throw LibraryError.conflict(String(localized: "尚未完成的记录仍需这些原件，请先恢复图片写入。"))
             }
             try maintain(volume, removing: ids.sorted(), compact: false)
             return ids.count
@@ -411,8 +411,8 @@ extension LibraryStore {
     }
 
     private func maintain(_ volume: LibraryVolume, removing: [String], compact: Bool) throws {
-        guard !volume.externalSource else { throw LibraryError.conflict("接回的源卷仅供读取。请先复制到本机再维护。") }
-        guard !reservedVolumes.contains(volume.id) else { throw LibraryError.conflict("正在复制或校验此卷，请稍后维护。") }
+        guard !volume.externalSource else { throw LibraryError.conflict(String(localized: "接回的源卷仅供读取。请先复制到本机再维护。")) }
+        guard !reservedVolumes.contains(volume.id) else { throw LibraryError.conflict(String(localized: "正在复制或校验此卷，请稍后维护。")) }
         try verify(volume, file: volume.file)
         try requirePrivateFile(volume.file)
         try intent(volume.id, compact ? "compact" : "purge", removing: removing)
@@ -429,7 +429,7 @@ extension LibraryStore {
             }.first
         }
         guard let (action, digest, count) = operation, ["seal", "compact", "purge"].contains(action) else {
-            throw LibraryError.damaged("图片卷维护操作不明。")
+            throw LibraryError.damaged(String(localized: "图片卷维护操作不明。"))
         }
         let info = try volumeAdapter.inspect(volume.file, recovering: recovering)
         if recovering && info.version == volume.version {
@@ -437,19 +437,19 @@ extension LibraryStore {
             // and leave pending deletions for a new explicit confirmation.
             try verify(volume, file: volume.file)
             try db.run("DELETE FROM operations WHERE volume=?", key)
-            reportIssue("\(volume.name) 上次维护未完成，已保留原卷。")
+            reportIssue(String(localized: "\(volume.name) 上次维护未完成，已保留原卷。"))
             return
         }
         guard info.id == volume.id, info.target == volume.targetBytes,
               volume.version < Int.max, info.version == volume.version + 1,
               info.sealed == (volume.sealed || action == "seal") else {
-            throw LibraryError.conflict("维护时卷标识、版本或封存状态发生意外变化。")
+            throw LibraryError.conflict(String(localized: "维护时卷标识、版本或封存状态发生意外变化。"))
         }
         let selection = try StorageSelection(volume.file, directory: false)
         let expected = try knownImages(volume)
         let present = Set(try volumeAdapter.contents(volume.file).map(\.imageID))
         guard present.count == info.count, present.isSubset(of: expected) else {
-            throw LibraryError.damaged("维护时卷目录发生意外变化。")
+            throw LibraryError.damaged(String(localized: "维护时卷目录发生意外变化。"))
         }
         let removed = expected.subtracting(present)
         if action == "purge" {
@@ -457,13 +457,13 @@ extension LibraryStore {
                 // Earlier builds only recorded the action, not a set digest.
                 guard !removed.isEmpty, try pendingDeletionIDs(volumeID: volume.id) == removed,
                       try removed.isDisjoint(with: pendingImageIDs()) else {
-                    throw LibraryError.conflict("旧清理清单已变化，请核对图片卷。")
+                    throw LibraryError.conflict(String(localized: "旧清理清单已变化，请核对图片卷。"))
                 }
             } else if count != Int64(removed.count) || digest != deletionDigest(removed.sorted()) {
-                throw LibraryError.damaged("实际移除的图片与已确认的清理清单不符。")
+                throw LibraryError.damaged(String(localized: "实际移除的图片与已确认的清理清单不符。"))
             }
         } else if !removed.isEmpty {
-            throw LibraryError.damaged("封存或整理空间时不应移除图片。")
+            throw LibraryError.damaged(String(localized: "封存或整理空间时不应移除图片。"))
         }
         try volumeAdapter.verify(volume.file, volume: volume.id)
         let checksum = info.sealed ? try LibraryDigest.file(volume.file) : nil
@@ -512,12 +512,12 @@ extension LibraryStore {
             for (volumeKey, operationKey, action, digest, size) in jobs {
                 do {
                     guard let id = UUID(uuidString: volumeKey), let op = UUID(uuidString: operationKey) else {
-                        throw LibraryError.damaged("图片卷或操作标识无效。")
+                        throw LibraryError.damaged(String(localized: "图片卷或操作标识无效。"))
                     }
                     guard !reservedVolumes.contains(id) else { continue }
                     let volume = try catalogVolume(id, checkFile: false)
                     if action == "create", try cancelUnpublishedVolume(volume) { continue }
-                    guard !volume.externalSource else { throw LibraryError.conflict("请先复制原卷，核对未完成的图片操作。") }
+                    guard !volume.externalSource else { throw LibraryError.conflict(String(localized: "请先复制原卷，核对未完成的图片操作。")) }
                     try requirePrivateFile(volume.file)
                     guard action == "append" || action == "create" else {
                         try finishMaintenance(volume, recovering: true)
@@ -526,7 +526,7 @@ extension LibraryStore {
                     let info = try volumeAdapter.inspect(volume.file, recovering: true)
                     guard info.id == id, info.version == volume.version, info.target == volume.targetBytes,
                           !info.sealed, !volume.sealed else {
-                        throw LibraryError.conflict("恢复时卷标识、版本或封存状态不匹配。")
+                        throw LibraryError.conflict(String(localized: "恢复时卷标识、版本或封存状态不匹配。"))
                     }
                     var known = try knownImages(volume)
                     if action == "append" {
@@ -544,7 +544,7 @@ extension LibraryStore {
                             guard try volumeAdapter.verifyImage(volume.file, volume: id, imageID: digest) else {
                                 throw LibraryError.damaged(volume.name)
                             }
-                        } else { reportIssue("\(volume.name) 的上次图片写入未完成，已保留已有数据。") }
+                        } else { reportIssue(String(localized: "\(volume.name) 的上次图片写入未完成，已保留已有数据。")) }
                         try db.transaction {
                             if completed {
                                 try db.run("INSERT OR IGNORE INTO locations VALUES(?,?)", [.text(digest), .text(id.uuidString)])
@@ -555,7 +555,7 @@ extension LibraryStore {
                         guard known.isEmpty, info.count == 0 else { throw LibraryError.damaged(volume.name) }
                         try db.transaction { try register(volume, info, checksum: nil) }
                     }
-                } catch { reportIssue("未完成的图片操作需要核对。\(error.localizedDescription)") }
+                } catch { reportIssue(String(localized: "未完成的图片操作需要核对。\(error.localizedDescription)")) }
             }
         }
     }

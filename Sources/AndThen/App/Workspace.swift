@@ -14,6 +14,7 @@ import SwiftUI
     let pins: PinController
     let scripts: ScriptController
     let followUps: FollowUpCatalog
+    let runner: FollowUpRunner
     lazy var followUpEditor = FollowUpEditor(catalog: followUps, ai: ai, scripts: scripts)
     let ai: AIController
     let recorder: RecordingController
@@ -46,7 +47,7 @@ import SwiftUI
         checkingExit = true
         defer { checkingExit = false }
         guard !busy else {
-            notice.show("请先完成当前的截图、录屏、导入、保存、资料库维护或 AI 回答。")
+            notice.show(String(localized: "请先完成当前的截图、录屏、导入、保存、资料库维护或 AI 回答。"))
             return false
         }
         guard !pins.sessions.contains(where: { $0.composingNote }),
@@ -57,13 +58,13 @@ import SwiftUI
         library.flush()
         if !library.draftNotes.isEmpty {
             openLibrary(.notes, id: library.draftNotes.keys.first)
-            library.error = "笔记未保存，退出已取消。请检查剩余空间或将文字另存。"
+            library.error = String(localized: "笔记未保存，退出已取消。请检查剩余空间或将文字另存。")
             return false
         }
         guard ai.flushHistoryForExit() else { return false }
         do { try pins.flushSafely() }
         catch {
-            notice.show("贴窗未能保存，退出已取消。" + error.localizedDescription)
+            notice.show(String(localized: "贴窗未能保存，退出已取消。") + error.localizedDescription)
             return false
         }
         if let launch = pendingRestart {
@@ -71,7 +72,7 @@ import SwiftUI
             do { try launch() }
             catch is CancellationError { return false }
             catch {
-                notice.show("未能重启，仍使用当前资料库。" + error.localizedDescription)
+                notice.show(String(localized: "未能重启，仍使用当前资料库。") + error.localizedDescription)
                 return false
             }
         }
@@ -125,6 +126,7 @@ import SwiftUI
         ai = AIController(store: store, transport: aiTransport)
         scripts = ScriptController(store: store)
         followUps = FollowUpCatalog(store: store, ai: ai, scripts: scripts)
+        runner = FollowUpRunner(catalog: followUps, ai: ai, scripts: scripts, store: store, reader: reader)
         connect()
     }
     private func connect() {
@@ -135,7 +137,7 @@ import SwiftUI
         let copyText: (String) -> Void = { [weak self] text in
             self?.perform {
                 try self?.clipboard.copyText(text)
-                tell("已复制")
+                tell(String(localized: "已复制"))
             }
         }
         let note: (String) -> Void = { [weak self] text in self?.note(text) }
@@ -156,7 +158,7 @@ import SwiftUI
         }
         clipboard.onDenied = { [weak self] in
             self?.prefs.record = false
-            tell("剪贴板访问受限。请允许读取后再试。")
+            tell(String(localized: "剪贴板访问受限。请允许读取后再试。"))
             self?.openPermissions(.paste)
         }
         clipboard.onImage = { [weak self] in self?.catalog.recognize($0) }
@@ -195,9 +197,9 @@ import SwiftUI
         }
         let output = CaptureOutput(
             catalog: catalog, clipboard: clipboard,
-            chooseExport: { try ImageExport.destination(name: "截图") },
+            chooseExport: { try ImageExport.destination(name: String(localized: "截图")) },
             pin: { [weak pins] doc in pins?.pin(document: doc, sourceID: doc.id) },
-            presentAI: { [weak self] input, doc in self?.startImageAI(input, doc: doc) },
+            presentAI: { [weak self] input, doc in self?.runner.startImageAI(input, doc: doc) },
             notice: tell)
         capture.onSave = { [weak self] doc, action in
             guard let self else { throw CancellationError() }
@@ -213,22 +215,20 @@ import SwiftUI
         pins.onMessage = tell
         pins.onCopyText = { [weak self] in try self?.clipboard.copyText($0) }
         pins.onCopyImage = { [weak self] in try self?.clipboard.copyImage($0) }
-        pins.onSave = { [weak self] doc in _ = try await self?.catalog.save(doc, source: "AndThen", title: "贴图副本")
+        pins.onSave = { [weak self] doc in _ = try await self?.catalog.save(doc, source: "AndThen", title: String(localized: "贴图副本"))
         }
         pins.onAI = { [weak self] doc in
-            self?.startImageAI(AIInput(images: [AIImage(data: doc.composite)], origin: "贴图"), doc: doc)
+            self?.runner.startImageAI(AIInput(images: [AIImage(data: doc.composite)], origin: "贴图"), doc: doc)
         }
         pins.onRecognize = { [weak self] in self?.scan($0, pin: $1) }
-        pins.onTextAI = { text in startAI(text, "贴文") }
+        pins.onTextAI = { text in startAI(text, String(localized: "贴文")) }
         pins.onQR = qr
         recorder.pinWindowIDs = pinIDs
-        recorder.onMessage = { [weak recorder] message in
-            if let warning = recorder?.warning, message.contains(warning.file.path) {
-                tell(warning.title + "。可在资料库「录屏」中查看详情。")
-            } else if message.hasPrefix("录屏已保存至 ") {
-                tell("录屏已保存")
-            } else {
-                tell(message)
+        recorder.onMessage = tell
+        recorder.onResult = { result in
+            switch result {
+            case .saved: tell(String(localized: "录屏已保存"))
+            case .warning(let warning): tell(warning.title + String(localized: "。可在资料库「录屏」中查看详情。"))
             }
         }
         recorder.onSetupFailure = { [weak self] error in
@@ -239,22 +239,22 @@ import SwiftUI
             }
         }
         recorder.onStatus = { [weak self] in self?.status?($0) }
-        recorder.onRecordingShortcuts = { [keys] shortcuts in
-            if let issue = keys.setRecordingMode(shortcuts != nil) { tell(issue) }
-            guard let shortcuts else { return }
+        recorder.onCommandsChanged = { [keys] commands in
+            if let issue = keys.setRecordingMode(commands != nil) { tell(issue) }
+            guard let commands else { return }
             keys.$bindings.map { $0[GlobalAction.recordingSnapshot.rawValue] }
-                .removeDuplicates().assign(to: &shortcuts.$snapshot)
+                .removeDuplicates().assign(to: &commands.$snapshot)
             keys.$bindings.map { $0[GlobalAction.toggleRecording.rawValue] }
-                .removeDuplicates().assign(to: &shortcuts.$toggle)
+                .removeDuplicates().assign(to: &commands.$toggle)
         }
         recorder.onSnapshot = { [catalog] doc in
-            try await catalog.save(doc, source: "AndThen", title: "录屏截图")
+            try await catalog.save(doc, source: "AndThen", title: String(localized: "录屏截图"))
         }
         recorder.onFinish = { [store, prefs] output, cover, _ in
             try await LibraryMedia.register(output, cover: cover, store: store)
-            SettingsNotifications.post("录屏已保存", defaults: prefs.defaults)
+            SettingsNotifications.post(String(localized: "录屏已保存"), defaults: prefs.defaults)
         }
-        ai.onCompleted = { [prefs] in SettingsNotifications.post("AI 回答已完成", defaults: prefs.defaults) }
+        ai.onCompleted = { [prefs] in SettingsNotifications.post(String(localized: "AI 回答已完成"), defaults: prefs.defaults) }
         ai.onOpen = { [weak self] in self?.openLibrary(.conversations, id: $0) }
         ai.onSettings = { [weak self] in self?.openSettings(.ai) }
         ai.onManageTemplates = { [weak self] in
@@ -270,7 +270,7 @@ import SwiftUI
         ai.onQR = qr
         ai.onPin = { [weak pins] text, id in pins?.pin(text: text, sourceID: id) }
         ai.readClipboard = { [weak self] in self?.clipboard.promptClipboard() ?? (nil, nil) }
-        scripts.onAI = { text in startAI(text, "脚本") }
+        scripts.onAI = { text in startAI(text, String(localized: "脚本")) }
         scripts.onCopy = copyText
         scripts.onNote = note
         scripts.onQR = qr
@@ -304,9 +304,9 @@ import SwiftUI
         if historyBlocked { prefs.record = false }
         clipboard.start()
         let startupMessages = [
-            historyBlocked ? "剪贴板访问受限，已暂停记录。可从菜单栏打开「权限与访问」。" : nil,
+            historyBlocked ? String(localized: "剪贴板访问受限，已暂停记录。可从菜单栏打开「权限与访问」。") : nil,
             prefs.recognitionStartupMessage,
-            keys.issues.isEmpty ? nil : "部分快捷键注册失败，请在设置中检查。",
+            keys.issues.isEmpty ? nil : String(localized: "部分快捷键注册失败，请在设置中检查。"),
             store.recoveryIssues.first,
         ].compactMap { $0 }
         if !startupMessages.isEmpty { notice.show(startupMessages.joined(separator: "\n")) }
@@ -343,7 +343,7 @@ import SwiftUI
                     self?.library.quickVideo = nil
                     self?.libraryOpenChanged?(false)
                 })
-            if trial { libraryHost.window?.subtitle = "临时资料库" }
+            if trial { libraryHost.window?.subtitle = String(localized: "临时资料库") }
         } else {
             libraryHost.front()
         }
@@ -352,7 +352,7 @@ import SwiftUI
         if permissions.needsScreenGuidance(after: error) {
             openPermissions(.screen, pending: action)
         } else {
-            notice.show("无法开始" + action.rawValue + "。" + error.localizedDescription)
+            notice.show(String(localized: "无法开始\(action.label)。\(error.localizedDescription)"))
         }
     }
     func enableHistory() {
@@ -380,7 +380,7 @@ import SwiftUI
         }
         accessHost.show(
             AccessWindow(workspace: self, permissions: permissions, prefs: prefs),
-            title: "权限与访问", size: CGSize(width: 590, height: 568), min: CGSize(width: 524, height: 430),
+            title: String(localized: "权限与访问"), size: CGSize(width: 590, height: 568), min: CGSize(width: 524, height: 430),
             onClose: { [weak self] in self?.permissions.selectTarget(nil) })
     }
     func openSettings(_ tab: SettingsTab? = nil, present: Bool = true) {
@@ -388,7 +388,7 @@ import SwiftUI
         if settingsHost.window == nil {
             settingsHost.show(
                 SettingsView(workspace: self, route: settings, prefs: prefs, keys: keys, ai: ai),
-                title: settings.tab.rawValue, size: CGSize(width: 630, height: settings.tab.height),
+                title: L10n.text(settings.tab.rawValue), size: CGSize(width: 630, height: settings.tab.height),
                 min: CGSize(width: 550, height: 400), present: false)
             if let window = settingsHost.window { settings.attach(to: window) }
         }
@@ -404,14 +404,14 @@ import SwiftUI
                 } else {
                     self.perform {
                         try self.clipboard.copyImage(doc)
-                        if present { self.notice.show("已复制二维码") }
+                        if present { self.notice.show(String(localized: "已复制二维码")) }
                     }
                 }
             }, message: { [weak self] in self?.notice.show($0) })
         generator = view.model
         view.isCurrent = { [weak self] model in self?.generator === model }
         codeHost.show(
-            view, title: "生成二维码", size: CGSize(width: 410, height: 580), min: CGSize(width: 378, height: 550),
+            view, title: String(localized: "生成二维码"), size: CGSize(width: 410, height: 580), min: CGSize(width: 378, height: 550),
             present: present, onClose: { [weak self] in self?.generator = nil })
     }
     func scanSelection(_ doc: CaptureDocument, codes: [CaptureQR], in owner: CaptureController? = nil, present: Bool = true) {
@@ -484,14 +484,14 @@ import SwiftUI
             if case .copy = action, let sourceCapture {
                 perform {
                     try sourceCapture.copyResultText(text)
-                    self.notice.show("已复制原文，点 ✓ 仅保存截图。")
+                    self.notice.show(String(localized: "已复制原文，点 ✓ 仅保存截图。"))
                 }
                 return
             }
             process(action, source: ContentSource(value: PasteContent(text: text), origin: "二维码"))
         }
         scanHost.show(
-            view, title: "识别二维码", size: CGSize(width: 560, height: 480), min: CGSize(width: 425, height: 380),
+            view, title: String(localized: "识别二维码"), size: CGSize(width: 560, height: 480), min: CGSize(width: 425, height: 380),
             present: present
         ) { [weak self, weak pin] in
             active = false
@@ -503,7 +503,7 @@ import SwiftUI
         }
         if let selection, let sourceCapture, active {
             selectionObserver = sourceCapture.$canvas.dropFirst().map { _ in () }
-                .merge(with: selection.$revision.dropFirst().map { _ in () })
+                .merge(with: selection.session.$revision.dropFirst().map { _ in () })
                 .sink { [weak self] in
                     if active { self?.scanHost.close() }
                 }
@@ -513,7 +513,7 @@ import SwiftUI
         perform {
             try store.save(
                 LibraryItem(kind: .note, title: String(text.prefix { !$0.isNewline }.prefix(48)), text: text))
-            notice.show("已存入笔记")
+            notice.show(String(localized: "已存入笔记"))
         }
     }
     private func dismissTextTips() {
@@ -528,27 +528,18 @@ import SwiftUI
             switch action {
             case .copy:
                 try clipboard.copy(payload)
-                notice.show("已复制")
+                notice.show(String(localized: "已复制"))
             case .copyText(let string):
                 try clipboard.copyText(string)
-                notice.show("已复制")
+                notice.show(String(localized: "已复制"))
             case .open(let address):
                 guard payload.isText, ContentSuggestion.detect(text)?.destination == address else { return }
-                if !NSWorkspace.shared.open(address) { notice.show("未能打开地址") }
+                if !NSWorkspace.shared.open(address) { notice.show(String(localized: "未能打开地址")) }
             case .note: note(text)
             case .history: input.history(source.item?.id)
             case .followUp(let item, let arguments):
-                guard item.enabled, followUps.list.all.contains(item) else {
-                    notice.show("后续操作已更改，请重新选择。")
-                    return
-                }
-                switch item {
-                case .ai(let template): try runAI(template.id, source: source, arguments: arguments)
-                case .script(let script):
-                    guard payload.isText, source.item?.imageID == nil else { return }
-                    scripts.open(text, script: script.name, near: source.anchor, arguments: arguments)
-                }
-            case .script(let initial): scripts.open(text, script: initial, near: source.anchor)
+                try runner.run(item, source: source, arguments: arguments)
+            case .chooseScript: scripts.open(text, near: source.anchor)
             case .qr: if let doc { scan(doc, item: source.item) } else { generate(text) }
             case .pin:
                 if let doc {
@@ -558,86 +549,17 @@ import SwiftUI
                 } else {
                     pins.pin(text: text, sourceID: source.item?.id, near: source.anchor)
                 }
-            case .ai(let id): try runAI(id, source: source)
+            case .chooseAI: try runner.chooseAI(source)
             }
         }
     }
 
-    private func runAI(_ id: UUID?, source: ContentSource, arguments: [String: String]? = nil) throws {
-        scripts.dismissTip()
-        let material = try aiMaterial(source)
-        if let doc = source.value.imageDocument {
-            startImageAI(material, doc: doc, templateID: id, arguments: arguments)
-        } else {
-            ai.start(material, templateID: id, near: source.anchor, offerActions: true, arguments: arguments)
-        }
-    }
-    // Keep the image reference separate from OCR. An OCR-only template can
-    // run with the media volume disconnected and must never send its thumbnail.
-    func aiMaterial(_ source: ContentSource) throws -> AIInput {
-        var material = AIInput(origin: source.origin, app: source.app, url: source.url, sourceApps: source.sourceApps)
-        if let item = source.item, item.imageID != nil {
-            guard let latest = try store.item(id: item.id, withEvents: false), latest.version == item.version,
-                let id = latest.imageID, id == item.imageID, latest.markup == item.markup
-            else { throw InputFailure.deleted }
-            material.images = [AIImage(id: id, title: latest.caption, sourceRecordID: latest.id,
-                                       sourceVersion: latest.version, sourceMarkup: latest.markup)]
-            material.ocr = latest.ocr
-            material.sourceRecordID = latest.id
-            material.sourceVersion = latest.version
-        } else if let data = source.value.image {
-            material.images = [AIImage(data: data)]
-        } else {
-            material.text = source.value.text
-        }
-        return material
-    }
-    private func startImageAI(_ input: AIInput, doc: CaptureDocument, templateID: UUID? = nil,
-                              arguments: [String: String]? = nil) {
-        let session = ai.start(input, templateID: templateID, arguments: arguments)
-        guard input.ocr == nil, ai.templates.contains(where: { $0.fields.contains(.ocr) }) else { return }
-        Task { [weak session, reader = catalog.reader] in
-            guard let text = try? await reader.recognizeText(doc), !text.isEmpty,
-                let session, session.input.images == input.images, session.conversation == nil,
-                !session.busy, session.review == nil
-            else { return }
-            var updated = session.input
-            updated.ocr = text
-            updated.temporaryOCR = true
-            session.input = updated
-        }
-    }
-    func templateShortcutInput(from target: (any PasteDestination)?) -> AIInput {
-        input.close()
-        guard let target else { return AIInput(origin: "快捷键") }
-        let text = target.selectedText
-        let url = target.documentURL
-        // A browser can replace the selection without changing the focused
-        // element or exposing a range. Never bind that URL to stale text.
-        if let text, target.selectedText?.utf8.elementsEqual(text.utf8) != true {
-            return AIInput(origin: "快捷键")
-        }
-        guard target.isCurrent else { return AIInput(origin: "快捷键") }
-        return AIInput(text: text, origin: "快捷键", app: target.name, url: url)
-    }
     func fire(_ id: String, binding: Shortcut? = nil) {
         guard let action = GlobalAction(rawValue: id) else {
             guard let action = followUps.list.all.first(where: { $0.id == id && $0.enabled }) else { return }
             let target = InputTarget.current(trackPosition: true)
-            let anchor = target?.anchor
-            let material = templateShortcutInput(from: target)
-            guard followUps.list.all.contains(action) else { return }
-            dismissTextTips()
-            switch action {
-            case .ai(let template):
-                ai.start(material, templateID: template.id, near: anchor)
-            case .script(let script):
-                guard let text = material.text, !text.isEmpty else {
-                    notice.show("请先选择要处理的文字。")
-                    return
-                }
-                scripts.open(text, script: script.name, near: anchor)
-            }
+            let source = input.shortcutSource(from: target, anchor: target?.anchor)
+            perform { try runner.run(action, source: source) }
             return
         }
         if [.record, .capture, .previous].contains(action) {
@@ -657,7 +579,7 @@ import SwiftUI
         switch action {
         case .capture, .previous:
             guard !capture.isActive else {
-                notice.show("请先完成或取消当前截图。")
+                notice.show(String(localized: "请先完成或取消当前截图。"))
                 return
             }
             capture.sourceApplication = NSWorkspace.shared.frontmostApplication?.localizedName
@@ -668,8 +590,8 @@ import SwiftUI
         case .cycle: input.quick(cycle: binding)
         case .special: input.special()
         case .visibility: pins.toggleAll()
-        case .recordingSnapshot: recorder.snapshotFromShortcut()
-        case .toggleRecording: recorder.toggleFromShortcut()
+        case .recordingSnapshot: recorder.commands?.takeSnapshot()
+        case .toggleRecording: recorder.commands?.toggleRecording()
         case .record:
             if capture.isActive, !recorder.isActive {
                 capture.chooseRecording()

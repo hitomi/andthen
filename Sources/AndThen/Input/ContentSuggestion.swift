@@ -5,7 +5,7 @@ enum ContentSuggestion: Equatable {
     case link(URL)
     case mail(URL)
     case rgb(String)
-    case script(String)
+    case script(UUID)
     case time(Date)
     var destination: URL? {
         switch self {
@@ -31,9 +31,9 @@ enum ContentSuggestion: Equatable {
             // millisecond just below the formatter's truncation boundary.
             let step = max(date.timeIntervalSinceReferenceDate.ulp, date.timeIntervalSince1970.ulp)
             let precise = date.addingTimeInterval(step)
-            return precise.formatted(format.secondFraction(.fractional(3)).timeZone()) + " · 毫秒"
+            return precise.formatted(format.secondFraction(.fractional(3)).timeZone()) + String(localized: " · 毫秒")
         }
-        return date.formatted(format.timeZone()) + " · 秒"
+        return date.formatted(format.timeZone()) + String(localized: " · 秒")
     }
 
     static func detect(_ text: String) -> Self? {
@@ -54,8 +54,8 @@ enum ContentSuggestion: Equatable {
             var probe = JSONProbe(bytes: bytes)
             return probe.isContainer()
         }
-        if let json { return json ? .script("整理 JSON") : nil }
-        if isBase64Text(text) { return .script("Base64 解码") }
+        if let json { return json ? .script(UserScript.formatJSON.id) : nil }
+        if isBase64Text(text) { return .script(UserScript.decodeBase64.id) }
         return nil
     }
 

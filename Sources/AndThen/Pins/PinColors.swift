@@ -27,7 +27,7 @@ struct PinSampling: Codable {
 
 enum PinColorError: LocalizedError {
     case profile
-    var errorDescription: String? { "目标 ICC 配置缺失或不适用，已恢复原色。请重新选择配置。" }
+    var errorDescription: String? { String(localized: "目标 ICC 配置缺失或不适用，已恢复原色。请重新选择配置。") }
 }
 
 protocol PinColorAdapter: Sendable {

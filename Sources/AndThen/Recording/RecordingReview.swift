@@ -9,10 +9,10 @@ enum RecordingReviewResult: Sendable {
     func message(at url: URL) -> String? {
         switch self {
         case .playable: return nil
-        case .missing: return "在保存位置找不到视频文件。请检查 " + url.path
-        case .offline: return "录屏目录已断开或无法访问。请接回磁盘后检查 " + url.path
-        case .unreadable: return "暂时无法确认录屏文件可播放，原文件未删除。请检查 " + url.path
-        case .timedOut: return "视频检查超时。请稍后检查 " + url.path
+        case .missing: return String(localized: "在保存位置找不到视频文件。请检查 ") + url.path
+        case .offline: return String(localized: "录屏目录已断开或无法访问。请接回磁盘后检查 ") + url.path
+        case .unreadable: return String(localized: "暂时无法确认录屏文件可播放，原文件未删除。请检查 ") + url.path
+        case .timedOut: return String(localized: "视频检查超时。请稍后检查 ") + url.path
         }
     }
 

@@ -309,7 +309,7 @@ final class CaptureLoupeView: NSView {
             let rgb = sample.bytes.map { String(format: "%3ld", $0) }.joined(separator: "  ")
             (rgb as NSString).draw(at: CGPoint(x: 17, y: 8), withAttributes: attrs)
         } else {
-            ("不可取样" as NSString).draw(at: CGPoint(x: 41, y: 15), withAttributes: attrs)
+            (String(localized: "不可取样") as NSString).draw(at: CGPoint(x: 41, y: 15), withAttributes: attrs)
         }
         c.restoreGState()
     }
@@ -413,13 +413,13 @@ struct CaptureFloatingBar: View {
     }
     @State private var showProgress = false
 
-    var pickerTitle: String { owner.preferences.title(for: "取色") }
+    var pickerTitle: String { owner.preferences.title(for: .picker) }
     private var selectionHint: String {
-        if owner.picking { return "点按复制颜色 · Esc 取消" }
-        if owner.liveWindowMode { return compact ? "空格 + 单击实时截窗" : "按住空格键单击截窗 · 松开使用冻结画面" }
-        var hint = compact ? "按住空格实时截窗" : "单击选窗或拖动框选 · 按住空格实时截窗 · ⌥ 暂停吸附"
-        if let key = owner.preferences.keys["上次选区"], !key.isEmpty {
-            hint += " · \(key) 上次选区"
+        if owner.picking { return String(localized: "点按复制颜色 · Esc 取消") }
+        if owner.liveWindowMode { return compact ? String(localized: "空格 + 单击实时截窗") : String(localized: "按住空格键单击截窗 · 松开使用冻结画面") }
+        var hint = compact ? String(localized: "按住空格实时截窗") : String(localized: "单击选窗或拖动框选 · 按住空格实时截窗 · ⌥ 暂停吸附")
+        if let key = owner.preferences.keys[.previous], !key.isEmpty {
+            hint += String(localized: " · \(key) 上次选区")
         }
         return hint
     }
@@ -446,7 +446,7 @@ struct CaptureFloatingBar: View {
 
     private var controls: some View {
         HStack(spacing: 0) {
-            ToolbarIconButton(owner.picking ? "取消取色" : "取消", "xmark") {
+            ToolbarIconButton(owner.picking ? String(localized: "取消取色") : String(localized: "取消"), "xmark") {
                 owner.escape(cancel: !owner.picking)
             }
             if let canvas = owner.canvas, !owner.picking {
@@ -457,11 +457,11 @@ struct CaptureFloatingBar: View {
                 separator
                 if !compact {
                     ToolbarIconButton(pickerTitle, "eyedropper") { owner.togglePicker() }
-                    ToolbarIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
-                    ToolbarIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                    ToolbarIconButton(String(localized: "复制识别文字"), "text.viewfinder") { owner.recognize(qr: false) }
+                    ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { owner.commit(.ai) }
                 }
                 let showEditor = !compact || !owner.historical
-                ToolbarMenu("更多操作") {
+                ToolbarMenu(String(localized: "更多操作")) {
                     if compact {
                         Button(pickerTitle, systemImage: "eyedropper") { owner.togglePicker() }
                         Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
@@ -485,20 +485,20 @@ struct CaptureFloatingBar: View {
                 if showEditor || !owner.historical {
                     separator
                     if !owner.historical {
-                        ToolbarIconButton(owner.selectedWindow == nil ? "录制选区" : "录制窗口", "video") {
+                        ToolbarIconButton(owner.selectedWindow == nil ? String(localized: "录制选区") : String(localized: "录制窗口"), "video") {
                             owner.chooseRecording()
                         }
                     }
                     if showEditor {
-                        ToolbarIconButton("在窗口中编辑", "macwindow.badge.plus") { owner.detachSelection() }
+                        ToolbarIconButton(String(localized: "在窗口中编辑"), "macwindow.badge.plus") { owner.detachSelection() }
                     }
                 }
                 separator
-                ToolbarIconButton("贴屏", "pin") { owner.commit(.pin) }
+                ToolbarIconButton(String(localized: "贴屏"), "pin") { owner.commit(.pin) }
                 Button { owner.commit(.export) } label: {
                     CaptureSaveIcon().frame(width: actionWidth, height: 30)
                 }
-                .buttonStyle(ToolbarButtonStyle()).toolbarTooltip("保存文件…")
+                .buttonStyle(ToolbarButtonStyle()).toolbarTooltip(String(localized: "保存文件…"))
                 if showProgress {
                     ProgressView().controlSize(.small).frame(width: 30, height: 30)
                         .accessibilityLabel("正在处理截图")
@@ -516,7 +516,7 @@ struct CaptureFloatingBar: View {
                     .font(.callout).padding(.horizontal, 5)
                 ToolbarIconButton(pickerTitle, "eyedropper", selected: owner.picking) { owner.togglePicker() }
                 if !owner.historical {
-                    ToolbarIconButton("包含贴窗", "pin", selected: owner.includePins) { owner.togglePins() }
+                    ToolbarIconButton(String(localized: "包含贴窗"), "pin", selected: owner.includePins) { owner.togglePins() }
                 }
             }
         }

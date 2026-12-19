@@ -62,7 +62,8 @@ final class InputBoundsTests: XCTestCase {
             let text = "首行\n" + String(repeating: "海风吹过 the shore 🌊\n", count: 4000) + "最后一行"
             let row = LibraryItem(kind: .clipboard, text: text)
             try await self.render(
-                ScrollView { ClipboardPreview(item: row, store: input.store, event: nil, plain: true) },
+                ScrollView { ClipboardPreview(item: row, store: input.store, reader: input.prefs.recognitionReader,
+                    event: nil, plain: true) },
                 "long-input", width: 340, height: 252
             ) { host in
                 let editor = self.children(host).compactMap { $0 as? NSTextView }.first
@@ -91,7 +92,8 @@ final class InputBoundsTests: XCTestCase {
             try await self.render(
                 ScrollView {
                     ClipboardPreview(
-                        item: .init(kind: .clipboard, text: phrase), store: input.store, event: event, plain: false
+                        item: .init(kind: .clipboard, text: phrase), store: input.store, reader: input.prefs.recognitionReader,
+                    event: event, plain: false
                     )
                 }, "white-rtf", width: 340, height: 90)
         }

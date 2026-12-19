@@ -16,17 +16,17 @@ enum LibraryError: LocalizedError {
         switch self {
         case let .sqlite(code, detail):
             switch code & 255 {
-            case SQLITE_FULL: return "存储空间不足。本次写入未完成。"
-            case SQLITE_READONLY, SQLITE_PERM, SQLITE_AUTH: return "没有写入权限。\(detail)"
-            case SQLITE_BUSY, SQLITE_LOCKED: return "资料库正被使用，请稍后重试。"
-            case SQLITE_CORRUPT, SQLITE_NOTADB: return "数据损坏或文件不是有效资料库。\(detail)"
-            default: return "资料库操作失败（\(code)）。\(detail)"
+            case SQLITE_FULL: return String(localized: "存储空间不足。本次写入未完成。")
+            case SQLITE_READONLY, SQLITE_PERM, SQLITE_AUTH: return String(localized: "没有写入权限。\(detail)")
+            case SQLITE_BUSY, SQLITE_LOCKED: return String(localized: "资料库正被使用，请稍后重试。")
+            case SQLITE_CORRUPT, SQLITE_NOTADB: return String(localized: "数据损坏或文件不是有效资料库。\(detail)")
+            default: return String(localized: "资料库操作失败（\(code)）。\(detail)")
             }
-        case .incompatible(let name): return "不兼容的资料格式。\(name)"
-        case .offline(let name): return "图片卷离线，请接回 \(name)。"
-        case .damaged(let name): return "数据校验失败。\(name)"
-        case .readOnly(let name): return "只读或无权访问。\(name)"
-        case .missingRecord: return "该记录已不存在。"
+        case .incompatible(let name): return String(localized: "不兼容的资料格式。\(name)")
+        case .offline(let name): return String(localized: "图片卷离线，请接回 \(name)。")
+        case .damaged(let name): return String(localized: "数据校验失败。\(name)")
+        case .readOnly(let name): return String(localized: "只读或无权访问。\(name)")
+        case .missingRecord: return String(localized: "该记录已不存在。")
         case .invalid(let reason), .conflict(let reason): return reason
         }
     }
@@ -53,7 +53,7 @@ struct SQLRow {
     }
 
     func uuid(_ i: Int32) throws -> UUID {
-        guard let value = UUID(uuidString: string(i)) else { throw LibraryError.damaged("无效的记录标识") }
+        guard let value = UUID(uuidString: string(i)) else { throw LibraryError.damaged(String(localized: "无效的记录标识")) }
         return value
     }
 
@@ -91,7 +91,7 @@ final class LibrarySQLite {
         for suffix in journalSuffixes {
             var info = stat()
             guard lstat(file.path + suffix, &info) != 0, errno == ENOENT else {
-                throw LibraryError.conflict("\(file.lastPathComponent) 旁有残留日志或无法核对。请检查文件所在目录。")
+                throw LibraryError.conflict(String(localized: "\(file.lastPathComponent) 旁有残留日志或无法核对。请检查文件所在目录。"))
             }
         }
     }
@@ -110,7 +110,7 @@ final class LibrarySQLite {
         var info = stat()
         if lstat(url.path, &info) == 0 {
             guard (info.st_mode & S_IFMT) == S_IFREG else {
-                throw LibraryError.conflict("\(url.lastPathComponent) 不是普通文件，请核对位置。")
+                throw LibraryError.conflict(String(localized: "\(url.lastPathComponent) 不是普通文件，请核对位置。"))
             }
             return info
         }
@@ -118,7 +118,7 @@ final class LibrarySQLite {
         switch code {
         case ENOENT: return nil
         case EPERM, EACCES: throw LibraryError.readOnly(url.lastPathComponent)
-        case ENOTDIR: throw LibraryError.conflict("\(url.lastPathComponent) 的上级路径已被文件占用，请核对位置。")
+        case ENOTDIR: throw LibraryError.conflict(String(localized: "\(url.lastPathComponent) 的上级路径已被文件占用，请核对位置。"))
         default: throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: url.path])
         }
     }
@@ -137,7 +137,7 @@ final class LibrarySQLite {
         self.url = url
         let existed = try Self.fileStatus(url) != nil
         guard create || existed else { throw LibraryError.offline(url.lastPathComponent) }
-        guard !create || !existed else { throw LibraryError.conflict("已存在同名文件，未覆盖。") }
+        guard !create || !existed else { throw LibraryError.conflict(String(localized: "已存在同名文件，未覆盖。")) }
         var db: OpaquePointer?
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
         let result = sqlite3_open_v2(try Self.physicalPath(url), &db, flags | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
@@ -167,7 +167,7 @@ final class LibrarySQLite {
         guard !readOnly else { return }
         if kind == .catalog, !create, !preparingSnapshot,
            try scalar("SELECT count(*) FROM properties WHERE name='snapshot-kind'") != 0 {
-            throw LibraryError.incompatible("此文件是备份快照。请从「存储管理」恢复到新目录，避免改写备份。")
+            throw LibraryError.incompatible(String(localized: "此文件是备份快照。请从「存储管理」恢复到新目录，避免改写备份。"))
         }
         guard sqlite3_db_readonly(db, "main") == 0 else { throw LibraryError.readOnly(url.lastPathComponent) }
         try run("PRAGMA foreign_keys=ON")
@@ -182,7 +182,7 @@ final class LibrarySQLite {
             try run("PRAGMA journal_mode=WAL")
         } else {
             let mode = try rows("PRAGMA journal_mode=DELETE") { $0.string(0) }.first
-            guard mode == "delete" else { throw LibraryError.conflict("图片卷仍依赖其他日志文件。") }
+            guard mode == "delete" else { throw LibraryError.conflict(String(localized: "图片卷仍依赖其他日志文件。")) }
         }
     }
 
@@ -205,10 +205,10 @@ final class LibrarySQLite {
     func rows<T>(_ sql: String, _ parameters: [SQLValue] = [], _ read: (SQLRow) throws -> T) throws -> [T] {
         var query: OpaquePointer?
         try check(sqlite3_prepare_v2(handle, sql, -1, &query, nil))
-        guard let query else { throw LibraryError.invalid("资料库查询为空。") }
+        guard let query else { throw LibraryError.invalid(String(localized: "资料库查询为空。")) }
         defer { sqlite3_finalize(query) }
         guard sqlite3_bind_parameter_count(query) == parameters.count else {
-            throw LibraryError.invalid("资料库查询参数数量不匹配。")
+            throw LibraryError.invalid(String(localized: "资料库查询参数数量不匹配。"))
         }
         for (offset, value) in parameters.enumerated() {
             let i = Int32(offset + 1)
@@ -262,7 +262,7 @@ final class LibrarySQLite {
         func checkIdentity(_ connection: LibrarySQLite) throws {
             var moved: Int32 = 0
             try connection.check(sqlite3_file_control(connection.handle, "main", SQLITE_FCNTL_HAS_MOVED, &moved))
-            guard moved == 0 else { throw LibraryError.conflict("主库文件已变化，备份已停止。请核对资料库。") }
+            guard moved == 0 else { throw LibraryError.conflict(String(localized: "主库文件已变化，备份已停止。请核对资料库。")) }
         }
         try checkIdentity(self)
         let reader = try LibrarySQLite(url, kind: .catalog, readOnly: true)
@@ -276,7 +276,7 @@ final class LibrarySQLite {
     /// SQLite's online backup API takes a consistent snapshot, including uncheckpointed WAL pages.
     func snapshot(to destination: URL) throws {
         guard !FileManager.default.fileExists(atPath: destination.path) else {
-            throw LibraryError.conflict("目标快照已存在，未覆盖。")
+            throw LibraryError.conflict(String(localized: "目标快照已存在，未覆盖。"))
         }
         var output: OpaquePointer?
         let opened = sqlite3_open_v2(try Self.physicalPath(destination), &output, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, nil)
@@ -291,7 +291,7 @@ final class LibrarySQLite {
             throw LibraryError.sqlite(status == SQLITE_DONE ? finish : status, String(cString: sqlite3_errmsg(output)))
         }
         guard sqlite3_exec(output, "PRAGMA journal_mode=DELETE", nil, nil, nil) == SQLITE_OK else {
-            throw LibraryError.sqlite(sqlite3_errcode(output), "主库快照未能合为单一文件。")
+            throw LibraryError.sqlite(sqlite3_errcode(output), String(localized: "主库快照未能合为单一文件。"))
         }
     }
 }

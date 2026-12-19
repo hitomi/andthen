@@ -59,14 +59,14 @@ private final class MarkupInputView: NSTextView {
         field.textContainer?.heightTracksTextView = false
         field.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         field.string = mark.text
-        field.setAccessibilityLabel(number ? "序号" : "标注文字")
+        field.setAccessibilityLabel(number ? String(localized: "序号") : String(localized: "标注文字"))
         field.delegate = self
         scroll.drawsBackground = false
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 4
         scroll.layer?.borderWidth = 1
         scroll.documentView = field
-        scroll.toolTip = number ? "序号范围 0 – 99999" : "回车换行，⌘↩ 完成，Esc 取消"
+        scroll.toolTip = number ? String(localized: "序号范围 0 – 99999") : String(localized: "回车换行，⌘↩ 完成，Esc 取消")
     }
 
     var value: String? {

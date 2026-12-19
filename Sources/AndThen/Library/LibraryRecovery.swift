@@ -9,7 +9,7 @@ struct LibraryImageWrite {
 
     init(image: Data, original: Data?) throws {
         guard !image.isEmpty && original?.isEmpty != true else {
-            throw LibraryError.invalid("图片为空，记录未保存。")
+            throw LibraryError.invalid(String(localized: "图片为空，记录未保存。"))
         }
         imageID = LibraryDigest.hash(image)
         if let original, original != image {
@@ -44,7 +44,7 @@ extension LibraryStore {
         guard let bytes,
               let intent = try? PropertyListDecoder().decode(PendingLibraryWrite.self, from: bytes),
               intent.item.id.uuidString == key, let id = intent.item.imageID, !id.isEmpty else {
-            throw LibraryError.damaged("未完成的图片记录 \(key.prefix(8))。")
+            throw LibraryError.damaged(String(localized: "未完成的图片记录 \(key.prefix(8))。"))
         }
         return intent
     }
@@ -95,7 +95,7 @@ extension LibraryStore {
     private func requireOriginal(_ id: String, item: LibraryItem) throws {
         guard try verifyImageCopy(id: id, receivingOriginal: false) else {
             let name = item.title.isEmpty ? String(item.id.uuidString.prefix(8)) : item.title
-            throw LibraryError.conflict("「\(name)」尚缺原件 \(id.prefix(12))，未登记为完整记录。")
+            throw LibraryError.conflict(String(localized: "「\(name)」尚缺原件 \(id.prefix(12))，未登记为完整记录。"))
         }
     }
 
@@ -142,7 +142,7 @@ extension LibraryStore {
                     }
                     _ = try finish(intent)
                 } catch {
-                    reportIssue("上次图片写入尚未完成。\(error.localizedDescription)")
+                    reportIssue(String(localized: "上次图片写入尚未完成。\(error.localizedDescription)"))
                 }
             }
         }

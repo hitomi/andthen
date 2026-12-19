@@ -55,7 +55,7 @@ extension WorkspaceTests {
             try await loaded(model)
             XCTAssertFalse(model.noMatchingConversations)
             XCTAssertEqual(model.draft, session.id)
-            for filter in [LibraryFilter(query: "没有这个会话"), LibraryFilter(status: "失败")] {
+            for filter in [LibraryFilter(query: "没有这个会话"), LibraryFilter(status: .failed)] {
                 model.state.filter = filter
                 model.filterChanged()
                 XCTAssertFalse(model.noMatchingConversations)

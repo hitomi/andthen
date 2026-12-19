@@ -110,7 +110,7 @@ import Foundation
         deciding = true
         defer { deciding = false }
         let name = original.name.aiTrimmed
-        let choice = decide?() ?? .ask(name.isEmpty ? "保存新后续操作？" : "保存对「\(name.prefix(48))」的修改？")
+        let choice = decide?() ?? .ask(name.isEmpty ? String(localized: "保存新后续操作？") : String(localized: "保存对「\(name.prefix(48))」的修改？"))
         // NSAlert services events while open. A decision only covers the
         // exact draft the user saw, including Unicode representation.
         guard !composing, let current, current == original else { return false }
@@ -131,7 +131,7 @@ import Foundation
     func duplicate() {
         guard let saved, !dirty, !deciding, !composing else { return }
         let names = Set(catalog.list.all.map(\.name))
-        let base = saved.name + " 副本"
+        let base = String(localized: "\(saved.name) 副本")
         var name = base
         var suffix = 1
         while names.contains(name) {

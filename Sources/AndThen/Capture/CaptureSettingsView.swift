@@ -1,6 +1,30 @@
 import AppKit
 import SwiftUI
 
+enum CaptureBinding: Hashable {
+    case tool(CaptureTool), picker, previous
+
+    var storageKey: String {
+        switch self {
+        case .tool(let tool): tool.rawValue
+        case .picker: "取色"
+        case .previous: "上次选区"
+        }
+    }
+
+    init?(storageKey: String) {
+        switch storageKey {
+        case "取色": self = .picker
+        case "上次选区": self = .previous
+        default:
+            guard let tool = CaptureTool(rawValue: storageKey) else { return nil }
+            self = .tool(tool)
+        }
+    }
+
+    var label: String { L10n.text(storageKey) }
+}
+
 @MainActor final class CapturePreferences: ObservableObject {
     static let shared = CapturePreferences()
     static let defaultTools: [CaptureTool] = [.select, .rectangle, .oval, .arrow, .pen, .text]
@@ -28,15 +52,25 @@ import SwiftUI
         tools = order
     }
 
-    static let defaultKeys = ["矩形": "R", "文字": "T", "箭头": "A", "马赛克": "M", "取色": "I", "上次选区": "F"]
+    static let bindings: [CaptureBinding] = [.tool(.rectangle), .tool(.text), .tool(.arrow), .tool(.mosaic), .picker, .previous]
+    static let defaultKeys: [CaptureBinding: String] = [
+        .tool(.rectangle): "R", .tool(.text): "T", .tool(.arrow): "A", .tool(.mosaic): "M", .picker: "I", .previous: "F"
+    ]
     private let defaults: UserDefaults
     private let store: LibraryStore?
     @Published var includePins: Bool { didSet { defaults.set(includePins, forKey: "capture.includePins") } }
     @Published var tools: [CaptureTool] {
-        didSet { defaults.set(tools.map(\.rawValue), forKey: "capture.tools") }
+        didSet {
+            let unknown = defaults.stringArray(forKey: "capture.tools")?.filter { CaptureTool(rawValue: $0) == nil } ?? []
+            defaults.set(tools.map(\.rawValue) + unknown, forKey: "capture.tools")
+        }
     }
-    @Published private(set) var keys: [String: String] {
-        didSet { defaults.set(keys, forKey: "capture.keys") }
+    @Published private(set) var keys: [CaptureBinding: String] {
+        didSet {
+            var saved = defaults.dictionary(forKey: "capture.keys")?.filter { CaptureBinding(storageKey: $0.key) == nil } ?? [:]
+            for (action, key) in keys { saved[action.storageKey] = key }
+            defaults.set(saved, forKey: "capture.keys")
+        }
     }
     @Published private var savedPresets: [String: CaptureBeauty] = [:]
     @Published private(set) var presetIssue: String?
@@ -56,7 +90,7 @@ import SwiftUI
                 savedPresets = newValue
                 presetIssue = nil
             } catch {
-                presetIssue = "预设未保存。\(error.localizedDescription)"
+                presetIssue = String(localized: "预设未保存。\(error.localizedDescription)")
             }
         }
     }
@@ -67,10 +101,14 @@ import SwiftUI
         var seen = Set<CaptureTool>()
         tools = defaults.stringArray(forKey: "capture.tools")?
             .compactMap(CaptureTool.init(rawValue:)).filter { seen.insert($0).inserted } ?? Self.defaultTools
-        var bindings = defaults.dictionary(forKey: "capture.keys") as? [String: String] ?? Self.defaultKeys
+        let saved = defaults.dictionary(forKey: "capture.keys") as? [String: String]
+        var bindings = saved == nil ? Self.defaultKeys : [:]
+        for (name, key) in saved ?? [:] {
+            if let action = CaptureBinding(storageKey: name) { bindings[action] = key }
+        }
         // Older configurations lack this action. Respect a custom F and an explicit unbinding.
-        if bindings["上次选区"] == nil, let key = Self.defaultKeys["上次选区"], !bindings.values.contains(key) {
-            bindings["上次选区"] = key
+        if bindings[.previous] == nil, let key = Self.defaultKeys[.previous], saved?.values.contains(key) != true {
+            bindings[.previous] = key
         }
         keys = bindings
         loadPresets()
@@ -98,24 +136,24 @@ import SwiftUI
             presetIssue = nil
         } catch {
             presetsAvailable = false
-            presetIssue = "无法读取预设，原数据已保留。\(error.localizedDescription)"
+            presetIssue = String(localized: "无法读取预设，原数据已保留。\(error.localizedDescription)")
         }
     }
-    func action(key: String) -> String? {
+    func action(key: String) -> CaptureBinding? {
         guard !key.isEmpty else { return nil }
         return keys.first { $0.value == key }?.key
     }
-    func title(for action: String) -> String {
-        guard let key = keys[action], !key.isEmpty else { return action }
-        return "\(action) (\(key))"
+    func title(for action: CaptureBinding) -> String {
+        guard let key = keys[action], !key.isEmpty else { return action.label }
+        return "\(action.label) (\(key))"
     }
-    func bind(_ name: String, to key: String) -> String? {
+    func bind(_ name: CaptureBinding, to key: String) -> String? {
         let key = key.uppercased()
         guard key.isEmpty || (key.count == 1 && key.first!.isASCII && key.first!.isLetter) else {
-            return "请使用单个英文字母。"
+            return String(localized: "请使用单个英文字母。")
         }
-        if let existing = action(key: key), existing != name { return "按键 \(key) 已用于「\(existing)」，原绑定已保留。" }
-        if key.isEmpty && name != "上次选区" { keys.removeValue(forKey: name) } else { keys[name] = key }
+        if let existing = action(key: key), existing != name { return String(localized: "按键 \(key) 已用于「\(existing.label)」，原绑定已保留。") }
+        if key.isEmpty && name != .previous { keys.removeValue(forKey: name) } else { keys[name] = key }
         return nil
     }
     func restoreKeys() { keys = Self.defaultKeys }
@@ -126,12 +164,12 @@ struct CaptureEditKeysView: View {
     @State private var warning: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            ForEach(["矩形", "文字", "箭头", "马赛克", "取色", "上次选区"], id: \.self) { name in
+            ForEach(CapturePreferences.bindings, id: \.self) { name in
                 HStack {
-                    Text(name)
+                    Text(name.label)
                     Spacer()
                     Picker(
-                        name,
+                        name.label,
                         selection: Binding(
                             get: { prefs.keys[name] ?? "" }, set: { warning = prefs.bind(name, to: $0) })
                     ) {
@@ -170,10 +208,10 @@ struct CaptureSettingsView: View {
                     ) {
                         HStack(spacing: 5) {
                             ToolbarGlyph(symbol: tool.symbol).frame(width: 18)
-                            Text(tool.rawValue)
+                            Text(tool.label)
                         }
                     }
-                    .toggleStyle(.checkbox).help(prefs.title(for: tool.rawValue))
+                    .toggleStyle(.checkbox).help(prefs.title(for: .tool(tool)))
                 }
             }
             Divider()
@@ -232,9 +270,9 @@ private struct CaptureToolOrder: View {
                 Text("常用标注").font(.headline)
                 Spacer()
                 if let selected {
-                    Text(selected.rawValue).foregroundStyle(.secondary)
-                    shiftButton(-1, "左移", "chevron.left")
-                    shiftButton(1, "右移", "chevron.right")
+                    Text(selected.label).foregroundStyle(.secondary)
+                    shiftButton(-1, String(localized: "左移"), "chevron.left")
+                    shiftButton(1, String(localized: "右移"), "chevron.right")
                 }
                 Button("恢复默认") {
                     selection = nil
@@ -281,7 +319,7 @@ private struct CaptureToolOrder: View {
             Image(systemName: symbol).frame(width: 14)
         }
         .controlSize(.small).disabled(!prefs.tools.indices.contains(index + step))
-        .help(name).accessibilityLabel(name + (selected?.rawValue ?? ""))
+        .help(name).accessibilityLabel(name + (selected?.label ?? ""))
     }
 
     private func icon(_ tool: CaptureTool) -> some View {
@@ -295,10 +333,10 @@ private struct CaptureToolOrder: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(active ? Color.accentColor : position < CapturePreferences.toolbarCapacity ? .primary : .secondary)
-        .accessibilityLabel(tool.rawValue)
+        .accessibilityLabel(tool.label)
         .accessibilityValue("第 \(position + 1) 项")
         .accessibilityAddTraits(active ? .isSelected : [])
-        .help(prefs.title(for: tool.rawValue))
+        .help(prefs.title(for: .tool(tool)))
         .zIndex(drag?.tool == tool ? 1 : 0)
         .offset(x: drag?.offset(at: position) ?? 0)
         .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: prefs.tools)

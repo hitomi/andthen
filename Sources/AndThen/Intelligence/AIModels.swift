@@ -12,8 +12,8 @@ struct AIImage: Codable, Equatable, Sendable {
     enum CodingKeys: CodingKey { case id, title }
 
     func offlineLabel(in store: LibraryStore) -> String {
-        guard let id, let volumes = try? store.volumeNumbers(imageID: id), !volumes.isEmpty else { return "原图缺失" }
-        return "离线 · 卷 " + volumes.map(String.init).joined(separator: "、")
+        guard let id, let volumes = try? store.volumeNumbers(imageID: id), !volumes.isEmpty else { return String(localized: "原图缺失") }
+        return String(localized: "离线 · 卷 ") + volumes.map(String.init).joined(separator: "、")
     }
 }
 
@@ -21,6 +21,13 @@ struct AIInput {
     var text: String?
     var images: [AIImage] = []
     var origin = "对话"
+    var originLabel: String {
+        switch origin {
+        case "对话", "回答", "截图", "贴图", "二维码", "剪贴板", "专用复制", "划词", "快捷键", "资料库", "合并文本":
+            L10n.text(origin)
+        default: origin
+        }
+    }
     var app: String?
     var url: String?
     var ocr: String?
@@ -42,7 +49,7 @@ struct AIInput {
                 guard let id = image.sourceRecordID else { continue }
                 guard let record = try store.item(id: id, withEvents: false), record.version == image.sourceVersion,
                     record.imageID == image.id, record.markup == image.sourceMarkup
-                else { throw AIError("「\(image.title)」已更新或移除，请重新选择后发送。") }
+                else { throw AIError(String(localized: "「\(image.title)」已更新或移除，请重新选择后发送。")) }
                 if id == sourceRecordID { checkedSource = record }
             }
         }
@@ -53,14 +60,14 @@ struct AIInput {
         guard textFromOCR || (sourceImage != nil && fields.contains(.image)) || fields.contains(.ocr) else { return }
         guard let item = try checkedSource ?? store.item(id: sourceRecordID, withEvents: false), item.version == sourceVersion,
             let imageID = item.imageID, sourceImage == nil || sourceImage?.id == imageID
-        else { throw AIError("来源图片已更新或移除，请重新选择后发送。") }
+        else { throw AIError(String(localized: "来源图片已更新或移除，请重新选择后发送。")) }
         let usesOCR = fields.contains(.ocr)
         guard textFromOCR || usesOCR else { return }
         if usesOCR, temporaryOCR, !textFromOCR, sourceImage != nil, item.ocr == nil { return }
         guard let saved = item.ocr,
               !textFromOCR || text.map({ saved.utf8.elementsEqual($0.utf8) }) == true,
               !usesOCR || ocr.map({ saved.utf8.elementsEqual($0.utf8) }) == true else {
-            throw AIError("识别文字已更新，请重新选择图片并核对文字。")
+            throw AIError(String(localized: "识别文字已更新，请重新选择图片并核对文字。"))
         }
     }
 }
@@ -78,9 +85,9 @@ struct AIModel: Codable, Identifiable, Equatable, Sendable {
     var directAnswers: DirectAnswers?
     var capability: String {
         switch maxImages {
-        case 0: return "仅文字"
-        case 1: return "单图"
-        default: return "最多 \(maxImages) 张图片"
+        case 0: return String(localized: "仅文字")
+        case 1: return String(localized: "单图")
+        default: return String(localized: "最多 \(maxImages) 张图片")
         }
     }
 }
@@ -111,13 +118,13 @@ struct AIService: Codable, Identifiable, Equatable, Sendable {
     }
 
     func validate(services: [AIService]) throws {
-        guard endpoint != nil else { throw AIError("请使用 HTTPS 或本地回环地址，地址中不得包含密钥、查询参数或片段。") }
+        guard endpoint != nil else { throw AIError(String(localized: "请使用 HTTPS 或本地回环地址，地址中不得包含密钥、查询参数或片段。")) }
         guard !name.aiTrimmed.isEmpty, !services.contains(where: { $0.id != id && $0.name == name }) else {
-            throw AIError("请输入未使用的服务名称。")
+            throw AIError(String(localized: "请输入未使用的服务名称。"))
         }
         guard !models.isEmpty, Set(models.map(\.name)).count == models.count,
             models.allSatisfy({ !$0.name.aiTrimmed.isEmpty && $0.contextCharacters > 0 && $0.maxImages >= 0 })
-        else { throw AIError("请填写不同的模型名称和有效的上下文长度。") }
+        else { throw AIError(String(localized: "请填写不同的模型名称和有效的上下文长度。")) }
     }
 }
 
@@ -130,7 +137,7 @@ struct AITarget: Identifiable, Codable, Equatable, Sendable {
     // Follow-ups, new text actions and retries may all use the same model.
     var directAnswer: Bool?
     var id: UUID { model.id }
-    var label: String { service + " · " + model.name + (directAnswer == true ? " · 直接回答" : "") }
+    var label: String { service + " · " + model.name + (directAnswer == true ? String(localized: " · 直接回答") : "") }
     var address: String { url.absoluteString }
 }
 
@@ -150,8 +157,8 @@ struct AISettings: Codable, Equatable, Sendable {
     func preferred(_ template: AITemplate) -> UUID? { template.modelID ?? defaultModelID }
 
     func destinationLabel(for template: AITemplate) -> String {
-        guard let id = preferred(template) else { return "未设置模型" }
-        return target(id)?.label ?? "指定的模型不可用"
+        guard let id = preferred(template) else { return String(localized: "未设置模型") }
+        return target(id)?.label ?? String(localized: "指定的模型不可用")
     }
 
     func changesAddress(from initial: UUID?, to chosen: UUID?) -> Bool {
@@ -176,12 +183,13 @@ struct AIPrompt: Codable, Equatable, Sendable {
     var after = ""
     var characterCount: Int { before.count + after.count }
     var text: String {
-        images.isEmpty ? before + after : before + "〔\(images.count) 张图片〕" + after
+        images.isEmpty ? before + after : before + String(localized: "〔\(images.count) 张图片〕") + after
     }
 }
 
 struct AITurn: Identifiable, Codable, Equatable, Sendable {
-    enum Status: String, Codable, Sendable {
+    enum Status: String, Codable, CaseIterable, Sendable {
+        var label: String { L10n.text(rawValue) }
         case running = "生成中"
         case complete = "已完成"
         case stopped = "已停止"
@@ -235,7 +243,7 @@ struct AIConversation: Codable, Identifiable, Equatable, Sendable {
         guard item.kind == .conversation, let data = item.metadata,
             let decoded = try? JSONDecoder().decode(Self.self, from: data), decoded.id == item.id
         else {
-            throw AIError("无法读取此会话。原记录已保留。")
+            throw AIError(String(localized: "无法读取此会话。原记录已保留。"))
         }
         return decoded
     }

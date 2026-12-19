@@ -148,7 +148,7 @@ final class InputLifetimeTests: XCTestCase {
                 moved.anchor = CGRect(x: -124, y: -216, width: 48, height: 16)
                 input.current = moved
                 input.mode = mode
-                input.dispatch(.ai(nil), old)
+                input.dispatch(.chooseAI, old)
                 input.dismissBubble(old, exclude: true)
                 XCTAssertEqual(input.mode, mode)
                 XCTAssertEqual(input.current?.anchor, moved.anchor)

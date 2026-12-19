@@ -12,8 +12,11 @@ import SwiftUI
     var currentWindows: (() -> [CaptureWindow])?
 
     private let reader: any CaptureImageReading
-    private let freezer: any DesktopFreezing
-    private let windowCapture: any WindowCapturing
+    private struct Acquisition {
+        let freezer: any DesktopFreezing
+        let windows: any WindowCapturing
+    }
+    private let acquisition: Acquisition?
     private let defaults: UserDefaults
     let preferences: CapturePreferences
     let beautyPreferences: CapturePreferences
@@ -52,7 +55,7 @@ import SwiftUI
     @Published private(set) var liveWindowMode = false
     @Published private(set) var capturingWindow = false
     private var previousApp: NSRunningApplication?
-    private var retry: (document: CaptureDocument, revision: Int)?
+    private(set) var editing: CaptureEditSession?
     private var recognition: Task<Void, Never>?
     private var recognitionID: UUID?
     private var rendering = false
@@ -81,12 +84,13 @@ import SwiftUI
         }
     }
     @Published private(set) var busy = false
-    @Published private(set) var hasCopiedResult = false
-    var confirmTitle: String { hasCopiedResult ? "仅保存截图" : "复制并保存" }
+    var hasCopiedResult: Bool { editing?.hasCopiedResult == true }
+    var confirmTitle: String { hasCopiedResult ? String(localized: "仅保存截图") : String(localized: "复制并保存") }
     let feedback = CaptureFeedback()
-    private(set) var status = ""
-    @Published private(set) var canExportOnly = false
-    var retryAvailable: Bool { retry != nil && retry?.revision == canvas?.revision }
+    private var selectionStatus = ""
+    var status: String { editing?.status ?? selectionStatus }
+    var canExportOnly: Bool { editing?.canExportOnly == true }
+    var retryAvailable: Bool { editing?.retryAvailable == true }
 
     init(
         reader: any CaptureImageReading = VisionImageReader(), freezer: (any DesktopFreezing)? = nil,
@@ -94,21 +98,18 @@ import SwiftUI
         windowCapture: (any WindowCapturing)? = nil
     ) {
         self.reader = reader
-        self.freezer = freezer ?? ScreenKitFreezer()
-        self.windowCapture = windowCapture ?? ScreenKitWindowCapture()
+        acquisition = Acquisition(freezer: freezer ?? ScreenKitFreezer(), windows: windowCapture ?? ScreenKitWindowCapture())
         self.defaults = defaults
         self.preferences =
             defaults === UserDefaults.standard ? .shared : CapturePreferences(defaults: defaults)
         beautyPreferences = store.map { CapturePreferences(defaults: defaults, store: $0) } ?? preferences
     }
 
-    // A window owns a separate editing session. Only services and preferences
-    // are shared, never the frozen desktop, key monitor or pending save.
+    // A window hosts an edit without desktop acquisition or global monitors.
     private init(editorOf owner: CaptureController) {
         parent = owner
         reader = owner.reader
-        freezer = owner.freezer
-        windowCapture = owner.windowCapture
+        acquisition = nil
         defaults = owner.defaults
         preferences = owner.preferences
         beautyPreferences = owner.beautyPreferences
@@ -121,7 +122,7 @@ import SwiftUI
     }
 
     func start(repeatLast: Bool = false, messageAfterFreeze: String? = nil) {
-        guard beginSession() else { return }
+        guard let acquisition, beginSession() else { return }
         let token = session
         suppressOption = NSEvent.modifierFlags.contains(.option)
         includePins = preferences.includePins
@@ -129,7 +130,7 @@ import SwiftUI
             guard let self else { return }
             do {
                 let visiblePins = pinWindowIDs()
-                let scene = try await freezer.freeze(pinWindowIDs: visiblePins, includingPins: includePins)
+                let scene = try await acquisition.freezer.freeze(pinWindowIDs: visiblePins, includingPins: includePins)
                 guard session == token else { return }
                 guard Set(visiblePins) == Set(pinWindowIDs()) else { throw CaptureError.pinsUnavailable }
                 let pointer = NSEvent.mouseLocation
@@ -159,7 +160,7 @@ import SwiftUI
 
     private func beginSession() -> Bool {
         guard !isActive else {
-            onMessage?("请先完成或取消当前截图。")
+            onMessage?(String(localized: "请先完成或取消当前截图。"))
             return false
         }
         pinTransition.finish()
@@ -194,14 +195,14 @@ import SwiftUI
               let last = try? JSONDecoder().decode(CaptureRegion.self, from: data),
               let rect = last.resolved(in: desktop.screens)
         else {
-            message("没有可复用的区域，或屏幕布局已改变，请重新框选。")
+            message(String(localized: "没有可复用的区域，或屏幕布局已改变，请重新框选。"))
             return false
         }
         do {
             try accept(rect)
             return true
         } catch {
-            message("无法截取上次区域，请重新框选。")
+            message(String(localized: "无法截取上次区域，请重新框选。"))
             return false
         }
     }
@@ -233,16 +234,14 @@ import SwiftUI
         else { throw CaptureError.screenUnavailable }
         let child = CaptureController(editorOf: self)
         if transferring {
+            cancelPendingRecognition()
+            child.editing = editing
             if !historical, let selection, let desktop {
                 child.detachedRegion = CaptureRegion(rect: selection, screens: desktop.screens)
             }
             if case .frontmost = editor.captureSource, editor.editOrigin == nil {
                 editor.captureSource = .application(sourceApplication)
             }
-            child.retry = retry
-            child.hasCopiedResult = hasCopiedResult
-            child.canExportOnly = canExportOnly
-            child.status = status
             previousApp = nil
             finish(pinnedRegion: nil)
         }
@@ -373,14 +372,14 @@ import SwiftUI
             dismissPanels()
             do {
                 try recoverOnCurrentScreen(canvas)
-                message("屏幕布局已变化，已固定原选区和标注。")
+                message(String(localized: "屏幕布局已变化，已固定原选区和标注。"))
             } catch {
                 cancel()
                 onMessage?(error.localizedDescription)
             }
         } else {
             cancel()
-            start(messageAfterFreeze: "屏幕布局已变化，已重新冻结，请重新选择范围。")
+            start(messageAfterFreeze: String(localized: "屏幕布局已变化，已重新冻结，请重新选择范围。"))
         }
     }
 
@@ -483,16 +482,14 @@ import SwiftUI
         dismissPanels(pinnedRegion: pinnedRegion)
         desktop = nil
         canvas = nil
-        hasCopiedResult = false
-        retry = nil
+        editing = nil
         selection = nil
         previewTiles = [:]
         selectedWindow = nil
         preview = nil
         gesture = nil
         activeScreen = nil
-        status = ""
-        canExportOnly = false
+        selectionStatus = ""
         picking = false
         historical = false
         liveWindowMode = false
@@ -518,6 +515,7 @@ import SwiftUI
     private func redraw() { for panel in panels { panel.contentView?.needsDisplay = true } }
     private func attach(_ editor: MarkupCanvas) {
         editor.preferences = preferences
+        if editing?.image !== editor.session { editing = CaptureEditSession(image: editor.session) }
         canvas = editor
         var last = editor.revision
         var masked = editor.hasMasks
@@ -527,8 +525,7 @@ import SwiftUI
             if editor.revision != last {
                 last = editor.revision
                 invalidateRecognition()
-                retry = nil
-                canExportOnly = false
+                editing?.edited()
                 let previouslyMasked = masked
                 masked = editor.hasMasks
                 if masked && !previouslyMasked { message(Self.maskNotice) }
@@ -829,7 +826,7 @@ import SwiftUI
         var window: CaptureWindow?
         if box == nil, case .new(_, let snap, let live) = current {
             if live {
-                guard let snap, let screen = activeScreen else { message("请按住空格键单击可吸附的窗口。"); return }
+                guard let snap, let screen = activeScreen else { message(String(localized: "请按住空格键单击可吸附的窗口。")); return }
                 captureWindow(snap, on: screen)
                 return
             }
@@ -850,7 +847,8 @@ import SwiftUI
     }
 
     private func captureWindow(_ target: CaptureWindow, on screen: CaptureScreen) {
-        guard let onSave else { message("未连接资料库。"); return }
+        guard let onSave else { message(String(localized: "未连接资料库。")); return }
+        guard let windowCapture = acquisition?.windows else { return }
         capturingWindow = true
         busy = true
         clearMessage()
@@ -858,7 +856,7 @@ import SwiftUI
         work = Task { [weak self, windowCapture] in
             let progress = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                if self?.capturingWindow == true { self?.message("正在截取实时窗口… 按 Esc 取消", progress: true) }
+                if self?.capturingWindow == true { self?.message(String(localized: "正在截取实时窗口… 按 Esc 取消"), progress: true) }
             }
             defer { progress.cancel() }
             do {
@@ -897,7 +895,7 @@ import SwiftUI
                 if layoutIsStale { layoutChanged(); return }
                 updateMode(NSEvent.modifierFlags)
                 if !panels.isEmpty { updateHover(NSEvent.mouseLocation) }
-                message((error as? CaptureError)?.localizedDescription ?? "实时截窗失败，请重试或松开空格键使用冻结画面。")
+                message((error as? CaptureError)?.localizedDescription ?? String(localized: "实时截窗失败，请重试或松开空格键使用冻结画面。"))
             }
         }
     }
@@ -967,10 +965,10 @@ import SwiftUI
             return true
         }
         switch preferences.action(key: event.charactersIgnoringModifiers?.uppercased() ?? "") {
-        case "取色":
+        case .picker:
             togglePicker()
             return true
-        case "上次选区" where selection == nil && !liveWindowMode:
+        case .previous where selection == nil && !liveWindowMode:
             selectLastRegion()
             return true
         default:
@@ -1015,7 +1013,7 @@ import SwiftUI
     func togglePins() {
         guard !busy, !suspended, gesture == nil, canvas?.finishText() != false else { return }
         guard !historical, let desktop, desktop.pinsAvailable else {
-            message("无法取得同一时刻的贴窗，请重新截图。")
+            message(String(localized: "无法取得同一时刻的贴窗，请重新截图。"))
             return
         }
         includePins.toggle()
@@ -1134,7 +1132,7 @@ import SwiftUI
             return
         }
         guard let (image, point) = pixel(p) else {
-            message("该位置没有可采样的像素。")
+            message(String(localized: "该位置没有可采样的像素。"))
             return
         }
         copySample(image, at: point)
@@ -1142,25 +1140,25 @@ import SwiftUI
 
     private func copySample(_ image: CGImage, at point: CGPoint) {
         guard let color = CaptureBitmap.pixel(image, x: Int(point.x), yFromTop: Int(point.y)) else {
-            message("该位置没有可采样的像素。")
+            message(String(localized: "该位置没有可采样的像素。"))
             return
         }
         do {
             try copyResultText(color.hex)
             if selection == nil {
                 cancel()
-                onMessage?("已复制 " + color.hex)
+                onMessage?(String(localized: "已复制 ") + color.hex)
             } else {
                 togglePicker()
-                message("已复制 " + color.hex)
+                message(String(localized: "已复制 ") + color.hex)
             }
-        } catch { message("未能写入剪贴板。颜色为 " + color.hex) }
+        } catch { message(String(localized: "未能写入剪贴板。颜色为 ") + color.hex) }
     }
 
-    static let maskNotice = "本地可编辑原图仍保留遮挡前的内容。"
+    static let maskNotice = String(localized: "本地可编辑原图仍保留遮挡前的内容。")
 
     private func message(_ value: String, progress: Bool = false) {
-        status = value
+        if let editing { editing.status = value } else { selectionStatus = value }
         presentFeedback(progress: progress)
     }
 
@@ -1173,23 +1171,24 @@ import SwiftUI
         if !progress && !picking && (retryAvailable || canExportOnly) {
             content.dismiss = { [weak self] in self?.clearMessage() }
             if retryAvailable {
-                content.action = "重试复制"
+                content.action = String(localized: "重试复制")
                 content.perform = { [weak self] in self?.commit(.retryCopy) }
             } else {
-                content.action = "仅导出 PNG"
+                content.action = String(localized: "仅导出 PNG")
                 content.perform = { [weak self] in self?.exportOnly() }
             }
         }
         let toolbar = palette.flatMap { $0.isVisible ? host.convert(window.convertFromScreen($0.frame), from: nil) : nil }
         feedback.show(content, in: host, avoiding: toolbar) { [weak self] in
-            self?.status = ""
+            self?.editing?.status = ""
+            self?.selectionStatus = ""
         }
     }
 
     func clearMessage() {
         feedback.hide()
-        status = ""
-        canExportOnly = false
+        selectionStatus = ""
+        editing?.dismissFeedback()
     }
 
     private func refreshBar() {
@@ -1249,7 +1248,7 @@ import SwiftUI
         let token = UUID()
         recognitionID = token
         let revision = canvas.revision
-        message(qr ? "正在识别二维码…" : "正在识别文字…", progress: true)
+        message(qr ? String(localized: "正在识别二维码…") : String(localized: "正在识别文字…"), progress: true)
         recognition = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -1266,11 +1265,11 @@ import SwiftUI
                     let codes = try await reader.detectQR(document)
                     guard recognitionID == token, canvas.revision == revision else { return }
                     guard !codes.isEmpty else {
-                        message("没有识别到二维码。")
+                        message(String(localized: "没有识别到二维码。"))
                         return
                     }
                     guard let onQR else {
-                        message("二维码结果窗口暂不可用。")
+                        message(String(localized: "二维码结果窗口暂不可用。"))
                         return
                     }
                     clearMessage()
@@ -1280,14 +1279,14 @@ import SwiftUI
                     let text = try await reader.recognizeText(document)
                     guard recognitionID == token, canvas.revision == revision else { return }
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        message("未识别到文字，可调整选区后重试。")
+                        message(String(localized: "未识别到文字，可调整选区后重试。"))
                         return
                     }
                     try copyResultText(text)
-                    message("已复制识别文字，点 ✓ 仅保存截图。")
+                    message(String(localized: "已复制识别文字，点 ✓ 仅保存截图。"))
                 }
             } catch {
-                if recognitionID == token { message("识别或复制失败，选区已保留。" + error.localizedDescription) }
+                if recognitionID == token { message(String(localized: "识别或复制失败，选区已保留。") + error.localizedDescription) }
             }
         }
     }
@@ -1295,8 +1294,8 @@ import SwiftUI
     func chooseRecording() {
         guard !busy, !suspended, !picking, !historical, gesture == nil,
               let desktop, let onRecord else { return }
-        guard let selection, let canvas else { message("请先框选区域或单击选中窗口。"); return }
-        guard canvas.finishText(), !canvas.hasUnfinishedEdit else { message("请先完成当前标注。"); return }
+        guard let selection, let canvas else { message(String(localized: "请先框选区域或单击选中窗口。")); return }
+        guard canvas.finishText(), !canvas.hasUnfinishedEdit else { message(String(localized: "请先完成当前标注。")); return }
         if layoutIsStale { layoutChanged(); return }
         cancelPendingRecognition()
         // Keep the original canvas, including undo history, until the user
@@ -1316,80 +1315,50 @@ import SwiftUI
 
     func copyResultText(_ text: String) throws {
         guard let onCopyText else { throw InputFailure.clipboard }
-        try onCopyText(text)
-        // Keep the user's last copy, even if the canvas is edited afterwards.
-        if canvas != nil { hasCopiedResult = true }
+        guard let editing else { try onCopyText(text); return }
+        try editing.copyResult(text, using: onCopyText)
+        objectWillChange.send()
     }
 
     func confirm() {
-        commit(hasCopiedResult ? .save : .copy)
+        if let editing { commit(editing.confirmation) }
     }
 
     func commit(_ action: CaptureAction) {
-        guard let canvas, !busy, !suspended, !picking, editorCrop == nil, gesture == nil,
+        guard let editing, let canvas, !busy, !suspended, !picking, editorCrop == nil, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit,
             action != .retryCopy || retryAvailable
         else { return }
         guard let onSave else {
-            message("未连接资料库，选区已保留。")
+            message(String(localized: "未连接资料库，选区已保留。"))
             return
         }
         cancelPendingRecognition()
         busy = true
-        let retrying = retryAvailable && (action == .retryCopy || action == .copy)
         let revision = canvas.revision
+        let screenRect = historical ? nil : selection
         work = Task { [weak self] in
             guard let self else { return }
-            var document: CaptureDocument?
+            var submission: CaptureEditSession.Submission?
             do {
-                guard canvas.revision == revision else { throw CancellationError() }
-                var value: CaptureDocument
-                if retrying, let retry {
-                    value = retry.document
-                } else {
-                    value = try await canvas.encodedSnapshot()
-                    if !historical { value.screenRect = selection }
-                    // A successful write followed by failed delivery leaves the editor open.
-                    // Further edits must compare against the generation actually committed.
-                    if action == .copy {
-                        value.receipt = CaptureSaveReceipt()
-                    }
-                }
-                document = value
+                let output = try await editing.prepare(action, revision: revision, screenRect: screenRect)
+                guard !canvas.hasUnfinishedEdit, self.editing === editing else { throw CancellationError() }
+                submission = output
                 if action == .ai || action == .export { suspend() }
-                try await onSave(value, retrying ? .retryCopy : action)
+                try await onSave(output.document, output.action)
                 rememberSelection()
                 busy = false
                 if action == .ai || action == .pin { previousApp = nil }
-                finish(pinnedRegion: action == .pin ? value.screenRect : nil)
+                finish(pinnedRegion: action == .pin ? output.document.screenRect : nil)
             } catch {
                 busy = false
                 // The catalog write succeeded even if copying failed. Record
                 // the original layout before any unplug recovery refits it.
-                if document != nil, error as? CaptureError == .copyFailed { rememberSelection() }
+                if submission != nil, error as? CaptureError == .copyFailed { rememberSelection() }
                 if isActive, panels.isEmpty, let desktop, !layoutIsStale { present(desktop) }
                 if suspended { resume() } else if layoutIsStale { layoutChanged() }
                 if error is CancellationError { return }
-                if let document, error as? CaptureError == .copyFailed {
-                    if let saved = document.receipt?.saved { canvas.editOrigin = saved }
-                    retry = (document, revision)
-                    canExportOnly = false
-                    message(CaptureError.copyFailed.localizedDescription)
-                } else if let exported = error as? CaptureExportError {
-                    canExportOnly = false
-                    message(exported.localizedDescription)
-                } else if canvas.editOrigin != nil, error as? InputFailure == .deleted {
-                    retry = nil
-                    canExportOnly = true
-                    message("原截图已删除或更改。当前画面已保留，可单独导出 PNG。")
-                } else {
-                    canExportOnly = true
-                    if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
-                        message("空间不足，选区已保留。")
-                    } else {
-                        message("未完成保存，选区已保留。" + error.localizedDescription)
-                    }
-                }
+                message(editing.failure(error, submission: submission))
             }
         }
     }
@@ -1426,8 +1395,8 @@ import SwiftUI
             do {
                 let doc = try await canvas.encodedSnapshot()
                 try await ImageExport.writePNG(doc.composite, to: url)
-                message("仅导出 PNG，未保存可编辑记录。")
-            } catch { message("导出失败。" + error.localizedDescription) }
+                message(String(localized: "仅导出 PNG，未保存可编辑记录。"))
+            } catch { message(String(localized: "导出失败。") + error.localizedDescription) }
         }
     }
 }

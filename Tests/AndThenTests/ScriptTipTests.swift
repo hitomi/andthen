@@ -46,8 +46,8 @@ import XCTest
         c.onAI = { _ in XCTFail("不应自动发送") }
         let text = "你好，世界"
         let encoded = Data(text.utf8).base64EncodedString()
-        guard case .script(let name) = ContentSuggestion.detect(encoded) else { return XCTFail("缺少快捷操作") }
-        let panel = c.makeTip(encoded, script: name, near: anchor, visibleFrame: screen)
+        guard case .script(let id) = ContentSuggestion.detect(encoded) else { return XCTFail("缺少快捷操作") }
+        let panel = c.makeTip(encoded, script: id, near: anchor, visibleFrame: screen)
         let editor = try await settle(c)
         XCTAssertEqual(editor.output, text)
         XCTAssertEqual(editor.input, encoded)
@@ -83,10 +83,10 @@ import XCTest
         XCTAssertNotNil(editor.error)
         script.enabled = false
         try c.commit([script])
-        _ = c.makeTip("原文", script: script.name, near: anchor, visibleFrame: screen)
+        _ = c.makeTip("原文", script: script.id, near: anchor, visibleFrame: screen)
         XCTAssertFalse(try XCTUnwrap(c.tip).editor.running)
         XCTAssertNotNil(c.tip?.editor.error)
-        _ = c.makeTip("原文", script: "已删除", near: anchor, visibleFrame: screen)
+        _ = c.makeTip("原文", script: UUID(), near: anchor, visibleFrame: screen)
         XCTAssertFalse(try XCTUnwrap(c.tip).editor.running)
         XCTAssertNotNil(c.tip?.editor.error)
     }
@@ -97,7 +97,7 @@ import XCTest
         var copy: String?
         c.onCopy = { copy = $0 }
         let input = String(repeating: "中文👋\r\n", count: 3000)
-        let panel = c.makeTip(input, script: "Base64 编码", near: anchor, visibleFrame: screen)
+        let panel = c.makeTip(input, script: UserScript.encodeBase64.id, near: anchor, visibleFrame: screen)
         let editor = try await settle(c)
         XCTAssertTrue(ScriptPreview.isLong(try XCTUnwrap(editor.output)))
         XCTAssertEqual(panel.frame.width, 316)
@@ -108,7 +108,7 @@ import XCTest
         XCTAssertTrue(other.contains(panel.frame), "气泡未移入新屏幕，当前坐标 \(panel.frame)")
         XCTAssertTrue(panel.handleKey(try key(8, "c", in: panel, modifiers: [.command, .shift])))
         XCTAssertEqual(copy, Data(input.utf8).base64EncodedString())
-        _ = c.makeTip("bad!", script: "Base64 解码", near: anchor, visibleFrame: screen)
+        _ = c.makeTip("bad!", script: UserScript.decodeBase64.id, near: anchor, visibleFrame: screen)
         XCTAssertNil(panel.contentView)
         XCTAssertNil(editor.output)
         let failed = try await settle(c)
@@ -120,7 +120,7 @@ import XCTest
     func testExpansionTransfersTheSameResultAndDetachesPanelShortcuts() async throws {
         let c = try controller()
         defer { c.cancelAll() }
-        let panel = c.makeTip(" hello ", script: "去除首尾空白", near: anchor, visibleFrame: screen)
+        let panel = c.makeTip(" hello ", script: UserScript.trim.id, near: anchor, visibleFrame: screen)
         let editor = try await settle(c)
         let resultID = editor.outputID
         let event = try key(8, "c", in: panel, modifiers: [.command, .shift])
@@ -142,11 +142,11 @@ import XCTest
         let c = try controller()
         defer { c.cancelAll() }
         try c.commit(c.scripts + [UserScript(name: "慢", code: "while(true) {}")])
-        let old = c.makeTip("旧", script: "慢", near: anchor, visibleFrame: screen)
+        let old = c.makeTip("旧", script: try XCTUnwrap(c.scripts.last).id, near: anchor, visibleFrame: screen)
         let previous = try XCTUnwrap(c.tip?.editor)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertTrue(previous.running)
-        let panel = c.makeTip("[1, 2]", script: "压缩 JSON", near: anchor, visibleFrame: screen)
+        let panel = c.makeTip("[1, 2]", script: UserScript.compactJSON.id, near: anchor, visibleFrame: screen)
         old.close()
         XCTAssertTrue(c.tip?.panel === panel)
         let current = try await settle(c)

@@ -120,7 +120,7 @@ extension WorkspaceTests {
             XCTAssertEqual(board.changeCount, before)
             var selected: ContentSource?
             w.input.onAction = { _, source in selected = source }
-            w.input.act(.ai(nil), latest)
+            w.input.act(.chooseAI, latest)
             XCTAssertEqual(selected?.value.text, clean.text)
             XCTAssertEqual(selected?.app, event.app)
             XCTAssertEqual(selected?.url, event.url)
@@ -147,7 +147,7 @@ extension WorkspaceTests {
                 XCTAssertTrue(plain.formats.isEmpty)
                 var selected: String?
                 w.input.onAction = { _, source in selected = source.value.text }
-                w.input.act(.script(nil), record)
+                w.input.act(.chooseScript, record)
                 XCTAssertEqual(selected, unknown.text)
             }
         }
@@ -175,6 +175,14 @@ extension WorkspaceTests {
             try scripts.commit(list)
             XCTAssertEqual(json, ["整理 JSON"])
             XCTAssertTrue(encoded.isEmpty)
+            list.append(UserScript(name: UserScript.decodeBase64.name))
+            list[pretty].code = "return input"
+            try scripts.commit(list)
+            XCTAssertTrue(encoded.isEmpty)
+            XCTAssertTrue(json.isEmpty)
+            XCTAssertThrowsError(try w.runner.run(.script(UserScript.formatJSON),
+                source: ContentSource(value: PasteContent(text: "[1]"), origin: "测试")))
+            XCTAssertNil(scripts.tip)
             XCTAssertEqual(board.changeCount, before)
             XCTAssertTrue(try w.store.items().isEmpty)
         }

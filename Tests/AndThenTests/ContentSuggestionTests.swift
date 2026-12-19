@@ -30,7 +30,7 @@ final class ContentSuggestionTests: XCTestCase {
         for valid in [#"{"n":1e400,"n":0,"v":[null,true,false,1.2E-8]}"#, " \r\n[{}, []]\t ",
                       #"{"quote":"\",}","esc":"\u0041","value":"汉字"}"#,
                       String(repeating: "[", count: 256) + String(repeating: "]", count: 256)] {
-            XCTAssertEqual(ContentSuggestion.detect(valid), .script("整理 JSON"))
+            XCTAssertEqual(ContentSuggestion.detect(valid), .script(UserScript.formatJSON.id))
         }
     }
 
@@ -39,7 +39,7 @@ final class ContentSuggestionTests: XCTestCase {
             XCTAssertNil(ContentSuggestion.detect(invalid), invalid)
         }
         for valid in ["SGVs\r\nbG8=", "SGVsbG8=", "TQ==", "5Lit", Data("海👋🏼\0岸".utf8).base64EncodedString()] {
-            XCTAssertEqual(ContentSuggestion.detect(valid), .script("Base64 解码"), valid)
+            XCTAssertEqual(ContentSuggestion.detect(valid), .script(UserScript.decodeBase64.id), valid)
         }
     }
 
@@ -88,7 +88,7 @@ final class ContentSuggestionTests: XCTestCase {
         XCTAssertNil(ContentSuggestion.detect(plain))
         XCTAssertNil(ContentSuggestion.detect(prose))
         XCTAssertNil(ContentSuggestion.detect(whitespace))
-        XCTAssertEqual(ContentSuggestion.detect("[" + input + "0]"), .script("整理 JSON"))
+        XCTAssertEqual(ContentSuggestion.detect("[" + input + "0]"), .script(UserScript.formatJSON.id))
         print("fixture time", start.duration(to: .now))
         XCTAssertNil(ContentSuggestion.detect(String(repeating: "a", count: 1_000_000)))
     }

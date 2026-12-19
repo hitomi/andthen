@@ -23,7 +23,7 @@ struct MarkupToolbar: View {
         prefs.toolbarTools(compact: compact, useCaptureLayout: useCaptureLayout)
     }
     func title(for tool: CaptureTool) -> String {
-        prefs.title(for: tool.rawValue)
+        prefs.title(for: .tool(tool))
     }
     private func activate(_ tool: CaptureTool) {
         showingTools = false
@@ -38,7 +38,7 @@ struct MarkupToolbar: View {
             }
             let inPicker = !visible.contains(canvas.tool)
             ToolbarIconButton(
-                inPicker ? "更多标注 · " + title(for: canvas.tool) : "更多标注",
+                inPicker ? String(localized: "更多标注 · ") + title(for: canvas.tool) : String(localized: "更多标注"),
                 inPicker ? canvas.tool.symbol : "square.grid.2x2",
                 selected: inPicker
             ) { showingTools.toggle() }
@@ -63,7 +63,7 @@ struct MarkupToolbar: View {
                         Image(systemName: "slider.horizontal.3").font(.system(size: 16))
                     }
                 }.frame(width: buttonWidth, height: 30)
-            }.toolbarTooltip("标注样式")
+            }.toolbarTooltip(String(localized: "标注样式"))
                 .buttonStyle(ToolbarButtonStyle(selected: showingStyle))
                 .popover(isPresented: $showingStyle) {
                     CaptureStylePanel(canvas: canvas).markupPopoverSurface()
@@ -72,14 +72,14 @@ struct MarkupToolbar: View {
                 if showsCorrectionButton {
                     Divider().frame(height: 20)
                     ToolbarIconButton(
-                        canvas.correction.map { "修正为" + $0.rawValue } ?? "手绘近似直线、矩形或椭圆后可修正",
+                        canvas.correction.map { String(localized: "修正为") + $0.label } ?? String(localized: "手绘近似直线、矩形或椭圆后可修正"),
                         "wand.and.stars"
                     ) { canvas.acceptCorrection() }
                     .disabled(canvas.correction == nil)
                 }
-                ToolbarIconButton("撤销", "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }.disabled(
+                ToolbarIconButton(String(localized: "撤销"), "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }.disabled(
                     !canvas.canUndo)
-                ToolbarIconButton("重做", "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }.disabled(
+                ToolbarIconButton(String(localized: "重做"), "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }.disabled(
                     !canvas.canRedo)
             }
         }
@@ -97,7 +97,7 @@ private extension View {
 
 struct MarkupToolPicker: View {
     @ObservedObject var canvas: MarkupCanvas
-    let keys: [String: String]
+    let keys: [CaptureBinding: String]
     let activate: (CaptureTool) -> Void
     @State private var hovered: CaptureTool?
 
@@ -109,9 +109,9 @@ struct MarkupToolPicker: View {
                     Button { activate(tool) } label: {
                         HStack(spacing: 5) {
                             ToolbarGlyph(symbol: tool.symbol).frame(width: 18)
-                            Text(tool.rawValue)
+                            Text(tool.label)
                             Spacer(minLength: 0)
-                            if let key = keys[tool.rawValue] {
+                            if let key = keys[.tool(tool)] {
                                 Text(key).font(.caption.monospaced()).foregroundStyle(Color.secondary)
                             }
                         }
@@ -124,11 +124,11 @@ struct MarkupToolPicker: View {
                     .onHover { over in
                         if over { hovered = tool } else if hovered == tool { hovered = nil }
                     }
-                    .keyboardShortcut(keys[tool.rawValue]?.lowercased().first.map {
+                    .keyboardShortcut(keys[.tool(tool)]?.lowercased().first.map {
                         KeyboardShortcut(KeyEquivalent($0), modifiers: [])
                     })
-                    .accessibilityLabel(tool.rawValue)
-                    .accessibilityHint(keys[tool.rawValue].map { "快捷键 " + $0 } ?? "")
+                    .accessibilityLabel(tool.label)
+                    .accessibilityHint(keys[.tool(tool)].map { String(localized: "快捷键 ") + $0 } ?? "")
                     .accessibilityAddTraits(current ? .isSelected : [])
                 }
             }
@@ -144,7 +144,7 @@ struct MarkupToolPicker: View {
                     .keyboardShortcut(.delete, modifiers: [])
             }
             if let shape = canvas.correction {
-                Button("将笔迹修正为" + shape.rawValue) { canvas.acceptCorrection() }
+                Button(String(localized: "将笔迹修正为") + shape.label) { canvas.acceptCorrection() }
             }
             Text("在图片上滚动鼠标滚轮调节大小。用选择工具拖动标注或调整端点。双击文字或序号可修改。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -180,10 +180,10 @@ struct MarkupSwatch: View {
 
 struct CaptureStylePanel: View {
     private static let swatches: [(name: String, color: CaptureColor)] = [
-        ("朱红", .scarlet), ("橙色", .init(red: 1, green: 0.56, blue: 0)),
-        ("黄色", .init(red: 1, green: 0.82, blue: 0)), ("绿色", .init(red: 0.13, green: 0.74, blue: 0.36)),
-        ("蓝色", .init(red: 0, green: 0.47, blue: 1)), ("黑色", .init(red: 0, green: 0, blue: 0)),
-        ("白色", .init(red: 1, green: 1, blue: 1)),
+        (String(localized: "朱红"), .scarlet), (String(localized: "橙色"), .init(red: 1, green: 0.56, blue: 0)),
+        (String(localized: "黄色"), .init(red: 1, green: 0.82, blue: 0)), (String(localized: "绿色"), .init(red: 0.13, green: 0.74, blue: 0.36)),
+        (String(localized: "蓝色"), .init(red: 0, green: 0.47, blue: 1)), (String(localized: "黑色"), .init(red: 0, green: 0, blue: 0)),
+        (String(localized: "白色"), .init(red: 1, green: 1, blue: 1)),
     ]
     private var tool: CaptureTool { canvas.activeTool }
     @ObservedObject var canvas: MarkupCanvas
@@ -238,7 +238,7 @@ struct CaptureStylePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label { Text(tool == .select ? "默认样式" : tool.rawValue) } icon: { ToolbarGlyph(symbol: tool.symbol) }
+                Label { Text(tool == .select ? String(localized: "默认样式") : tool.label) } icon: { ToolbarGlyph(symbol: tool.symbol) }
                     .font(.headline)
                 Spacer()
                 if tool.usesInk {
@@ -250,7 +250,7 @@ struct CaptureStylePanel: View {
             if [.select, .text, .number, .measure].contains(tool) { slider(.font) }
             if tool == .lens {
                 slider(.lens)
-                slider("放大倍率", \.magnification, 1.1...8)
+                slider(String(localized: "放大倍率"), \.magnification, 1.1...8)
             }
             if tool == .number {
                 MarkupNumberControl(number: $canvas.nextNumber)
@@ -262,7 +262,7 @@ struct CaptureStylePanel: View {
                 }
             }
             if tool == .blur || tool == .mosaic { slider(.filter) }
-            if tool == .spotlight || tool == .watermark { slider("不透明度", \.opacity, 0.05...1) }
+            if tool == .spotlight || tool == .watermark { slider(String(localized: "不透明度"), \.opacity, 0.05...1) }
             if tool == .watermark { Button("选取水印图片…") { canvas.chooseWatermark() } }
         }
         .padding(16).frame(width: 284)
@@ -277,7 +277,7 @@ private struct MarkupNumberControl: View {
     var body: some View {
         HStack {
             if let draft, MarkupTextEditor.parseNumber(draft) == nil {
-                Text("限 0 – 99999").foregroundStyle(.red).toolbarTooltip("请输入 0 – 99999 的整数")
+                Text("限 0 – 99999").foregroundStyle(.red).toolbarTooltip(String(localized: "请输入 0 – 99999 的整数"))
             } else {
                 Text("下个序号")
             }
@@ -339,18 +339,18 @@ struct CaptureEditorView: View {
                     canvas.base.captureSize.width / canvas.base.captureSize.height, contentMode: .fit
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                .onReceive(canvas.$revision.map { _ in canvas.hasMasks }.removeDuplicates().dropFirst()) { masked in
+                .onReceive(canvas.session.$revision.map { _ in canvas.hasMasks }.removeDuplicates().dropFirst()) { masked in
                     if masked { warning = CaptureController.maskNotice }
                     else if warning == CaptureController.maskNotice { warning = nil }
                 }
                 GeometryReader { geo in
                     HStack(spacing: 3) {
-                        ToolbarIconButton("取消", "xmark", action: onCancel)
+                        ToolbarIconButton(String(localized: "取消"), "xmark", action: onCancel)
                         Spacer(minLength: 0)
                         MarkupToolbar(canvas: canvas, compact: geo.size.width < 520,
                                       showsCorrectionButton: geo.size.width >= 550, prefs: canvas.preferences)
                         if onPickColor != nil {
-                            ToolbarIconButton(canvas.preferences.title(for: "取色"), "eyedropper") {
+                            ToolbarIconButton(canvas.preferences.title(for: .picker), "eyedropper") {
                                 canvas.onPickColor?()
                             }
                         }
@@ -388,7 +388,7 @@ struct CaptureEditorView: View {
     }
     private func finish(_ canvas: MarkupCanvas) {
         guard canvas.finishText(), !canvas.hasUnfinishedEdit else {
-            warning = "请先完成当前标注。"
+            warning = String(localized: "请先完成当前标注。")
             return
         }
         do { onDone(try canvas.snapshot()) } catch { warning = error.localizedDescription }

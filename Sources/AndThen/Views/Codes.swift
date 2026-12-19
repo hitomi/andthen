@@ -219,7 +219,7 @@ struct GenerateCodeView: View {
     }
 
     func deliver(_ action: Action, revision: Int? = nil,
-                 choose: @MainActor () throws -> URL = { try ImageExport.destination(name: "二维码") }) {
+                 choose: @MainActor () throws -> URL = { try ImageExport.destination(name: String(localized: "二维码")) }) {
         let expected = revision ?? model.revision
         func active() -> Bool { isCurrent(model) && model.revision == expected }
         guard active(), let image = current else { return }
@@ -286,7 +286,7 @@ struct GenerateCodeView: View {
                 if request.text.isEmpty && !model.composing {
                     Text("输入文字或网址").foregroundStyle(.tertiary).padding(.leading, 5).padding(.top, 1)
                 }
-                VerbatimTextArea(text: $model.input.text, label: "二维码内容",
+                VerbatimTextArea(text: $model.input.text, label: String(localized: "二维码内容"),
                                  inset: .zero, composing: $model.composing)
                     .focused($typing)
             }
@@ -389,7 +389,7 @@ struct QRScanRequest: Equatable, Sendable {
     func load(with reader: any CaptureImageReading) async throws -> QRScanResult {
         try Task.checkCancellation()
         guard !pixels.isEmpty else {
-            return QRScanResult(request: self, warning: "原图不可用，请连接图片卷后重新打开。")
+            return QRScanResult(request: self, warning: String(localized: "原图不可用，请连接图片卷后重新打开。"))
         }
         var image: CGImage?
         do {
@@ -683,10 +683,10 @@ struct ScanCodeView: View {
 
     private func controls(_ codes: [CaptureQR], selected: Int, key: QRScanRequest) -> some View {
         HStack(spacing: 5) {
-            ToolbarIconButton("上一个二维码", "chevron.left", shortcut: "←") {
+            ToolbarIconButton(String(localized: "上一个二维码"), "chevron.left", shortcut: "←") {
                 session.move(.left, for: key, canAct: canAct)
             }.disabled(selected == 0)
-            ToolbarMenu("选择二维码") {
+            ToolbarMenu(String(localized: "选择二维码")) {
                 ForEach(codes.indices, id: \.self) { i in
                     Button { session.select(i, for: key, canAct: canAct) } label: {
                         let preview = QRScanSession.preview(String(codes[i].payload.prefix(28)))
@@ -699,7 +699,7 @@ struct ScanCodeView: View {
                 Text("\(selected + 1) / \(codes.count)").font(.callout.monospacedDigit())
             }
             .accessibilityLabel("选择二维码，当前第 \(selected + 1) 个，共 \(codes.count) 个")
-            ToolbarIconButton("下一个二维码", "chevron.right", shortcut: "→") {
+            ToolbarIconButton(String(localized: "下一个二维码"), "chevron.right", shortcut: "→") {
                 session.move(.right, for: key, canAct: canAct)
             }.disabled(selected == codes.count - 1)
         }.controlSize(.small)
@@ -730,7 +730,7 @@ struct ScanCodeView: View {
                 }
                 Spacer(minLength: 0)
                 if QRPreviewLayout.visibleBox(codes[selected].bounds) != nil {
-                    let title = session.zoomed ? "显示整张图片" : "放大所选二维码"
+                    let title = session.zoomed ? String(localized: "显示整张图片") : String(localized: "放大所选二维码")
                     ToolbarIconButton(title, session.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") {
                         session.toggleZoom(for: key, at: selected, canAct: canAct)
                     }
@@ -747,8 +747,8 @@ struct ScanCodeView: View {
             Divider()
             HStack(spacing: 8) {
                 HStack(spacing: 3) {
-                    tool("贴成文字", "pin", .pin, key: key, at: selected)
-                    tool("存笔记", "square.and.pencil", .note, key: key, at: selected)
+                    tool(String(localized: "贴成文字"), "pin", .pin, key: key, at: selected)
+                    tool(String(localized: "存笔记"), "square.and.pencil", .note, key: key, at: selected)
                     if let input {
                         FollowUpStrip(input: input, text: text) { choice in
                             {

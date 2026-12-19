@@ -53,6 +53,7 @@ import XCTest
     var events = [RecordingEventHandler]()
     var status = [String?]()
     var messages = [String]()
+    var completed = [URL]()
     var saved = [URL]()
     var timing = RecordingController.Timing(
         startup: .seconds(3), finish: .seconds(2), poll: .milliseconds(8))
@@ -71,6 +72,12 @@ import XCTest
         }
         controller.onStatus = { [weak self] in self?.status.append($0) }
         controller.onMessage = { [weak self] in self?.messages.append($0) }
+        controller.onResult = { [weak self] result in
+            switch result {
+            case .saved(let url): self?.completed.append(url)
+            case .warning(let warning): self?.messages.append(warning.fullMessage)
+            }
+        }
         controller.onFinish = { [weak self] output, thumbnail, duration in
             XCTAssertNotNil(thumbnail)
             XCTAssertEqual(duration, 1, accuracy: 0.05)
@@ -86,6 +93,79 @@ import XCTest
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
         return try RecordingLocation.nextFile(in: folder)
+    }
+
+    func testCommandsUseLiveSelectionWithoutMountingControls() async throws {
+        let target = RecordingFixture().target
+        let draft = RecordingDraft(folder: try destination().deletingLastPathComponent(), screen: target.screen)
+        draft.kind = .region
+        let image = try XCTUnwrap(CaptureBitmap.context(CGSize(width: 1, height: 1)).makeImage())
+        let desktop = FrozenDesktop(displays: [FrozenDisplay(screen: target.screen, image: image)], windows: [])
+        let setup = RecordingSetup(draft: draft, desktop: desktop, owners: [:], initial: 0)
+        var started = [CGRect]()
+        var snapshots = [CGRect]()
+        let commands = RecordingCommands(.preview(setup, start: { plan, _ in
+            started.append(plan.bounds)
+        }, snapshot: { plan in
+            snapshots.append(plan.bounds)
+            return true
+        }))
+        XCTAssertFalse(commands.canToggle)
+        XCTAssertFalse(commands.canSnapshot)
+        draft.region = target.bounds
+        commands.choosing = true
+        commands.toggleRecording()
+        commands.takeSnapshot()
+        XCTAssertNil(draft.checking)
+        XCTAssertTrue(snapshots.isEmpty)
+        commands.choosing = false
+        commands.takeSnapshot()
+        try await waitUntil { commands.saved }
+        XCTAssertEqual(snapshots, [target.bounds])
+        let changed = target.bounds.offsetBy(dx: 10, dy: 8)
+        draft.region = changed
+        commands.toggleRecording()
+        commands.toggleRecording()
+        XCTAssertFalse(commands.canToggle)
+        XCTAssertFalse(commands.canSnapshot)
+        await draft.checking?.value
+        XCTAssertEqual(started, [changed])
+        commands.invalidate()
+        commands.toggleRecording()
+        commands.takeSnapshot()
+        XCTAssertNil(draft.checking)
+        XCTAssertEqual(snapshots.count, 1)
+    }
+
+    func testStopDoesNotCancelAcquiredSnapshotOrAcceptStaleCommands() async throws {
+        let progress = RecordingProgress()
+        let gate = RecordingGate()
+        var stops = 0, reads = 0, saved = 0
+        let commands = RecordingCommands(.recording(progress, stop: {
+            progress.saving = true
+            stops += 1
+        }, snapshot: {
+            reads += 1
+            await gate.wait()
+            saved += 1
+            return true
+        }))
+        XCTAssertFalse(commands.canSnapshot)
+        progress.canSnapshot = true
+        commands.takeSnapshot()
+        try await waitUntil { gate.waiting }
+        commands.takeSnapshot()
+        commands.toggleRecording()
+        commands.toggleRecording()
+        commands.invalidate()
+        progress.saving = false
+        commands.toggleRecording()
+        commands.takeSnapshot()
+        gate.release()
+        try await waitUntil { saved == 1 }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(stops, 1)
+        XCTAssertFalse(commands.saved)
     }
 
     func testWriterStartupDeadlineStillAppliesAfterStreamStarts() async throws {
@@ -265,14 +345,16 @@ import XCTest
         old(.streamStopped("上一段已停止"))
         old(.writerFailed("上一段写入失败"))
         XCTAssertFalse(recorder.isSaving)
-        XCTAssertEqual(fixture.messages.count, 1)
+        XCTAssertEqual(fixture.completed, [first])
+        XCTAssertTrue(fixture.messages.isEmpty)
         recorder.stop()
         try await waitUntil { fixture.stream.stops == 1 }
         fixture.events.last?(.writerFinished)
         try await waitUntil { !recorder.isActive }
         XCTAssertEqual(fixture.saved, [first, second])
         XCTAssertNil(recorder.warning)
-        XCTAssertEqual(fixture.messages.count, 2)
+        XCTAssertEqual(fixture.completed, [first, second])
+        XCTAssertTrue(fixture.messages.isEmpty)
     }
 
     func testLateStartAfterEarlyWriterFinishStillStopsAndDoesNotRestartTimer() async throws {
@@ -458,7 +540,7 @@ import XCTest
         XCTAssertTrue(try store.items(kind: .recording).isEmpty)
         XCTAssertTrue(fixture.controller.warning?.title.contains("已变化") == true)
         XCTAssertEqual(fixture.stream.stops, 1)
-        XCTAssertFalse(fixture.messages.contains { $0.contains("已保存") })
+        XCTAssertTrue(fixture.completed.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -507,7 +589,7 @@ import XCTest
         try await waitUntil { !fixture.controller.isActive }
         XCTAssertTrue(rejected)
         XCTAssertTrue(fixture.saved.isEmpty)
-        XCTAssertFalse(fixture.messages.contains { $0.contains("已保存") })
+        XCTAssertTrue(fixture.completed.isEmpty)
         XCTAssertEqual(try Data(contentsOf: url), other)
     }
 
@@ -527,7 +609,7 @@ import XCTest
         fixture.events.first?(.writerFinished)
         try await waitUntil { !fixture.controller.isActive }
         XCTAssertTrue(fixture.saved.isEmpty)
-        XCTAssertFalse(fixture.messages.contains { $0.contains("已保存") })
+        XCTAssertTrue(fixture.completed.isEmpty)
         XCTAssertTrue(fixture.messages.first?.contains(url.path) == true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
     }

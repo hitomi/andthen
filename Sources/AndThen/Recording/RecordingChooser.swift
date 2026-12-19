@@ -1,4 +1,3 @@
-import AVFoundation
 import SwiftUI
 
 @MainActor @Observable final class RecordingDirectorySettings {
@@ -13,13 +12,13 @@ import SwiftUI
         self.defaultFolder = defaultFolder
         path = defaults.object(forKey: RecordingLocation.key) as? String ?? ""
         if (try? RecordingLocation(defaults: defaults, defaultFolder: defaultFolder)) == nil {
-            error = "原保存位置无效，请重新选择或恢复默认。"
+            error = String(localized: "原保存位置无效，请重新选择或恢复默认。")
         }
     }
 
     var label: String {
         if !path.isEmpty { return (path as NSString).abbreviatingWithTildeInPath }
-        return defaultFolder == nil ? "影片 / AndThen" : "临时资料库"
+        return defaultFolder == nil ? String(localized: "影片 / AndThen") : String(localized: "临时资料库")
     }
     var fullPath: String {
         path.isEmpty ? (defaultFolder ?? RecordingLocation.defaultFolder).path : path
@@ -52,8 +51,8 @@ import SwiftUI
                 defaults.set(url.path, forKey: RecordingLocation.key)
                 path = url.path
                 error = nil
-            case false: error = "目录不可写，原保存位置未改变。请接回磁盘或选择其他位置。"
-            case nil: error = "检查目录超时，原保存位置未改变。请重试或选择其他位置。"
+            case false: error = String(localized: "目录不可写，原保存位置未改变。请接回磁盘或选择其他位置。")
+            case nil: error = String(localized: "检查目录超时，原保存位置未改变。请重试或选择其他位置。")
             }
         }
     }
@@ -86,7 +85,7 @@ struct RecordingSettingsView: View {
                     dialog.canChooseFiles = false
                     dialog.canCreateDirectories = true
                     dialog.allowsMultipleSelection = false
-                    dialog.prompt = "选取录屏目录"
+                    dialog.prompt = String(localized: "选取录屏目录")
                     if dialog.runModal() == .OK, let url = dialog.url { settings.choose(url) }
                 }.fixedSize()
                 Button("恢复默认") { settings.reset() }.fixedSize()
@@ -98,309 +97,16 @@ struct RecordingSettingsView: View {
     }
 }
 
-/// The frozen image has already been rotated by the display server. Convert only
-/// between the flipped preview and AppKit points, leaving the backing scale to the encoder.
-struct RecordingPreview {
-    let frame: CGRect
-    private let screenLength: CGFloat
-    private let previewLength: CGFloat
-    var size: CGSize { CGSize(width: project(frame.width), height: project(frame.height)) }
-
-    init(frame: CGRect, available: CGSize) {
-        self.frame = frame
-        let fitWidth = available.width * frame.height <= available.height * frame.width
-        screenLength = fitWidth ? frame.width : frame.height
-        previewLength = max(0, fitWidth ? available.width : available.height)
-    }
-
-    // Retain the ratio until after multiplication. On a 3840 pt portrait
-    // display, 248 / 3840 * 960 overshoots the exact click boundary at 62.
-    private func project(_ distance: CGFloat) -> CGFloat {
-        screenLength > 0 ? distance * previewLength / screenLength : 0
-    }
-    private func x(_ edge: CGFloat) -> CGFloat { project(edge - frame.minX) }
-    private func y(_ edge: CGFloat) -> CGFloat { project(frame.maxY - edge) }
-
-    func local(_ box: CGRect) -> CGRect {
-        let left = x(box.minX), top = y(box.maxY)
-        return CGRect(x: left, y: top, width: x(box.maxX) - left, height: y(box.minY) - top)
-    }
-
-    static func initialDisplay(at cursor: CGPoint, in screens: [CaptureScreen]) -> Int {
-        if let index = screens.firstIndex(where: { $0.frame.contains(cursor) }) { return index }
-        // The menu bar at the outer top edge can report exactly maxY,
-        // which is outside CGRect's half-open containment test.
-        return screens.firstIndex {
-            ($0.frame.minX...$0.frame.maxX).contains(cursor.x)
-                && ($0.frame.minY...$0.frame.maxY).contains(cursor.y)
-        } ?? 0
-    }
-
-    func region(from a: CGPoint, to b: CGPoint) -> CGRect? {
-        guard previewLength > 0, screenLength > 0 else { return nil }
-        func unproject(_ distance: CGFloat) -> CGFloat { distance * screenLength / previewLength }
-        // Stabilize round-off before integral expansion. Never clamp a
-        // real out-of-preview drag to the display: it must be rejected at confirmation.
-        func integralEdge(_ value: CGFloat) -> CGFloat {
-            abs(value - value.rounded()) < 1e-8 ? value.rounded() : value
-        }
-        let left = floor(integralEdge(frame.minX + unproject(min(a.x, b.x))))
-        let right = ceil(integralEdge(frame.minX + unproject(max(a.x, b.x))))
-        let bottom = floor(integralEdge(frame.maxY - unproject(max(a.y, b.y))))
-        let top = ceil(integralEdge(frame.maxY - unproject(min(a.y, b.y))))
-        return CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
-    }
-
-    func target(at point: CGPoint, windows: [CaptureWindow], owners: [CGWindowID: pid_t])
-        -> CaptureWindow?
-    {
-        guard CGRect(origin: .zero, size: size).contains(point) else { return nil }
-        // A window spanning displays can have a negative preview origin.
-        // Compare shared edges directly, without reconstructing maxX/Y from the width and height.
-        return windows.first { window in
-            let box = window.frame
-            return !window.isPin && owners[window.id] != nil
-                && point.x >= x(box.minX) && point.x < x(box.maxX)
-                && point.y >= y(box.maxY) && point.y < y(box.minY)
-        }
-    }
-
-    // Use the same front-to-back hit order as a click. Even an ineligible
-    // foreground window obscures the windows behind it. Reference pins are
-    // transparent to target selection, independently of the inclusion switch.
-    static func windowChoices(on frame: CGRect, windows: [CaptureWindow], owners: [CGWindowID: pid_t])
-        -> [CaptureWindow]
-    {
-        var free = [frame]
-        var result: [CaptureWindow] = []
-        for window in windows where !window.isPin && owners[window.id] != nil {
-            if free.isEmpty { break }
-            let box = window.frame
-            guard free.contains(where: { !$0.intersection(box).isEmpty }) else { continue }
-            if frame.contains(box), box.width >= 16, box.height >= 16 { result.append(window) }
-            var remainder: [CGRect] = []
-            for rect in free {
-                let overlap = rect.intersection(box)
-                guard !overlap.isEmpty else { remainder.append(rect); continue }
-                let rows = rect.divided(atDistance: overlap.minY - rect.minY, from: .minYEdge)
-                let band = rows.remainder.divided(atDistance: overlap.height, from: .minYEdge)
-                let sides = band.slice.divided(atDistance: overlap.minX - rect.minX, from: .minXEdge)
-                let right = sides.remainder.divided(atDistance: overlap.width, from: .minXEdge).remainder
-                for piece in [rows.slice, band.remainder, sides.slice, right] where !piece.isEmpty {
-                    remainder.append(piece)
-                }
-            }
-            free = remainder
-        }
-        return result
-    }
-}
-
-@MainActor @Observable final class RecordingDraft {
-    let recordingShortcuts = RecordingShortcuts()
-    var onSnapshot: ((RecordingPlan) async -> Bool)?
-    private(set) var screen: CaptureScreen?
-    var kind: RecordingKind = .display { didSet { if kind != oldValue { cancelCheck() } } }
-    var window: CaptureWindow? {
-        didSet {
-            if window?.id != oldValue?.id || window?.frame != oldValue?.frame || window?.isPin != oldValue?.isPin {
-                cancelCheck()
-            }
-        }
-    }
-    var region: CGRect? { didSet { if region != oldValue { cancelCheck() } } }
-    var include = true { didSet { if include != oldValue { cancelCheck() } } }
-    var showsCursor = true { didSet { if showsCursor != oldValue { cancelCheck() } } }
-    var system = false { didSet { if system != oldValue { cancelCheck() } } }
-    private(set) var mic = false
-    private(set) var denied = false
-    private(set) var requesting: Task<Void, Never>?
-    private(set) var checking: Task<Void, Never>?
-    private(set) var folderError: String?
-    var destination: URL {
-        didSet {
-            if destination != oldValue { cancelCheck() }
-            folderError = nil
-        }
-    }
-
-    private let location: RecordingLocation
-
-    convenience init(folder: URL, screen: CaptureScreen? = nil) {
-        self.init(location: RecordingLocation(existing: folder), screen: screen)
-    }
-
-    init(location: RecordingLocation, screen: CaptureScreen? = nil) {
-        self.location = location
-        destination = location.folder
-        self.screen = screen
-    }
-
-    func selectDisplay(_ next: CaptureScreen) {
-        guard screen != next else { return }
-        cancelCheck()
-        screen = next
-        window = nil
-        region = nil
-    }
-
-    func useCapture(_ rect: CGRect, window target: CaptureWindow?, in desktop: FrozenDesktop,
-                    owners: [CGWindowID: pid_t]) throws {
-        guard let screen, screen.frame.contains(rect), rect.width >= 16, rect.height >= 16 else {
-            throw RecordingIssue.area
-        }
-        if let target {
-            guard !target.isPin else { throw RecordingIssue.reference }
-            guard target.frame == rect, let pid = target.ownerPID, owners[target.id] == pid,
-                  RecordingPreview.windowChoices(on: screen.frame, windows: desktop.windows, owners: owners)
-                    .contains(where: { $0.id == target.id && $0.ownerPID == pid && $0.frame == rect })
-            else { throw RecordingIssue.target }
-            kind = .window
-            window = target
-        } else {
-            kind = .region
-            region = rect
-        }
-    }
-
-    func bounds(on screen: CaptureScreen) -> CGRect? {
-        switch kind {
-        case .display: return screen.frame
-        case .window: return window?.frame
-        case .region: return region
-        }
-    }
-
-    func plan(for screen: CaptureScreen, bounds: CGRect?, owners: [CGWindowID: pid_t]) -> RecordingPlan? {
-        guard let bounds, self.screen == nil || self.screen == screen else { return nil }
-        let target = kind == .window ? window : nil
-        let owner = target.flatMap { owners[$0.id] }
-        if kind == .window {
-            guard let target, !target.isPin, owner != nil, target.frame == bounds else { return nil }
-        }
-        let plan = RecordingPlan(
-            screen: screen, kind: kind, bounds: bounds, windowID: target?.id,
-            audio: RecordingAudio(system: system, mic: mic), includePins: include,
-            showsCursor: showsCursor, windowOwner: owner)
-        guard (try? plan.validate(screens: [screen])) != nil else { return nil }
-        return plan
-    }
-
+extension RecordingDraft {
     func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "选作本次录屏目录"
+        panel.prompt = String(localized: "选作本次录屏目录")
         if panel.runModal() == .OK, let url = panel.url {
             destination = url
-        }
-    }
-
-    func checkMic(status: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)) {
-        // Returning from System Settings must never opt a silent take into audio.
-        guard requesting == nil else { return }
-        denied = status == .denied || status == .restricted
-        if mic && status != .authorized {
-            mic = false
-            cancelCheck()
-        }
-    }
-
-    func toggleInlineMic(openSettings: @MainActor () -> Bool = { AccessKind.microphone.settings() },
-                         onMessage: (String) -> Void) {
-        guard checking == nil, requesting == nil else { return }
-        if denied {
-            if !openSettings() { onMessage("未能打开麦克风设置，请稍后重试。") }
-        } else {
-            setMic(!mic)
-        }
-    }
-
-    func begin(_ plan: RecordingPlan, onStart: @escaping (RecordingPlan, URL) -> Void) {
-        let requested = mic
-        checkMic()
-        guard requested == mic else { return }
-        prepare(plan, onStart: onStart)
-    }
-
-    func setMic(
-        _ enabled: Bool,
-        request: @escaping () async -> Bool = {
-            await AVCaptureDevice.requestAccess(for: .audio)
-        }
-    ) {
-        guard checking == nil else { return }
-        requesting?.cancel()
-        requesting = nil
-        denied = false
-        mic = false
-        guard enabled else { return }
-        requesting = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            let allowed = await request()
-            guard !Task.isCancelled, let self else { return }
-            self.requesting = nil
-            self.denied = !allowed
-            self.mic = allowed
-        }
-    }
-
-    func cancel() {
-        requesting?.cancel()
-        requesting = nil
-        cancelCheck()
-    }
-
-    // Changing a choice and restoring it while disk I/O is pending still
-    // requires a fresh confirmation, even if the final values compare equal.
-    private func cancelCheck() {
-        guard let checking else { return }
-        checking.cancel()
-        self.checking = nil
-    }
-
-    private func matches(_ plan: RecordingPlan) -> Bool {
-        guard kind == plan.kind, screen == nil || screen == plan.screen,
-            include == plan.includePins, system == plan.audio.system, mic == plan.audio.mic,
-            showsCursor == plan.showsCursor, bounds(on: plan.screen) == plan.bounds
-        else { return false }
-        return kind != .window || (window?.id == plan.windowID && window?.isPin == false)
-    }
-
-    func prepare(
-        _ plan: RecordingPlan,
-        deadline: Duration = .seconds(8),
-        resolve: (@Sendable (URL) async throws -> URL)? = nil,
-        onStart: @escaping (RecordingPlan, URL) -> Void
-    ) {
-        guard checking == nil, requesting == nil, matches(plan) else { return }
-        folderError = nil
-        let expires = ContinuousClock.now.advanced(by: deadline)
-        checking = Task { [weak self, destination, location] in
-            guard !Task.isCancelled else { return }
-            let result = await RecordingDeadline.run(until: expires) { () -> Result<(URL, StorageSelection?), Error> in
-                do {
-                    if let resolve { return .success((try await resolve(destination), nil)) }
-                    let file = try location.prepareFile(in: destination)
-                    let checked = try StorageSelection(destination, directory: true)
-                    return .success((file, checked))
-                } catch { return .failure(error) }
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.checking = nil
-            // An old disk check may complete after the selected destination
-            // or the visible recording/privacy options have changed.
-            guard destination == self.destination, self.matches(plan) else { return }
-            switch result {
-            case .success(let (url, checked)):
-                var confirmed = plan
-                if let checked { confirmed.checkedDirectory = checked }
-                onStart(confirmed, url)
-            case .failure: self.folderError = "目录不可写，请接回磁盘或更改本次位置。"
-            case nil: self.folderError = "目录检查超时，请重试或更改本次位置。"
-            }
         }
     }
 }
@@ -434,81 +140,53 @@ struct RecordingHighlight: View, Animatable {
 struct RecordingChooser: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let desktop: FrozenDesktop
-    let windowOwners: [CGWindowID: pid_t]
+    let setup: RecordingSetup
     let windowNames: [CGWindowID: String]
-    private let windowOptions: [[CaptureWindow]]
+    @ObservedObject var commands: RecordingCommands
     let onCancel: () -> Void
-    let onStart: (RecordingPlan, URL) -> Void
-    @State private var draft: RecordingDraft
-    private let initialDisplay: Int
+    private var draft: RecordingDraft { setup.draft }
+    private var windowOwners: [CGWindowID: pid_t] { setup.owners }
     @State private var hover: CaptureWindow?
     @GestureState private var choosing = false
     @GestureState private var dragRegion: CGRect?
     private var kind: RecordingKind { draft.kind }
     private var loading: Bool { draft.checking != nil }
 
-    init(
-        desktop: FrozenDesktop, windowOwners: [CGWindowID: pid_t], windowNames: [CGWindowID: String],
-        cursor: CGPoint = NSEvent.mouseLocation, folder: URL? = nil,
-        draft: RecordingDraft? = nil,
-        onCancel: @escaping () -> Void, onStart: @escaping (RecordingPlan, URL) -> Void
-    ) {
-        self.desktop = desktop
-        self.windowOwners = windowOwners
-        self.windowNames = windowNames
-        windowOptions = desktop.screens.map {
-            RecordingPreview.windowChoices(on: $0.frame, windows: desktop.windows, owners: windowOwners)
-        }
-        let initial = RecordingPreview.initialDisplay(at: cursor, in: desktop.screens)
-        initialDisplay = initial
-        _draft = State(
-            initialValue: draft ?? RecordingDraft(
-                folder: folder ?? RecordingLocation.defaultFolder, screen: desktop.displays[initial].screen))
-        self.onCancel = onCancel
-        self.onStart = onStart
-    }
-
-    private var displayIndex: Int {
-        desktop.displays.firstIndex { $0.screen == draft.screen } ?? initialDisplay
-    }
+    private var displayIndex: Int { setup.displayIndex }
     private var display: FrozenDisplay { desktop.displays[displayIndex] }
-    private var choices: [CaptureWindow] { windowOptions[displayIndex] }
+    private var choices: [CaptureWindow] { setup.choices }
     private var selected: CGRect? {
         if kind == .region, let dragRegion { return dragRegion }
         return draft.bounds(on: display.screen)
     }
-    private var plan: RecordingPlan? {
-        if kind == .window,
-            !choices.contains(where: { $0.id == draft.window?.id && $0.frame == selected }) { return nil }
-        return draft.plan(for: display.screen, bounds: selected, owners: windowOwners)
-    }
+    private var plan: RecordingPlan? { setup.plan(preview: kind == .region ? dragRegion : nil) }
     private var rangeLabel: String {
         switch kind {
-        case .display: return "录制整块显示器"
-        case .region: return selected == nil ? "在预览中拖动框选区域" : "重新拖动可更改区域"
+        case .display: return String(localized: "录制整块显示器")
+        case .region: return selected == nil ? String(localized: "在预览中拖动框选区域") : String(localized: "重新拖动可更改区域")
         case .window:
             guard let target = draft.window ?? hover else {
-                return choices.isEmpty ? "此显示器没有可录制的窗口" : "单击预览或选择窗口"
+                return choices.isEmpty ? String(localized: "此显示器没有可录制的窗口") : String(localized: "单击预览或选择窗口")
             }
             guard choices.contains(where: { $0.id == target.id && $0.frame == target.frame }) else {
-                if !display.screen.frame.contains(target.frame) { return "窗口须完整位于同一屏内" }
-                if target.frame.width < 16 || target.frame.height < 16 { return "窗口至少需要 16 × 16 点" }
-                return "窗口不可用，请重新选择"
+                if !display.screen.frame.contains(target.frame) { return String(localized: "窗口须完整位于同一屏内") }
+                if target.frame.width < 16 || target.frame.height < 16 { return String(localized: "窗口至少需要 16 × 16 点") }
+                return String(localized: "窗口不可用，请重新选择")
             }
-            let name = windowNames[target.id] ?? "窗口"
-            return draft.window == nil ? "单击选择 · " + name : "已选择 · " + name
+            let name = windowNames[target.id] ?? String(localized: "窗口")
+            return draft.window == nil ? String(localized: "单击选择 · ") + name : String(localized: "已选择 · ") + name
         }
     }
 
     @ViewBuilder private var rangeControl: some View {
         if kind == .window && !choices.isEmpty {
             let source = display.screen
-            ToolbarMenu(rangeLabel + "。按窗口大小和左上角位置区分同名窗口。") {
+            ToolbarMenu(rangeLabel + String(localized: "。按窗口大小和左上角位置区分同名窗口。")) {
                 ForEach(choices, id: \.id) { window in
                     let x = Int(window.frame.minX - source.frame.minX)
                     let y = Int(source.frame.maxY - window.frame.maxY)
-                    let dimensions = "\(Int(window.frame.width)) × \(Int(window.frame.height)) 点"
-                    let title = "\(windowNames[window.id] ?? "窗口") · \(dimensions) · (\(x), \(y))"
+                    let dimensions = String(localized: "\(Int(window.frame.width)) × \(Int(window.frame.height)) 点")
+                    let title = "\(windowNames[window.id] ?? String(localized: "窗口")) · \(dimensions) · (\(x), \(y))"
                     Button {
                         guard kind == .window, !loading, !choosing, display.screen == source else { return }
                         hover = nil
@@ -528,11 +206,6 @@ struct RecordingChooser: View {
         } else {
             Text(verbatim: rangeLabel).lineLimit(1).truncationMode(.middle).help(rangeLabel)
         }
-    }
-
-    private func begin() {
-        guard !choosing, !loading, let plan else { return }
-        draft.begin(plan, onStart: onStart)
     }
 
     private func preview(_ size: CGSize) -> some View {
@@ -605,7 +278,7 @@ struct RecordingChooser: View {
             }
             .buttonStyle(.plain).disabled(loading)
             .accessibilityLabel("更改本次录屏的保存位置").accessibilityValue(path)
-            .help("更改本次录屏的保存位置 · " + path)
+            .help(String(localized: "更改本次录屏的保存位置 · ") + path)
             if loading {
                 ProgressView().controlSize(.small)
                 Text("正在检查保存位置…")
@@ -628,18 +301,19 @@ struct RecordingChooser: View {
             .contentShape(Capsule())
         }
         .toggleStyle(.button).buttonStyle(.plain).fixedSize()
-        .toolbarTooltip((value.wrappedValue ? "关闭" : "开启") + title, accessibilityTitle: title)
+        .toolbarTooltip((value.wrappedValue ? String(localized: "关闭") : String(localized: "开启")) + title, accessibilityTitle: title)
     }
 
     private var options: some View {
-        HStack(spacing: 1) {
-            option("系统声音", on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
-            option("麦克风", on: "mic.fill", off: "mic.slash",
+        @Bindable var draft = draft
+        return HStack(spacing: 1) {
+            option(String(localized: "系统声音"), on: "speaker.wave.2.fill", off: "speaker.slash", value: $draft.system)
+            option(String(localized: "麦克风"), on: "mic.fill", off: "mic.slash",
                    value: Binding(get: { draft.mic }, set: { draft.setMic($0) }))
                 .disabled(draft.requesting != nil)
             Divider().frame(height: 15).padding(.horizontal, 3)
-            option("录制光标", on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
-            option("包含贴窗", on: "pin.fill", off: "pin.slash", value: $draft.include)
+            option(String(localized: "录制光标"), on: "cursorarrow", off: "cursorarrow.slash", value: $draft.showsCursor)
+            option(String(localized: "包含贴窗"), on: "pin.fill", off: "pin.slash", value: $draft.include)
                 .help("本次录制期间新开的贴窗也遵循此设置")
         }.disabled(loading).padding(4).floatingToolbar().fixedSize()
     }
@@ -656,22 +330,22 @@ struct RecordingChooser: View {
                 options.labelStyle(.iconOnly)
             }
             Spacer(minLength: 0)
-            RecordingSnapshotButton(draft: draft, plan: plan)
-                .disabled(choosing || loading)
-            Button("开始录制", systemImage: "record.circle", action: begin)
+            RecordingSnapshotButton(commands: commands)
+            Button("开始录制", systemImage: "record.circle", action: commands.toggleRecording)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent).tint(.red).fixedSize()
-                .modifier(RecordingToggleShortcut(shortcuts: draft.recordingShortcuts, title: "开始录制", action: begin))
-                .disabled(plan == nil || choosing || loading || draft.requesting != nil)
+                .toolbarTooltip(String(localized: "开始录制"), shortcut: commands.toggle?.description ?? "")
+                .disabled(!commands.canToggle || choosing)
         }.controlSize(.large)
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        @Bindable var draft = draft
+        return VStack(spacing: 12) {
             HStack {
                 Picker("录制范围", selection: $draft.kind) {
                     ForEach(RecordingKind.allCases) { item in
-                        Label(item.rawValue, systemImage: item.symbol).tag(item)
+                        Label(L10n.text(item.rawValue), systemImage: item.symbol).tag(item)
                     }
                 }.labelsHidden().pickerStyle(.segmented).fixedSize().onChange(of: kind) { hover = nil }
                 Spacer()
@@ -685,7 +359,7 @@ struct RecordingChooser: View {
                 ) {
                     ForEach(desktop.displays.indices, id: \.self) { index in
                         let size = desktop.displays[index].image.captureSize
-                        Text(verbatim: "显示器 \(index+1) · \(Int(size.width)) × \(Int(size.height))").tag(index)
+                        Text(verbatim: String(localized: "显示器 \(index+1) · \(Int(size.width)) × \(Int(size.height))")).tag(index)
                     }
                 }.labelsHidden().fixedSize()
             }
@@ -697,12 +371,12 @@ struct RecordingChooser: View {
                 .floatingFeedback(draft.folderError, persistent: true)
                 .overlay(alignment: .bottom) {
                     if draft.denied {
-                        FloatingFeedback(text: RecordingIssue.mic.localizedDescription, action: "打开麦克风设置…",
+                        FloatingFeedback(text: RecordingIssue.mic.localizedDescription, action: String(localized: "打开麦克风设置…"),
                                          perform: { _ = AccessKind.microphone.settings() }).padding(10)
                     }
                 }
                 .floatingFeedback(!desktop.pinsAvailable && !draft.include && !draft.denied
-                                  ? "预览无法单独移除贴窗。录制时会排除当前及新开的贴窗。" : nil, alignment: .bottom)
+                                  ? String(localized: "预览无法单独移除贴窗。录制时会排除当前及新开的贴窗。") : nil, alignment: .bottom)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 rangeControl
                 if let plan {
@@ -731,6 +405,6 @@ struct RecordingChooser: View {
             ) { _ in
                 draft.checkMic()
             }
-            .onDisappear { draft.cancel() }
+            .onChange(of: choosing) { _, active in commands.choosing = active }
     }
 }

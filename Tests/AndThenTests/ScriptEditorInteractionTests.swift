@@ -20,7 +20,7 @@ private struct EchoEditorRunner: ScriptExecuting {
         controller.onQR = reject
         controller.onCopy = reject
         controller.onPin = reject
-        return controller.editor("青岛海岸", script: "Base64 编码")
+        return controller.editor("青岛海岸", script: UserScript.encodeBase64.id)
     }
 
     private func withPanel(
@@ -157,8 +157,8 @@ private struct EchoEditorRunner: ScriptExecuting {
     func testTerminationAsksOnlyForDirtyScriptsAndKeepsAllEditorsAliveUntilShutdown() throws {
         let first = try editor()
         let scripts = first.controller
-        let second = scripts.editor("输入二", script: "整理 JSON")
-        let clean = scripts.editor("输入三", script: "Base64 解码")
+        let second = scripts.editor("输入二", script: UserScript.formatJSON.id)
+        let clean = scripts.editor("输入三", script: UserScript.decodeBase64.id)
         let panels = [first, second, clean].map { scripts.createWindow(for: $0) }
         defer { scripts.cancelAll() }
         clean.input = "测试输入更改，不应当作脚本修改"

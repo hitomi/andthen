@@ -15,7 +15,7 @@ struct CaptureEditorTools: View {
 
     private func group(_ tools: [CaptureTool]) -> some View {
         ForEach(tools) { tool in
-            ToolbarIconButton(owner.preferences.title(for: tool.rawValue), tool.symbol,
+            ToolbarIconButton(owner.preferences.title(for: .tool(tool)), tool.symbol,
                               selected: !owner.picking && canvas.tool == tool) { select(tool) }
         }
     }
@@ -23,7 +23,7 @@ struct CaptureEditorTools: View {
     private var divider: some View { Divider().padding(.vertical, 3) }
 
     private var picker: some View {
-        ToolbarIconButton(owner.preferences.title(for: "取色"), "eyedropper", selected: owner.picking) {
+        ToolbarIconButton(owner.preferences.title(for: .picker), "eyedropper", selected: owner.picking) {
             owner.togglePicker()
         }
     }
@@ -49,7 +49,7 @@ struct CaptureEditorTools: View {
             let overflow = !owner.picking && !favorites.contains(canvas.tool)
             VStack(spacing: 3) {
                 group(favorites)
-                ToolbarIconButton("更多标注", overflow ? canvas.tool.symbol : "square.grid.2x2", selected: overflow) {
+                ToolbarIconButton(String(localized: "更多标注"), overflow ? canvas.tool.symbol : "square.grid.2x2", selected: overflow) {
                     showingTools.toggle()
                 }
                 .popover(isPresented: $showingTools, arrowEdge: .trailing) {
@@ -86,18 +86,18 @@ struct CaptureEditorActions: View {
             if let crop = owner.editorCrop {
                 CaptureCropActions(crop: crop, owner: owner)
             } else if owner.picking {
-                ToolbarIconButton("取消取色", "xmark") { owner.togglePicker() }
+                ToolbarIconButton(String(localized: "取消取色"), "xmark") { owner.togglePicker() }
                 Text("点按复制颜色 · Esc 取消").foregroundStyle(.secondary)
                 Spacer()
             } else {
-                ToolbarIconButton("撤销", "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }
+                ToolbarIconButton(String(localized: "撤销"), "arrow.uturn.backward", shortcut: "⌘Z") { canvas.undoStep() }
                     .disabled(!canvas.canUndo)
-                ToolbarIconButton("重做", "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }
+                ToolbarIconButton(String(localized: "重做"), "arrow.uturn.forward", shortcut: "⇧⌘Z") { canvas.redoStep() }
                     .disabled(!canvas.canRedo)
-                ToolbarIconButton("裁剪", "crop", action: owner.beginCrop)
-                ToolbarIconButton("删除标注", "trash", shortcut: "⌫") { canvas.deleteSelection() }
+                ToolbarIconButton(String(localized: "裁剪"), "crop", action: owner.beginCrop)
+                ToolbarIconButton(String(localized: "删除标注"), "trash", shortcut: "⌫") { canvas.deleteSelection() }
                     .disabled(canvas.selected == nil)
-                ToolbarIconButton(canvas.correction.map { "修正为" + $0.rawValue } ?? "修正手绘形状",
+                ToolbarIconButton(canvas.correction.map { String(localized: "修正为\($0.label)") } ?? String(localized: "修正手绘形状"),
                                   "wand.and.stars") { canvas.acceptCorrection() }
                     .disabled(canvas.correction == nil)
                 Spacer(minLength: 0)
@@ -105,10 +105,10 @@ struct CaptureEditorActions: View {
                     Text("\(Int(canvas.outputSize.width)) × \(Int(canvas.outputSize.height)) px")
                         .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                    ToolbarIconButton("复制识别文字", "text.viewfinder") { owner.recognize(qr: false) }
-                    ToolbarIconButton("AI 模板", "sparkles") { owner.commit(.ai) }
+                    ToolbarIconButton(String(localized: "复制识别文字"), "text.viewfinder") { owner.recognize(qr: false) }
+                    ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { owner.commit(.ai) }
                 }
-                ToolbarMenu("更多操作") {
+                ToolbarMenu(String(localized: "更多操作")) {
                     if compact {
                         Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
                         Button("AI 模板…", systemImage: "sparkles") { owner.commit(.ai) }
@@ -118,10 +118,10 @@ struct CaptureEditorActions: View {
                     CaptureAlternateSaveButton(owner: owner)
                 }
                 Divider().frame(height: 20).padding(.horizontal, 4)
-                ToolbarIconButton("贴屏", "pin") { owner.commit(.pin) }
+                ToolbarIconButton(String(localized: "贴屏"), "pin") { owner.commit(.pin) }
                 Button { owner.commit(.export) } label: {
                     CaptureSaveIcon().frame(width: 30, height: 30)
-                }.buttonStyle(ToolbarButtonStyle()).toolbarTooltip("保存文件…")
+                }.buttonStyle(ToolbarButtonStyle()).toolbarTooltip(String(localized: "保存文件…"))
                 Button(action: owner.confirm) {
                     HStack(spacing: 5) {
                         if busy { ProgressView().controlSize(.small) }

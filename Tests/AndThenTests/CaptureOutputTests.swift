@@ -265,7 +265,7 @@ extension WorkspaceTests {
         try await withWorkspace { w, _ in
             let owner = w.capture
             let canvas = try selectMarkedCrop(owner)
-            XCTAssertNil(owner.preferences.bind("取色", to: "Y"))
+            XCTAssertNil(owner.preferences.bind(.picker, to: "Y"))
             for compact in [false, true] {
                 let bar = CaptureFloatingBar(owner: owner, compact: compact)
                 XCTAssertEqual(bar.pickerTitle, "取色 (Y)")
@@ -302,8 +302,8 @@ extension WorkspaceTests {
     func testCaptureOutputBindingsFollowActiveWorkspaceInBothEditors() async throws {
         try await withWorkspace { w, _ in
             let prefs = w.capture.preferences
-            XCTAssertNil(prefs.bind("取色", to: "Y"))
-            XCTAssertNil(prefs.bind("矩形", to: "H"))
+            XCTAssertNil(prefs.bind(.picker, to: "Y"))
+            XCTAssertNil(prefs.bind(.tool(.rectangle), to: "H"))
             let canvas = try selectMarkedCrop(w.capture)
             let doc = try canvas.snapshot()
             let placement = PinPlacement(CGRect(x: 10, y: 10, width: 220, height: 160), screens: [])

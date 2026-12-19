@@ -106,7 +106,7 @@ final class BatchIntegrityTests: XCTestCase {
         XCTAssertEqual(Data(text.utf8), Data((note.text + "\n" + first.text).utf8))
         let runner = BatchScript()
         let controller = ScriptController(store: store, runner: runner)
-        let editor = controller.editor(text, script: "Base64 编码")
+        let editor = controller.editor(text, script: UserScript.encodeBase64.id)
         let before = await runner.inputs
         XCTAssertTrue(before.isEmpty)
         editor.run()

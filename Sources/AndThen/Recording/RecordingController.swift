@@ -32,6 +32,11 @@ enum RecordingPhase {
     }
 }
 
+enum RecordingResult {
+    case saved(URL)
+    case warning(RecordingWarning)
+}
+
 struct RecordingWarning {
     let title: String
     let detail: String
@@ -55,26 +60,19 @@ struct RecordingWarning {
     private let defaultFolder: URL?
     var onStatus: ((String?) -> Void)?
     var onSnapshot: ((CaptureDocument) async throws -> Void)?
-    var onRecordingShortcuts: ((RecordingShortcuts?) -> Void)?
-    private var recordingShortcuts: RecordingShortcuts? {
+    var onCommandsChanged: ((RecordingCommands?) -> Void)?
+    private(set) var commands: RecordingCommands? {
         didSet {
-            if recordingShortcuts !== oldValue { onRecordingShortcuts?(recordingShortcuts) }
+            guard commands !== oldValue else { return }
+            oldValue?.invalidate()
+            onCommandsChanged?(commands)
         }
-    }
-
-    func snapshotFromShortcut() {
-        guard NSApp.modalWindow == nil else { return }
-        recordingShortcuts?.snapshotPresses.send()
-    }
-
-    func toggleFromShortcut() {
-        guard NSApp.modalWindow == nil else { return }
-        recordingShortcuts?.togglePresses.send()
     }
 
     private(set) var pendingSnapshots = 0
     var onFinish: ((RecordingDestination, Data?, TimeInterval) async throws -> Void)?
     var onMessage: ((String) -> Void)?
+    var onResult: ((RecordingResult) -> Void)?
     var onSetupFailure: ((Error) -> Void)?
     var pinWindowIDs: () -> [CGWindowID] = { [] }
     private let freezer: any DesktopFreezing
@@ -156,11 +154,11 @@ struct RecordingWarning {
         }
         guard session == nil else {
             if isSaving {
-                onMessage?("正在保存上一段录屏，请稍候。")
+                onMessage?(String(localized: "正在保存上一段录屏，请稍候。"))
             } else if isRecording {
-                onMessage?("录制正在进行，请在录屏工具条或菜单栏停止。")
+                onMessage?(String(localized: "录制正在进行，请在录屏工具条或菜单栏停止。"))
             } else {
-                onMessage?("正在准备录屏预览，请稍候。")
+                onMessage?(String(localized: "正在准备录屏预览，请稍候。"))
             }
             return
         }
@@ -171,7 +169,7 @@ struct RecordingWarning {
             try? await Task.sleep(for: previewTimeout)
             guard !Task.isCancelled, let self, session === token, chooser == nil, plan == nil else { return }
             reset()
-            onMessage?("录屏预览超时，请重新选择录屏。")
+            onMessage?(String(localized: "录屏预览超时，请重新选择录屏。"))
         }
         setup = Task { [weak self] in
             guard !Task.isCancelled, let self, session === token else { return }
@@ -189,7 +187,7 @@ struct RecordingWarning {
                     if let onSetupFailure {
                         onSetupFailure(error)
                     } else {
-                        onMessage?("无法预览录屏范围。" + error.localizedDescription)
+                        onMessage?(String(localized: "无法预览录屏范围。") + error.localizedDescription)
                     }
                 }
             }
@@ -248,21 +246,24 @@ struct RecordingWarning {
                 }
             }
         }
-        if let capture, let screen = capture.draft.screen {
-            let draft = capture.draft
-            draft.onSnapshot = snapshot
+        let initial = RecordingPreview.initialDisplay(at: NSEvent.mouseLocation, in: desktop.screens)
+        let draft = try capture?.draft ?? makeDraft(for: desktop.displays[initial].screen)
+        if let capture {
             try draft.useCapture(capture.rect, window: capture.window, in: desktop, owners: owners)
+        }
+        let setup = RecordingSetup(draft: draft, desktop: desktop, owners: owners, initial: initial)
+        let controls = RecordingCommands(.preview(setup, start: start, snapshot: snapshot))
+        if let capture, let screen = draft.screen {
             draft.checkMic()
             captureCompletion = completion
             captureDraft = draft
-            let view = RecordingSetupBar(draft: draft, screen: screen, bounds: capture.rect,
-                                         ownerPID: capture.window?.ownerPID,
+            let view = RecordingSetupBar(setup: setup, commands: controls,
                                          onMessage: { [weak self] in self?.onMessage?($0) },
-                                         onCancel: cancel, onStart: start)
+                                         onCancel: cancel)
             let tools = RecordingOverlay(screen: screen, bounds: capture.rect, preparing: true, content: view)
             overlay = tools
             chooser = tools.bar
-            recordingShortcuts = draft.recordingShortcuts
+            commands = controls
             tools.bar.delegate = self
             tools.bar.onKey = { event in
                 if event.keyCode == 53 { cancel(); return true }
@@ -270,17 +271,11 @@ struct RecordingWarning {
             }
             return
         }
-        let cursor = NSEvent.mouseLocation
-        let initial = RecordingPreview.initialDisplay(at: cursor, in: desktop.screens)
-        let draft = try makeDraft(for: desktop.displays[initial].screen)
-        draft.onSnapshot = snapshot
-        let view = RecordingChooser(
-            desktop: desktop, windowOwners: owners, windowNames: names, cursor: cursor, draft: draft,
-            onCancel: cancel, onStart: start)
+        let view = RecordingChooser(desktop: desktop, setup: setup, windowNames: names, commands: controls, onCancel: cancel)
         let panel = NSPanel(
             contentRect: CGRect(x: 0, y: 0, width: 680, height: 505),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        panel.title = "录屏"
+        panel.title = String(localized: "录屏")
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.level = .floating
@@ -288,7 +283,7 @@ struct RecordingWarning {
         panel.contentView = NSHostingView(rootView: view)
         panel.contentMinSize = NSSize(width: 560, height: 410)
         chooser = panel
-        recordingShortcuts = draft.recordingShortcuts
+        commands = controls
         panel.delegate = self
         NSApp.activate(ignoringOtherApps: true)
         panel.center()
@@ -310,7 +305,6 @@ struct RecordingWarning {
     }
 
     private func closeChooser() {
-        captureDraft?.cancel()
         captureDraft = nil
         if let overlay {
             overlay.close()
@@ -351,11 +345,12 @@ struct RecordingWarning {
         if showControls {
             let progress = RecordingProgress()
             self.progress = progress
-            recordingShortcuts = progress.recordingShortcuts
-            let bar = RecordingStopBar(progress: progress, snapshot: { [weak self] in
+            let controls = RecordingCommands(.recording(progress, stop: stopAction, snapshot: { [weak self] in
                 guard let self, session === token, phase == .recording, let stream else { return false }
                 return await saveSnapshot { try await stream.snapshot() }
-            }, stop: stopAction)
+            }))
+            commands = controls
+            let bar = RecordingStopBar(progress: progress, commands: controls)
             let tools = RecordingOverlay(screen: target.screen, bounds: target.bounds, preparing: false, content: bar)
             overlay = tools
             controlID = CGWindowID(tools.bar.windowNumber)
@@ -363,15 +358,15 @@ struct RecordingWarning {
         NotificationCenter.default.addObserver(
             self, selector: #selector(screenLayoutChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        status("准备录制…")
+        status(String(localized: "准备录制…"))
         guard session === token else { return }
         timeout = Task { [weak self, timing] in
             try? await Task.sleep(for: timing.startup)
             guard !Task.isCancelled, let self, session === token else { return }
             if phase == .preparing {
-                stop(reason: "启动录制超时。")
+                stop(reason: String(localized: "启动录制超时。"))
             } else if phase == .recording, output?.hasStarted != true {
-                stop(reason: "等待视频写入超时。")
+                stop(reason: String(localized: "等待视频写入超时。"))
             }
         }
         setup = Task { [weak self] in
@@ -406,13 +401,13 @@ struct RecordingWarning {
             } catch {
                 if session === token, !ended {
                     if output?.hasStarted == true {
-                        complete(error: "未能开始录制。" + error.localizedDescription, setupError: error)
+                        complete(error: String(localized: "未能开始录制。") + error.localizedDescription, setupError: error)
                     } else {
                         reset()
                         if let onSetupFailure {
                             onSetupFailure(error)
                         } else {
-                            onMessage?("未能开始录制。" + error.localizedDescription)
+                            onMessage?(String(localized: "未能开始录制。") + error.localizedDescription)
                         }
                     }
                 }
@@ -441,7 +436,7 @@ struct RecordingWarning {
         } catch is CancellationError {
             return false
         } catch {
-            onMessage?("录屏截图未保存。" + error.localizedDescription)
+            onMessage?(String(localized: "录屏截图未保存。") + error.localizedDescription)
             return false
         }
     }
@@ -466,10 +461,10 @@ struct RecordingWarning {
         timeout?.cancel()
         let ready = phase.requestStop()
         cancelMonitoring()
-        status("正在保存…")
+        status(String(localized: "正在保存…"))
         guard let stream else {
             reset()
-            if let reason { onMessage?(reason + " 未开始录制。") }
+            if let reason { onMessage?(reason + String(localized: " 未开始录制。")) }
             return
         }
         if ready && !token.streamEnded { requestStop(stream, token: token) }
@@ -492,7 +487,7 @@ struct RecordingWarning {
     }
 
     private func cancelMonitoring() {
-        recordingShortcuts = nil
+        commands = nil
         monitor?.cancel()
         monitor = nil
         pinUpdate?.cancel()
@@ -525,7 +520,7 @@ struct RecordingWarning {
                     // checking the target while waiting for the file to start.
                     if let output, output.hasStarted {
                         guard !output.outputChanged else {
-                            stop(reason: "录屏保存位置已变化，已停止录制。")
+                            stop(reason: String(localized: "录屏保存位置已变化，已停止录制。"))
                             return
                         }
                         if lastSecond == nil {
@@ -576,11 +571,11 @@ struct RecordingWarning {
         // A stream alone does not prove that it created this movie.
         if !output.hasStarted {
             if phase == .recording, let stream { requestStop(stream, token: token) }
-            let failure = reason ?? error ?? "未收到写入开始通知。"
+            let failure = reason ?? error ?? String(localized: "未收到写入开始通知。")
             reset()
-            let issue = RecordingWarning(title: "未能确认视频已写入", detail: failure + " 请检查录屏位置。", file: url)
+            let issue = RecordingWarning(title: String(localized: "未能确认视频已写入"), detail: failure + String(localized: " 请检查录屏位置。"), file: url)
             warning = issue
-            onMessage?(issue.fullMessage)
+            onResult?(.warning(issue))
             return
         }
         let requestedStop = stopping
@@ -588,36 +583,38 @@ struct RecordingWarning {
         phase = .checking
         cancelMonitoring()
         timeout?.cancel()
-        status("正在检查视频…")
+        status(String(localized: "正在检查视频…"))
         if needsStop, let stream { requestStop(stream, token: token) }
         let expectedAudio = plan?.audio ?? RecordingAudio()
         review.start(url, validateFile: { try output.validateOutput($0) }) { [weak self] result in
             guard let self, session === token else { return }
-            let failure = reason ?? error ?? (requestedStop ? nil : "录制意外中断。")
+            let failure = reason ?? error ?? (requestedStop ? nil : String(localized: "录制意外中断。"))
             switch result {
             case .playable(let artifact):
-                var messages = [failure.map { $0 + " 已保留可播放的录制部分。" },
+                var messages = [failure.map { $0 + String(localized: " 已保留可播放的录制部分。") },
                                 artifact.audioWarning(expectedAudio)].compactMap { $0 }
-                var title = failure == nil ? "录屏已保存，请检查声音" : "已保留可播放的录制部分"
-                status("正在加入资料库…")
+                var title = failure == nil ? String(localized: "录屏已保存，请检查声音") : String(localized: "已保留可播放的录制部分")
+                status(String(localized: "正在加入资料库…"))
                 do {
                     try await onFinish?(output, artifact.thumbnail, artifact.duration)
                 } catch LibraryMediaError.recordingChanged {
                     reset()
-                    let issue = RecordingWarning(title: "视频位置或内容已变化", detail: "未能加入资料库，请核对原文件。", file: url)
+                    let issue = RecordingWarning(title: String(localized: "视频位置或内容已变化"), detail: String(localized: "未能加入资料库，请核对原文件。"), file: url)
                     warning = issue
-                    onMessage?(issue.fullMessage)
+                    onResult?(.warning(issue))
                     return
                 } catch {
-                    title = "视频已保存，未能加入资料库"
-                    messages.append("未能加入资料库。" + error.localizedDescription)
+                    title = String(localized: "视频已保存，未能加入资料库")
+                    messages.append(String(localized: "未能加入资料库。") + error.localizedDescription)
                 }
                 reset()
                 if !messages.isEmpty {
-                    warning = RecordingWarning(title: title, detail: messages.joined(separator: " "), file: url)
+                    let issue = RecordingWarning(title: title, detail: messages.joined(separator: " "), file: url)
+                    warning = issue
+                    onResult?(.warning(issue))
+                } else {
+                    onResult?(.saved(url))
                 }
-                messages.append("录屏已保存至 " + url.path)
-                onMessage?(messages.joined(separator: " "))
             case .missing where setupError != nil && onSetupFailure != nil:
                 reset()
                 if let setupError { onSetupFailure?(setupError) }
@@ -625,14 +622,14 @@ struct RecordingWarning {
                 reset()
                 let explanation: String?
                 if case .unreadable = result, output.outputChanged {
-                    explanation = "无法确认当前文件是本次录制的视频。请检查原目录和文件。"
+                    explanation = String(localized: "无法确认当前文件是本次录制的视频。请检查原目录和文件。")
                 } else {
                     explanation = result.message(at: url)
                 }
                 let messages = [failure, explanation].compactMap { $0 }
-                let issue = RecordingWarning(title: "录屏未能通过检查", detail: messages.joined(separator: " "), file: url)
+                let issue = RecordingWarning(title: String(localized: "录屏未能通过检查"), detail: messages.joined(separator: " "), file: url)
                 warning = issue
-                onMessage?(issue.fullMessage)
+                onResult?(.warning(issue))
             }
         }
     }

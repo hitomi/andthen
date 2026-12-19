@@ -115,8 +115,8 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
 
     func chooseVideo() {
         let panel = NSOpenPanel()
-        panel.title = "贴视频"
-        panel.prompt = "贴屏"
+        panel.title = String(localized: "贴视频")
+        panel.prompt = String(localized: "贴屏")
         panel.allowedContentTypes = [.movie]
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] response in
@@ -304,13 +304,13 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         let recovery = recovery
         writes.async { [weak self] in
             do { try recovery.save(state, document: document) }
-            catch { Task { @MainActor in self?.message("无法保存贴窗。\(error.localizedDescription)") } }
+            catch { Task { @MainActor in self?.message(String(localized: "无法保存贴窗。\(error.localizedDescription)")) } }
         }
     }
 
     func flush() {
         do { try flushSafely() }
-        catch { message("贴窗副本尚未保存。\(error.localizedDescription)") }
+        catch { message(String(localized: "贴窗副本尚未保存。\(error.localizedDescription)")) }
     }
 
     func flushSafely(forSources sources: Set<UUID>? = nil) throws {
@@ -328,13 +328,13 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         do { try writes.sync { try recovery.retryFailedWrites(forSources: sources) } }
         catch { firstFailure = firstFailure ?? error }
         if sources != nil, let firstFailure {
-            throw LibraryError.conflict("未能保存关联贴窗，已取消删除。\(firstFailure.localizedDescription)")
+            throw LibraryError.conflict(String(localized: "未能保存关联贴窗，已取消删除。\(firstFailure.localizedDescription)"))
         }
         if let firstFailure { throw firstFailure }
     }
 
     func close(_ session: PinSession) {
-        guard !session.composingNote else { message("请先完成笔记输入。"); return }
+        guard !session.composingNote else { message(String(localized: "请先完成笔记输入。")); return }
         if let id = session.noteID, let notes {
             notes.flush(id)
             if let error = notes.noteErrors[id] { message(error); return }
@@ -346,7 +346,7 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         let recovery = recovery
         writes.async { [weak self] in
             do { try recovery.remove(id) }
-            catch { Task { @MainActor in self?.message("未能移除贴窗恢复副本。\(error.localizedDescription)") } }
+            catch { Task { @MainActor in self?.message(String(localized: "未能移除贴窗恢复副本。\(error.localizedDescription)")) } }
         }
     }
 
@@ -373,7 +373,7 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func manage() {
-        manager.show(PinManagerView(controller: self), title: "管理贴窗",
+        manager.show(PinManagerView(controller: self), title: String(localized: "管理贴窗"),
                      size: CGSize(width: 570, height: 410), min: CGSize(width: 475, height: 260),
                      autosave: "AndThen.PinManager")
     }
@@ -384,7 +384,7 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         do {
             guard let onCopyText else { return }
             try onCopyText(text)
-            message("已复制")
+            message(String(localized: "已复制"))
         } catch { message(error.localizedDescription) }
     }
 
@@ -392,17 +392,17 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         do {
             guard let onCopyImage else { return }
             try onCopyImage(document)
-            message("已复制图片")
+            message(String(localized: "已复制图片"))
         } catch { message(error.localizedDescription) }
     }
 
     func saveAsNew(_ document: CaptureDocument) {
-        guard let onSave else { message("当前无法另存截图。"); return }
+        guard let onSave else { message(String(localized: "当前无法另存截图。")); return }
         var copy = document
         copy.id = UUID()
         copy.screenRect = nil
         Task {
-            do { try await onSave(copy); message("已另存为新截图") }
+            do { try await onSave(copy); message(String(localized: "已另存为新截图")) }
             catch { message(error.localizedDescription) }
         }
     }
@@ -447,12 +447,12 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
         guard session.owner === self, !session.state.hidden, !session.state.folded,
               !session.state.pass || session.interacting || session.editing else { return }
         guard selectSamplingSource(session) else {
-            message("请先完成当前标注，再使用贴图。")
+            message(String(localized: "请先完成当前标注，再使用贴图。"))
             return
         }
         let panel = inspector ?? PinPanel(titled: true)
         if inspector == nil {
-            panel.title = "颜色参考"
+            panel.title = String(localized: "颜色参考")
             panel.delegate = self
             panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
             panel.contentMinSize = CGSize(width: 300, height: 410)

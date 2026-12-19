@@ -33,12 +33,12 @@ final class LibraryStore: @unchecked Sendable {
         set { locked { maskMerger = newValue } }
     }
     var recoveryIssues: [String] {
-        locked { invalidTarget ? issues + ["新卷目标容量无效，暂用默认值。请在存储管理中重新选择容量。"] : issues }
+        locked { invalidTarget ? issues + [String(localized: "新卷目标容量无效，暂用默认值。请在存储管理中重新选择容量。")] : issues }
     }
     var volumeTargetBytes: Int64 { locked { target } }
 
     func setVolumeTargetBytes(_ bytes: Int64) throws {
-        guard bytes > 0 else { throw LibraryError.invalid("新卷目标容量必须大于零。") }
+        guard bytes > 0 else { throw LibraryError.invalid(String(localized: "新卷目标容量必须大于零。")) }
         try locked {
             try db.run("""
                 INSERT INTO properties VALUES('volumeBytes',?)
@@ -68,12 +68,12 @@ final class LibraryStore: @unchecked Sendable {
         let create = try LibrarySQLite.fileStatus(file) == nil
         if create {
             guard !requireExisting else {
-                throw LibraryError.conflict("找不到原有主库。请接回磁盘或核对位置，未创建空库。")
+                throw LibraryError.conflict(String(localized: "找不到原有主库。请接回磁盘或核对位置，未创建空库。"))
             }
             let entries = try fm.contentsOfDirectory(atPath: root.path)
             guard !entries.contains(where: {
                 $0.hasPrefix("Images-") || $0.hasPrefix("AndThen.sqlite-") || $0.hasSuffix(".sqlite")
-            }) else { throw LibraryError.incompatible("未找到主库，目录内存在其他资料文件。请选择空目录或从备份恢复。") }
+            }) else { throw LibraryError.incompatible(String(localized: "未找到主库，目录内存在其他资料文件。请选择空目录或从备份恢复。")) }
         }
         db = try LibrarySQLite(file, kind: .catalog, create: create)
         try db.transaction {
@@ -249,7 +249,7 @@ final class LibraryStore: @unchecked Sendable {
         let next = Set(ids)
         for id in next.subtracting(prior) {
             guard try db.scalar("SELECT EXISTS(SELECT 1 FROM locations WHERE digest=?)", [.text(id)]) > 0 else {
-                throw LibraryError.invalid("未登记的图片原件，记录没有保存。")
+                throw LibraryError.invalid(String(localized: "未登记的图片原件，记录没有保存。"))
             }
             try db.run("INSERT INTO image_refs VALUES(?,?)", [.text(owner), .text(id)])
             try db.run("DELETE FROM pending_deletion WHERE digest=?", [.text(id)])

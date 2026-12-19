@@ -62,7 +62,7 @@ struct AISessionView: View {
                 }
                 .overlay(alignment: .top) {
                     if session.unsaved {
-                        FloatingFeedback(text: session.error ?? "回答尚未写入资料库。", action: "重试保存",
+                        FloatingFeedback(text: session.error ?? String(localized: "回答尚未写入资料库。"), action: String(localized: "重试保存"),
                                          perform: { controller.checkpoint(session) }).padding(12)
                     }
                 }
@@ -123,9 +123,9 @@ struct AISessionView: View {
                     Divider()
                     Button("设置 AI…") { controller.onSettings?() }
                 } label: {
-                    Text(displayedTarget?.label ?? "选择模型").lineLimit(1).truncationMode(.middle)
+                    Text(displayedTarget?.label ?? String(localized: "选择模型")).lineLimit(1).truncationMode(.middle)
                 }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: 190).disabled(session.busy)
-                    .help(displayedTarget.map { $0.label + " · " + $0.address + " · " + $0.model.capability } ?? "选择模型")
+                    .help(displayedTarget.map { $0.label + " · " + $0.address + " · " + $0.model.capability } ?? String(localized: "选择模型"))
             }
             Button {
                 details = true
@@ -207,8 +207,8 @@ struct AISessionView: View {
 
     private func feedback(_ problem: String?) -> String? {
         if session.unsaved { return nil }
-        if preparing { return "正在处理本地输入" }
-        let issue = ["请输入追问。", "缺少问题，请补充后再发送。"].contains(problem ?? "") ? nil : problem
+        if preparing { return String(localized: "正在处理本地输入") }
+        let issue = [String(localized: "请输入追问。"), String(localized: "缺少问题，请补充后再发送。")].contains(problem ?? "") ? nil : problem
         return session.error ?? controller.issue ?? issue
     }
 
@@ -250,7 +250,7 @@ struct AISessionView: View {
                         Image(systemName: "arrow.up.circle.fill").font(.title).foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain).disabled(problem != nil || session.unsaved)
-                    .help(session.unsaved ? "请先重试保存" : problem ?? "发送").accessibilityLabel("发送")
+                    .help(session.unsaved ? String(localized: "请先重试保存") : problem ?? String(localized: "发送")).accessibilityLabel("发送")
                 }
             }.padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 5)
                 .floatingGlass(radius: 20, interactive: false)
@@ -285,11 +285,11 @@ private struct AIInputView: View {
                             Button {
                                 controller.choose(item, for: session)
                             } label: {
-                                Label(item.name, systemImage: item.pinned ? "pin.fill" : "text.quote")
+                                Label(item.displayName, systemImage: item.pinned ? "pin.fill" : "text.quote")
                             }
                         }
                     } label: {
-                        Label(template.name, systemImage: "text.quote")
+                        Label(template.displayName, systemImage: "text.quote")
                     }
                     .fixedSize(horizontal: false, vertical: true)
                     Button("管理模板…") { controller.onManageTemplates?() }.buttonStyle(.link)
@@ -301,13 +301,13 @@ private struct AIInputView: View {
                     GroupBox {
                         Text(text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     } label: {
-                        Label(input.origin, systemImage: "doc.plaintext")
+                        Label(input.originLabel, systemImage: "doc.plaintext")
                     }
                 }
                 if !input.images.isEmpty {
                     AIImagesView(
                         controller: controller, images: input.images,
-                        purpose: template.fields.contains(.image) ? "按此顺序发送" : "本轮不发送图片",
+                        purpose: template.fields.contains(.image) ? String(localized: "按此顺序发送") : String(localized: "本轮不发送图片"),
                         edit: session.input.beforeSend == nil ? replaceImages : nil)
                 }
                 if input.beforeSend == nil {
@@ -325,7 +325,7 @@ private struct AIInputView: View {
                     case .app where input.app == nil: fieldEditor(field)
                     case .url where input.url == nil: fieldEditor(field)
                     case .ocr:
-                        Text(input.ocr ?? "当前图片没有可用的 OCR 文字。").textSelection(.enabled)
+                        Text(input.ocr ?? String(localized: "当前图片没有可用的 OCR 文字。")).textSelection(.enabled)
                     case .clipboard:
                         Label("提交时读取一次剪贴板纯文本，确认后才发送。", systemImage: "doc.on.clipboard")
                             .font(.caption).foregroundStyle(.secondary)
@@ -346,7 +346,7 @@ private struct AIInputView: View {
             set: { session.fields[field] = $0 })
         return VStack(alignment: .leading, spacing: 5) {
             Text(field.label).font(.caption).foregroundStyle(.secondary)
-            TextField("输入" + field.label, text: value, axis: multiple ? .vertical : .horizontal)
+            TextField(String(localized: "输入\(field.label)"), text: value, axis: multiple ? .vertical : .horizontal)
                 .lineLimit(1...8).textFieldStyle(.roundedBorder)
         }
     }
@@ -366,7 +366,7 @@ private struct AIInputView: View {
                     try urls.map { url in
                         let data = try Data(contentsOf: url)
                         guard CGImageSourceCreateWithData(data as CFData, nil) != nil else {
-                            throw AIError("无法读取所选图片。")
+                            throw AIError(String(localized: "无法读取所选图片。"))
                         }
                         return AIImage(data: data, title: url.lastPathComponent)
                     }
@@ -374,7 +374,7 @@ private struct AIInputView: View {
                 if session.conversation == nil && !session.busy && session.review == nil {
                     replaceImages(input.images + selected)
                 }
-            } catch { session.error = "无法读取所选图片，未更改当前素材。" }
+            } catch { session.error = String(localized: "无法读取所选图片，未更改当前素材。") }
         }
     }
 }
@@ -383,7 +383,7 @@ private struct AIImagesView: View {
     @Environment(\.aiVolumeGeneration) private var volumeGeneration
     let controller: AIController
     let images: [AIImage]
-    var purpose = "原始顺序"
+    var purpose = String(localized: "原始顺序")
     var edit: (([AIImage]) -> Void)?
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -457,7 +457,7 @@ private struct AIPreviewImage: View {
                                 kCGImageSourceShouldCacheImmediately: true,
                                 kCGImageSourceThumbnailMaxPixelSize: 220,
                             ] as CFDictionary)
-                    else { return (nil, "无法预览") }
+                    else { return (nil, String(localized: "无法预览")) }
                     return (thumbnail, nil)
                 }.value
                 guard !Task.isCancelled else { return }
@@ -538,15 +538,15 @@ private struct AITurnView: View {
                 AIReplyProgress(start: turn.created, waiting: !hasAnswer)
             } else {
                 if turn.status != .complete {
-                    Text(turn.failure ?? turn.status.rawValue).font(.callout).foregroundStyle(.secondary)
+                    Text(turn.failure ?? turn.status.label).font(.callout).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 3) {
                     if hasAnswer {
-                        action("复制", "doc.on.doc", controller.onCopy)
-                        action("贴屏", "pin", controller.pinAction(for: session))
-                        action("存笔记", "square.and.pencil", controller.onNote)
-                        action("脚本", "chevron.left.forwardslash.chevron.right", controller.onScript)
-                        action("生成二维码", "qrcode", controller.onQR)
+                        action(String(localized: "复制"), "doc.on.doc", controller.onCopy)
+                        action(String(localized: "贴屏"), "pin", controller.pinAction(for: session))
+                        action(String(localized: "存笔记"), "square.and.pencil", controller.onNote)
+                        action(String(localized: "脚本"), "chevron.left.forwardslash.chevron.right", controller.onScript)
+                        action(String(localized: "生成二维码"), "qrcode", controller.onQR)
                         Button {
                             controller.start(turn.replyInput(selection: selected))
                         } label: {
@@ -595,7 +595,7 @@ private struct AIReviewView: View {
             Color.black.opacity(0.15).ignoresSafeArea().onTapGesture { close() }
             VStack(spacing: 10) {
                 HStack {
-                    Text(plan?.reason ?? "会话详情").font(.headline)
+                    Text(plan?.reason ?? String(localized: "会话详情")).font(.headline)
                     Spacer()
                     Button(action: close) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                         .accessibilityLabel("关闭")
@@ -609,7 +609,7 @@ private struct AIReviewView: View {
                                 .enabled)
                         }
                         let template = plan?.template ?? session.template
-                        DisclosureGroup("模板 · " + template.name) { Text(template.body).textSelection(.enabled) }
+                        DisclosureGroup(String(localized: "模板 · ") + template.name) { Text(template.body).textSelection(.enabled) }
                         if plan == nil && !session.context.isEmpty {
                             Text("勾选后续追问需要的已完成轮次。原记录和重试快照不变。").font(.caption).foregroundStyle(.secondary)
                         }
@@ -630,7 +630,7 @@ private struct AIReviewView: View {
                             }
                             if plan?.foreign.contains(turn.id) == true { Text("新增转发").foregroundStyle(.orange) }
                             Text(
-                                turn.target.label + " · " + turn.status.rawValue + " · " + turn.created.formatted()
+                                turn.target.label + " · " + turn.status.label + " · " + turn.created.formatted()
                             )
                             .font(.caption).foregroundStyle(.secondary)
                             if plan == nil || turn.target.url != plan?.target.url {

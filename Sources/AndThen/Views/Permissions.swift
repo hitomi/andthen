@@ -19,10 +19,10 @@ enum AccessKind: String, CaseIterable, Identifiable {
     }
     var usage: String {
         switch self {
-        case .screen: return "截图与录屏。系统声音默认关闭。"
-        case .accessibility: return "获取选文、专用复制和粘贴到原位置。"
-        case .paste: return "读取剪贴板。是否自动保存由你单独决定。"
-        case .microphone: return "仅在录屏时主动打开麦克风才申请。"
+        case .screen: return String(localized: "截图与录屏。系统声音默认关闭。")
+        case .accessibility: return String(localized: "获取选文、专用复制和粘贴到原位置。")
+        case .paste: return String(localized: "读取剪贴板。是否自动保存由你单独决定。")
+        case .microphone: return String(localized: "仅在录屏时主动打开麦克风才申请。")
         }
     }
     var pane: String {
@@ -194,7 +194,7 @@ enum AccessStatus: String {
         case .unavailable: return requested.contains(kind) ? .settings : .request
         }
     }
-    func label(_ kind: AccessKind) -> String? { step(kind)?.rawValue }
+    func label(_ kind: AccessKind) -> String? { step(kind).map { L10n.text($0.rawValue) } }
 
     // A shared guide can switch targets or receive a system change between
     // layout and an accessibility action. Only honor what the user saw.
@@ -222,9 +222,9 @@ enum AccessStatus: String {
             let latest = check(kind)
             guard focus == kind, kind != .accessibility || targetID == target else { return }
             if offered == .testRead, latest == .system || latest == .ask {
-                message = "已测试读取，测试内容未写入历史。当前仍为「" + latest.rawValue + "」。"
+                message = String(localized: "已测试读取，测试内容未写入历史。当前仍为「\(L10n.text(latest.rawValue))」。")
             } else if kind == .accessibility && latest == .unavailable {
-                message = "正在自动复查。若没有看到系统提示，请打开设置，允许 AndThen 控制所需应用。"
+                message = String(localized: "正在自动复查。若没有看到系统提示，请打开设置，允许 AndThen 控制所需应用。")
             }
         }
     }
@@ -234,12 +234,12 @@ enum AccessStatus: String {
         if provider.open(kind) {
             if kind == .accessibility && supportsTargets {
                 message =
-                    "在 System & App Protection Override 中点 AndThen 旁的 ⓘ，或用 ＋ 添加它。用 Choose Apps 多选常用应用，或在了解风险后选择全局控制。"
+                    String(localized: "在 System & App Protection Override 中点 AndThen 旁的 ⓘ，或用 ＋ 添加它。用 Choose Apps 多选常用应用，或在了解风险后选择全局控制。")
             } else {
-                message = "在「" + kind.rawValue + "」中允许 AndThen。这里会自动复查。"
+                message = String(localized: "在「\(L10n.text(kind.rawValue))」中允许 AndThen。这里会自动复查。")
             }
         } else {
-            message = "未能打开系统设置，请稍后重试。"
+            message = String(localized: "未能打开系统设置，请稍后重试。")
         }
     }
     func monitor() async {
@@ -257,7 +257,7 @@ struct AccessRows: View {
         ForEach(AccessKind.allCases) { kind in
             let isControl = kind == .accessibility && permissions.supportsTargets
             let focused = permissions.focus == kind
-            let title = isControl ? permissions.targetName.map { "控制「" + $0 + "」" } ?? "控制 Mac 与应用" : kind.rawValue
+            let title = isControl ? permissions.targetName.map { String(localized: "控制「\($0)」") } ?? String(localized: "控制 Mac 与应用") : L10n.text(kind.rawValue)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Image(systemName: kind.icon).font(.title3).frame(width: 22)
@@ -267,7 +267,7 @@ struct AccessRows: View {
                         Text(title).fontWeight(focused ? .semibold : .medium)
                             .foregroundStyle(focused ? Color.accentColor : .primary)
                             .lineLimit(2).truncationMode(.middle).help(title)
-                        Text(isControl ? "用于划词、专用复制和直接粘贴。普通复制记录无需此权限。" : kind.usage)
+                        Text(isControl ? String(localized: "用于划词、专用复制和直接粘贴。普通复制记录无需此权限。") : kind.usage)
                             .font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
@@ -320,7 +320,7 @@ struct AccessRows: View {
                     ? "全部应用" : "已允许")
             }
         } else {
-            Text(status.rawValue).foregroundStyle(.secondary)
+            Text(L10n.text(status.rawValue)).foregroundStyle(.secondary)
         }
     }
 }
@@ -385,7 +385,7 @@ struct AccessGuide: View {
                 Button("重新检查", systemImage: "arrow.clockwise") { permissions.refresh() }
                 Spacer()
                 if let action = permissions.screenContinuation {
-                    Button((permissions.screenDeclined ? "重试" : "继续") + action.rawValue) {
+                    Button((permissions.screenDeclined ? String(localized: "重试") : String(localized: "继续")) + action.label) {
                         guard permissions.confirmContinuation(action) else { return }
                         close()
                         resume(action)

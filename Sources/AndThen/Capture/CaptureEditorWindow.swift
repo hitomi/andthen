@@ -31,7 +31,7 @@ import SwiftUI
         super.init(contentRect: CGRect(origin: .zero, size: size),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
-        title = "编辑标注"
+        title = String(localized: "编辑标注")
         acceptsMouseMovedEvents = true
         contentMinSize = CGSize(width: min(width, 420), height: min(height, 260))
         let center = CGPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
@@ -76,16 +76,16 @@ import SwiftUI
         zoomControl.target = self
         zoomControl.action = #selector(stepZoom)
         zoomControl.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        for (segment, icon, label) in [(0, "minus", "缩小 (⌘−)"), (2, "plus", "放大 (⌘+)")] {
+        for (segment, icon, label) in [(0, "minus", String(localized: "缩小 (⌘−)")), (2, "plus", String(localized: "放大 (⌘+)"))] {
             zoomControl.setImage(NSImage(systemSymbolName: icon, accessibilityDescription: label), forSegment: segment)
             zoomControl.setWidth(26, forSegment: segment)
             zoomControl.setToolTip(label, forSegment: segment)
         }
         zoomControl.setWidth(74, forSegment: 1)
-        zoomControl.setToolTip("显示比例 · 适应窗口 (⌘0) · 实际像素 (⌘1)", forSegment: 1)
+        zoomControl.setToolTip(String(localized: "显示比例 · 适应窗口 (⌘0) · 实际像素 (⌘1)"), forSegment: 1)
         let menu = NSMenu()
         for (index, value) in ([CGFloat(0)] + zoomLevels).enumerated() {
-            let label = value == 0 ? "适应窗口" : value == 1 ? "100% · 实际像素" : "\(Int(value * 100))%"
+            let label = value == 0 ? String(localized: "适应窗口") : value == 1 ? String(localized: "100% · 实际像素") : "\(Int(value * 100))%"
             let item = menu.addItem(withTitle: label, action: #selector(chooseZoom(_:)),
                                     keyEquivalent: value == 0 ? "0" : value == 1 ? "1" : "")
             item.target = self
@@ -95,13 +95,13 @@ import SwiftUI
         zoomControl.setMenu(menu, forSegment: 1)
         zoomControl.setShowsMenuIndicator(true, forSegment: 1)
         zoomControl.sizeToFit()
-        inspectorButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: "标注样式与画布")
+        inspectorButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: String(localized: "标注样式与画布"))
         inspectorButton.bezelStyle = .texturedRounded
         inspectorButton.setButtonType(.pushOnPushOff)
         inspectorButton.imagePosition = .imageOnly
         inspectorButton.target = self
         inspectorButton.action = #selector(toggleInspector)
-        inspectorButton.toolTip = "标注样式与画布"
+        inspectorButton.toolTip = String(localized: "标注样式与画布")
         inspectorButton.sizeToFit()
         inspectorButton.setFrameOrigin(NSPoint(x: zoomControl.frame.width + 10, y: 0))
         let accessory = NSTitlebarAccessoryViewController()

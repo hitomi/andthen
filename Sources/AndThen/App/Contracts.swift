@@ -6,6 +6,11 @@ enum ItemKind: String, Codable, CaseIterable, Sendable {
 
 enum UsageAction: String, Codable, Sendable { case copy, paste }
 
+// V1 event strings remain readable even when the rich payload is unavailable.
+enum ClipboardFormat: String {
+    case plain = "纯文本", rich = "原格式", image = "图片", files = "文件"
+}
+
 struct UsageEvent: Codable, Identifiable, Sendable {
     var id: UUID = UUID()
     var action: UsageAction

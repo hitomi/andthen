@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "仅在你启用系统声音时录制 Mac 的音频。";
+"NSMicrophoneUsageDescription" = "仅当你在录屏时启用麦克风，才会将声音录入本地视频。";

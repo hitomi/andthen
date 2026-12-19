@@ -1,0 +1,2 @@
+"NSAudioCaptureUsageDescription" = "AndThen records audio from this Mac only when you enable system audio.";
+"NSMicrophoneUsageDescription" = "AndThen records your microphone in local videos only when you turn it on for a recording.";

@@ -11,8 +11,8 @@ struct ClipboardPathActions: View {
         if PinController.singleVideo(in: files) == nil {
             Button("贴出路径", systemImage: "pin", action: command(.pin))
         }
-        Button("用 AI 处理路径文本…", action: command(.ai(nil)))
-        Button("对路径运行脚本…", action: command(.script(nil)))
+        Button("用 AI 处理路径文本…", action: command(.chooseAI))
+        Button("对路径运行脚本…", action: command(.chooseScript))
         Button("用路径生成二维码…", action: command(.qr))
     }
 }
@@ -148,7 +148,7 @@ struct SelectionBar: View {
     }
 
     private func more(_ buttons: FollowUpButtons, recommendations: Bool) -> some View {
-        ToolbarMenu("更多") {
+        ToolbarMenu(String(localized: "更多")) {
             if !recommendations, suggestion != nil {
                 ContentChoices(value: source.value, suggestion: suggestion, action: act)
             }
@@ -180,28 +180,28 @@ struct SelectionBar: View {
                 receipt(compact: !recommendations, symbolOnly: symbolOnly)
                 Divider().frame(height: 18)
             } else {
-                symbol("复制", "doc.on.doc") { act(.copy) }
+                symbol(String(localized: "复制"), "doc.on.doc") { act(.copy) }
             }
             if source.value.files.isEmpty {
-                symbol("贴屏", "pin") { act(.pin) }
+                symbol(String(localized: "贴屏"), "pin") { act(.pin) }
             } else if PinController.singleVideo(in: source.value.files) != nil {
-                symbol("贴视频", "pin") { act(.pin) }
+                symbol(String(localized: "贴视频"), "pin") { act(.pin) }
             }
             if recommendations {
                 if !special, let color = ContentSuggestion.hexColor(source.value.text) {
                     Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
                 }
                 ContentChoices(value: source.value, suggestion: suggestion, action: act)
-                if source.value.image != nil { symbol("识别二维码", "qrcode.viewfinder") { act(.qr) } }
+                if source.value.image != nil { symbol(String(localized: "识别二维码"), "qrcode.viewfinder") { act(.qr) } }
             }
             let buttons = FollowUpButtons(input: input, list: choices, shown: shown) { action in { act(action) } }
             if shown > 0 && !choices.toolbar.isEmpty {
                 Divider().frame(height: 18).padding(.horizontal, 2)
                 buttons
             }
-            if special && recommendations { symbol("历史详情", "clock.arrow.circlepath") { act(.history) } }
+            if special && recommendations { symbol(String(localized: "历史详情"), "clock.arrow.circlepath") { act(.history) } }
             more(buttons, recommendations: recommendations)
-            if special { symbol("关闭", "xmark") { input.dismissBubble(source) } }
+            if special { symbol(String(localized: "关闭"), "xmark") { input.dismissBubble(source) } }
         }.fixedSize()
     }
 

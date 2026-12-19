@@ -37,7 +37,7 @@ import Foundation
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 gate.completion = continuation
                 let input = AIInput(
-                    images: [AIImage(data: doc.composite, title: "选区")], origin: "截图", app: source,
+                    images: [AIImage(data: doc.composite, title: String(localized: "选区"))], origin: "截图", app: source,
                     beforeSend: { [catalog] in
                         if !gate.saved {
                             _ = try await catalog.save(doc, source: source)
@@ -75,7 +75,7 @@ import Foundation
                 throw CaptureError.copyFailed
             }
         case .pin: pin(doc)
-        default: notice("已存入资料库")
+        default: notice(String(localized: "已存入资料库"))
         }
     }
 }
@@ -84,7 +84,7 @@ struct WindowSaveError: LocalizedError {
     let copied: Bool
     let reason: Error
     var errorDescription: String? {
-        let prefix = copied ? "截图已复制，入库失败。" : "截图复制和入库均失败，请点缩略图重试。"
+        let prefix = copied ? String(localized: "截图已复制，入库失败。") : String(localized: "截图复制和入库均失败，请点缩略图重试。")
         return prefix + reason.localizedDescription
     }
 }
@@ -92,7 +92,7 @@ struct WindowSaveError: LocalizedError {
 struct CaptureExportError: LocalizedError {
     let reason: Error
     var errorDescription: String? {
-        "PNG 已导出，可编辑记录保存失败。请重试收入资料库。" + reason.localizedDescription
+        String(localized: "PNG 已导出，可编辑记录保存失败。请重试收入资料库。") + reason.localizedDescription
     }
 }
 

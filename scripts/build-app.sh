@@ -31,6 +31,16 @@ fi
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$binary" "$bundle/Contents/MacOS/AndThen"
 install -m 644 Resources/Info.plist "$bundle/Contents/Info.plist"
+# SwiftUI, AppKit and the system permission prompts all consult the main bundle.
+for locale in zh-Hans en; do
+    destination="$bundle/Contents/Resources/$locale.lproj"
+    mkdir -p "$destination"
+    for table in Localizable.strings Library.strings InfoPlist.strings; do
+        resource="Resources/$locale.lproj/$table"
+        plutil -lint "$resource"
+        install -m 644 "$resource" "$destination/$table"
+    done
+done
 # Compile the layered app icon and the template menu image into the main bundle.
 xcrun actool Resources/AppIcon.icon Resources/Assets.xcassets \
     --platform macosx --target-device mac --minimum-deployment-target "$minimum" \

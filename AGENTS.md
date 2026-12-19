@@ -4,20 +4,27 @@
 
 ## 从哪里开始
 
-`Package.swift` 使用 Swift tools 6.0、Swift 5 语言模式，最低系统 macOS 26.0。构建需要包含 macOS 27.3 控制权限 API 的 SDK。保留较新 API 的可用性检查。源码位于 `Sources/AndThen/`，各目录属于同一可执行目标。
+`Package.swift` 使用 Swift tools 6.0、Swift 5 语言模式，最低系统 macOS 26.0。构建需要包含 macOS 27.3 控制权限 API 的 SDK。保留较新 API 的可用性检查。`Sources/AndThen/` 中的 macOS 宿主依赖本地包 `Packages/AndThenCore`。规则包使用 Swift 6，独立编译，不能反向依赖应用、AppKit、SwiftUI 或平台服务。平台适配器留在宿主。
 
 | 目录 | 职责与入口 |
 | --- | --- |
-| App | `Launcher.swift` 处理启动和应用生命周期，`Workspace.swift` 组装服务，`FollowUp.swift` 统一 AI 模板与脚本的标识、可用性和顺序，`Contracts.swift` 定义记录与使用事件，`Surfaces.swift` 提供共用界面组件 |
+| App | `Launcher.swift` 处理启动和应用生命周期，`Workspace.swift` 组装服务，`FollowUp.swift` 管理稳定身份和排序，`FollowUpRunner` 校验操作快照并分派 AI 与脚本，`Contracts.swift` 定义记录与使用事件，`Surfaces.swift` 提供共用界面组件 |
 | Input | `Shortcuts` 注册快捷键，`Focus` 跟踪原输入位置，`Clipboard` 读取与写入，`InputCoordinator` 协调划词、专用复制与粘贴 |
-| Capture、Imaging | `CaptureController` 管理冻结桌面、实时选窗和编辑，`CaptureDocument` 与 `MarkupRenderer` 管理原图和标注，`VisionImageReader` 负责识别 |
-| Recording | `RecordingPlan` 定义录制目标，`RecordingOverlay` 显示控制条，`ScreenRecordingStream` 负责采集，`RecordingController` 管理停止与保存 |
+| Capture、Imaging | `CaptureController` 管理屏幕采集和窗口，`CaptureEditSession` 跨窗口保留复制意图和重试，`MarkupSession` 持有裁剪、撤销、遮挡和快照，`CaptureOutput` 负责交付，`VisionImageReader` 负责识别 |
+| Recording | `RecordingDraft` 与 `RecordingPlan` 定义选区和目标，`RecordingCommands` 为工具条与全局快捷键提供相同的判定和执行入口，`ScreenRecordingStream` 负责采集，`RecordingController` 管理停止与保存 |
 | Pins | `PinController` 管理多窗口，`PinSession` 表示单个贴窗，`PinMotion`、`PinColors`、`PinNote` 和 `PinVideo` 分别处理具体交互 |
-| Library | 从 `LibraryStore` 追踪读写。检索、图片卷、归档和恢复分别见 `LibrarySearch`、`ImageVolume`、`LibraryArchive`、`LibraryRecovery` |
+| Library | 从 `LibraryStore` 追踪读写。`DraftWrites`、`ImageOperations`、`MediaOperations`、`PinRecovery` 和 `StorageOperations` 各自封装原子操作。检索、图片卷、归档和恢复分别见 `LibrarySearch`、`ImageVolume`、`LibraryArchive`、`LibraryRecovery` |
 | Intelligence | `AITemplate`、`AIController`、`AITransport` 分管变量、会话与发送。脚本由 `ScriptController` 调度，运行在独立的 `ScriptWorker` 进程 |
 | Views | `LibraryRoot`、`LibraryModel` 和 `LibraryBrowser` 负责资料库导航、选择与浏览。权限、设置、笔记和二维码也在这里 |
 
 沿现有调用链修改，优先复用服务和可替换实现。界面通过已有控制器读写，避免在视图中另建数据库连接、读取密钥或启动第二套输入监听。耗时解码、检索和文件操作要避免阻塞主线程。异步结果返回时核对记录、选区或会话身份，防止旧结果覆盖当前选择。
+
+## 依赖与语言资源
+
+- 历史列表、匹配数量和清空必须使用同一个 `ClipboardFilter`。未知分类应解码失败。用户显式清空全部时，先取得独立快照，提交前重新核对。
+- 笔记保持一份编辑基线。后台写入在存储锁内核对取消状态并推进基线。新输入、退出或显式保存要取消旧任务。异步 UI 回写不得丢弃新草稿。AI 发出请求前先持久化调用记录，流式检查点可异步，结束时同步写入最终状态。界面代码不要进入 `store.locked`。
+- SwiftUI 静态文案用本地化字面量，动态消息和 AppKit 文案用 `String(localized:)`。旧枚举值仍用于配置和归档，展示使用 `label`。不要将译文写回绑定键、状态或脚本参数。用户输入、代码和历史原文按原值显示。内置操作仅在定义匹配时翻译名称。
+- 两种语言的 `Resources/*.lproj` 同步维护。`Localizable.strings` 按源码分组，`Library.strings` 处理资料库特有语义，`InfoPlist.strings` 处理系统权限。检验占位符、单复数和按钮宽度。使用 `scripts/build-app.sh` 将资源放在主包再签名。测试可用独立试用环境分别指定 `-AppleLanguages '(en)'` 和 `-AppleLanguages '(zh-Hans)'`，不修改全局偏好。
 
 ## 改动时要保留的行为
 
@@ -47,12 +54,16 @@
 在项目根目录按需选择下列命令。若发现影响超出预期，再扩大验证范围。
 
 ```sh
+swift test --package-path Packages/AndThenCore
+swift test --filter 'LocalizationTests|SharedClipboardHistoryContract'
 swift test --filter BrowserCopyBoundaryTests
 swift test --filter 'ScriptTipTests|AITip|AITextTip'
 swift test --filter RecordingSelectionTests
 swift test --filter PinWindowLifecycleTests
 swift test --filter ArchivePreviewTests
 ```
+
+根目录的测试不自动运行依赖包自己的测试。两边的合成样本见 [Fixtures](Packages/AndThenCore/Tests/AndThenCoreTests/Fixtures)。`parameters.json` 比较取值和错误，`windowsError` 标注保留字差异，`history.json` 覆盖重复复制、来源与跨页删除复核。`confirmation.json` 用于截图确认策略，其他平台需在其编辑器接入相同语义后再验证。`Tests/Compatibility/SharedContract.cs` 是独立 .NET 原型的可选 xUnit 测试。若持有该原型，在隔离副本中把测试文件加入 `Core.Tests`，将 `ANDTHEN_FIXTURES` 指向样本目录绝对路径，运行 `dotnet test --filter FullyQualifiedName~SharedContract`。两端资料库格式独立，禁止共用目录。macOS 构建和测试不依赖 .NET。
 
 测试使用临时资料库、独立剪贴板和合成数据。图片样本由 `Tests/AndThenTests/SampleImages.swift` 生成。归档回归要实际覆盖多卷、重复图片、分页、离线检索和重新接回。
 

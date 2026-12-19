@@ -18,7 +18,7 @@ enum TrialSettings {
         guard domain(root) != nil,
               root.deletingLastPathComponent().resolvingSymlinksInPath().path == parent.path,
               root.resolvingSymlinksInPath().path == parent.appendingPathComponent(root.lastPathComponent).path
-        else { throw LibraryError.invalid("临时资料库位置无效。请重新打开 AndThen。") }
+        else { throw LibraryError.invalid(String(localized: "临时资料库位置无效。请重新打开 AndThen。")) }
         return try LibraryStore(
             root: root, mergeMasks: { try ImageProtection.merge($0, $1) }, requireExisting: resume != nil)
     }

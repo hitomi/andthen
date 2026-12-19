@@ -26,7 +26,7 @@ struct StorageSelection: Sendable {
         var info = stat()
         guard url.isFileURL, stat(url.path, &info) == 0,
               (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG)
-        else { throw LibraryError.conflict("所选位置无法访问，请接回磁盘后重试。") }
+        else { throw LibraryError.conflict(String(localized: "所选位置无法访问，请接回磁盘后重试。")) }
         self.init(url, info: info, directory: directory)
     }
 
@@ -44,7 +44,7 @@ struct StorageSelection: Sendable {
         guard device == live.device, inode == live.inode, length == live.length,
               changed?.tv_sec == live.changed?.tv_sec, changed?.tv_nsec == live.changed?.tv_nsec,
               modified?.tv_sec == live.modified?.tv_sec, modified?.tv_nsec == live.modified?.tv_nsec
-        else { throw LibraryError.conflict("所选位置已变化，请重新选择。") }
+        else { throw LibraryError.conflict(String(localized: "所选位置已变化，请重新选择。")) }
     }
 }
 
@@ -73,7 +73,7 @@ extension LibraryStore {
               now.st_mtimespec.tv_nsec == old.st_mtimespec.tv_nsec,
               destination != nil || (now.st_ctimespec.tv_sec == old.st_ctimespec.tv_sec &&
                                       now.st_ctimespec.tv_nsec == old.st_ctimespec.tv_nsec) else {
-            throw LibraryError.conflict("\(file.lastPathComponent) 在校验期间发生变化。请核对文件并重试。")
+            throw LibraryError.conflict(String(localized: "\(file.lastPathComponent) 在校验期间发生变化。请核对文件并重试。"))
         }
         return VerifiedCopy(file: file, status: now)
     }
@@ -89,23 +89,23 @@ extension LibraryStore {
     @discardableResult
     func requirePrivateFile(_ file: URL) throws -> stat {
         guard !hasOtherCatalog(in: file.deletingLastPathComponent()) else {
-            throw LibraryError.conflict("此目录属于另一资料库或备份，请选择独立目录。")
+            throw LibraryError.conflict(String(localized: "此目录属于另一资料库或备份，请选择独立目录。"))
         }
         guard let info = try LibrarySQLite.fileStatus(file) else { throw LibraryError.offline(file.lastPathComponent) }
         guard info.st_nlink == 1 else {
-            throw LibraryError.conflict("图片卷不是独立文件。请将原件复制到独立位置后再操作。")
+            throw LibraryError.conflict(String(localized: "图片卷不是独立文件。请将原件复制到独立位置后再操作。"))
         }
         return info
     }
 
     private func transferable(_ id: UUID) throws -> LibraryVolume {
-        guard !reservedVolumes.contains(id) else { throw LibraryError.conflict("此卷正在复制或校验，请稍后重试。") }
+        guard !reservedVolumes.contains(id) else { throw LibraryError.conflict(String(localized: "此卷正在复制或校验，请稍后重试。")) }
         let volume = try catalogVolume(id, checkFile: false)
         guard volume.sealed, volume.checksum != nil else {
-            throw LibraryError.conflict("请先封卷并完成独立校验。")
+            throw LibraryError.conflict(String(localized: "请先封卷并完成独立校验。"))
         }
         guard try db.scalar("SELECT count(*) FROM operations WHERE volume=?", [.text(id.uuidString)]) == 0 else {
-            throw LibraryError.conflict("图片卷尚有未完成的维护操作。")
+            throw LibraryError.conflict(String(localized: "图片卷尚有未完成的维护操作。"))
         }
         return volume
     }
@@ -118,7 +118,7 @@ extension LibraryStore {
         try LibrarySQLite.requireNoJournals(at: source)
         let final = folder.appendingPathComponent(volume.name).standardizedFileURL
         guard final.resolvingSymlinksInPath() != source.resolvingSymlinksInPath() else {
-            throw LibraryError.conflict("请选择与源卷不同的位置。")
+            throw LibraryError.conflict(String(localized: "请选择与源卷不同的位置。"))
         }
         if approved != nil || fm.fileExists(atPath: final.path) {
             try LibrarySQLite.requireNoJournals(at: final)
@@ -127,7 +127,7 @@ extension LibraryStore {
             let sourceID = try source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
             let finalID = try final.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
             if let sourceID, let finalID, sourceID.isEqual(finalID) {
-                throw LibraryError.conflict("目标与源卷指向同一文件。请选择其他目录。")
+                throw LibraryError.conflict(String(localized: "目标与源卷指向同一文件。请选择其他目录。"))
             }
             try verify(volume, file: final)
             return try recheck(copy)
@@ -170,7 +170,7 @@ extension LibraryStore {
         if let verified {
             guard verified.source.url == approved?.source.file.standardizedFileURL,
                   verified.destination.url == approved?.target.file, verified.folder.url == folder?.url else {
-                throw LibraryError.conflict("迁移位置已变化，请重新核对。")
+                throw LibraryError.conflict(String(localized: "迁移位置已变化，请重新核对。"))
             }
             try verified.source.check()
             try verified.folder.check()
@@ -179,18 +179,18 @@ extension LibraryStore {
         let volume = try locked {
             let volume = try transferable(id)
             if move && volume.externalSource {
-                throw LibraryError.conflict("接回的源卷仅供读取。请先复制到本机再迁移。")
+                throw LibraryError.conflict(String(localized: "接回的源卷仅供读取。请先复制到本机再迁移。"))
             }
             if let confirmed, confirmed.id != volume.id || confirmed.number != volume.number
                 || confirmed.file != volume.file || confirmed.checksum != volume.checksum {
-                throw LibraryError.conflict("确认后原卷已变化，请重新选择。")
+                throw LibraryError.conflict(String(localized: "确认后原卷已变化，请重新选择。"))
             }
             reservedVolumes.insert(id)
             return volume
         }
         defer { _ = locked { reservedVolumes.remove(id) } }
         guard !hasOtherCatalog(in: directory) else {
-            throw LibraryError.conflict("目标目录属于另一资料库或备份，请选择独立目录。")
+            throw LibraryError.conflict(String(localized: "目标目录属于另一资料库或备份，请选择独立目录。"))
         }
         if folder == nil {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -207,12 +207,12 @@ extension LibraryStore {
             defer { try? output.close() }
             try output.synchronize()
             guard try LibraryDigest.file(volume.file) == volume.checksum else {
-                throw LibraryError.conflict("原文件发生变化，已保留两份文件。")
+                throw LibraryError.conflict(String(localized: "原文件发生变化，已保留两份文件。"))
             }
             try locked {
                 let current = try catalogVolume(id, checkFile: false)
                 guard current.file == volume.file, current.number == volume.number, current.checksum == volume.checksum else {
-                    throw LibraryError.conflict("卷状态已变化，已保留两份文件。")
+                    throw LibraryError.conflict(String(localized: "卷状态已变化，已保留两份文件。"))
                 }
                 try recheck(original)
                 try folder?.check()
@@ -221,7 +221,7 @@ extension LibraryStore {
                 guard fstat(output.fileDescriptor, &verified) == 0,
                       verified.st_dev == target.status.st_dev, verified.st_ino == target.status.st_ino,
                       verified.st_size == volume.bytes else {
-                    throw LibraryError.conflict("目标卷已断连或被替换，原卷已保留。")
+                    throw LibraryError.conflict(String(localized: "目标卷已断连或被替换，原卷已保留。"))
                 }
                 try db.run("UPDATE volumes SET path=? WHERE id=?", [.text(newFile.path), .text(id.uuidString)])
                 // A slow catalog commit can straddle a disconnect. Return to
@@ -235,7 +235,7 @@ extension LibraryStore {
                     throw error
                 }
                 guard unlink(volume.file.path) == 0 else {
-                    throw LibraryError.conflict("已关联目标卷。源文件未能移除，请核对两份副本。")
+                    throw LibraryError.conflict(String(localized: "已关联目标卷。源文件未能移除，请核对两份副本。"))
                 }
             }
         }
@@ -257,11 +257,11 @@ extension LibraryStore {
         let expected = try locked {
             if let confirmed {
                 guard header.id == confirmed.id, try catalogVolume(header.id) == confirmed else {
-                    throw LibraryError.conflict("卷状态已变化，请重新选择。")
+                    throw LibraryError.conflict(String(localized: "卷状态已变化，请重新选择。"))
                 }
             }
             guard !reservedVolumes.contains(header.id) else {
-                throw LibraryError.conflict("此卷正在复制或校验，请稍后重试。")
+                throw LibraryError.conflict(String(localized: "此卷正在复制或校验，请稍后重试。"))
             }
             let volume = try catalogVolume(header.id, checkFile: false)
             if volume.sealed { reservedVolumes.insert(header.id) }
@@ -277,7 +277,7 @@ extension LibraryStore {
         // Active volumes can change while we are looking up the selected file.
         return try locked {
             guard !reservedVolumes.contains(header.id), try catalogVolume(header.id, checkFile: false) == expected else {
-                throw LibraryError.conflict("卷状态已变化，请重新选择。")
+                throw LibraryError.conflict(String(localized: "卷状态已变化，请重新选择。"))
             }
             try selection.check()
             if expected.externalSource && (location != root.appendingPathComponent(expected.name) || header.sealed) {
@@ -298,7 +298,7 @@ extension LibraryStore {
         let linked = copy?.file ?? location
         return try locked {
             guard try catalogVolume(id, checkFile: false) == expected else {
-                throw LibraryError.conflict("卷状态已变化，请重新选择。")
+                throw LibraryError.conflict(String(localized: "卷状态已变化，请重新选择。"))
             }
             try selection.check()
             if let copy { try recheck(copy) }
@@ -346,7 +346,7 @@ extension LibraryStore {
             for id in ids {
                 guard let bytes = try volumeAdapter.read(source, volume: volume.id, imageID: id),
                       LibraryDigest.hash(bytes) == id else {
-                    throw LibraryError.damaged("\(volume.name) 缺少原件 \(id.prefix(12))。")
+                    throw LibraryError.damaged(String(localized: "\(volume.name) 缺少原件 \(id.prefix(12))。"))
                 }
                 let operation = pending?.imageID == id ? pending?.operationID : nil
                 _ = try volumeAdapter.append(staging, volume: volume.id, operation: operation ?? UUID(), imageID: id, bytes: bytes)
@@ -361,7 +361,7 @@ extension LibraryStore {
         let info = try volumeAdapter.inspect(candidate, recovering: false)
         guard info.id == volume.id, info.target == volume.targetBytes, info.sealed, info.count == ids.count,
               try Set(volumeAdapter.contents(candidate).map(\.imageID)) == Set(ids) else {
-            throw LibraryError.conflict("恢复目录中的卷与主库不一致，未覆盖文件。")
+            throw LibraryError.conflict(String(localized: "恢复目录中的卷与主库不一致，未覆盖文件。"))
         }
         try volumeAdapter.verify(candidate, volume: volume.id)
         let checksum = try LibraryDigest.file(candidate)
@@ -392,7 +392,7 @@ extension LibraryStore {
                                attributes: [.posixPermissions: 0o700])
         let snapshot = directory.appendingPathComponent("AndThen.sqlite")
         guard !fm.fileExists(atPath: snapshot.path) else {
-            throw LibraryError.conflict("备份目录已含主库。请选择空目录。")
+            throw LibraryError.conflict(String(localized: "备份目录已含主库。请选择空目录。"))
         }
         let staging = directory.appendingPathComponent(".AndThen-\(UUID().uuidString).sqlite")
         defer { LibrarySQLite.discardStagingFiles(at: staging) }
@@ -400,7 +400,7 @@ extension LibraryStore {
             var copies = [LibraryVolume]()
             if includeImages {
                 guard try db.scalar("SELECT (SELECT count(*) FROM operations)+(SELECT count(*) FROM pending_writes)") == 0 else {
-                    throw LibraryError.conflict("仍有未完成的图片写入或维护。请先核对，或仅备份主库。")
+                    throw LibraryError.conflict(String(localized: "仍有未完成的图片写入或维护。请先核对，或仅备份主库。"))
                 }
                 // Empty volumes are omitted, so they never reach verify(_:file:).
                 // Check the indexed inventory before accepting a cached zero.
@@ -408,15 +408,15 @@ extension LibraryStore {
                     SELECT EXISTS(SELECT 1 FROM volumes v WHERE v.count <= 0
                         AND EXISTS(SELECT 1 FROM locations WHERE volume=v.id))
                     """) == 0 else {
-                    throw LibraryError.damaged("图片卷计数与主库目录不符，无法创建完整备份。请先核对或仅备份主库。")
+                    throw LibraryError.damaged(String(localized: "图片卷计数与主库目录不符，无法创建完整备份。请先核对或仅备份主库。"))
                 }
                 copies = try volumes().filter { $0.count > 0 }
                 let missing = copies.filter { !$0.online || (!$0.sealed && $0.externalSource) }
                 guard missing.isEmpty else {
-                    throw LibraryError.conflict("尚缺 \(missing.map(\.name).joined(separator: "、"))。请接回或仅备份主库。")
+                    throw LibraryError.conflict(String(localized: "尚缺 \(missing.map(\.name).joined(separator: "、"))。请接回或仅备份主库。"))
                 }
                 guard reservedVolumes.isDisjoint(with: copies.map(\.id)) else {
-                    throw LibraryError.conflict("图片卷正在复制或校验，请稍后重试。")
+                    throw LibraryError.conflict(String(localized: "图片卷正在复制或校验，请稍后重试。"))
                 }
                 for copy in copies where copy.sealed { _ = try transferable(copy.id) }
             }
@@ -463,7 +463,7 @@ extension LibraryStore {
         let copy = try LibrarySQLite(snapshot, kind: .catalog, preparingSnapshot: true)
         try copy.checkIntegrity()
         if includeImages == true, try copy.scalar("SELECT EXISTS(\(unindexedImages))") != 0 {
-            throw LibraryError.damaged("图片引用与主库目录不符，无法创建完整备份。请仅备份主库并恢复到独立目录核对。")
+            throw LibraryError.damaged(String(localized: "图片引用与主库目录不符，无法创建完整备份。请仅备份主库并恢复到独立目录核对。"))
         }
         // A reference may have lost *all* its locations. No individual volume
         // check can detect that. Check the frozen catalog outside the live lock.
@@ -471,7 +471,7 @@ extension LibraryStore {
             SELECT EXISTS(SELECT 1 FROM image_refs r
                 WHERE NOT EXISTS(SELECT 1 FROM locations WHERE digest=r.digest))
             """) != 0 {
-            throw LibraryError.damaged("有图片引用缺少卷位置，无法创建完整备份。请先核对或仅备份主库。")
+            throw LibraryError.damaged(String(localized: "有图片引用缺少卷位置，无法创建完整备份。请先核对或仅备份主库。"))
         }
         try copy.transaction {
             // Only seal metadata may cross the snapshot boundary. Keep the
@@ -534,12 +534,12 @@ extension LibraryStore {
         let input = try LibrarySQLite(snapshot, kind: .catalog, readOnly: true)
         let kind = try input.rows("SELECT value FROM properties WHERE name='snapshot-kind'") { $0.string(0) }.first
         guard kind == "full" || kind == "catalog" else {
-            throw LibraryError.conflict("无法确认备份范围。请选择由备份生成的主库快照。")
+            throw LibraryError.conflict(String(localized: "无法确认备份范围。请选择由备份生成的主库快照。"))
         }
         try input.checkIntegrity()
         if fm.fileExists(atPath: root.path) {
             guard try fm.contentsOfDirectory(atPath: root.path).isEmpty else {
-                throw LibraryError.conflict("恢复仅支持空目录。当前资料库不会被覆盖。")
+                throw LibraryError.conflict(String(localized: "恢复仅支持空目录。当前资料库不会被覆盖。"))
             }
         } else {
             try fm.createDirectory(at: root, withIntermediateDirectories: !existingParent, attributes: [.posixPermissions: 0o700])
@@ -557,22 +557,22 @@ extension LibraryStore {
         for volume in try restored.volumes() where volume.count > 0 {
             let file = source.appendingPathComponent(volume.name)
             guard kind == "full", fm.fileExists(atPath: file.path) else {
-                problems.append("\(volume.name) 缺少 \(volume.count) 张原件，接回后可关联。")
-                report?(volume, "未备份或缺卷 · 等待接回")
+                problems.append(String(localized: "\(volume.name) 缺少 \(volume.count) 张原件，接回后可关联。"))
+                report?(volume, String(localized: "未备份或缺卷 · 等待接回"))
                 continue
             }
             do {
                 guard volume.sealed, volume.checksum != nil else {
-                    throw LibraryError.damaged("完整备份中的图片卷缺少封卷标记或校验值。")
+                    throw LibraryError.damaged(String(localized: "完整备份中的图片卷缺少封卷标记或校验值。"))
                 }
                 _ = try restored.copyVerified(volume, from: file, to: root)
                 try restored.markPrivate(volume.id)
-                report?(volume, "独立副本校验通过 · 已复制到新库")
+                report?(volume, String(localized: "独立副本校验通过 · 已复制到新库"))
             } catch {
                 try restored.db.run("UPDATE properties SET value='rejected' WHERE name=?",
                                     [.text("restore-source:" + volume.id.uuidString)])
-                problems.append("\(volume.name) 的 \(volume.count) 张原件未恢复。\(error.localizedDescription)")
-                report?(volume, "副本未通过校验 · 未关联。\(error.localizedDescription)")
+                problems.append(String(localized: "\(volume.name) 的 \(volume.count) 张原件未恢复。\(error.localizedDescription)"))
+                report?(volume, String(localized: "副本未通过校验 · 未关联。\(error.localizedDescription)"))
             }
         }
         try restored.recoverPendingWrites()
@@ -581,7 +581,7 @@ extension LibraryStore {
             SELECT count(DISTINCT r.digest) FROM image_refs r
             WHERE NOT EXISTS(SELECT 1 FROM locations WHERE digest=r.digest)
             """)
-        let warning = unlocated > 0 ? "有 \(unlocated) 张图片缺少卷位置，未能恢复原件。请核对其他备份。" : nil
+        let warning = unlocated > 0 ? String(localized: "有 \(unlocated) 张图片缺少卷位置，未能恢复原件。请核对其他备份。") : nil
         if let warning { problems.append(warning) }
         for problem in problems { restored.reportIssue(problem) }
         return (restored, warning)

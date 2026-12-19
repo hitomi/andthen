@@ -63,15 +63,15 @@ enum CaptureError: LocalizedError, Equatable {
         tooLarge, pinsUnavailable, windowUnavailable
     var errorDescription: String? {
         switch self {
-        case .copyFailed: return "已保存，复制失败。"
-        case .invalidImage: return "无法读取或生成图像，请检查原件。"
-        case .invalidSelection: return "请在可用屏幕上框选区域。"
-        case .unsupportedMarkup: return "标注版本不受支持或数据已损坏，保留原件，未覆盖任何标注。"
-        case .screenUnavailable: return "显示器暂不可用或布局已改变，请重新取景。"
-        case .windowUnavailable: return "原窗口已关闭或不可用，请重新选择。"
-        case .pinsUnavailable: return "贴窗已变化或暂时无法排除，请重新截图。"
-        case .unreadableQR: return "识别到二维码，但无法读取文字内容。"
-        case .tooLarge: return "图像过大，请缩小选区或画布尺寸。"
+        case .copyFailed: return String(localized: "已保存，复制失败。")
+        case .invalidImage: return String(localized: "无法读取或生成图像，请检查原件。")
+        case .invalidSelection: return String(localized: "请在可用屏幕上框选区域。")
+        case .unsupportedMarkup: return String(localized: "标注版本不受支持或数据已损坏，保留原件，未覆盖任何标注。")
+        case .screenUnavailable: return String(localized: "显示器暂不可用或布局已改变，请重新取景。")
+        case .windowUnavailable: return String(localized: "原窗口已关闭或不可用，请重新选择。")
+        case .pinsUnavailable: return String(localized: "贴窗已变化或暂时无法排除，请重新截图。")
+        case .unreadableQR: return String(localized: "识别到二维码，但无法读取文字内容。")
+        case .tooLarge: return String(localized: "图像过大，请缩小选区或画布尺寸。")
         }
     }
 }
@@ -219,7 +219,9 @@ struct CaptureColor: Codable, Hashable, Sendable {
     var hex: String { "#" + bytes.map { String(format: "%02X", $0) }.joined() }
 }
 
+// The raw values are also the original binary plist identifiers.
 enum CaptureTool: String, Codable, CaseIterable, Identifiable, Sendable {
+    var label: String { L10n.text(rawValue) }
     case select = "选择"
     case pen = "画笔"
     case rectangle = "矩形"

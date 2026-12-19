@@ -20,17 +20,17 @@ struct ParameterFields: View {
                 let value = Binding(get: { values[field.key] ?? field.defaultValue },
                                     set: { values[field.key] = $0 })
                 HStack(spacing: 10) {
-                    Text(verbatim: field.label).lineLimit(1).help(field.label)
+                    Text(verbatim: field.displayLabel).lineLimit(1).help(field.displayLabel)
                     if field.kind != .text { Spacer(minLength: 0) }
                     switch field.kind {
                     case .choice:
-                        Picker(field.label, selection: value) {
-                            ForEach(field.options, id: \.self) { Text(verbatim: $0).tag($0) }
+                        Picker(field.displayLabel, selection: value) {
+                            ForEach(field.options, id: \.self) { Text(verbatim: field.displayOption($0)).tag($0) }
                         }.labelsHidden().pickerStyle(.menu).buttonStyle(.bordered).lineLimit(1)
                     case .text:
-                        TextField(field.label, text: value).textFieldStyle(.roundedBorder)
+                        TextField(field.displayLabel, text: value).textFieldStyle(.roundedBorder)
                     case .toggle:
-                        Toggle(field.label, isOn: Binding(get: { value.wrappedValue == "true" },
+                        Toggle(field.displayLabel, isOn: Binding(get: { value.wrappedValue == "true" },
                                                           set: { value.wrappedValue = String($0) }))
                             .toggleStyle(.switch).labelsHidden().controlSize(.small)
                     }

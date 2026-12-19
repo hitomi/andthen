@@ -100,7 +100,7 @@ final class LibrarySearchPagingTests: XCTestCase {
             try elapsed("cross", repeatCount: 12) {
                 XCTAssertEqual(try store.clipboardIDs(query: " 录超 ", limit: 5).count, 5)
             }
-            XCTAssertEqual(try store.clipboardIDs(query: " 登录超时 ", category: "收藏", history: true), stars)
+            XCTAssertEqual(try store.clipboardIDs(query: " 登录超时 ", category: .favorites, history: true), stars)
             XCTAssertEqual(try store.clipboardIDs(query: "录超").count, count)
             XCTAssertEqual(try store.clipboardIDs(query: "录").count, count)
             XCTAssertEqual(try store.clipboardIDs(query: "api_key {{text}}").count, count)

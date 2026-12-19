@@ -15,6 +15,28 @@ import XCTest
         return try XCTUnwrap(context.makeImage())
     }
 
+    func testSessionRevisionAndDeliveryWithoutAWindow() async throws {
+        let image = MarkupSession(image: try sample())
+        let edit = CaptureEditSession(image: image)
+        let first = try await edit.prepare(.copy, revision: image.revision, screenRect: nil)
+        _ = edit.failure(CaptureError.copyFailed, submission: first)
+        XCTAssertTrue(edit.retryAvailable)
+        let retry = try await edit.prepare(.copy, revision: image.revision, screenRect: nil)
+        XCTAssertEqual(retry.action, .retryCopy)
+        XCTAssertTrue(first.document.receipt === retry.document.receipt)
+        try image.applyCrop(rect)
+        XCTAssertFalse(edit.retryAvailable)
+        let cropped = try image.snapshot()
+        XCTAssertEqual(try CaptureMarkup.decode(cropped.markup).version, 2)
+        XCTAssertTrue(try image.restore(redo: false))
+        XCTAssertEqual(try CaptureMarkup.decode(image.snapshot().markup).version, 1)
+        XCTAssertTrue(try image.restore(redo: true))
+        XCTAssertEqual(image.base.captureSize, rect.size)
+        var invalid = cropped
+        invalid.markup = try PropertyListEncoder().encode(CaptureMarkup(version: 99))
+        XCTAssertThrowsError(try MarkupSession(document: invalid))
+    }
+
     func testEditorCropReopensAtExactPixelsAndUndoRestoresLayers() async throws {
         let canvas = MarkupCanvas(image: try sample())
         let original = try canvas.snapshot()
@@ -117,7 +139,10 @@ extension WorkspaceTests {
             owner.togglePicker()
             owner.begin(at: CGPoint(x: 10, y: 20))
             XCTAssertEqual(board.string(forType: .string), "#FFFFFF")
+            let editing = try XCTUnwrap(owner.editing)
             owner.detachSelection(present: false)
+            XCTAssertNil(owner.editing)
+            XCTAssertTrue(owner.editors.first?.editing === editing)
             let editor = try XCTUnwrap(owner.editors.first)
             let window = try XCTUnwrap(editor.editorWindow)
             XCTAssertFalse(owner.hasCopiedResult)

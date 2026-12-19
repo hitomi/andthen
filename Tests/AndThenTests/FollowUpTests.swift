@@ -85,7 +85,7 @@ extension WorkspaceTests {
                 XCTAssertEqual(Set(result.all.map(\.id)).count, result.all.count)
                 XCTAssertEqual(result.all, result.all.filter(\.enabled))
             }
-            let image = list.applicable(to: PasteContent(image: Data([1])), suggestion: .script("Base64 解码"))
+            let image = list.applicable(to: PasteContent(image: Data([1])), suggestion: .script(UserScript.decodeBase64.id))
             XCTAssertTrue(image.all.contains(where: { $0.name == "解释报错" }))
             XCTAssertTrue(image.all.allSatisfy { if case .ai = $0 { return true }; return false })
             XCTAssertTrue(list.applicable(to: PasteContent(text: "path", files: ["path"])).all.isEmpty)
@@ -106,7 +106,7 @@ extension WorkspaceTests {
             let items = [LibraryItem(kind: .note, text: "First"), LibraryItem(kind: .note, text: "Second")]
             let source = ContentSource(value: PasteContent(text: "First\nSecond"), origin: "合并文本",
                                        sourceApps: ["A", "B"])
-            XCTAssertEqual(try w.aiMaterial(source).sourceApps, ["A", "B"])
+            XCTAssertEqual(try w.runner.aiMaterial(source).sourceApps, ["A", "B"])
             let host = NSHostingView(rootView: LibraryBatch(workspace: w, items: items, mode: .merge))
             let panel = ToolPanel()
             panel.contentView = host

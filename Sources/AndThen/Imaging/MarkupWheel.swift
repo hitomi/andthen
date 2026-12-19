@@ -25,10 +25,10 @@ enum MarkupSize {
 
     var title: String {
         switch self {
-        case .stroke: return "线宽"
-        case .font: return "字号"
-        case .lens: return "镜面大小"
-        case .filter: return "强度"
+        case .stroke: return String(localized: "线宽")
+        case .font: return String(localized: "字号")
+        case .lens: return String(localized: "镜面大小")
+        case .filter: return String(localized: "强度")
         }
     }
 

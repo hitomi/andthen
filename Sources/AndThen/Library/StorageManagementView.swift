@@ -2,193 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-struct StorageSummary: Sendable {
-    var volumes = [LibraryVolume]()
-    var catalog: Int64 = 0
-    var records: Int64 = 0
-    var issues = [String]()
-    var targetBytes: Int64 = 4 << 30
-    var pendingWrites: Int64 = 0
-    var missing: [LibraryVolume] { volumes.filter { !$0.online && $0.count > 0 } }
-    var canBackUpFully: Bool { missing.isEmpty && pendingWrites == 0 }
-    var imageCount: Int { volumes.reduce(0) { $0 + $1.count } }
-
-    static func requireCurrent(_ volume: LibraryVolume, in store: LibraryStore) throws {
-        guard volume.online, try store.catalogVolume(volume.id) == volume else {
-            throw LibraryError.conflict("卷状态已变化，请刷新并重新核对。")
-        }
-    }
-    static func read(_ store: LibraryStore) throws -> Self {
-        try store.locked {
-            let bytes = try store.db.scalar("PRAGMA page_size") * store.db.scalar("PRAGMA page_count")
-            let pending = try store.db.scalar(
-                "SELECT (SELECT count(*) FROM operations) + (SELECT count(*) FROM pending_writes)")
-            var issues = store.recoveryIssues
-            // An interrupted seal can leave a durable intent before the first recovery pass.
-            if pending > 0 && issues.isEmpty {
-                issues.append("图片写入或卷维护尚未完成。若操作已中断，请重新核对。")
-            }
-            return Self(volumes: try store.volumes(), catalog: bytes,
-                        records: try store.db.scalar("SELECT count(*) FROM records"), issues: issues,
-                        targetBytes: store.volumeTargetBytes, pendingWrites: pending)
-        }
-    }
-
-    static func allocation(_ store: LibraryStore) throws -> String {
-        let reader = try LibrarySQLite(store.root.appendingPathComponent("AndThen.sqlite"), kind: .catalog, readOnly: true)
-        let metrics = try reader.rows("""
-            SELECT CASE
-                WHEN name = 'attachments' THEN '缩略图、标注与记录附件'
-                WHEN name = 'preferences' THEN '贴窗恢复副本与偏好'
-                WHEN name = 'searchable' OR name LIKE 'search_fts%' THEN '检索索引'
-                WHEN name IN ('events','formats') THEN '使用时间线与格式'
-                ELSE '记录、卷目录及其他索引'
-            END AS category, sum(pgsize)
-            FROM dbstat GROUP BY category ORDER BY sum(pgsize) DESC
-            """) { ($0.string(0), $0.integer(1)) }
-        return metrics.map { "\($0.0) · \(ByteCountFormatter.string(fromByteCount: $0.1, countStyle: .binary))" }
-            .joined(separator: "\n")
-    }
-}
-
-struct StorageTransfer: Sendable {
-    let id = UUID()
-    let volume: LibraryVolume
-    let folder: StorageSelection
-    var destination: URL { folder.url.appendingPathComponent(volume.name) }
-
-    @discardableResult
-    func copy(_ store: LibraryStore) throws -> VolumeMoveFiles {
-        try folder.check()
-        try store.locked { try StorageSummary.requireCurrent(volume, in: store) }
-        return try store.prepareVolumeMove(volume, to: folder)
-    }
-
-    func commit(_ store: LibraryStore, verified: VolumeMoveFiles? = nil) throws {
-        try folder.check()
-        try store.moveVolume(id: volume.id, to: folder.url, confirmed: volume, verified: verified)
-    }
-}
-
-struct StoragePurge: Sendable {
-    let volume: LibraryVolume
-    let originals: Set<String>
-    init(_ volume: LibraryVolume, store: LibraryStore) throws {
-        self.volume = volume
-        originals = try store.locked {
-            try StorageSummary.requireCurrent(volume, in: store)
-            let ids = try store.pendingDeletionIDs(volumeID: volume.id)
-            guard !ids.isEmpty, ids.count == volume.pendingDeletionCount else {
-                throw LibraryError.conflict("待清理原件已变化，请刷新后重新选择。")
-            }
-            return ids
-        }
-    }
-    func confirm(_ store: LibraryStore) throws -> Int {
-        try store.purgePending(volumeID: volume.id, confirmed: originals, confirmedVolume: volume)
-    }
-}
-
-struct StorageSnapshot: Sendable {
-    let file: StorageSelection
-    let full: Bool
-    let count: Int64
-    let records: Int64
-
-    fileprivate static func inventory(_ store: LibraryStore) throws -> [UUID: LibraryVolume] {
-        var result = [UUID: LibraryVolume]()
-        for volume in try store.volumes() {
-            guard result.updateValue(volume, forKey: volume.id) == nil else {
-                throw LibraryError.invalid("发现重复的图片卷标识，请核对卷目录。")
-            }
-        }
-        return result
-    }
-
-    init(_ url: URL) throws {
-        file = try StorageSelection(url, directory: false)
-        let db = try LibrarySQLite(url, kind: .catalog, readOnly: true)
-        let kind = try db.rows("SELECT value FROM properties WHERE name='snapshot-kind'") { $0.string(0) }.first
-        guard kind == "full" || kind == "catalog" else {
-            throw LibraryError.conflict("请选择备份生成的 AndThen.sqlite 快照，当前资料库不能作为备份。")
-        }
-        full = kind == "full"
-        count = try db.scalar("SELECT coalesce(sum(count),0) FROM volumes")
-        records = try db.scalar("SELECT count(*) FROM records")
-    }
-
-    func restore(in folder: StorageSelection, name: String, current: LibraryStore) throws -> StorageRestoration {
-        try folder.check()
-        try file.check()
-        let sources = try? Self.inventory(current)
-        var rows = [StorageRestoration.Row]()
-        let destination = folder.url.appendingPathComponent(name, isDirectory: true)
-        let (restored, missingLocations) = try LibraryStore.restoreWithReport(
-            from: file.url, to: destination, existingParent: true
-        ) { volume, outcome in
-            let state: String
-            if let source = sources?[volume.id] {
-                if !source.online { state = "离线或待核对" }
-                else if source.version != volume.version || source.checksum != volume.checksum {
-                    state = "在线 · 版本已变"
-                } else if source.count != volume.count || source.bytes != volume.bytes {
-                    state = "在线 · 内容已变"
-                } else { state = "在线" }
-            } else { state = sources == nil ? "无法核对" : "未关联" }
-            rows.append(.init(volume: volume, source: state, result: full ? outcome : "仅主库快照 · 等待接回"))
-        }
-        // The callback receives the catalog placeholder from before verification.
-        // Use the published inventory for actions on the newly restored library.
-        return try StorageRestoration(store: restored, rows: rows, missingLocations: missingLocations)
-    }
-}
-
-struct StorageRestoration: Sendable {
-    struct Row: Sendable {
-        var volume: LibraryVolume
-        var source: String
-        var result: String
-    }
-    let store: LibraryStore
-    let rows: [Row]
-    let missingLocations: String?
-    let missingOriginals: Int
-
-    init(store: LibraryStore, rows: [Row], missingLocations: String?) throws {
-        self.store = store
-        self.missingLocations = missingLocations
-        // Source and verification results describe the restore itself. Only
-        // availability and the next reconnect confirmation follow the new library.
-        let inventory = try StorageSnapshot.inventory(store)
-        var updated = rows
-        for index in updated.indices {
-            guard let current = inventory[updated[index].volume.id] else {
-                throw LibraryError.conflict("新库卷目录已变化，请重新核对。")
-            }
-            updated[index].volume = current
-        }
-        self.rows = updated
-        missingOriginals = try store.missingOriginalCount(in: inventory.values)
-    }
-
-    func refreshed() throws -> Self {
-        try Self(store: store, rows: rows, missingLocations: missingLocations)
-    }
-
-    func reconnect(_ selection: StorageSelection, confirmed volume: LibraryVolume) throws -> Self {
-        guard !volume.online, let index = rows.firstIndex(where: { $0.volume == volume }) else {
-            throw LibraryError.conflict("恢复报告已变化，请重新选择要接回的卷。")
-        }
-        // Keep the restored library independent even when the selected file
-        // belongs to the current library or to another backup.
-        let linked = try store.attachVolume(selection, copyToLibrary: true, confirmed: volume)
-        var updated = rows
-        updated[index].volume = linked
-        updated[index].result = "另选原件校验通过 · 已复制到新库"
-        return try Self(store: store, rows: updated, missingLocations: missingLocations)
-    }
-}
-
 /// Owned by the library model, so leaving this pane cannot start a second job
 /// or discard a completed transfer while waiting for explicit removal approval.
 @MainActor final class StorageActivity: ObservableObject {
@@ -216,7 +29,7 @@ struct StorageRestoration: Sendable {
 
     func startTransfer(_ plan: StorageTransfer, store: LibraryStore) {
         guard transfer == nil else { return }
-        perform("正在核对卷号、大小和摘要…", store: store, work: { store in
+        perform(String(localized: "正在核对卷号、大小和摘要…"), store: store, work: { store in
             try plan.copy(store)
         }) { files in
             self.verifiedFiles = files
@@ -232,19 +45,19 @@ struct StorageRestoration: Sendable {
         verifiedFiles = nil
         sourceUnavailable = false
         destinationUnavailable = false
-        status = "已结束迁移，未移除源卷。"
+        status = String(localized: "已结束迁移，未移除源卷。")
     }
 
     func finishTransfer(_ plan: StorageTransfer, store: LibraryStore, onChange: @escaping () -> Void) {
         guard transfer?.id == plan.id, let files = verifiedFiles else { return }
-        perform("正在重新校验并登记位置…", store: store, work: { store in
+        perform(String(localized: "正在重新校验并登记位置…"), store: store, work: { store in
             try plan.commit(store, verified: files)
         }) { _ in
             self.transfer = nil
             self.verifiedFiles = nil
             self.sourceUnavailable = false
             self.destinationUnavailable = false
-            self.status = "已迁移至 \(plan.destination.path)。"
+            self.status = String(localized: "已迁移至 \(plan.destination.path)。")
             onChange()
         }
     }
@@ -277,7 +90,7 @@ struct StorageRestoration: Sendable {
                 if let updated, report?.store === restoration?.store {
                     do { restoration = try updated.get() }
                     catch {
-                        if self.error.isEmpty { self.error = "无法更新新库的卷状态。\(error.localizedDescription)" }
+                        if self.error.isEmpty { self.error = String(localized: "无法更新新库的卷状态。\(error.localizedDescription)") }
                     }
                 }
                 if pending?.id == transfer?.id {
@@ -349,9 +162,9 @@ struct StorageManagementView: View {
                         Text(issue).foregroundStyle(.secondary)
                     }
                     Button("重新核对未完成的写入") {
-                        perform("正在核对图片与记录…") { store in
+                        perform(String(localized: "正在核对图片与记录…")) { store in
                             try store.recoverPendingWrites()
-                            return store.recoveryIssues.isEmpty ? "已完成核对。" : "部分项目仍需处理，请查看核对结果。"
+                            return store.recoveryIssues.isEmpty ? String(localized: "已完成核对。") : String(localized: "部分项目仍需处理，请查看核对结果。")
                         }
                     }
                 }
@@ -407,9 +220,9 @@ struct StorageManagementView: View {
     @ViewBuilder private var librarySection: some View {
         Section("本机主库") {
             LabeledContent("文字、索引和恢复副本", value: size(summary.catalog))
-            LabeledContent("记录", value: "\(summary.records) 条")
+            LabeledContent("记录", value: String(localized: "\(summary.records) 条"))
             Button("统计主库各项占用") {
-                perform("正在统计主库空间…") { try StorageSummary.allocation($0) }
+                perform(String(localized: "正在统计主库空间…")) { try StorageSummary.allocation($0) }
             }
             HStack {
                 Text(store.root.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
@@ -417,8 +230,8 @@ struct StorageManagementView: View {
                 Button("在访达显示") { NSWorkspace.shared.open(store.root) }
             }
             Picker("新卷目标容量", selection: Binding(get: { summary.targetBytes }, set: { bytes in
-                activity.perform("正在更新新卷容量…", store: store, work: { try $0.setVolumeTargetBytes(bytes) }) { _ in
-                    activity.status = "下一个新卷采用 \(size(bytes))。现有卷不变。"
+                activity.perform(String(localized: "正在更新新卷容量…"), store: store, work: { try $0.setVolumeTargetBytes(bytes) }) { _ in
+                    activity.status = String(localized: "下一个新卷采用 \(size(bytes))。现有卷不变。")
                 }
             })) {
                 if ![1, 2, 4, 8, 16, 32, 64].map({ Int64($0) << 30 }).contains(summary.targetBytes) {
@@ -431,9 +244,9 @@ struct StorageManagementView: View {
             HStack {
                 Button("关联现有卷…") { attach() }
                 Button("重建检索索引") {
-                    perform("正在重建索引…") { store in
+                    perform(String(localized: "正在重建索引…")) { store in
                         try store.rebuildSearchIndex()
-                        return "检索索引已更新。没有重新识别图片。"
+                        return String(localized: "检索索引已更新。没有重新识别图片。")
                     }
                 }
             }
@@ -470,9 +283,9 @@ struct StorageManagementView: View {
                 Menu {
                     if volume.online {
                         Button("校验原件") {
-                            perform("正在核对卷及图片摘要…") { store in
+                            perform(String(localized: "正在核对卷及图片摘要…")) { store in
                                 try store.verifyVolume(id: volume.id)
-                                return "\(volume.name) 已通过校验。"
+                                return String(localized: "\(volume.name) 已通过校验。")
                             }
                         }
                         if volume.externalSource || volume.file.deletingLastPathComponent().standardizedFileURL.path != store.root.path {
@@ -483,12 +296,12 @@ struct StorageManagementView: View {
                             Button("迁移到其他目录…") { migrate(volume) }.disabled(activity.transfer != nil)
                         } else if !volume.externalSource {
                             Button("提前封卷…") {
-                                action = Confirmation(title: "提前封存 \(volume.name)？",
-                                    detail: "将校验 \(volume.count) 张原件。新内容将写入其他卷，现有文件不会迁移。",
-                                    button: "封卷") {
-                                    perform("正在封卷并校验…") { store in
+                                action = Confirmation(title: String(localized: "提前封存 \(volume.name)？"),
+                                    detail: String(localized: "将校验 \(volume.count) 张原件。新内容将写入其他卷，现有文件不会迁移。"),
+                                    button: String(localized: "封卷")) {
+                                    perform(String(localized: "正在封卷并校验…")) { store in
                                         let sealed = try store.sealVolume(id: volume.id, confirmed: volume)
-                                        return "\(sealed.name) 已封卷。"
+                                        return String(localized: "\(sealed.name) 已封卷。")
                                     }
                                 }
                             }.disabled(volume.count == 0)
@@ -497,16 +310,13 @@ struct StorageManagementView: View {
                         Button("清理待删除原件…", role: .destructive) { purge(volume) }
                             .disabled(volume.pendingDeletionCount == 0 || volume.externalSource || awaitingTransfer)
                         Button("回收空间…") {
-                            action = Confirmation(title: "缩小 \(volume.name) 文件？",
-                                detail: "卷内可复用 \(size(volume.reusableBytes))，实际缩小量以完成后的文件为准。未确认删除的图片不会移除。",
-                                button: "回收空间") {
-                                perform("正在回收空页…") { store in
-                                    let bytes = try store.locked {
-                                        try StorageSummary.requireCurrent(volume, in: store)
-                                        return try store.compactVolume(id: volume.id)
-                                    }
-                                    guard bytes > 0 else { return "回收已完成，卷文件大小未变。" }
-                                    return "卷文件缩小了 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary))。"
+                            action = Confirmation(title: String(localized: "缩小 \(volume.name) 文件？"),
+                                detail: String(localized: "卷内可复用 \(size(volume.reusableBytes))，实际缩小量以完成后的文件为准。未确认删除的图片不会移除。"),
+                                button: String(localized: "回收空间")) {
+                                perform(String(localized: "正在回收空页…")) { store in
+                                    let bytes = try StorageSummary.compact(volume, in: store)
+                                    guard bytes > 0 else { return String(localized: "回收已完成，卷文件大小未变。") }
+                                    return String(localized: "卷文件缩小了 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .binary))。")
                                 }
                             }
                         }.disabled(volume.reusableBytes == 0 || volume.externalSource || awaitingTransfer)
@@ -525,8 +335,8 @@ struct StorageManagementView: View {
             Text(volume.file.path).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(volume.file.path).textSelection(.enabled)
             if volume.pendingDeletionCount > 0 || volume.reusableBytes > 0 {
-                let pending = volume.pendingDeletionCount > 0 ? "待确认删除 \(volume.pendingDeletionCount) 张" : nil
-                let free = volume.reusableBytes > 0 ? "卷内可复用 \(size(volume.reusableBytes))" : nil
+                let pending = volume.pendingDeletionCount > 0 ? String(localized: "待确认删除 \(volume.pendingDeletionCount) 张") : nil
+                let free = volume.reusableBytes > 0 ? String(localized: "卷内可复用 \(size(volume.reusableBytes))") : nil
                 Text([pending, free].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -568,7 +378,7 @@ struct StorageManagementView: View {
 
     private var missing: String {
         summary.missing
-            .map { "\($0.name)（\($0.count) 张）" }.joined(separator: "、")
+            .map { String(localized: "\($0.name)（\($0.count) 张）") }.joined(separator: "、")
     }
 
     private func size(_ bytes: Int64) -> String {
@@ -598,15 +408,15 @@ struct StorageManagementView: View {
         _ work: @escaping @Sendable (LibraryStore) throws -> T,
         _ ready: @escaping (T) -> Void
     ) {
-        activity.perform("正在核对所选内容…", store: store, refreshAfter: false, work: work, completion: ready)
+        activity.perform(String(localized: "正在核对所选内容…"), store: store, refreshAfter: false, work: work, completion: ready)
     }
 
     private func migrate(_ volume: LibraryVolume) {
-        guard activity.transfer == nil, let directory = choose("选取图片卷的目标目录", directory: true) else { return }
+        guard activity.transfer == nil, let directory = choose(String(localized: "选取图片卷的目标目录"), directory: true) else { return }
         prepare({ _ in StorageTransfer(volume: volume, folder: try StorageSelection(directory, directory: true)) }) { transfer in
-            action = Confirmation(title: "复制并校验 \(volume.name)？",
-                detail: "从 \(volume.file.path)\n到 \(transfer.destination.path)\n目标约需 \(size(volume.bytes))。若迁往另一磁盘，移除源卷后原盘预计释放同等空间。校验后再决定是否移除。现有同名文件不会被覆盖。",
-                button: "复制并校验") {
+            action = Confirmation(title: String(localized: "复制并校验 \(volume.name)？"),
+                detail: String(localized: "从 \(volume.file.path)\n到 \(transfer.destination.path)\n目标约需 \(size(volume.bytes))。若迁往另一磁盘，移除源卷后原盘预计释放同等空间。校验后再决定是否移除。现有同名文件不会被覆盖。"),
+                button: String(localized: "复制并校验")) {
                 activity.startTransfer(transfer, store: store)
             }
         }
@@ -628,9 +438,9 @@ struct StorageManagementView: View {
                 }
                 Spacer()
                 Button("切换并移除源卷…") {
-                    action = Confirmation(title: "切换到新位置并移除源卷？",
-                        detail: "保留 \(transfer.destination.path)\n移除 \(transfer.volume.file.path)\n源文件大小为 \(size(transfer.volume.bytes))。移除后可能只剩这一份原件。",
-                        button: "移除源卷", destructive: true) {
+                    action = Confirmation(title: String(localized: "切换到新位置并移除源卷？"),
+                        detail: String(localized: "保留 \(transfer.destination.path)\n移除 \(transfer.volume.file.path)\n源文件大小为 \(size(transfer.volume.bytes))。移除后可能只剩这一份原件。"),
+                        button: String(localized: "移除源卷"), destructive: true) {
                         activity.finishTransfer(transfer, store: store, onChange: onChange)
                     }
                 }.disabled(!ready)
@@ -640,72 +450,65 @@ struct StorageManagementView: View {
 
     private func purge(_ volume: LibraryVolume) {
         prepare({ try StoragePurge(volume, store: $0) }) { request in
-            action = Confirmation(title: "从 \(volume.name) 移除 \(request.originals.count) 张无引用原件？",
-                detail: "\(volume.file.path)\n此操作无法撤销。仍被引用的图片、其他卷中的副本与备份均保留。清理后的空页可在卷内复用，文件不会立即缩小。",
-                button: "确认清理", destructive: true) {
-                perform("正在重新核对原件与引用…") { store in
+            action = Confirmation(title: String(localized: "从 \(volume.name) 移除 \(request.originals.count) 张无引用原件？"),
+                detail: String(localized: "\(volume.file.path)\n此操作无法撤销。仍被引用的图片、其他卷中的副本与备份均保留。清理后的空页可在卷内复用，文件不会立即缩小。"),
+                button: String(localized: "确认清理"), destructive: true) {
+                perform(String(localized: "正在重新核对原件与引用…")) { store in
                     let count = try request.confirm(store)
-                    return "已清理 \(count) 张原件。空页可复用，选择「回收空间」可进一步缩小文件。"
+                    return String(localized: "已清理 \(count) 张原件。空页可复用，选择「回收空间」可进一步缩小文件。")
                 }
             }
         }
     }
 
     private func attach(_ expected: LibraryVolume? = nil, copyToLibrary: Bool = false, source: URL? = nil) {
-        guard let file = source ?? choose("选取要核对的图片卷文件", directory: false) else { return }
+        guard let file = source ?? choose(String(localized: "选取要核对的图片卷文件"), directory: false) else { return }
         let moving = activity.transfer?.volume.id
         prepare({ store -> (StorageSelection, LibraryVolume) in
-            let selection = try StorageSelection(file, directory: false)
-            let header = try store.volumeAdapter.inspect(file, recovering: false)
-            guard header.id != moving else {
-                throw LibraryError.conflict("请先完成或结束该卷的迁移，再重新关联。")
-            }
-            if let expected, header.id != expected.id { throw LibraryError.conflict("选择的文件与所需卷号不一致。") }
-            let volume = try store.locked { try store.catalogVolume(header.id) }
-            return (selection, volume)
+            try StorageSummary.inspect(file, in: store, expected: expected, moving: moving)
         }) { selection, volume in
             let local = copyToLibrary || (volume.externalSource && !volume.sealed)
             let detail = local
-                ? "复制到 \(store.root.appendingPathComponent(volume.name).path)\n预计需要 \(size(volume.bytes))。源文件保持不变。"
-                : "将更新此卷在当前资料库中的关联位置。原位置的文件不会被移除。"
-            action = Confirmation(title: "\(local ? "接回到本机" : "重新关联") \(volume.name)？",
-                detail: "\(selection.url.path)\n\(volume.count) 张原件 · 版本 \(volume.version)\n\(detail)",
-                button: local ? "校验并复制" : "校验并关联") {
-                perform("正在核对图片卷…") { store in
+                ? String(localized: "复制到 \(store.root.appendingPathComponent(volume.name).path)\n预计需要 \(size(volume.bytes))。源文件保持不变。")
+                : String(localized: "将更新此卷在当前资料库中的关联位置。原位置的文件不会被移除。")
+            action = Confirmation(title: "\(local ? String(localized: "接回到本机") : String(localized: "重新关联")) \(volume.name)？",
+                detail: String(localized: "\(selection.url.path)\n\(volume.count) 张原件 · 版本 \(volume.version)\n\(detail)"),
+                button: local ? String(localized: "校验并复制") : String(localized: "校验并关联")) {
+                perform(String(localized: "正在核对图片卷…")) { store in
                     let linked = try store.attachVolume(selection, copyToLibrary: copyToLibrary, confirmed: volume)
-                    let mode = linked.externalSource ? "只读接回" : linked.file != selection.url ? "复制到本机" : "关联"
-                    return "已\(mode) \(linked.name)，可使用 \(linked.count) 张图片。"
+                    let mode = linked.externalSource ? String(localized: "只读接回") : linked.file != selection.url ? String(localized: "复制到本机") : String(localized: "关联")
+                    return String(localized: "已\(mode) \(linked.name)，可使用 \(linked.count) 张图片。")
                 }
             }
         }
     }
 
     private func backup(full: Bool) {
-        guard let directory = choose("选取备份存放位置", directory: true) else { return }
+        guard let directory = choose(String(localized: "选取备份存放位置"), directory: true) else { return }
         prepare({ _ in try StorageSelection(directory, directory: true) }) { folder in
             let stamp = Date().formatted(.iso8601).replacingOccurrences(of: ":", with: "-")
             let name = "AndThen \(stamp) \(UUID().uuidString.prefix(6))"
             let destination = folder.url.appendingPathComponent(name, isDirectory: true)
             let estimate = full ? summary.volumes.reduce(summary.catalog) { $0 + $1.bytes } : summary.catalog
             let description = full
-                ? "将封存写入中的图片卷，逐卷复制并校验。新图片写入新卷。"
-                : "仅备份主库，当前 \(summary.imageCount) 份图片原件需保留对应图片卷。"
-            action = Confirmation(title: full ? "封卷并创建完整备份？" : "创建主库快照？",
-                detail: "\(destination.path)\n预计占用 \(size(estimate))。\(description)\n备份未加密，包含本机文字和贴窗恢复副本，不含视频文件、导出文件和 API Key。",
-                button: "创建备份") {
+                ? String(localized: "将封存写入中的图片卷，逐卷复制并校验。新图片写入新卷。")
+                : String(localized: "仅备份主库，当前 \(summary.imageCount) 份图片原件需保留对应图片卷。")
+            action = Confirmation(title: full ? String(localized: "封卷并创建完整备份？") : String(localized: "创建主库快照？"),
+                detail: String(localized: "\(destination.path)\n预计占用 \(size(estimate))。\(description)\n备份未加密，包含本机文字和贴窗恢复副本，不含视频文件、导出文件和 API Key。"),
+                button: String(localized: "创建备份")) {
                 do { try beforeBackup() } catch {
-                    activity.error = "贴窗副本尚未保存，备份未开始。\(error.localizedDescription)"
+                    activity.error = String(localized: "贴窗副本尚未保存，备份未开始。\(error.localizedDescription)")
                     return
                 }
-                activity.perform("正在生成独立备份…", store: store, work: { store in
+                activity.perform(String(localized: "正在生成独立备份…"), store: store, work: { store in
                     try folder.check()
                     let url = try store.backup(to: destination, includeImages: full, existingParent: true)
                     return try StorageSnapshot(url)
                 }) { snapshot in
                     activity.latestBackup = destination
                     activity.status = snapshot.full
-                        ? "完整备份已完成 · \(snapshot.records) 条记录、\(snapshot.count) 份图片原件。"
-                        : "主库快照已完成 · \(snapshot.records) 条记录，不含 \(snapshot.count) 份图片原件。恢复后需接回对应图片卷。"
+                        ? String(localized: "完整备份已完成 · \(snapshot.records) 条记录、\(snapshot.count) 份图片原件。")
+                        : String(localized: "主库快照已完成 · \(snapshot.records) 条记录，不含 \(snapshot.count) 份图片原件。恢复后需接回对应图片卷。")
                     onChange()
                 }
             }
@@ -713,17 +516,17 @@ struct StorageManagementView: View {
     }
 
     private func restore() {
-        guard let file = choose("选取主库快照 AndThen.sqlite", directory: false),
-              let directory = choose("选取恢复位置，应用将在此新建目录", directory: true) else { return }
+        guard let file = choose(String(localized: "选取主库快照 AndThen.sqlite"), directory: false),
+              let directory = choose(String(localized: "选取恢复位置，应用将在此新建目录"), directory: true) else { return }
         prepare({ _ in
             (try StorageSnapshot(file), try StorageSelection(directory, directory: true))
         }) { snapshot, folder in
             let name = "AndThen-Restored-\(UUID().uuidString.prefix(8))"
-            let detail = snapshot.full ? "逐卷校验并复制可用副本，缺卷不影响文字恢复。" : "不含图片原件，恢复后需接回原卷。"
-            action = Confirmation(title: "从\(snapshot.full ? "完整备份" : "主库快照")恢复？",
-                detail: "\(file.path)\n恢复到 \(folder.url.appendingPathComponent(name).path)\n\(snapshot.records) 条记录 · \(snapshot.count) 份图片原件。\(detail)当前资料库保持不变，恢复后自行决定是否切换。",
-                button: "恢复到新目录") {
-                activity.perform("正在恢复主库并逐卷校验…", store: store, work: { store in
+            let detail = snapshot.full ? String(localized: "逐卷校验并复制可用副本，缺卷不影响文字恢复。") : String(localized: "不含图片原件，恢复后需接回原卷。")
+            action = Confirmation(title: "从\(snapshot.full ? String(localized: "完整备份") : String(localized: "主库快照"))恢复？",
+                detail: String(localized: "\(file.path)\n恢复到 \(folder.url.appendingPathComponent(name).path)\n\(snapshot.records) 条记录 · \(snapshot.count) 份图片原件。\(detail)当前资料库保持不变，恢复后自行决定是否切换。"),
+                button: String(localized: "恢复到新目录")) {
+                activity.perform(String(localized: "正在恢复主库并逐卷校验…"), store: store, work: { store in
                     try snapshot.restore(in: folder, name: name, current: store)
                 }) { report in
                     activity.restoration = report
@@ -733,26 +536,26 @@ struct StorageManagementView: View {
     }
 
     private func reconnect(_ volume: LibraryVolume, to report: StorageRestoration) {
-        guard let file = choose("为恢复的新库选择 \(volume.name)", directory: false) else { return }
+        guard let file = choose(String(localized: "为恢复的新库选择 \(volume.name)"), directory: false) else { return }
         prepare({ _ in
             let selection = try StorageSelection(file, directory: false)
             guard try report.store.volumeAdapter.inspect(file, recovering: false).id == volume.id else {
-                throw LibraryError.conflict("所选文件与新库缺少的卷号不一致。请核对 \(volume.name)。")
+                throw LibraryError.conflict(String(localized: "所选文件与新库缺少的卷号不一致。请核对 \(volume.name)。"))
             }
             return selection
         }) { selection in
-            action = Confirmation(title: "为恢复的新库接回 \(volume.name)？",
-                detail: "从 \(selection.url.path)\n复制到 \(volume.file.path)\n将核对 \(volume.count) 张原件，预计需要 \(size(volume.bytes))。当前资料库和源文件保持不变。",
-                button: "校验并复制到新库") {
+            action = Confirmation(title: String(localized: "为恢复的新库接回 \(volume.name)？"),
+                detail: String(localized: "从 \(selection.url.path)\n复制到 \(volume.file.path)\n将核对 \(volume.count) 张原件，预计需要 \(size(volume.bytes))。当前资料库和源文件保持不变。"),
+                button: String(localized: "校验并复制到新库")) {
                 guard activity.restoration?.store === report.store else {
-                    activity.error = "恢复的资料库已变化，请重新选择。"
+                    activity.error = String(localized: "恢复的资料库已变化，请重新选择。")
                     return
                 }
-                activity.perform("正在为新库接回原件…", store: store, work: { _ in
+                activity.perform(String(localized: "正在为新库接回原件…"), store: store, work: { _ in
                     try report.reconnect(selection, confirmed: volume)
                 }) { updated in
                     activity.restoration = updated
-                    activity.status = "已为新库接回 \(volume.name)。当前资料库未切换。"
+                    activity.status = String(localized: "已为新库接回 \(volume.name)。当前资料库未切换。")
                 }
             }
         }

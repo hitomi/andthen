@@ -144,7 +144,7 @@ struct VisionImageReader: CaptureImageReading {
     }
 
     private struct MissingRecognitionLanguage: LocalizedError {
-        var errorDescription: String? { "当前 OCR 模式不再支持所选语言，请在「设置」的「高级」面板检查识别模式。" }
+        var errorDescription: String? { String(localized: "当前 OCR 模式不再支持所选语言，请在「设置」的「高级」面板检查识别模式。") }
     }
 
     func recognizeText(_ prepared: RecognitionInput) async throws -> String {

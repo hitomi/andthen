@@ -5,6 +5,53 @@ import XCTest
 @testable import struct AndThen.LibraryItem
 
 @MainActor final class NoteEditorTests: XCTestCase {
+    func testCancelledWriterCannotReplaceNewerNoteOrFinishedConversation() async throws {
+        try await withLibraryModel { model in
+            let store = model.store
+            let note = try store.save(LibraryItem(kind: .note, text: "initial"))
+            let draft = NoteDraft(id: note.id, original: note.text)
+            _ = try await store.autosave(draft, text: "submitted")
+            _ = try store.saveNote(draft, text: "initial")
+            let initial = AIConversation(id: UUID(), origin: "sample", template: AITemplate.defaults[0])
+            let saved = try store.save(initial.record(merging: nil))
+            var final = initial
+            final.origin = "finished"
+            try store.saveConversation(final)
+            let obsolete = Task {
+                _ = try await store.autosave(draft, text: "obsolete")
+            }
+            let progress = Task { try await store.saveProgress(initial) }
+            // Both tasks inherit MainActor. Cancel before either has the lock.
+            obsolete.cancel()
+            progress.cancel()
+            for task in [obsolete, progress] {
+                do { try await task.value; XCTFail("Cancelled write succeeded") }
+                catch is CancellationError {}
+            }
+            XCTAssertEqual(try store.item(id: note.id)?.text, "initial")
+            XCTAssertEqual(try store.item(id: saved.id)?.source, "finished")
+            try store.delete(id: saved.id)
+            XCTAssertThrowsError(try store.saveConversation(initial))
+        }
+    }
+
+    func testAutosaveConflictKeepsLocalChangesUntilExplicitRecovery() async throws {
+        try await withLibraryModel { model in
+            let note = try model.store.save(LibraryItem(kind: .note, text: "first"))
+            model.edit(note.id, text: "pending")
+            model.edit(note.id, text: "latest")
+            try await waitUntil { model.draftNotes[note.id] == nil }
+            XCTAssertEqual(try model.store.item(id: note.id)?.text, "latest")
+            model.edit(note.id, text: "unsaved")
+            var external = note
+            external.text = "conflict"
+            try model.store.save(external)
+            try await waitUntil { model.noteErrors[note.id] != nil }
+            XCTAssertEqual(model.draftNotes[note.id], "unsaved")
+            XCTAssertEqual(try model.store.item(id: note.id)?.text, "conflict")
+        }
+    }
+
     func testSwitchNeverOverwritesNewerNoteOrDropsLocalDraft() async throws {
         try await withLibraryModel { model in
             let note = try model.store.save(LibraryItem(kind: .note, text: "方向\n海边"))

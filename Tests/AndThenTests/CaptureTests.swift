@@ -142,18 +142,39 @@ final class CaptureTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set(["取色": "F"], forKey: "capture.keys")
-        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "F"), "取色")
+        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "F"), .picker)
         defaults.set(["取色": "B"], forKey: "capture.keys")
         let prefs = CapturePreferences(defaults: defaults)
-        XCTAssertEqual(prefs.action(key: "F"), "上次选区")
-        XCTAssertNotNil(prefs.bind("上次选区", to: "B"))
-        XCTAssertNil(prefs.bind("上次选区", to: "L"))
-        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "L"), "上次选区")
-        XCTAssertNil(prefs.bind("上次选区", to: ""))
+        XCTAssertEqual(prefs.action(key: "F"), .previous)
+        XCTAssertNotNil(prefs.bind(.previous, to: "B"))
+        XCTAssertNil(prefs.bind(.previous, to: "L"))
+        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "L"), .previous)
+        XCTAssertNil(prefs.bind(.previous, to: ""))
         let reopened = CapturePreferences(defaults: defaults)
         XCTAssertNil(reopened.action(key: "F"))
         XCTAssertNil(reopened.action(key: "L"))
-        XCTAssertEqual(reopened.action(key: "B"), "取色")
+        XCTAssertEqual(reopened.action(key: "B"), .picker)
+    }
+
+    @MainActor func testLegacyBindingsAndUnknownBindingsSurviveToolbarChanges() throws {
+        let suite = "bindings." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["矩形": "K", "future": "F"], forKey: "capture.keys")
+        defaults.set(["文字", "future", "矩形"], forKey: "capture.tools")
+        let prefs = CapturePreferences(defaults: defaults)
+        XCTAssertEqual(prefs.tools, [.text, .rectangle])
+        XCTAssertNil(prefs.action(key: "F"))
+        XCTAssertEqual(prefs.action(key: "K"), .tool(.rectangle))
+        XCTAssertNil(prefs.bind(.picker, to: "I"))
+        prefs.setIncluded(.text, false)
+        XCTAssertEqual(defaults.dictionary(forKey: "capture.keys") as? [String: String],
+                       ["矩形": "K", "future": "F", "取色": "I"])
+        XCTAssertEqual(defaults.stringArray(forKey: "capture.tools"), ["矩形", "future"])
+        for tool in CaptureTool.allCases {
+            let data = try JSONEncoder().encode(tool)
+            XCTAssertEqual(try JSONDecoder().decode(String.self, from: data), tool.rawValue)
+        }
     }
 
     @MainActor func testKeyConflictKeepsOldValue() throws {
@@ -161,14 +182,14 @@ final class CaptureTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let prefs = CapturePreferences(defaults: defaults)
-        XCTAssertNotNil(prefs.bind("矩形", to: "T"))
-        XCTAssertEqual(prefs.action(key: "R"), "矩形")
-        XCTAssertNil(prefs.bind("矩形", to: "J"))
-        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "J"), "矩形")
-        XCTAssertNil(prefs.bind("矩形", to: ""))
+        XCTAssertNotNil(prefs.bind(.tool(.rectangle), to: "T"))
+        XCTAssertEqual(prefs.action(key: "R"), .tool(.rectangle))
+        XCTAssertNil(prefs.bind(.tool(.rectangle), to: "J"))
+        XCTAssertEqual(CapturePreferences(defaults: defaults).action(key: "J"), .tool(.rectangle))
+        XCTAssertNil(prefs.bind(.tool(.rectangle), to: ""))
         XCTAssertNil(prefs.action(key: "J"))
         prefs.restoreKeys()
-        XCTAssertEqual(prefs.action(key: "R"), "矩形")
+        XCTAssertEqual(prefs.action(key: "R"), .tool(.rectangle))
     }
 
     func testVisionQRCodeAndCoveredCode() async throws {

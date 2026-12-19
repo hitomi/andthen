@@ -24,7 +24,7 @@ struct PinSurface: View {
                     if session.noteID != nil {
                         PinNote(session: session)
                     } else {
-                        VerbatimTextArea(text: .constant(text), readOnly: true, label: "贴文", inset: .zero,
+                        VerbatimTextArea(text: .constant(text), readOnly: true, label: String(localized: "贴文"), inset: .zero,
                                          fontSize: session.state.fontSize, readOnlyID: session.id)
                     }
                 }.padding(16).background(.background, in: RoundedRectangle(cornerRadius: 12))
@@ -96,7 +96,7 @@ private struct PinIcon: View {
         }.onEnded { _ in
             drag = PinDragOrigin()
             if session.moving { session.endMotion() } else { session.fold() }
-        }).accessibilityLabel("展开" + session.title).accessibilityAddTraits(.isButton).accessibilityAction { session.fold() }
+        }).accessibilityLabel(String(localized: "展开") + session.title).accessibilityAddTraits(.isButton).accessibilityAction { session.fold() }
     }
 }
 
@@ -413,7 +413,7 @@ struct PinCloseButton: View {
     @State private var hovering = false
 
     var body: some View {
-        let label = session.playback != nil ? "关闭视频贴窗" : session.document == nil ? "关闭这张贴文" : "关闭这张贴图"
+        let label = session.playback != nil ? String(localized: "关闭视频贴窗") : session.document == nil ? String(localized: "关闭这张贴文") : String(localized: "关闭这张贴图")
         Button { session.owner?.close(session) } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 11, weight: .bold))
@@ -455,46 +455,46 @@ struct PinTools: View {
 
     private func actions(_ layout: Layout) -> some View {
         HStack(spacing: 1) {
-            ToolbarIconButton("折叠为图标", "minus") { session.fold() }
+            ToolbarIconButton(String(localized: "折叠为图标"), "minus") { session.fold() }
             separator
             if let playback = session.playback {
                 VideoControls(playback: playback, compact: layout != .full)
             } else if session.document != nil {
-                if layout != .narrow { ToolbarIconButton("标注", "pencil.tip") { session.edit() } }
-                ToolbarIconButton(session.sampling ? "退出取色" : "贴图取色", "eyedropper", selected: session.sampling) {
+                if layout != .narrow { ToolbarIconButton(String(localized: "标注"), "pencil.tip") { session.edit() } }
+                ToolbarIconButton(session.sampling ? String(localized: "退出取色") : String(localized: "贴图取色"), "eyedropper", selected: session.sampling) {
                     if session.sampling { session.owner?.stopSampling(session) }
                     else { session.owner?.showSampling(session) }
                 }
                 if layout == .full {
                     let gray = session.state.sampling.effect == .gray
-                    ToolbarIconButton(gray ? "恢复原色" : "灰度预览", "circle.lefthalf.filled", selected: gray) {
+                    ToolbarIconButton(gray ? String(localized: "恢复原色") : String(localized: "灰度预览"), "circle.lefthalf.filled", selected: gray) {
                         session.apply(effect: gray ? .original : .gray)
                     }
-                    ToolbarIconButton("识别二维码", "qrcode.viewfinder") { code() }
+                    ToolbarIconButton(String(localized: "识别二维码"), "qrcode.viewfinder") { code() }
                     separator
                 }
-                if layout != .narrow { ToolbarIconButton("复制图片", "doc.on.doc", action: copy) }
+                if layout != .narrow { ToolbarIconButton(String(localized: "复制图片"), "doc.on.doc", action: copy) }
             } else if session.state.text != nil {
                 if session.noteID != nil {
-                    ToolbarIconButton(session.editingNote ? "完成编辑" : "编辑笔记",
+                    ToolbarIconButton(session.editingNote ? String(localized: "完成编辑") : String(localized: "编辑笔记"),
                                       session.editingNote ? "checkmark" : "square.and.pencil",
                                       selected: session.editingNote) { session.toggleNoteEditor() }
                         .disabled(session.composingNote)
                     if layout == .full {
-                        ToolbarIconButton("插入待办事项", "checklist") {
+                        ToolbarIconButton(String(localized: "插入待办事项"), "checklist") {
                             session.noteInsertion.insertTask()
                         }.disabled(!session.editingNote)
                     }
                 } else if session.owner?.notes != nil {
-                    ToolbarIconButton("转为笔记并编辑", "note.text.badge.plus") {
+                    ToolbarIconButton(String(localized: "转为笔记并编辑"), "note.text.badge.plus") {
                         session.owner?.convertToNote(session)
                     }
                 }
-                if layout != .narrow { ToolbarIconButton("复制文字", "doc.on.doc", action: copy) }
-                if layout == .full { ToolbarIconButton("生成二维码", "qrcode") { code() } }
+                if layout != .narrow { ToolbarIconButton(String(localized: "复制文字"), "doc.on.doc", action: copy) }
+                if layout == .full { ToolbarIconButton(String(localized: "生成二维码"), "qrcode") { code() } }
             }
-            if layout == .full && session.playback == nil { ToolbarIconButton("AI 模板", "sparkles") { ai() } }
-            ToolbarIconButton("贴窗选项", "ellipsis", selected: session.optionsOpen) {
+            if layout == .full && session.playback == nil { ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { ai() } }
+            ToolbarIconButton(String(localized: "贴窗选项"), "ellipsis", selected: session.optionsOpen) {
                 session.setOptionsOpen(!session.optionsOpen)
             }
             .popover(isPresented: Binding(get: { session.optionsOpen }, set: session.setOptionsOpen)) {
@@ -574,7 +574,7 @@ struct PinTools: View {
                 session.setOptionsOpen(false)
                 session.setPass(!session.state.pass)
                 if session.state.pass {
-                    session.owner?.message("按住 \(session.motionPreferences.pauseKey.title) 临时解除穿透，或在「管理贴窗」中关闭。")
+                    session.owner?.message(String(localized: "按住 \(session.motionPreferences.pauseKey.title) 临时解除穿透，或在「管理贴窗」中关闭。"))
                 }
             }
         }.buttonStyle(.borderless).padding(16).frame(width: 268)
@@ -626,20 +626,20 @@ private struct PinManagerRow: View {
         if let image = session.display {
             labels.append("\(image.width) × \(image.height)")
             switch session.state.sampling.effect {
-            case .gray: labels.append("灰度")
-            case .proof: labels.append("ICC 打样")
+            case .gray: labels.append(String(localized: "灰度"))
+            case .proof: labels.append(String(localized: "ICC 打样"))
             case .original: break
             }
         } else if session.playback != nil {
-            labels.append("视频")
+            labels.append(String(localized: "视频"))
         } else if session.state.text != nil {
-            labels.append("贴文")
+            labels.append(String(localized: "贴文"))
         }
         if session.motionMode != .still {
-            labels.append(session.motionMode.rawValue + " " + PinSpeedSlider.label(session.motionSpeed))
+            labels.append(L10n.text(session.motionMode.rawValue) + " " + PinSpeedSlider.label(session.motionSpeed))
         }
-        if session.state.folded { labels.append("已折叠") }
-        if session.state.hidden { labels.append("已隐藏") }
+        if session.state.folded { labels.append(String(localized: "已折叠")) }
+        if session.state.hidden { labels.append(String(localized: "已隐藏")) }
         return labels.joined(separator: " · ")
     }
 
@@ -665,28 +665,28 @@ private struct PinManagerRow: View {
             Toggle("穿透", isOn: Binding(get: { session.state.pass }, set: session.setPass))
                 .toggleStyle(.switch).controlSize(.small).fixedSize()
             HStack(spacing: 1) {
-                ToolbarIconButton("移动方式与速度",
+                ToolbarIconButton(String(localized: "移动方式与速度"),
                                   session.motionMode == .still ? "arrow.up.and.down.and.arrow.left.and.right" : session.motionMode.symbol,
                                   selected: showMotion || session.motionMode != .still) {
                     showMotion.toggle()
                 }
-                .accessibilityValue(session.motionMode.rawValue)
+                .accessibilityValue(L10n.text(session.motionMode.rawValue))
                 .popover(isPresented: $showMotion) {
                     PinMotionControls(session: session, preferences: preferences)
                         .padding(16).frame(width: 276)
                 }
                 if session.document != nil {
-                    ToolbarIconButton("标注", "pencil.tip") { session.edit() }
+                    ToolbarIconButton(String(localized: "标注"), "pencil.tip") { session.edit() }
                 } else {
                     Color.clear.frame(width: 30, height: 30).accessibilityHidden(true)
                 }
-                ToolbarIconButton(session.state.folded ? "展开" : "折叠", session.state.folded ? "plus" : "minus") {
+                ToolbarIconButton(session.state.folded ? String(localized: "展开") : String(localized: "折叠"), session.state.folded ? "plus" : "minus") {
                     session.fold()
                 }
-                ToolbarIconButton(session.state.hidden ? "显示" : "隐藏", session.state.hidden ? "eye" : "eye.slash") {
+                ToolbarIconButton(session.state.hidden ? String(localized: "显示") : String(localized: "隐藏"), session.state.hidden ? "eye" : "eye.slash") {
                     session.hide(!session.state.hidden)
                 }
-                ToolbarIconButton("关闭贴窗", "xmark") { session.owner?.close(session) }
+                ToolbarIconButton(String(localized: "关闭贴窗"), "xmark") { session.owner?.close(session) }
             }
         }.padding(.vertical, 5)
     }

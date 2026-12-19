@@ -3,6 +3,7 @@ import Combine
 import SwiftUI
 
 enum LibrarySection: String, CaseIterable, Sendable {
+    var label: String { self == .recordings ? String(localized: "录屏", table: "Library") : L10n.text(rawValue) }
     case all = "资料库"
     case favorites = "收藏"
     case images = "图片"
@@ -48,13 +49,15 @@ enum LibrarySection: String, CaseIterable, Sendable {
 }
 
 struct LibraryFilter: Equatable, Sendable {
-    var query = "", source = "", tag = "", status = "", online = 0
+    var query = "", source = "", tag = ""
+    var status: AITurn.Status?
+    var online = 0
     var kind: ItemKind?
     var starred = false
     var byDate = false
     var start = Date(), end = Date()
     var restricted: Bool {
-        !source.isEmpty || !tag.isEmpty || !status.isEmpty || online != 0 || kind != nil || starred || byDate
+        !source.isEmpty || !tag.isEmpty || status != nil || online != 0 || kind != nil || starred || byDate
     }
     struct Fields {
         let kind: ItemKind?
@@ -90,8 +93,7 @@ struct LibraryFilter: Equatable, Sendable {
         if !tag.isEmpty && !item.tags.contains(where: { $0.localizedCaseInsensitiveContains(tag) }) {
             return false
         }
-        if !status.isEmpty
-            && (try? AIConversation.decode(item))?.turns.contains(where: { $0.status.rawValue == status }) != true
+        if let status, (try? AIConversation.decode(item))?.turns.contains(where: { $0.status == status }) != true
         {
             return false
         }
@@ -326,7 +328,7 @@ struct FrozenBatch: Identifiable {
     @Published var scrollTo: UUID?
     @Published var draftNotes: [UUID: String] = [:]
     @Published private(set) var noteErrors: [UUID: String] = [:]
-    private var draftBases: [UUID: String] = [:]
+    private var draftBases: [UUID: NoteDraft] = [:]
     private var memory: [LibrarySection: SectionState] = [:]
     private var search: Task<LibraryPage, Error>?
     private var request = UUID()
@@ -578,7 +580,7 @@ struct FrozenBatch: Identifiable {
     func edit(_ id: UUID, text: String, base: String? = nil) {
         let original: String
         if let existing = draftBases[id] {
-            original = existing
+            original = existing.original
         } else {
             // A delayed field callback must not create an orphan draft after deletion.
             do {
@@ -588,18 +590,39 @@ struct FrozenBatch: Identifiable {
             } catch { self.error = error.localizedDescription; return }
         }
         workspace.pins.updateNote(id, text: text)
-        if text.utf8.elementsEqual(original.utf8) {
+        let draft = draftBases[id] ?? NoteDraft(id: id, original: original)
+        if !draft.submitted && text.utf8.elementsEqual(original.utf8) {
             clearNoteDraft(id)
             return
         }
-        if draftBases[id] == nil { draftBases[id] = original }
+        draftBases[id] = draft
         draftNotes[id] = text
         saves[id]?.cancel()
-        saves[id] = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
-            self?.flush(id)
+        saves[id] = Task { [weak self, store] in
+            do {
+                try await Task.sleep(for: .milliseconds(550))
+                try Task.checkCancellation()
+                draft.submitted = true
+                let latest = try await store.autosave(draft, text: text)
+                guard !Task.isCancelled else { return }
+                self?.didSave(latest)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.failedSave(id, error: error)
+            }
         }
     }
+
+    private func didSave(_ latest: LibraryItem) {
+        if let index = page.items.firstIndex(where: { $0.id == latest.id }) { page.items[index] = latest }
+        clearNoteDraft(latest.id)
+    }
+
+    private func failedSave(_ id: UUID, error: Error) {
+        noteErrors[id] = error.localizedDescription
+        if state.focus != id { self.error = error.localizedDescription }
+    }
+
     private func clearNoteDraft(_ id: UUID) {
         saves.removeValue(forKey: id)?.cancel()
         draftBases[id] = nil
@@ -620,12 +643,8 @@ struct FrozenBatch: Identifiable {
     func saveNoteCopy(_ id: UUID) {
         guard let text = draftNotes[id] else { return }
         do {
-            let (copy, original) = try store.locked {
-                let original = try store.item(id: id, withEvents: false)
-                let copy = try store.save(LibraryItem(
-                    kind: .note, title: String(text.prefix(48).prefix { !$0.isNewline }), text: text))
-                return (copy, original)
-            }
+            saves.removeValue(forKey: id)?.cancel()
+            let (copy, original) = try store.saveNoteCopy(of: id, text: text)
             clearNoteDraft(id)
             // Linked pins displayed the draft while it belonged to the source.
             // Saving a separate note must not leave them editing the wrong text.
@@ -643,26 +662,9 @@ struct FrozenBatch: Identifiable {
             saves[id]?.cancel()
             saves[id] = nil
             do {
-                try store.locked {
-                    guard var latest = try store.item(id: id, withEvents: false), latest.kind == .note else {
-                        throw InputFailure.deleted
-                    }
-                    if !latest.text.utf8.elementsEqual(text.utf8) {
-                        guard let base = draftBases[id], latest.text.utf8.elementsEqual(base.utf8) else {
-                            throw LibraryError.conflict("笔记已在别处更新，当前草稿尚未保存。")
-                        }
-                        latest.text = text
-                        latest.title = String(text.prefix(48).prefix { !$0.isNewline })
-                        latest.lastUsed = Date()
-                        latest = try store.save(latest)
-                    }
-                    if let index = page.items.firstIndex(where: { $0.id == id }) { page.items[index] = latest }
-                }
-                clearNoteDraft(id)
-            } catch {
-                noteErrors[id] = error.localizedDescription
-                if state.focus != id { self.error = error.localizedDescription }
-            }
+                guard let draft = draftBases[id] else { throw InputFailure.deleted }
+                didSave(try store.saveNote(draft, text: text))
+            } catch { failedSave(id, error: error) }
         }
     }
     func requestDelete(_ rows: [LibraryItem]) {
@@ -671,7 +673,7 @@ struct FrozenBatch: Identifiable {
     func requestClear(_ kind: ItemKind) {
         do {
             if kind == .clipboard {
-                let snapshot = try store.clipboardClear(.all, query: "", category: "全部")
+                let snapshot = try store.clipboardClear(.all, filter: .init())
                 requestDelete(ids: snapshot.orderedIDs, clipboard: snapshot)
             } else {
                 requestDelete(ids: try store.ids(of: kind))
@@ -680,15 +682,15 @@ struct FrozenBatch: Identifiable {
     }
     private func requestDelete(ids: [UUID], clipboard: ClipboardClear? = nil) {
         guard !ids.isEmpty else {
-            error = "此分类没有可删除的记录。"
+            error = String(localized: "此分类没有可删除的记录。")
             return
         }
         let set = Set(ids)
         do {
             let detail = try store.deletionSummary(ids: set)
-            var notes = ["保留 \(workspace.pins.count(for:set)) 个关联贴窗。图片原件须在存储管理中另行确认清理，原文件与视频不受影响。"]
+            var notes = [String(localized: "保留 \(workspace.pins.count(for:set)) 个关联贴窗。图片原件须在存储管理中另行确认清理，原文件与视频不受影响。")]
             if !detail.isEmpty { notes.append(detail) }
-            if workspace.input.sequence?.contains(set) == true { notes.append("粘贴队列中包含这些记录，届时将暂停。") }
+            if workspace.input.sequence?.contains(set) == true { notes.append(String(localized: "粘贴队列中包含这些记录，届时将暂停。")) }
             removal = LibraryRemoval(records: ids, description: notes.joined(separator: "\n"), clipboard: clipboard)
         } catch { self.error = error.localizedDescription }
     }
@@ -699,7 +701,7 @@ struct FrozenBatch: Identifiable {
         let ids = Set(records)
         removal = nil
         guard !ids.contains(where: workspace.ai.isRunning) else {
-            error = "请先停止正在生成的回答。"
+            error = String(localized: "请先停止正在生成的回答。")
             return
         }
         do {
@@ -724,10 +726,10 @@ struct FrozenBatch: Identifiable {
     }
     func restored(_ newStore: LibraryStore) {
         let a = NSAlert()
-        a.messageText = "已恢复到独立资料库"
-        a.informativeText = newStore.root.path + "\n当前资料库保留在 " + store.root.path + "。是否重启并切换到恢复的资料库？"
-        a.addButton(withTitle: "重启并切换")
-        a.addButton(withTitle: "继续使用当前资料库")
+        a.messageText = String(localized: "已恢复到独立资料库")
+        a.informativeText = String(localized: "\(newStore.root.path)\n当前资料库保留在 \(store.root.path)。是否重启并切换到恢复的资料库？")
+        a.addButton(withTitle: String(localized: "重启并切换"))
+        a.addButton(withTitle: String(localized: "继续使用当前资料库"))
         if a.runModal() == .alertFirstButtonReturn { workspace.restart(root: newStore.root) }
     }
 }

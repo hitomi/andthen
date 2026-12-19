@@ -149,7 +149,7 @@ struct SQLiteImageVolume: ImageVolumeAdapter {
         let size = Int64(bytes.count)
         return try db.transaction {
             let info = try header(db)
-            guard info.id == volume, !info.sealed else { throw LibraryError.conflict("目标卷无法继续写入。") }
+            guard info.id == volume, !info.sealed else { throw LibraryError.conflict(String(localized: "目标卷无法继续写入。")) }
             try db.run("INSERT INTO images VALUES(?,?,?,?)", [
                 .text(imageID), .text(operation.uuidString), .integer(size), .text(mediaType(bytes))
             ])
@@ -194,7 +194,7 @@ struct SQLiteImageVolume: ImageVolumeAdapter {
     private func load(_ file: URL, volume: UUID, imageID: String, retain: Bool) throws -> Data? {
         let db = try LibrarySQLite(file, kind: .volume, readOnly: true)
         guard try db.rows("SELECT id FROM manifest", [], { $0.string(0) }).first == volume.uuidString else {
-            throw LibraryError.conflict("图片卷标识不一致。")
+            throw LibraryError.conflict(String(localized: "图片卷标识不一致。"))
         }
         let sizes = try db.rows("SELECT size FROM images WHERE digest=?", [.text(imageID)]) { $0.integer(0) }
         guard let size = sizes.first else { return nil }
@@ -215,7 +215,7 @@ struct SQLiteImageVolume: ImageVolumeAdapter {
         let db = try LibrarySQLite(file, kind: .volume)
         try db.transaction {
             let info = try header(db)
-            guard info.id == volume && info.version == version else { throw LibraryError.conflict("图片卷版本已变化。") }
+            guard info.id == volume && info.version == version else { throw LibraryError.conflict(String(localized: "图片卷版本已变化。")) }
             if !info.sealed {
                 try db.run("UPDATE manifest SET sealed=1,revision=revision+1")
             }
@@ -226,7 +226,7 @@ struct SQLiteImageVolume: ImageVolumeAdapter {
         let db = try LibrarySQLite(file, kind: .volume)
         try db.transaction {
             let info = try header(db)
-            guard info.id == volume && info.version == version else { throw LibraryError.conflict("图片卷版本已变化。") }
+            guard info.id == volume && info.version == version else { throw LibraryError.conflict(String(localized: "图片卷版本已变化。")) }
             for image in removing {
                 try db.run("DELETE FROM images WHERE digest=?", [.text(image)])
             }
@@ -237,7 +237,7 @@ struct SQLiteImageVolume: ImageVolumeAdapter {
 
     func verify(_ file: URL, volume: UUID) throws {
         let db = try LibrarySQLite(file, kind: .volume, readOnly: true)
-        guard try header(db).id == volume else { throw LibraryError.conflict("图片卷标识不一致。") }
+        guard try header(db).id == volume else { throw LibraryError.conflict(String(localized: "图片卷标识不一致。")) }
         try db.checkIntegrity()
         for object in try inventory(db) {
             _ = try load(db, imageID: object.imageID, expected: object.bytes, retain: false)

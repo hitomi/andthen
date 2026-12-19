@@ -123,7 +123,7 @@ extension WorkspaceTests {
             let controller = ScriptController(store: w.store, runner: runner)
             XCTAssertEqual(controller.scripts.last, script)
             let before = board.changeCount
-            let panel = controller.makeTip("原文", script: script.name, near: .zero,
+            let panel = controller.makeTip("原文", script: script.id, near: .zero,
                                            visibleFrame: CGRect(x: 0, y: 0, width: 480, height: 360))
             defer { panel.close() }
             let model = try XCTUnwrap(controller.tip?.editor)
@@ -191,7 +191,7 @@ extension WorkspaceTests {
             let controller = ScriptController(store: w.store, runner: ScriptRunner(executable: executable))
             try controller.commit([script])
             XCTAssertEqual(FollowUpAction.script(script).singleChoice(language: nil), tone)
-            let panel = controller.makeTip("风", script: script.name, near: .zero, arguments: ["tone": "轻松"])
+            let panel = controller.makeTip("风", script: script.id, near: .zero, arguments: ["tone": "轻松"])
             defer { panel.close() }
             let model = try XCTUnwrap(controller.tip?.editor)
             try await waitUntil(timeout: .seconds(4)) { !model.running }

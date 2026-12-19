@@ -173,7 +173,7 @@ final class RecordingDestination: Sendable {
             let snapshot = try StorageSelection(url, directory: false)
             guard url == file, let current = Identity(file),
                   writer.withLock({ !$0.changed && $0.identity == current }) else {
-                throw LibraryError.conflict("录屏文件已被替换或无法确认。")
+                throw LibraryError.conflict(String(localized: "录屏文件已被替换或无法确认。"))
             }
             writer.withLock { $0.checked = snapshot }
         } catch {
@@ -201,7 +201,7 @@ final class RecordingDestination: Sendable {
         try directory.check()
         var status = stat()
         guard lstat(file.path, &status) != 0, errno == ENOENT else {
-            throw LibraryError.conflict("录屏文件名已被占用或目录不可写。请重新选择位置。")
+            throw LibraryError.conflict(String(localized: "录屏文件名已被占用或目录不可写。请重新选择位置。"))
         }
     }
 }

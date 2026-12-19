@@ -53,27 +53,27 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
         case text, image, input, ocr, clipboard, app, url, language
         var label: String {
             switch self {
-            case .text: return "输入文字"
-            case .image: return "图片"
-            case .input: return "问题"
-            case .ocr: return "识别文字"
-            case .clipboard: return "剪贴板文字"
-            case .app: return "来源应用"
-            case .url: return "网页地址"
-            case .language: return "目标语言"
+            case .text: return String(localized: "输入文字")
+            case .image: return String(localized: "图片")
+            case .input: return String(localized: "问题")
+            case .ocr: return String(localized: "识别文字")
+            case .clipboard: return String(localized: "剪贴板文字")
+            case .app: return String(localized: "来源应用")
+            case .url: return String(localized: "网页地址")
+            case .language: return String(localized: "目标语言")
             }
         }
         var token: String { "{{" + rawValue + "}}" }
         var explanation: String {
             switch self {
-            case .text: return "选文、选中记录的纯文本或明确选用的回答。图片没有配套文字时可手填。"
-            case .image: return "按预览顺序插入全部图片。截图使用带标注的合成图。正文中只能出现一次。"
-            case .input: return "执行模板时要填写的问题或指令。"
-            case .ocr: return "当前图片有效的本地识别文字。单独引用时不发送图片，原件离线仍可使用。"
-            case .clipboard: return "提交核对时读取一次当前剪贴板纯文本，确认后才发送。重试沿用快照。"
-            case .app: return "本次输入关联的来源应用。历史记录按选择的复制事件取值。"
-            case .url: return "与来源应用同一次输入的网页地址，发送前可核对。"
-            case .language: return "设置中的目标语言，可在本次执行时修改。"
+            case .text: return String(localized: "选文、选中记录的纯文本或明确选用的回答。图片没有配套文字时可手填。")
+            case .image: return String(localized: "按预览顺序插入全部图片。截图使用带标注的合成图。正文中只能出现一次。")
+            case .input: return String(localized: "执行模板时要填写的问题或指令。")
+            case .ocr: return String(localized: "当前图片有效的本地识别文字。单独引用时不发送图片，原件离线仍可使用。")
+            case .clipboard: return String(localized: "提交核对时读取一次当前剪贴板纯文本，确认后才发送。重试沿用快照。")
+            case .app: return String(localized: "本次输入关联的来源应用。历史记录按选择的复制事件取值。")
+            case .url: return String(localized: "与来源应用同一次输入的网页地址，发送前可核对。")
+            case .language: return String(localized: "设置中的目标语言，可在本次执行时修改。")
             }
         }
     }
@@ -97,36 +97,41 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     }
 
     func allows(_ input: AIInput) -> Bool {
+        allows(text: input.text != nil, imageCount: input.images.count, ocr: input.ocr)
+    }
+
+    func allows(text: Bool, imageCount: Int, ocr textOCR: String?, requireImageField: Bool = false) -> Bool {
         guard let parts = try? parts() else { return false }
         var image = false, ocr = false
         for case .field(let field) in parts {
             if field == .image { image = true }
             if field == .ocr { ocr = true }
         }
-        if input.images.count > 1 { return image && !ocr }
-        if image && input.images.isEmpty && (input.text != nil || input.ocr != nil) { return false }
-        if ocr && input.ocr?.aiTrimmed.isEmpty != false { return false }
+        if imageCount > 1 { return image && !ocr }
+        if requireImageField && imageCount > 0 && !image { return false }
+        if image && imageCount == 0 && (text || textOCR != nil) { return false }
+        if ocr && textOCR?.aiTrimmed.isEmpty != false { return false }
         return true
     }
 
     var inputSummary: String {
         let used = fields
         var labels: [String] = []
-        if used.contains(.image) { labels.append(used.contains(.ocr) ? "单图" : "图片") }
-        if used.contains(.ocr) { labels.append(used.contains(.image) ? "OCR 文字" : "OCR 文字（不发图）") }
+        if used.contains(.image) { labels.append(used.contains(.ocr) ? String(localized: "单图") : String(localized: "图片")) }
+        if used.contains(.ocr) { labels.append(used.contains(.image) ? String(localized: "OCR 文字") : String(localized: "OCR 文字（不发图）")) }
         for field in used where field != .image && field != .ocr { labels.append(field.label) }
         let count = inputs(language: nil).count
-        if count > 0 { labels.append("\(count) 个参数") }
+        if count > 0 { labels.append(String(localized: "\(count) 个参数")) }
         return labels.joined(separator: " · ")
     }
 
     func defaultWarning(_ settings: AISettings) -> String? {
         guard modelID == nil else { return nil }
         guard let target = settings.target(settings.defaultModelID) else {
-            return "未设置可用的默认模型。模板可先保存，发送前需选择模型。"
+            return String(localized: "未设置可用的默认模型。模板可先保存，发送前需选择模型。")
         }
         if fields.contains(.image), target.model.maxImages == 0 {
-            return "默认模型仅支持文字。发送前请改选支持图片的模型。"
+            return String(localized: "默认模型仅支持文字。发送前请改选支持图片的模型。")
         }
         return nil
     }
@@ -141,7 +146,7 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
             let prefix = remaining[..<open.lowerBound]
             guard !prefix.contains("}}"), let close = remaining[open.upperBound...].range(of: "}}"),
                 !remaining[close.upperBound...].hasPrefix("}")
-            else { throw AIError("变量括号不匹配。") }
+            else { throw AIError(String(localized: "变量括号不匹配。")) }
             if !prefix.isEmpty { result.append(.literal(String(prefix))) }
             let key = String(remaining[open.upperBound..<close.lowerBound])
             if key.hasPrefix("param."), let parameter = parameters.first(where: { "param." + $0.key == key }) {
@@ -151,18 +156,18 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
             }
             guard let field = Field(rawValue: key) else {
                 if key.utf8.count > 48 || key.contains(where: \.isNewline) {
-                    throw AIError("无法识别变量。请检查双花括号中的内容。")
+                    throw AIError(String(localized: "无法识别变量。请检查双花括号中的内容。"))
                 }
-                throw AIError("未知变量 {{\(key)}}。")
+                throw AIError(String(localized: "未知变量 {{\(key)}}。"))
             }
             keys.append(field)
             result.append(.field(field))
             remaining = remaining[close.upperBound...]
         }
-        guard !remaining.contains("}}") else { throw AIError("变量括号不匹配。") }
+        guard !remaining.contains("}}") else { throw AIError(String(localized: "变量括号不匹配。")) }
         if !remaining.isEmpty { result.append(.literal(String(remaining))) }
-        if keys.isEmpty && inputs(language: nil).isEmpty { throw AIError("请插入至少一个变量。") }
-        if keys.filter({ $0 == .image }).count > 1 { throw AIError("{{image}} 只能出现一次，按所选顺序插入全部图片。") }
+        if keys.isEmpty && inputs(language: nil).isEmpty { throw AIError(String(localized: "请插入至少一个变量。")) }
+        if keys.filter({ $0 == .image }).count > 1 { throw AIError(String(localized: "{{image}} 只能出现一次，按所选顺序插入全部图片。")) }
         return result
     }
 
@@ -170,12 +175,12 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
         guard !name.aiTrimmed.isEmpty, name.aiTrimmed != "自由提问",
             !settings.templates.contains(where: { $0.id != id && $0.name == name.aiTrimmed })
         else {
-            throw AIError("请输入未使用的模板名称。")
+            throw AIError(String(localized: "请输入未使用的模板名称。"))
         }
         _ = try parts()
         if let modelID {
-            guard let model = settings.target(modelID)?.model else { throw AIError("指定的模型已不可用，请重新选择。") }
-            if fields.contains(.image) && model.maxImages == 0 { throw AIError("此模型只支持文字，请选择图像模型。") }
+            guard let model = settings.target(modelID)?.model else { throw AIError(String(localized: "指定的模型已不可用，请重新选择。")) }
+            if fields.contains(.image) && model.maxImages == 0 { throw AIError(String(localized: "此模型只支持文字，请选择图像模型。")) }
         }
     }
 
@@ -183,7 +188,8 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
     func expand(values: [Field: String], images: [AIImage], arguments: [String: String] = [:],
                 preview: Bool = false) throws -> AIPrompt {
         let inputs = inputs(language: values[.language])
-        let parameters = try ActionParameter.values(inputs, overrides: arguments, preview: preview)
+        let parameters = try ActionParameter.values(inputs, overrides: arguments,
+                                                    placeholder: preview ? { String(localized: "〔待补充\($0)〕") } : nil)
         var result = AIPrompt()
         var after = false
         for part in try parts() {
@@ -191,7 +197,7 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
             switch part {
             case .literal(let literal): value = literal
             case .parameter(let key):
-                guard let argument = parameters[key] else { throw AIError("请检查模板参数。") }
+                guard let argument = parameters[key] else { throw AIError(String(localized: "请检查模板参数。")) }
                 value = argument
             case .field(.image):
                 if !images.isEmpty {
@@ -199,15 +205,15 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
                     after = true
                     continue
                 }
-                guard preview else { throw AIError("请添加图片。") }
-                value = "〔图片〕"
+                guard preview else { throw AIError(String(localized: "请添加图片。")) }
+                value = String(localized: "〔图片〕")
             case .field(let field):
                 if let text = values[field], !text.aiTrimmed.isEmpty {
                     value = text
                 } else if preview {
-                    value = field == .clipboard ? "〔发送时读取剪贴板〕" : "〔待补充\(field.label)〕"
+                    value = field == .clipboard ? String(localized: "〔发送时读取剪贴板〕") : String(localized: "〔待补充\(field.label)〕")
                 } else {
-                    throw AIError("缺少\(field.label)，请补充后再发送。")
+                    throw AIError(String(localized: "缺少\(field.label)，请补充后再发送。"))
                 }
             }
             if after { result.after.append(value) } else { result.before.append(value) }

@@ -78,8 +78,8 @@ struct PinEffectPicker: View {
     }
     private var current: String {
         switch session.state.sampling.effect {
-        case .original: return "原色"
-        case .gray: return "灰度"
+        case .original: return String(localized: "原色")
+        case .gray: return String(localized: "灰度")
         case .proof: return session.state.sampling.profile?.deletingPathExtension().lastPathComponent ?? "ICC"
         }
     }
@@ -103,7 +103,7 @@ struct PinEffectPicker: View {
                     Button("选择其他配置…") { session.chooseProfile(generation: generation) }
                 }
             } label: { Text(current).lineLimit(1).truncationMode(.middle) }
-            .accessibilityLabel("预览效果 · " + current)
+            .accessibilityLabel(String(localized: "预览效果 · ") + current)
             .help(current)
             .frame(width: compact ? 99 : 143, alignment: .trailing)
         }.task {
@@ -175,8 +175,8 @@ struct PinInspector: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(session.title).font(.headline).lineLimit(1)
                     Text(session.sourceName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        .truncationMode(.middle).help("源配置 · " + session.sourceName)
-                        .accessibilityLabel("源配置 · " + session.sourceName)
+                        .truncationMode(.middle).help(String(localized: "源配置 · ") + session.sourceName)
+                        .accessibilityLabel(String(localized: "源配置 · ") + session.sourceName)
                 }
                 Spacer(minLength: 0)
                 PinEffectPicker(session: session, compact: true, availableProfiles: profiles, generation: generation)
@@ -201,9 +201,9 @@ struct PinInspector: View {
                     Text("HEX").tag(PinColorFormat.hex)
                     Text("RGB").tag(PinColorFormat.rgb)
                 }.labelsHidden().frame(width: 66).controlSize(.small)
-                ToolbarIconButton(settings.visible ? "隐藏全部取色点" : "显示全部取色点",
+                ToolbarIconButton(settings.visible ? String(localized: "隐藏全部取色点") : String(localized: "显示全部取色点"),
                           settings.visible ? "eye" : "eye.slash") { if active { session.state.sampling.visible.toggle() } }
-                ToolbarIconButton("删除所选取色点", "trash") { if active { session.deleteSample() } }
+                ToolbarIconButton(String(localized: "删除所选取色点"), "trash") { if active { session.deleteSample() } }
                     .disabled(settings.points.isEmpty || !session.canUseColors)
             }
             if settings.points.isEmpty {
@@ -253,7 +253,7 @@ struct PinInspector: View {
                         .overlay {
                             if color == nil { Image(systemName: "line.diagonal").foregroundStyle(.secondary) }
                         }
-                    Text(value ?? "不可取样").font(.system(.callout, design: .monospaced)).lineLimit(1)
+                    Text(value ?? String(localized: "不可取样")).font(.system(.callout, design: .monospaced)).lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Spacer(minLength: 0)
                 }
@@ -262,10 +262,10 @@ struct PinInspector: View {
             .disabled(!session.canUseColors)
             .accessibilityAddTraits(settings.selected == index ? .isSelected : [])
             .accessibilityLabel("取色点 \(index + 1)")
-            .accessibilityValue(value ?? "不可取样")
+            .accessibilityValue(value ?? String(localized: "不可取样"))
             .accessibilityHint("方向键可微调取色位置")
             .help("坐标 \(point.x), \(point.y) · 方向键微调")
-            ToolbarIconButton("复制取色点 \(index + 1) · " + (value ?? "不可取样"), "doc.on.doc") {
+            ToolbarIconButton(String(localized: "复制取色点 \(index + 1) · ") + (value ?? String(localized: "不可取样")), "doc.on.doc") {
                 if active { PinColorCopy.sample(index, point).copy(in: session) }
             }.disabled(value == nil)
         }
@@ -304,7 +304,7 @@ struct PinInspector: View {
         }
         .buttonStyle(.plain).help(color.pinString(settings.format))
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityLabel("复制色块 \(i + 1) " + color.pinString(settings.format))
+        .accessibilityLabel(String(localized: "复制色块 \(i + 1) ") + color.pinString(settings.format))
     }
 
     private var palette: some View {
@@ -321,10 +321,10 @@ struct PinInspector: View {
                     Text("自动色板").tag(true)
                 }.labelsHidden().pickerStyle(.segmented)
                 Spacer(minLength: 0)
-                Button("复制 " + settings.format.rawValue, systemImage: "doc.on.doc") {
+                Button(String(localized: "复制 ") + settings.format.rawValue, systemImage: "doc.on.doc") {
                     if active { PinColorCopy.palette.copy(in: session) }
                 }.controlSize(.small).buttonStyle(.bordered).disabled(colors.isEmpty)
-                    .help("复制全部 " + settings.format.rawValue + " 色值")
+                    .help(String(localized: "复制全部 \(settings.format.rawValue) 色值"))
             }
             if settings.automatic {
                 HStack {
@@ -346,8 +346,8 @@ struct PinInspector: View {
             }
             GeometryReader { proxy in
                 if colors.isEmpty {
-                    let reason = session.choosingRegion ? "拖动贴图选择提色范围" : "没有可用颜色"
-                    Text(session.previewPending ? "正在准备颜色…" : reason)
+                    let reason = session.choosingRegion ? String(localized: "拖动贴图选择提色范围") : String(localized: "没有可用颜色")
+                    Text(session.previewPending ? String(localized: "正在准备颜色…") : reason)
                         .foregroundStyle(.secondary).font(.caption)
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary)
                 } else {
@@ -374,7 +374,7 @@ struct PinInspector: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.09)).allowsHitTesting(false))
             HStack {
-                Text(session.colorSource + " · " + (settings.automatic ? settings.region == nil ? "全图" : "选区" : "手选"))
+                Text(session.colorSource + " · " + (settings.automatic ? settings.region == nil ? String(localized: "全图") : String(localized: "选区") : String(localized: "手选")))
                 Spacer()
                 Text("\(colors.count) 色 · sRGB").monospacedDigit()
             }.font(.caption).foregroundStyle(.secondary)
@@ -384,7 +384,7 @@ struct PinInspector: View {
                 Button("复制色板图片") {
                     if active && session.canUseColors && !session.choosingRegion { session.copyPalette() }
                 }.disabled(colors.isEmpty)
-                ToolbarIconButton("另存色板 PNG", "square.and.arrow.down") {
+                ToolbarIconButton(String(localized: "另存色板 PNG"), "square.and.arrow.down") {
                     if active && session.canUseColors && !session.choosingRegion { session.exportPNG(palette: true) }
                 }.disabled(colors.isEmpty)
             }
@@ -434,7 +434,7 @@ struct PinLoupe: View {
             .frame(width: 132, height: 132).clipShape(Circle()).overlay(Circle().stroke(.white, lineWidth: 2))
             .shadow(radius: 6, y: 2)
             VStack(spacing: 2) {
-                Text(current?.hex ?? "不可取样").font(.system(.body, design: .monospaced, weight: .semibold))
+                Text(current?.hex ?? String(localized: "不可取样")).font(.system(.body, design: .monospaced, weight: .semibold))
                 // Keep the origin and all three channel positions fixed while
                 // moving between pixels with one- and three-digit components.
                 let channels = current?.bytes.map { String(format: "%3ld", $0) }.joined(separator: " ")
@@ -444,7 +444,7 @@ struct PinLoupe: View {
                 .floatingGlass(radius: 14, interactive: false)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(source + " · sRGB")
-                .accessibilityValue(current.map { $0.hex + "，" + $0.pinString(.rgb) } ?? "不可取样")
+                .accessibilityValue(current.map { $0.hex + "，" + $0.pinString(.rgb) } ?? String(localized: "不可取样"))
         }
     }
 }

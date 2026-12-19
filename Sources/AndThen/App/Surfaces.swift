@@ -7,10 +7,10 @@ enum EditorCloseChoice {
     @MainActor static func ask(_ title: String) -> Self {
         let alert = NSAlert()
         alert.messageText = title
-        alert.informativeText = "放弃修改后，未保存的内容将丢失。"
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "放弃修改")
+        alert.informativeText = String(localized: "放弃修改后，未保存的内容将丢失。")
+        alert.addButton(withTitle: String(localized: "保存"))
+        alert.addButton(withTitle: String(localized: "取消"))
+        alert.addButton(withTitle: String(localized: "放弃修改"))
         switch alert.runModal() {
         case .alertFirstButtonReturn: return .save
         case .alertThirdButtonReturn: return .discard

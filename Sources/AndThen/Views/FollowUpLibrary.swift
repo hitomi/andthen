@@ -27,7 +27,7 @@ struct FollowUpLibrary: View {
             }
         }
         .onChange(of: catalog.list.all, initial: true) { editor.reconcile() }
-        .alert("删除「\(deleting?.name ?? "")」？", isPresented: Binding(
+        .alert("删除「\(deleting?.displayName ?? "")」？", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), presenting: deleting) { item in
             Button("取消", role: .cancel) {}
@@ -80,11 +80,11 @@ struct FollowUpLibrary: View {
         switch item {
         case .ai(let template):
             let count = template.inputs(language: nil).count
-            return count > 0 ? "AI · \(count) 个参数" : "AI · " + template.inputSummary
+            return count > 0 ? String(localized: "AI · \(count) 个参数") : "AI · " + template.inputSummary
         case .script(let script):
-            guard script.enabled else { return "本地脚本 · 已停用" }
+            guard script.enabled else { return String(localized: "本地脚本 · 已停用") }
             let count = script.parameters?.count ?? 0
-            return count > 0 ? "脚本 · \(count) 个参数" : "本地脚本"
+            return count > 0 ? String(localized: "脚本 · \(count) 个参数") : String(localized: "本地脚本")
         }
     }
 
@@ -94,7 +94,7 @@ struct FollowUpLibrary: View {
                 .foregroundStyle(item.enabled ? Color.accentColor : Color.secondary)
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: item.name.isEmpty ? "未命名" : item.name).fontWeight(.medium)
+                Text(verbatim: item.displayName.isEmpty ? String(localized: "未命名") : item.displayName).fontWeight(.medium)
                 Text(subtitle(item))
                     .font(.caption).foregroundStyle(.secondary)
             }.lineLimit(1).truncationMode(.middle)
@@ -106,7 +106,7 @@ struct FollowUpLibrary: View {
         .padding(.vertical, 5).contentShape(Rectangle())
         .listRowSeparator(.hidden)
         .tag(item.id)
-        .help(item.name)
+        .help(item.displayName)
         .contextMenu {
             if !draft {
                 pin(item)
@@ -124,7 +124,7 @@ struct FollowUpLibrary: View {
 
     private func pin(_ item: FollowUpAction) -> some View {
         let pinned = catalog.list.toolbar.contains(item)
-        let label = pinned ? "从工具栏移除" : "固定到工具栏"
+        let label = pinned ? String(localized: "从工具栏移除") : String(localized: "固定到工具栏")
         return Button(label, systemImage: pinned ? "pin.fill" : "pin") {
             catalog.setPinned(item, !pinned)
         }.help(label).disabled(!item.enabled && !pinned)

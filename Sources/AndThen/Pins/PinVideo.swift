@@ -108,7 +108,7 @@ extension AVPlayer {
 
     private func failed() {
         close()
-        issue = "播放中断，请检查视频文件及所在磁盘。"
+        issue = String(localized: "播放中断，请检查视频文件及所在磁盘。")
     }
 
     func close() {
@@ -177,7 +177,7 @@ struct VideoControls: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            ToolbarIconButton(playback.playing ? "暂停" : "播放", playback.playing ? "pause.fill" : "play.fill") {
+            ToolbarIconButton(playback.playing ? String(localized: "暂停") : String(localized: "播放"), playback.playing ? "pause.fill" : "play.fill") {
                 playback.toggle()
             }
             if showsProgress {
@@ -192,12 +192,12 @@ struct VideoControls: View {
             }
             if !compact {
                 Text(time(scrub ?? playback.seconds)).font(.callout.monospacedDigit())
-                    .frame(width: 60).help("总时长 " + time(playback.duration))
+                    .frame(width: 60).help(String(localized: "总时长 ") + time(playback.duration))
             }
-            ToolbarIconButton(playback.muted ? "取消静音" : "静音", playback.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
+            ToolbarIconButton(playback.muted ? String(localized: "取消静音") : String(localized: "静音"), playback.muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
                 playback.toggleMute()
             }
-            ToolbarIconButton("循环播放", "repeat", selected: playback.looping) {
+            ToolbarIconButton(String(localized: "循环播放"), "repeat", selected: playback.looping) {
                 playback.looping.toggle()
             }
         }.disabled(playback.duration == 0)

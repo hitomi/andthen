@@ -84,7 +84,7 @@ extension WorkspaceTests {
             for replacement in ["other", "e\u{301}", nil] {
                 target.selectedText = "é"
                 target.duringURLRead = { [weak target] in target?.selectedText = replacement }
-                let input = w.templateShortcutInput(from: target)
+                let input = try w.runner.aiMaterial(w.input.shortcutSource(from: target))
                 XCTAssertNil(input.text)
                 XCTAssertNil(input.app)
                 XCTAssertNil(input.url)
@@ -101,7 +101,7 @@ extension WorkspaceTests {
             let target = SelectionDestination()
             w.input.mode = .selection
             w.input.current = ContentSource(value: PasteContent(text: "上一次"), origin: "划词", anchor: .zero)
-            let material = w.templateShortcutInput(from: target)
+            let material = try w.runner.aiMaterial(w.input.shortcutSource(from: target))
             XCTAssertEqual(material.text, "first light")
             XCTAssertEqual(material.app, "浏览器")
             XCTAssertEqual(material.url, "https://example.invalid/page")
@@ -118,7 +118,7 @@ extension WorkspaceTests {
             XCTAssertNil(panel.onDismiss)
             XCTAssertNil(panel.contentView)
             target.moveOnURLRead = true
-            let stale = w.templateShortcutInput(from: target)
+            let stale = try w.runner.aiMaterial(w.input.shortcutSource(from: target))
             XCTAssertNil(stale.text)
             XCTAssertNil(stale.url)
             XCTAssertNil(stale.app)
@@ -126,8 +126,8 @@ extension WorkspaceTests {
             target.isCurrent = true
             target.moveOnURLRead = false
             target.selectedText = nil
-            XCTAssertNil(w.templateShortcutInput(from: target).text)
-            XCTAssertNil(w.templateShortcutInput(from: nil).text)
+            XCTAssertNil(try w.runner.aiMaterial(w.input.shortcutSource(from: target)).text)
+            XCTAssertNil(try w.runner.aiMaterial(w.input.shortcutSource(from: nil)).text)
             XCTAssertEqual(board.changeCount, before)
             XCTAssertTrue(try w.store.items().isEmpty)
         }
@@ -145,7 +145,7 @@ extension WorkspaceTests {
             input.onAction = { _, _ in XCTFail("过期工具栏不得打开应用、改写剪贴板或调用模板") }
             let destination = try XCTUnwrap(ContentSuggestion.detect(link)?.destination)
             input.dispatch(.open(destination), old)
-            input.dispatch(.ai(nil), old)
+            input.dispatch(.chooseAI, old)
             input.dispatch(.copyText(link), old)
             input.dismissBubble(old, exclude: true)
             input.dismissBubble(old)

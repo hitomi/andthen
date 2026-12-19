@@ -27,8 +27,8 @@ struct PinMotionSettings: View {
     }
 
     private var speed: some View {
-        PinSpeedSlider(title: "默认速度", speed: $preferences.speed, reset: { preferences.speed = 1 },
-                       canReset: preferences.speed != 1, resetTitle: "恢复 1×")
+        PinSpeedSlider(title: String(localized: "默认速度"), speed: $preferences.speed, reset: { preferences.speed = 1 },
+                       canReset: preferences.speed != 1, resetTitle: String(localized: "恢复 1×"))
     }
 }
 
@@ -43,14 +43,14 @@ struct PinMotionControls: View {
                 session.setMotionMode(mode)
             })) {
                 ForEach(PinMotionMode.allCases, id: \.self) { mode in
-                    Label(mode.rawValue, systemImage: mode.symbol).tag(mode)
+                    Label(L10n.text(mode.rawValue), systemImage: mode.symbol).tag(mode)
                 }
             }.pickerStyle(.menu)
-            PinSpeedSlider(title: "移动速度", speed: Binding(
+            PinSpeedSlider(title: String(localized: "移动速度"), speed: Binding(
                 get: { session.motionSpeed },
                 set: { session.customMotionSpeed = $0 }),
                 reset: { session.customMotionSpeed = nil }, canReset: session.customMotionSpeed != nil,
-                resetTitle: "使用默认速度 " + PinSpeedSlider.label(preferences.speed))
+                resetTitle: String(localized: "使用默认速度 ") + PinSpeedSlider.label(preferences.speed))
             Text("按住 \(preferences.pauseKey.title) 暂停移动并临时解除穿透。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }

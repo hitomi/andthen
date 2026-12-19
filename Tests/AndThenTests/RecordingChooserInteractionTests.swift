@@ -134,3 +134,15 @@ import XCTest
         XCTAssertThrowsError(try checked.check())
     }
 }
+
+extension RecordingChooser {
+    init(desktop: FrozenDesktop, windowOwners: [CGWindowID: pid_t], windowNames: [CGWindowID: String],
+         cursor: CGPoint, folder: URL? = nil, draft: RecordingDraft? = nil,
+         onCancel: @escaping () -> Void, onStart: @escaping (RecordingPlan, URL) -> Void) {
+        let index = RecordingPreview.initialDisplay(at: cursor, in: desktop.screens)
+        let draft = draft ?? RecordingDraft(folder: folder ?? RecordingLocation.defaultFolder, screen: desktop.screens[index])
+        let setup = RecordingSetup(draft: draft, desktop: desktop, owners: windowOwners, initial: index)
+        let commands = RecordingCommands(.preview(setup, start: onStart, snapshot: { _ in XCTFail(); return false }))
+        self.init(desktop: desktop, setup: setup, windowNames: windowNames, commands: commands, onCancel: onCancel)
+    }
+}

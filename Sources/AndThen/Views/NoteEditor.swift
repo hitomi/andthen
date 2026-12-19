@@ -14,7 +14,7 @@ struct NoteEditor: View {
     }
 
     private var editor: VerbatimTextArea {
-        var result = VerbatimTextArea(text: content, label: "笔记", inset: .init(width: 4, height: 8),
+        var result = VerbatimTextArea(text: content, label: String(localized: "笔记"), inset: .init(width: 4, height: 8),
                                       fontSize: 16, composing: $composing)
         result.styleText = Self.style
         return result

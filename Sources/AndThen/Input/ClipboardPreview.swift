@@ -4,13 +4,14 @@ import SwiftUI
 struct ClipboardPreview: View {
     let item: LibraryItem
     let store: LibraryStore
+    let reader: any CaptureImageReading
     let event: UsageEvent?
     let plain: Bool
 
     var body: some View {
         Group {
             if item.imageID != nil {
-                ClipboardImagePreview(item: item, store: store)
+                ClipboardImagePreview(item: item, store: store, reader: reader)
                     .id(ClipboardImageRequest(item: item))
             } else if !item.filePaths.isEmpty {
                 ClipboardFilePreview(item: item).id(item.id)
@@ -37,7 +38,7 @@ struct ClipboardTextPreview: View {
     var height: CGFloat = 240
     var body: some View {
         if text.utf8.count > 16_384 {
-            VerbatimTextArea(text: .constant(text), readOnly: true, label: "剪贴板原文", inset: .zero)
+            VerbatimTextArea(text: .constant(text), readOnly: true, label: String(localized: "剪贴板原文"), inset: .zero)
                 .frame(height: height)
         } else {
             Text(verbatim: text).textSelection(.enabled).font(.body).lineSpacing(3)
@@ -78,6 +79,7 @@ struct ClipboardImageRequest: Hashable {
 private struct ClipboardImagePreview: View {
     let item: LibraryItem
     let store: LibraryStore
+    let reader: any CaptureImageReading
     @State private var image: CGImage?
     @State private var issue: String?
     @State private var includesCode = false
@@ -113,13 +115,13 @@ private struct ClipboardImagePreview: View {
                 let (preview, doc) = try await ClipboardImageRequest(item: item).load(from: store)
                 guard !Task.isCancelled else { return }
                 image = preview
-                let detected = (try? await VisionImageReader().detectQR(doc).isEmpty) == false
+                let detected = (try? await reader.detectQR(doc).isEmpty) == false
                 if !Task.isCancelled { includesCode = detected }
             } catch {
                 guard !Task.isCancelled else { return }
                 image = nil
                 if case InputFailure.unavailable = error {
-                    issue = "原件离线，请接回图片卷。"
+                    issue = String(localized: "原件离线，请接回图片卷。")
                 } else {
                     issue = error.localizedDescription
                 }
@@ -206,7 +208,7 @@ struct ClipboardFormattedPreview: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 formatted = result
-                if result == nil { unavailable = "仅预览纯文本，可选择粘贴原格式。" }
+                if result == nil { unavailable = String(localized: "仅预览纯文本，可选择粘贴原格式。") }
             } catch {
                 if !Task.isCancelled { unavailable = error.localizedDescription }
             }
@@ -246,7 +248,7 @@ private struct ClipboardRichTextArea: NSViewRepresentable {
         editor.isSelectable = true
         editor.isAutomaticLinkDetectionEnabled = false
         editor.layoutManager?.allowsNonContiguousLayout = true
-        editor.setAccessibilityLabel("剪贴板富文本")
+        editor.setAccessibilityLabel(String(localized: "剪贴板富文本"))
         editor.textStorage?.setAttributedString(NSAttributedString(content))
         editor.textColor = .textColor
         return scroll
