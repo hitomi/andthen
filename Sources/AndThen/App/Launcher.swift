@@ -9,6 +9,9 @@ import Darwin
             for _ in 0..<150 where kill(pid, 0) == 0 { usleep(100000) }
             if kill(pid, 0) == 0 { exit(1) }
         }
+        // Set the fallback before AppKit chooses a scroller style. Explicit
+        // system preferences (including always-visible scroll bars) still win.
+        UserDefaults.standard.register(defaults: ["AppleShowScrollBars": "WhenScrolling"])
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = Launcher()
