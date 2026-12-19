@@ -60,6 +60,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     private var savedDraftRevision: Int?
     private var updatingFrame = false
     private var draggingImage = false
+    private var clickedIcon = false
     private var motionFrame = CGRect.zero
     private var motionScreens: [PinScreen] = []
     private(set) var layoutRevision: UInt = 0
@@ -116,21 +117,31 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         panel.delegate = self
         panel.onClick = { [weak self] event in
             guard let self else { return false }
+            // A double-click on the icon must not immediately fold the
+            // restored image under the pointer.
+            if clickedIcon && event.clickCount == 2 { return true }
+            clickedIcon = state.folded
+            if clickedIcon {
+                // Let the icon's drag gesture receive the first click even
+                // when the original drag surface never made the panel key.
+                if !panel.isKeyWindow { panel.makeKey() }
+                return false
+            }
             if dismissedOutside { hover(true) }
-            if let playback, !state.folded {
+            if let playback {
                 let point = event.locationInWindow
                 if point.x > panel.frame.width - 24 && point.y < 24 { return false }
                 if playback.issue == nil || point.y > panel.frame.height - 24 {
-                    drag(with: event)
+                    handleDragAreaClick(event)
                     return true
                 }
             }
-            if state.text != nil && !state.folded {
+            if state.text != nil {
                 let point = event.locationInWindow
                 let bounds = CGRect(origin: .zero, size: panel.frame.size)
                 let resize = point.x > bounds.maxX - 22 && point.y < 22
                 if !resize && !bounds.insetBy(dx: 16, dy: 16).contains(point) {
-                    drag(with: event)
+                    handleDragAreaClick(event)
                     return true
                 }
             }
@@ -361,8 +372,18 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         if tools.isVisible { positionTools() }
     }
 
-    func drag(with event: NSEvent) {
+    // Only the existing drag surfaces opt in. Text selection, Markdown
+    // controls, video retry and resize handles keep their native clicks.
+    func handleDragAreaClick(_ event: NSEvent) {
+        guard !shutdownStarted, !state.folded else { return }
         dragEnd?.cancel()
+        if event.clickCount == 2, !sampling, !editing, !editingNote, !composingNote,
+           owner?.foldOnDoubleClick == true {
+            // A fast second press can arrive before the first drag's release poll.
+            if moving { endMotion() }
+            fold()
+            return
+        }
         draggingImage = document != nil
         beginMotion()
         panel.performDrag(with: event)

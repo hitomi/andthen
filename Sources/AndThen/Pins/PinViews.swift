@@ -350,7 +350,7 @@ final class PinImageView: NSView {
         regionStart = nil
         grab = nil
         if !session.sampling || event.modifierFlags.contains(.option) {
-            session.drag(with: event)
+            session.handleDragAreaClick(event)
             return
         }
         guard session.canUseColors, let raster, session.raster === raster else { return }

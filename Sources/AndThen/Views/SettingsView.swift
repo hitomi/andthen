@@ -232,6 +232,7 @@ struct GeneralSettings: View {
     let checkAccess: () -> Void
     let manageFollowUps: () -> Void
     @AppStorage(SettingsNotifications.enabled) private var notify = false
+    @AppStorage(PinController.doubleClickFoldKey) private var foldOnDoubleClick = true
     @State private var notificationIssue = ""
     @State private var requesting = false
     var body: some View {
@@ -262,6 +263,12 @@ struct GeneralSettings: View {
                     } else {
                         ApplicationList(title: "在以下应用中关闭气泡", ids: $prefs.ignoredSelections)
                     }
+                }
+            }
+            Section("贴窗") {
+                Toggle(isOn: $foldOnDoubleClick) {
+                    Text("双击贴窗折叠为图标")
+                    Text("双击图片、视频画面或贴文和笔记的边缘即可折叠。单击图标恢复。")
                 }
             }
             Section {

@@ -22,6 +22,9 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
     private var imageCount = 0
     let motionClock = PinMotionClock()
     let motionPreferences: PinMotionPreferences
+    static let doubleClickFoldKey = "pins.foldOnDoubleClick"
+    private let defaults: UserDefaults
+    var foldOnDoubleClick: Bool { defaults.object(forKey: Self.doubleClickFoldKey) as? Bool ?? true }
     private var screenUpdate: Task<Void, Never>?
     private var guides = [PinPanel]()
     var allowsAlignment: () -> Bool = { true }
@@ -36,6 +39,7 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
     var onMessage: ((String) -> Void)?
 
     init(store: LibraryStore, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         motionPreferences = PinMotionPreferences(defaults: defaults)
         recovery = PinRecovery(store: store)
         super.init()
