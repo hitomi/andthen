@@ -123,11 +123,13 @@ enum SettingsTab: String, CaseIterable {
 
     static func requestRecording(
         _ prefs: Preferences,
-        confirm: @MainActor () -> Bool = askAboutRecording
+        trial: Bool = false,
+        confirm: (@MainActor () -> Bool)? = nil
     ) {
         let defaults = prefs.defaults
         if !defaults.bool(forKey: acknowledged) {
-            guard confirm() else { return }
+            let accepted = confirm?() ?? (recordingPrompt(trial: trial).runModal() == .alertFirstButtonReturn)
+            guard accepted else { return }
             defaults.set(true, forKey: acknowledged)
         }
         prefs.record = true
@@ -147,14 +149,12 @@ enum SettingsTab: String, CaseIterable {
         defaults.set(true, forKey: "askedAboutHistory")
         return false
     }
-    private static func askAboutRecording() -> Bool {
-        recordingPrompt().runModal() == .alertFirstButtonReturn
-    }
-    private static func recordingPrompt() -> NSAlert {
+    private static func recordingPrompt(trial: Bool = false) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = String(localized: "自动记录剪贴板内容？")
-        alert.informativeText =
-            String(localized: "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。")
+        alert.informativeText = trial
+            ? String(localized: "普通复制会保存到临时资料库，可能包括文本、图片、富文本样式、文件名和完整路径。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。退出试用后不会自动接回资料库，系统可能清理临时文件。")
+            : String(localized: "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。")
         alert.addButton(withTitle: String(localized: "开启自动记录"))
         alert.addButton(withTitle: String(localized: "暂不开启"))
         return alert
@@ -184,7 +184,7 @@ struct SettingsView: View {
             switch route.tab {
             case .general:
                 GeneralSettings(
-                    prefs: prefs, enableHistory: workspace.enableHistory,
+                    prefs: prefs, trial: workspace.trial, enableHistory: workspace.enableHistory,
                     checkAccess: {
                         if workspace.permissions.check(.accessibility) == .unavailable {
                             workspace.openPermissions(.accessibility)
@@ -223,33 +223,49 @@ struct SettingsView: View {
 
 struct GeneralSettings: View {
     @ObservedObject var prefs: Preferences
+    var trial = false
     let enableHistory: () -> Void
     let checkAccess: () -> Void
     let manageFollowUps: () -> Void
     @AppStorage(SettingsNotifications.enabled) private var notify = false
     @AppStorage(PinController.doubleClickFoldKey) private var foldOnDoubleClick = true
     @State private var language: InterfaceLanguage?
-    @State private var notificationIssue = ""
+    @State private var feedback = ""
     @State private var requesting = false
     var body: some View {
         Form {
             Section {
-                Picker("界面语言", selection: Binding(
-                    get: { language ?? InterfaceLanguage.current(in: prefs.defaults) },
-                    set: { language = $0; $0.save(in: prefs.defaults) }
-                )) {
-                    Text("跟随系统").tag(InterfaceLanguage.system)
-                    Text(verbatim: "简体中文").tag(InterfaceLanguage.simplifiedChinese)
-                    Text(verbatim: "English").tag(InterfaceLanguage.english)
+                if trial {
+                    LabeledContent {
+                        Text(verbatim: Bundle.main.preferredLocalizations.first == "en" ? "English" : "简体中文")
+                    } label: {
+                        Text("界面语言")
+                        Text("试用期间沿用当前语言。使用正式资料库时可在这里更改。")
+                    }
+                } else {
+                    Picker(selection: Binding(
+                        get: { language ?? InterfaceLanguage.current(in: prefs.defaults) },
+                        set: { language = $0; $0.save(in: prefs.defaults) }
+                    )) {
+                        Text("跟随系统").tag(InterfaceLanguage.system)
+                        Text(verbatim: "简体中文").tag(InterfaceLanguage.simplifiedChinese)
+                        Text(verbatim: "English").tag(InterfaceLanguage.english)
+                    } label: {
+                        Text("界面语言")
+                        Text("下次启动时生效，不影响文字识别或翻译目标语言。")
+                    }
                 }
-                Text("下次启动时生效，不影响文字识别或翻译目标语言。").font(.callout).foregroundStyle(.secondary)
             }
             Section {
                 Toggle(isOn: Binding(get: { prefs.record }, set: {
                     if $0 { enableHistory() } else { prefs.record = false }
                 })) {
                     Text("自动记录剪贴板")
-                    Text("普通复制也会长期保存在本机。可在「隐私」中排除应用。")
+                    if trial {
+                        Text("复制内容仅存入临时资料库。请在退出试用前另存重要内容。")
+                    } else {
+                        Text("普通复制也会长期保存在本机。可在「隐私」中排除应用。")
+                    }
                 }
                 Toggle("选中文字时自动显示气泡", isOn: $prefs.bubble)
                     .onChange(of: prefs.bubble) { _, enabled in
@@ -265,10 +281,15 @@ struct GeneralSettings: View {
                         }.pickerStyle(.segmented).labelsHidden().fixedSize()
                     }
                     if prefs.selectionAppMode == .allowlist {
-                        ApplicationList(title: String(localized: "仅在以下应用中自动显示气泡"), ids: $prefs.allowedSelections,
-                                        emptyMessage: String(localized: "白名单为空，不会自动显示气泡"))
+                        ApplicationList(
+                            title: String(localized: "仅在以下应用中自动显示气泡"),
+                            emptyMessage: String(localized: "白名单为空，不会自动显示气泡"),
+                            ids: $prefs.allowedSelections, feedback: $feedback)
                     } else {
-                        ApplicationList(title: String(localized: "在以下应用中关闭气泡"), ids: $prefs.ignoredSelections)
+                        ApplicationList(
+                            title: String(localized: "在以下应用中关闭气泡"),
+                            emptyMessage: String(localized: "未排除任何应用"),
+                            ids: $prefs.ignoredSelections, feedback: $feedback)
                     }
                 }
             }
@@ -286,17 +307,17 @@ struct GeneralSettings: View {
                     .disabled(requesting)
             }
         }.formStyle(.grouped)
-            .floatingFeedback(notificationIssue, persistent: true) { notificationIssue = "" }
+            .floatingFeedback(feedback, persistent: true) { feedback = "" }
     }
 
     private func setNotifications(_ enabled: Bool) {
-        notificationIssue = ""
+        feedback = ""
         guard enabled else {
             notify = false
             return
         }
         guard Bundle.main.bundleIdentifier != nil else {
-            notificationIssue = String(localized: "请从应用程序中启动 AndThen 后再开启通知。")
+            feedback = String(localized: "请从应用程序中启动 AndThen 后再开启通知。")
             return
         }
         requesting = true
@@ -304,22 +325,31 @@ struct GeneralSettings: View {
             defer { requesting = false }
             do {
                 notify = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
-                if !notify { notificationIssue = String(localized: "请在「系统设置」的「通知」中允许 AndThen 发送通知。") }
-            } catch { notificationIssue = error.localizedDescription }
+                if !notify { feedback = String(localized: "请在「系统设置」的「通知」中允许 AndThen 发送通知。") }
+            } catch { feedback = error.localizedDescription }
         }
     }
 }
 
 private struct ApplicationList: View {
     let title: String
+    let emptyMessage: String
     @Binding var ids: Set<String>
-    var emptyMessage = String(localized: "未排除任何应用")
+    @Binding var feedback: String
     @State private var selection = Set<String>()
-    @State private var failed = false
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.callout).foregroundStyle(.secondary)
-            VStack(spacing: 0) {
+            HStack {
+                Text(ids.isEmpty ? emptyMessage : title).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if !ids.isEmpty {
+                    Button("移除", action: remove)
+                        .disabled(selection.isEmpty).help("移除所选应用").accessibilityLabel("移除所选应用")
+                }
+                Button("添加应用…", action: add)
+            }.controlSize(.small)
+            if !ids.isEmpty {
                 List(selection: $selection) {
                     ForEach(ids.sorted(), id: \.self) { id in
                         HStack(spacing: 6) {
@@ -330,7 +360,9 @@ private struct ApplicationList: View {
                             } else {
                                 Text(id)
                             }
-                        }.tag(id).help(id)
+                        }
+                        .lineLimit(1).truncationMode(.middle)
+                        .tag(id).help(id)
                             .contextMenu {
                                 Button("移除") {
                                     ids.remove(id)
@@ -338,23 +370,18 @@ private struct ApplicationList: View {
                                 }
                             }
                     }
-                }.listStyle(.plain).frame(height: 86)
-                    .overlay { if ids.isEmpty { Text(emptyMessage).font(.callout).foregroundStyle(.secondary) } }
-                    .onDeleteCommand(perform: remove)
-                Divider()
-                HStack(spacing: 2) {
-                    Button(action: add) { Image(systemName: "plus").frame(width: 26, height: 24) }
-                        .help("添加应用").accessibilityLabel("添加应用")
-                    Button(action: remove) { Image(systemName: "minus").frame(width: 26, height: 24) }
-                        .disabled(selection.isEmpty).help("移除所选应用").accessibilityLabel("移除所选应用")
-                    Spacer()
-                }.buttonStyle(.borderless).padding(.horizontal, 3).frame(height: 26)
-            }.background(.background, in: RoundedRectangle(cornerRadius: 7))
-                .clipShape(RoundedRectangle(cornerRadius: 7)).overlay(
-                    RoundedRectangle(cornerRadius: 7).stroke(.separator))
-            if failed { Text("部分应用没有可识别的标识符，未能添加。").font(.caption).foregroundStyle(.orange) }
+                }
+                .listStyle(.plain)
+                .frame(height: 8 + CGFloat(min(ids.count, 3)) * 26)
+                .accessibilityLabel(title)
+                .onDeleteCommand(perform: remove)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).stroke(.separator).allowsHitTesting(false) }
+            }
         }
+        .onChange(of: ids) { selection.formIntersection(ids) }
     }
+
     private func remove() {
         ids.subtract(selection)
         selection = []
@@ -367,7 +394,7 @@ private struct ApplicationList: View {
         panel.prompt = String(localized: "添加")
         guard panel.runModal() == .OK else { return }
         let added = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }
-        failed = added.count != panel.urls.count
+        feedback = added.count == panel.urls.count ? "" : String(localized: "部分应用没有可识别的标识符，未能添加。")
         ids.formUnion(added)
         selection = Set(added)
     }
@@ -496,6 +523,7 @@ struct PrivacySettings: View {
     @ObservedObject var permissions: Permissions
     let openGuide: () -> Void
     let resumeRecording: () -> Void
+    @State private var feedback = ""
     var body: some View {
         Form {
             Section {
@@ -508,13 +536,17 @@ struct PrivacySettings: View {
                 }
             }
             Section("剪贴板记录") {
-                ApplicationList(title: String(localized: "不记录以下应用的复制内容"), ids: $prefs.ignoredCopies)
-                    .onChange(of: prefs.ignoredCopies) { resumeRecording() }
+                ApplicationList(
+                    title: String(localized: "不记录以下应用的复制内容"),
+                    emptyMessage: String(localized: "未排除任何应用"),
+                    ids: $prefs.ignoredCopies, feedback: $feedback)
+                .onChange(of: prefs.ignoredCopies) { resumeRecording() }
                 Text("专用复制仍可临时处理本次输入。主动发送的 AI 请求仍会保留历史。划词气泡请在「通用」中单独设置。")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }.formStyle(.grouped)
+            .floatingFeedback(feedback, persistent: true) { feedback = "" }
             .task { await permissions.monitor() }
     }
 }

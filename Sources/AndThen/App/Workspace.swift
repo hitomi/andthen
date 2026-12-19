@@ -360,7 +360,7 @@ import SwiftUI
             openPermissions(.paste)
             return
         }
-        SettingsNotifications.requestRecording(prefs)
+        SettingsNotifications.requestRecording(prefs, trial: trial)
         if prefs.record {
             clipboard.resumeRecording()
             _ = permissions.check(.paste)

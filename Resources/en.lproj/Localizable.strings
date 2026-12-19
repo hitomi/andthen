@@ -1587,7 +1587,7 @@
 "「%@」不可用。" = "“%@” is unavailable.";
 "上次使用 %@" = "Last used %@";
 "下次启动" = "Next Launch";
-"下次启动时生效，不影响文字识别或翻译目标语言。" = "Takes effect next launch. OCR and translation language stay the same.";
+"下次启动时生效，不影响文字识别或翻译目标语言。" = "Applies on relaunch. OCR and translation are unchanged.";
 "下次启动的 OCR" = "OCR on Next Launch";
 "不变" = "Unchanged";
 "不可用" = "Unavailable";
@@ -1600,9 +1600,9 @@
 "仅在准备录屏和录制期间生效，截图直接保存到资料库。" = "Available during setup and recording. Snapshots go directly to the library.";
 "全局快捷键" = "Global Shortcuts";
 "全文检索" = "Full-Text Search";
-"划词气泡的应用范围" = "Show Selection Bubble In";
+"划词气泡的应用范围" = "Selection Bubble Rules";
 "剪贴板记录" = "Clipboard History";
-"双击图片、视频画面或贴文和笔记的边缘即可折叠。单击图标恢复。" = "Double-click an image, video, or the edge of a text or note pin to collapse it. Click its icon to restore.";
+"双击图片、视频画面或贴文和笔记的边缘即可折叠。单击图标恢复。" = "Double-click an image, a video, or the edge of a text or note pin. Click the icon to restore it.";
 "双击贴窗折叠为图标" = "Double-click a pin to collapse it to an icon";
 "后台录屏或 AI 回答完成时通知我" = "Notify me when a background recording or AI answer finishes";
 "图片卷" = "Image Volume";
@@ -1624,6 +1624,9 @@
 "按住暂停键时，所有贴窗暂停移动并临时解除鼠标穿透。单独调过速度的贴窗保留自己的速度。" = "Hold the pause key to stop all pins and disable click-through temporarily. Custom pin speeds are preserved.";
 "撤销更改" = "Revert Changes";
 "普通复制也会保存到本机，直到你主动删除。文本、图片、富文本样式、文件名和完整路径可能保留在资料库及备份中。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。暂停不会清除已有历史。" = "Ordinary copies are saved on this Mac until you delete them. Text, images, formatting, file names, and full paths may remain in the library and backups. AndThen skips sensitive items it can identify.\n\nPause anytime or exclude apps in Privacy. Pausing keeps existing history.";
+"普通复制会保存到临时资料库，可能包括文本、图片、富文本样式、文件名和完整路径。AndThen 会跳过可识别的敏感内容。\n\n可随时暂停，或在「隐私」中排除应用。退出试用后不会自动接回资料库，系统可能清理临时文件。" = "Ordinary copies go to the temporary library. They may include text, images, rich text formatting, file names, and full paths. AndThen skips sensitive items it can identify.\n\nPause anytime or exclude apps in Privacy. The library won’t reopen automatically after the trial. macOS may remove temporary files.";
+"试用期间沿用当前语言。使用正式资料库时可在这里更改。" = "You can change the language here when using your regular library.";
+"复制内容仅存入临时资料库。请在退出试用前另存重要内容。" = "Copies go to the temporary library. Save important items before leaving the trial.";
 "普通复制也会长期保存在本机。可在「隐私」中排除应用。" = "Ordinary copies are kept on this Mac until you delete them. Exclude apps in Privacy.";
 "暂不开启" = "Not Now";
 "未保存「%@」。" = "Couldn’t save “%@”. ";
@@ -1633,12 +1636,12 @@
 "本次启动时「%@」也未通过检查。" = "“%@” also failed verification on startup. ";
 "本次启动未启用 OCR。仍可保存图片、查找已有文字和识别二维码。" = "OCR is off this session. You can still save images, search existing text, and read QR codes.";
 "添加" = "Add";
-"添加应用" = "Add App";
+"添加应用…" = "Add App…";
 "点按后录入组合键，按 Delete 清除，Esc 取消。" = "Click and press a shortcut. Delete to clear, Esc to cancel.";
 "现在重启 AndThen？" = "Restart AndThen now?";
 "界面语言" = "App Language";
 "白名单" = "Allow List";
-"白名单为空，不会自动显示气泡" = "No apps allowed. The bubble won’t appear automatically.";
+"白名单为空，不会自动显示气泡" = "The bubble stays hidden while this list is empty.";
 "相邻字符索引" = "Bigram Index";
 "移除所选应用" = "Remove Selected Apps";
 "稍后重启" = "Restart Later";
