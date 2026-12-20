@@ -439,6 +439,7 @@ struct PinTools: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             actions(.full)
+                .environment(\.toolbarButtonWidth, session.document == nil ? 30 : 28)
             actions(.compact)
             actions(.narrow)
         }
@@ -449,14 +450,11 @@ struct PinTools: View {
         .accessibilityLabel(session.playback != nil ? "视频贴窗工具" : session.document == nil ? "贴文工具" : "贴图工具")
     }
 
-    private var separator: some View {
-        Divider().frame(height: 16).padding(.horizontal, 1)
-    }
-
     private func actions(_ layout: Layout) -> some View {
-        HStack(spacing: 1) {
+        let fullImage = layout == .full && session.document != nil
+        return HStack(spacing: fullImage ? 0 : 1) {
             ToolbarIconButton(String(localized: "折叠为图标"), "minus") { session.fold() }
-            separator
+            Divider().frame(height: 16).padding(.horizontal, 1)
             if let playback = session.playback {
                 VideoControls(playback: playback, compact: layout != .full)
             } else if session.document != nil {
@@ -472,7 +470,7 @@ struct PinTools: View {
                     }
                     ToolbarIconButton(String(localized: "识别文字"), "text.viewfinder", action: recognizeText)
                     QRButton(detected: !session.editing && session.containsQR == true, action: code)
-                    separator
+                    Divider().frame(height: 16)
                 }
                 if layout != .narrow { ToolbarIconButton(String(localized: "复制图片"), "doc.on.doc", action: copy) }
             } else if session.state.text != nil {
