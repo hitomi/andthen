@@ -1,6 +1,6 @@
 # AndThen
 
-**macOS 26+ · 0.1.0 候选版（构建 2） · [MIT 许可证](LICENSE)**
+**macOS 26+ · 0.1.0 候选版（构建 3） · [MIT 许可证](LICENSE)**
 
 AndThen 把截图、剪贴板和选中文字接到同一套工具上。你可以截下一个窗口，标注后贴在屏幕边缘做参考，也可以把复制的文字变成待办笔记，或用 AI 翻译选中的一段话。资料库集中查找原图、笔记、复制事件、录屏和对话。
 
@@ -10,12 +10,12 @@ AndThen 把截图、剪贴板和选中文字接到同一套工具上。你可以
 
 从 [GitHub Releases](https://github.com/hitomi/andthen/releases) 下载同一版本的 `AndThen-…-macOS-universal.zip` 和 `.zip.sha256`。通用包支持 Apple Silicon 和 Intel。标为 Pre-release 的版本适合试用。
 
-在下载目录打开终端。以下示例使用 `v0.1.0-rc.2`，其他版本请替换标签。先检查压缩包，再解压到新目录并验证签名。
+在下载目录打开终端。以下示例使用 `v0.1.0-rc.3`，其他版本请替换标签。先检查压缩包，再解压到新目录并验证签名。
 
 ```sh
 (
   set -e
-  tag=v0.1.0-rc.2
+  tag=v0.1.0-rc.3
   zip="AndThen-$tag-macOS-universal.zip"
   shasum -a 256 -c "$zip.sha256"
   folder="$(mktemp -d ./AndThen.XXXXXXXX)"
