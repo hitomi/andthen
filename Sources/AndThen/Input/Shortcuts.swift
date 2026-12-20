@@ -59,6 +59,7 @@ enum GlobalAction: String, CaseIterable {
     var label: String { L10n.text(rawValue) }
     case capture = "截图"
     case special = "专用复制"
+    case peek = "剪贴板快览"
     case paste = "快速粘贴"
     case cycle = "循环选择"
     case previous = "截取上次区域"
@@ -71,6 +72,7 @@ enum GlobalAction: String, CaseIterable {
     static let defaults: [String: Shortcut] = [
         capture.rawValue: Shortcut(kVK_ANSI_A, optionKey | shiftKey),
         special.rawValue: Shortcut(kVK_ANSI_C, optionKey | cmdKey),
+        peek.rawValue: Shortcut(kVK_ANSI_V, optionKey | shiftKey),
         paste.rawValue: Shortcut(kVK_ANSI_V, optionKey | cmdKey),
     ]
     static let defaultCycle = Shortcut(kVK_ANSI_V, optionKey)

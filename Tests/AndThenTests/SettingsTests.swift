@@ -57,6 +57,8 @@ final class SettingsTests: XCTestCase {
     func testIndependentExclusionListsPersistAndRespectPause() throws {
         try isolated { defaults in
             let prefs = Preferences(defaults)
+            XCTAssertFalse(prefs.copyHint)
+            prefs.copyHint = true
             prefs.ignoredCopies.insert("org.example.chat")
             prefs.ignoredSelections.insert("org.example.editor")
             prefs.bubble = true
@@ -68,6 +70,7 @@ final class SettingsTests: XCTestCase {
             XCTAssertEqual(resumed.ignoredSelections, ["org.example.editor"])
             resumed.record = false
             XCTAssertFalse(resumed.allowed("org.example.editor"))
+            XCTAssertTrue(resumed.copyHint)
             XCTAssertTrue(resumed.bubble)
         }
     }
@@ -124,7 +127,7 @@ final class SettingsTests: XCTestCase {
 
     func testGlobalShortcutDefaultsAndReservedEditingKeys() {
         XCTAssertEqual(
-            GlobalAction.defaults.mapValues(\.description), ["截图": "⌥⇧A", "专用复制": "⌥⌘C", "快速粘贴": "⌥⌘V"])
+            GlobalAction.defaults.mapValues(\.description), ["截图": "⌥⇧A", "专用复制": "⌥⌘C", "剪贴板快览": "⌥⇧V", "快速粘贴": "⌥⌘V"])
         XCTAssertTrue(GlobalAction.defaults.values.allSatisfy(\.valid))
         XCTAssertNil(GlobalAction.defaults[GlobalAction.cycle.rawValue])
         XCTAssertTrue(GlobalAction.defaultCycle.valid)

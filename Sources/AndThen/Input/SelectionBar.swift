@@ -71,6 +71,7 @@ struct SelectionBar: View {
     let choices: FollowUpList
     let availableWidth: CGFloat
     private let special: Bool
+    private let peek: Bool
     private let suggestion: ContentSuggestion?
     private let preview: String
     @State private var expanded = false
@@ -80,6 +81,7 @@ struct SelectionBar: View {
         self.source = source
         self.availableWidth = availableWidth
         special = input.mode == .special
+        peek = input.mode == .peek
         let detected = source.value.isText ? ContentSuggestion.detect(source.value.text) : nil
         let list = choices.map { FollowUpList(toolbar: $0) } ?? input.followUps
         self.choices = list.applicable(to: source.value, suggestion: detected)
@@ -155,7 +157,7 @@ struct SelectionBar: View {
             if suggestion?.destination != nil { Button("复制地址") { act(.copyText(source.value.text)) } }
             if case .rgb = suggestion { Button("复制 HEX") { act(.copyText(source.value.text)) } }
             if source.value.image != nil {
-                Button("识别文字") { act(.ocr) }
+                if !peek || !recommendations { Button("识别文字") { act(.ocr) } }
                 if !recommendations { Button("识别二维码") { act(.qr) } }
             }
             if source.value.files.isEmpty {
@@ -195,7 +197,10 @@ struct SelectionBar: View {
                     Circle().fill(Color(nsColor: color)).frame(width: 15, height: 15)
                 }
                 ContentChoices(value: source.value, suggestion: suggestion, action: act)
-                if source.value.image != nil { symbol(String(localized: "识别二维码"), "qrcode.viewfinder") { act(.qr) } }
+                if source.value.image != nil {
+                    if peek { symbol(String(localized: "识别文字"), "text.viewfinder") { act(.ocr) } }
+                    symbol(String(localized: "识别二维码"), "qrcode.viewfinder") { act(.qr) }
+                }
             }
             let buttons = FollowUpButtons(input: input, list: choices, shown: shown) { action in { act(action) } }
             if shown > 0 && !choices.toolbar.isEmpty {

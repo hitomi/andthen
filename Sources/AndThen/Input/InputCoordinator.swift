@@ -140,7 +140,7 @@ struct ContentSource {
 }
 
 @MainActor final class InputCoordinator: ObservableObject {
-    enum Mode { case none, quick, cycle, history, selection, special }
+    enum Mode { case none, quick, cycle, history, selection, special, peek }
     let engine: ClipboardEngine
     let prefs: Preferences
     let notice: MessageBar
@@ -151,6 +151,7 @@ struct ContentSource {
     @Published private(set) var historyNeedsAccessibility = false
     var onAction: ((ContentAction, ContentSource) -> Void)?
     var onWillShowBubble: (() -> Void)?
+    var reservedCorner: () -> CGRect? = { nil }
     var onPointerDown: ((NSWindow?) -> Void)?
     var pinCount: ((Set<UUID>) -> Int)?
     var preservePins: ((Set<UUID>) throws -> Void)?
@@ -159,8 +160,11 @@ struct ContentSource {
     var targetLanguage: () -> String? = { nil }
     var templateDestination: (UUID) -> String? = { _ in nil }
     private let popup = ToolPanel(key: true)
+    private(set) var peekPages: ClipboardPeek?
     private let bubble = ToolPanel()
     private let progress = ToolPanel()
+    private let hint = ClipboardHintPanel()
+    private var hintPreference: AnyCancellable?
     private var monitors: [Any] = []
     private var keyMonitor: Any?
     private var pointerMonitor: Any?
@@ -488,6 +492,20 @@ struct ContentSource {
                 }
             }
         accessibilityChanged()
+        hintPreference = prefs.$copyHint.removeDuplicates()
+            .combineLatest(prefs.$record.removeDuplicates(), prefs.$ignoredCopies.removeDuplicates())
+            .sink { [weak engine] enabled, recording, _ in
+                engine?.configureHints(enabled: enabled && recording)
+            }
+        engine.dismissHint = { [weak hint] in hint?.dismiss() }
+        engine.onHint = { [weak self] content, generation in
+            guard let self else { return }
+            hint.show(content, avoiding: reservedCorner()) { [weak self] in
+                guard let self, engine.canOpenHint(generation) else { return }
+                if mode == .peek { close() }
+                peek()
+            }
+        }
         engine.didCopy = { [weak self] in
             guard let self else { return }
             cancelSelection()
@@ -533,6 +551,10 @@ struct ContentSource {
     }
     func stop() {
         screenChanges = nil
+        hintPreference = nil
+        engine.onHint = nil
+        engine.dismissHint = nil
+        hint.dismiss()
         bubblePreference = nil
         accessibilityChanged()
         monitors.forEach { NSEvent.removeMonitor($0) }
@@ -545,6 +567,7 @@ struct ContentSource {
     }
 
     func screenLayoutChanged() {
+        hint.dismiss()
         // A mouse release in the new coordinate space cannot complete an old
         // selection. Do not infer a replacement destination from the pointer.
         cancelSelection()
@@ -553,6 +576,8 @@ struct ContentSource {
             if copying { generation += 1 }
         case .history:
             break
+        case .peek:
+            close()
         case .quick, .cycle:
             guard let target, target.isCurrent else { close(); return }
             anchor = target.anchor
@@ -606,7 +631,7 @@ struct ContentSource {
                     historyNeedsAccessibility = !t.isLocal && !AppControl.allowed(t.bundle)
                     if historyNeedsAccessibility { blockedApplication = t.app }
                 }
-            case .none: break
+            case .none, .peek: break
             }
         }
         if let t = sequenceTarget {
@@ -781,6 +806,8 @@ struct ContentSource {
         generation += 1
         cancelSelection()
         guard mode != .none || target != nil else { return }
+        peekPages?.cancel()
+        peekPages = nil
         let transient = mode == .selection || mode == .special
         bubble.orderOut(nil)
         bubble.contentView = nil
@@ -827,6 +854,27 @@ struct ContentSource {
         nextPage()
         selected = snapshot.first?.id
     }
+
+    func peek(present: Bool = true) {
+        hint.dismiss()
+        let dismiss = mode == .peek
+        close()
+        guard !dismiss else { return }
+        let point = NSEvent.mouseLocation
+        let rect = CGRect(origin: point, size: .zero)
+        do {
+            let pages = try ClipboardPeek(engine: engine, anchor: rect)
+            onWillShowBubble?()
+            peekPages = pages
+            mode = .peek
+            guard present else { return }
+            let width = max(1, min(380, (Placement.screen(near: point)?.visibleFrame.width ?? 400) - 16))
+            popup.show(ClipboardPeekView(input: self, pages: pages, width: width), near: rect, centered: true)
+            popup.makeFirstResponder(nil)
+        } catch is CancellationError {
+        } catch { notice.show(error.localizedDescription) }
+    }
+
     func quick(cycle: Shortcut? = nil) {
         if mode == .cycle, let cycle {
             if self.cycle?.binding == cycle { step(1) }
@@ -1164,6 +1212,16 @@ struct ContentSource {
         handle(e, marked: hasMarkedText)
     }
     func handle(_ e: NSEvent, marked: Bool) -> Bool {
+        if mode == .peek, !marked {
+            if e.keyCode == kVK_Escape { close(); return true }
+            guard e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return false }
+            switch Int(e.keyCode) {
+            case kVK_LeftArrow: peekPages?.move(-1)
+            case kVK_RightArrow: peekPages?.move(1)
+            default: return false
+            }
+            return true
+        }
         guard mode == .quick || mode == .history || mode == .cycle, !marked else { return false }
         if e.keyCode == kVK_Escape {
             if e.isARepeat { return true }
@@ -1370,7 +1428,26 @@ struct ContentSource {
         } catch { failure = error.localizedDescription }
     }
     func dispatch(_ action: ContentAction, _ source: ContentSource) {
-        if source.anchor != nil {
+        if mode == .peek {
+            guard peekPages?.source?.id == source.id else { return }
+            if let item = source.item {
+                do {
+                    guard try store.isCurrentClipboardItem(id: item.id, version: item.version) else {
+                        throw InputFailure.deleted
+                    }
+                    if case .copy = action {
+                        try engine.send(source.value, from: item, to: nil)
+                        close()
+                        notice.show(String(localized: "已复制"))
+                        return
+                    }
+                } catch {
+                    close()
+                    notice.show(error.localizedDescription)
+                    return
+                }
+            }
+        } else if source.anchor != nil {
             guard ownsBubble(source) else { return }
             guard let target, target.isCurrent,
                 mode == .special

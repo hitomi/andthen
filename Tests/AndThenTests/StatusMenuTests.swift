@@ -29,7 +29,7 @@ extension WorkspaceTests {
             let more = try XCTUnwrap(menu.item(withTitle: "更多工具")?.submenu)
             XCTAssertEqual(self.titles(pins), ["贴出当前剪贴板", "贴视频…", "显示或隐藏全部贴窗", "管理贴窗"])
             XCTAssertEqual(self.titles(more), [
-                "截取上次区域", "专用复制", "快速粘贴", "生成二维码…", "后续操作", "AI 调用历史", "权限与访问…",
+                "截取上次区域", "专用复制", "剪贴板快览", "快速粘贴", "生成二维码…", "后续操作", "AI 调用历史", "权限与访问…",
             ])
             for group in [menu, pins, more] {
                 group.update()
@@ -89,6 +89,7 @@ extension WorkspaceTests {
             XCTAssertTrue(self.titles(menu).contains { $0.hasPrefix("截图") && $0.hasSuffix("⌥⇧A") })
             let more = try XCTUnwrap(menu.item(withTitle: "更多工具")?.submenu)
             XCTAssertNotNil(more.item(withTitle: "在访达中查看临时资料库"))
+            XCTAssertTrue(self.titles(more).contains { $0.hasPrefix("剪贴板快览") && $0.hasSuffix("⌥⇧V") })
             XCTAssertTrue(self.titles(more).contains { $0.hasPrefix("快速粘贴") && $0.hasSuffix("⌥⌘V") })
             trial.keys.assign(GlobalAction.paste.rawValue, nil)
             launcher.populateStatusMenu(menu, workspace: trial, recording: .idle, warning: false)

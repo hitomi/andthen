@@ -199,6 +199,7 @@ enum SelectionAppMode: String {
 @MainActor final class Preferences: ObservableObject {
     let defaults: UserDefaults
     @Published var record: Bool { didSet { defaults.set(record, forKey: "record") } }
+    @Published var copyHint: Bool { didSet { defaults.set(copyHint, forKey: "copyHint") } }
     @Published var bubble: Bool { didSet { defaults.set(bubble, forKey: "bubble") } }
     @Published var ignoredCopies: Set<String> {
         didSet { defaults.set(Array(ignoredCopies), forKey: "ignoredCopies") }
@@ -219,6 +220,7 @@ enum SelectionAppMode: String {
     init(_ defaults: UserDefaults = .standard, recognitionProbe: RecognitionSettings.Probe? = nil) {
         self.defaults = defaults
         record = defaults.bool(forKey: "record")
+        copyHint = defaults.bool(forKey: "copyHint")
         bubble = defaults.bool(forKey: "bubble")
         ignoredCopies = Set(defaults.stringArray(forKey: "ignoredCopies") ?? [])
         ignoredSelections = Set(defaults.stringArray(forKey: "ignoredSelections") ?? [])
@@ -227,6 +229,7 @@ enum SelectionAppMode: String {
         recognition = RecognitionSettings(defaults: defaults, probe: recognitionProbe)
     }
     func allowed(_ bundle: String?) -> Bool { record && !ignoredCopies.contains(bundle ?? "") }
+
 
     func allowsSelection(in bundle: String?) -> Bool {
         guard bubble else { return false }

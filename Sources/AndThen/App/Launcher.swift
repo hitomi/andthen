@@ -209,6 +209,7 @@ import Darwin
         let more = submenu(String(localized: "更多工具"), "ellipsis.circle")
         key(.previous, "rectangle.dashed", to: more)
         key(.special, "doc.on.doc", to: more)
+        key(.peek, "clipboard.fill", to: more)
         key(.paste, "clipboard", to: more)
         add(String(localized: "生成二维码…"), "qrcode", to: more) { w.generate() }
         more.addItem(.separator())

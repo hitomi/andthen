@@ -14,15 +14,16 @@ extension LibraryStore {
 
     private func imageClipboardKey(_ id: String) -> String { "image:" + id }
 
-    /// The board already supplied the pixels. Read only the markup for this
-    /// exact clipboard image, even when its volume is disconnected.
-    func clipboardImageMarkup(for image: Data) throws -> Data? {
-        let key = imageClipboardKey(LibraryDigest.hash(image))
+    /// Match the board without fetching the original or its history. The
+    /// sealed regions remain available even with an offline image volume.
+    func clipboardMatch(text: String, files: [String], image: Data?) throws -> (id: UUID, markup: Data?)? {
+        let item = LibraryItem(kind: .clipboard, text: text, imageID: image.map { LibraryDigest.hash($0) }, filePaths: files)
+        let key = try clipboardKey(item)
         return try locked {
             try db.rows("""
-                SELECT a.bytes FROM records r JOIN attachments a ON a.item=r.id
-                WHERE r.fingerprint=? AND r.kind='clipboard' AND a.slot=1
-                """, [.text(key)]) { $0.data(0) }.first
+                SELECT r.id,a.bytes FROM records r LEFT JOIN attachments a ON a.item=r.id AND a.slot=1
+                WHERE r.fingerprint=? AND r.kind='clipboard'
+                """, [.text(key)]) { (try $0.uuid(0), $0.isNull(1) ? nil : $0.data(1)) }.first
         }
     }
 

@@ -24,7 +24,7 @@ enum SettingsTab: String, CaseIterable {
 
     var height: CGFloat {
         switch self {
-        case .general: 518
+        case .general: 576
         case .shortcuts: 566
         case .capture: 504
         case .ai: 478
@@ -267,6 +267,12 @@ struct GeneralSettings: View {
                         Text("普通复制也会长期保存在本机。可在「隐私」中排除应用。")
                     }
                 }
+                Toggle(isOn: $prefs.copyHint) {
+                    Text("复制后显示快览气泡")
+                    Text("点按右下角的图标或图片缩略图打开快览。")
+                }
+                .padding(.leading, 20)
+                .disabled(!prefs.record)
                 Toggle("选中文字时自动显示气泡", isOn: $prefs.bubble)
                     .onChange(of: prefs.bubble) { _, enabled in
                         if enabled { checkAccess() }
@@ -479,7 +485,7 @@ private struct ShortcutSettings: View {
                     Button("取消", role: .cancel) {}
                     Button("恢复默认") { keys.reset() }
                 } message: {
-                    Text("恢复截图、专用复制和快速粘贴的默认组合，清除额外操作和后续操作的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。")
+                    Text("恢复截图、专用复制、剪贴板快览和快速粘贴的默认组合，清除额外操作和后续操作的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。")
                 }
         }
     }

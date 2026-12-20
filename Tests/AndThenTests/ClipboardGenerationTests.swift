@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import XCTest
 
 @testable import AndThen
@@ -27,7 +28,7 @@ import XCTest
     var isCurrent: Bool { focus() }
     var onCopy: () throws -> Void = {}
     func validate() throws {}
-    func send(_ key: Int) throws { try onCopy() }
+    func send(_ key: Int) throws { if key == kVK_ANSI_C { try onCopy() } }
 }
 
 @MainActor final class ClipboardGenerationTests: XCTestCase {
@@ -37,6 +38,79 @@ import XCTest
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         engine.allowed = { _ in true }
         return engine
+    }
+
+    func testCopyHintsRespectExclusionsAndClipboardChanges() throws {
+        let board = GenerationBoard()
+        let engine = try engine(board)
+        engine.allowed = { $0 != "excluded" }
+        var hints = [(ClipboardHint, Int)]()
+        engine.onHint = { hints.append(($0, $1)) }
+        func poll(_ app: String = "app", secure: Bool = false) {
+            engine.poll { (app, "Source", secure, { _ in (false, nil) }) }
+        }
+        try board.write(PasteContent(text: "before enabling"))
+        engine.configureHints(enabled: true)
+        poll()
+        try board.write(PasteContent(text: "excluded"))
+        poll("excluded")
+        try board.write(PasteContent(text: "secure"))
+        poll(secure: true)
+        board.sourceMarker = "excluded"
+        try board.write(PasteContent(text: "excluded marker"))
+        poll()
+        XCTAssertTrue(hints.isEmpty)
+        board.sourceMarker = nil
+        try board.write(PasteContent(text: "new text"))
+        poll()
+        poll()
+        XCTAssertEqual(hints.count, 1)
+        let (text, first) = try XCTUnwrap(hints.first)
+        guard case .text = text else { return XCTFail("Expected text hint") }
+        XCTAssertTrue(engine.canOpenHint(first))
+        let png = try QRArtwork(text: "hint", side: 360).png
+        try board.write(PasteContent(image: png))
+        XCTAssertFalse(engine.canOpenHint(first))
+        poll()
+        XCTAssertEqual(hints.count, 2)
+        let (image, second) = try XCTUnwrap(hints.last)
+        guard case .image(let bytes) = image else { return XCTFail("Expected image hint") }
+        XCTAssertEqual(bytes, png)
+        XCTAssertTrue(engine.canOpenHint(second))
+        engine.configureHints(enabled: false)
+        XCTAssertFalse(engine.canOpenHint(second))
+        engine.stop()
+        XCTAssertEqual(try engine.store.clipboardIDs().count, 3)
+    }
+
+    func testOnlyPassiveCopiesOfferHints() async throws {
+        let board = GenerationBoard()
+        let engine = try engine(board)
+        defer { engine.stop() }
+        engine.configureHints(enabled: true)
+        var hints = 0
+        engine.onHint = { _, _ in hints += 1 }
+        func poll() { engine.poll { ("app", "Source", false, { _ in (false, nil) }) } }
+        let target = GenerationSource()
+        target.onCopy = { try board.write(PasteContent(text: "special")) }
+        _ = try await engine.special(from: target)
+        poll()
+        try engine.copySelection(ContentSource(value: PasteContent(text: "selection"), origin: "划词"), from: target)
+        poll()
+        try engine.copyText("recognition result")
+        poll()
+        let png = try QRArtwork(text: "copy", side: 360).png
+        try engine.copyImage(CaptureDocument(original: png, composite: png))
+        poll()
+        let row = try engine.store.addClipboard(LibraryItem(kind: .clipboard, text: "paste"))
+        try engine.send(PasteContent(text: row.text), from: row, to: target)
+        poll()
+        try engine.send(PasteContent(text: row.text), from: row, to: nil)
+        poll()
+        XCTAssertEqual(hints, 0)
+        try board.write(PasteContent(text: "external"))
+        poll()
+        XCTAssertEqual(hints, 1)
     }
 
     func testOwnWriteDuringSpecialCopyCannotBeClaimedByOtherApplication() async throws {

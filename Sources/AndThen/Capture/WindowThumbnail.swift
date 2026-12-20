@@ -4,6 +4,7 @@ import AppKit
 /// independent of the selection panels and of the saved library record.
 @MainActor final class WindowThumbnail {
     private(set) var panel: NSPanel?
+    private(set) var destination: CGRect?
     private var lifetime: Task<Void, Never>?
     private var open: (() -> Void)?
 
@@ -21,6 +22,7 @@ import AppKit
         dismiss()
         guard let screen = NSScreen.screens.first(where: { $0.frame == display.frame }) ?? NSScreen.main else { return }
         let target = Self.placement(image: image.captureSize, in: screen.visibleFrame)
+        destination = target
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let panel = NSPanel(contentRect: target, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
@@ -98,5 +100,6 @@ import AppKit
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
+        destination = nil
     }
 }

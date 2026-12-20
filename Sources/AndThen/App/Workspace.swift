@@ -177,6 +177,7 @@ import SwiftUI
             return ai.settings.destinationLabel(for: template)
         }
         input.onAction = { [weak self] in self?.process($0, source: $1) }
+        input.reservedCorner = { [weak capture] in capture?.thumbnail.destination }
         input.onWillShowBubble = { [weak self] in self?.dismissTextTips() }
         scripts.onWillShowTip = { [weak ai] in ai?.dismissTextPanels() }
         capture.onMessage = tell
@@ -636,6 +637,7 @@ import SwiftUI
             input.close()
             dismissTextTips()
             capture.start(repeatLast: action == .previous)
+        case .peek: input.peek()
         case .paste: input.quick()
         case .cycle: input.quick(cycle: binding)
         case .special: input.special()

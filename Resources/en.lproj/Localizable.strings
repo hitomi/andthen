@@ -1614,7 +1614,7 @@
 "循环选择并粘贴" = "Cycle and Paste";
 "快捷键" = "Shortcuts";
 "恢复上次可用配置" = "Restore Last Working Setup";
-"恢复截图、专用复制和快速粘贴的默认组合，清除额外操作和后续操作的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。" = "Restore screenshot, copy, and quick paste defaults. Clear other bindings and disable cycling. Pin preferences and markup shortcuts stay unchanged.";
+"恢复截图、专用复制、剪贴板快览和快速粘贴的默认组合，清除额外操作和后续操作的绑定并关闭循环选择。贴窗偏好和标注快捷键不变。" = "Restore screenshot, copy, Clipboard Peek, and quick paste defaults. Clear other bindings and disable cycling. Pin preferences and markup shortcuts stay unchanged.";
 "恢复默认…" = "Restore Defaults…";
 "恢复默认全局快捷键？" = "Restore Default Global Shortcuts?";
 "截取" = "Capture";
@@ -1649,6 +1649,8 @@
 "立即重启…" = "Restart Now…";
 "系统权限" = "Permissions";
 "能力" = "Capabilities";
+"复制后显示快览气泡" = "Show Clipboard Peek After Copying";
+"点按右下角的图标或图片缩略图打开快览。" = "Click the icon or thumbnail in the bottom-right corner to open Clipboard Peek.";
 "自动记录剪贴板" = "Save Clipboard History";
 "自动记录剪贴板内容？" = "Save Clipboard History Automatically?";
 "设置快捷键即开启。按住修饰键，重复按主键切换，松开修饰键粘贴。" = "Assign a shortcut to enable cycling. Hold the modifiers, press the key to cycle, then release to paste.";
@@ -1678,6 +1680,9 @@
 "开始或停止录制" = "Start or Stop Recording";
 "录屏快速截图" = "Recording Snapshot";
 "循环选择" = "Cycle Selection";
+"剪贴板快览" = "Clipboard Peek";
+"上一条" = "Previous";
+"当前剪贴板" = "Current Clipboard";
 "快速粘贴" = "Quick Paste";
 "截取上次区域" = "Capture Last Region";
 "无法保存快捷键。" = "Couldn’t save the shortcut.";

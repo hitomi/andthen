@@ -343,13 +343,16 @@ private extension Set where Element == String {
     private let queue = DispatchQueue(label: "app.andthen.clipboard.store", qos: .userInitiated)
     private var timer: Timer?
     private var deactivationObserver: NSObjectProtocol?
-    private var observed: Int
+    private var observed: Int {
+        didSet { if oldValue != observed { dismissHint?() } }
+    }
+    private var hintBoundary: Int?
     private var recordingEpoch: UInt64 = 0
     private enum CopyState { case idle, waiting, lostFocus }
     private var copyState = CopyState.idle
     private var ownWrite: Int?
     private var pendingRead: (count: Int, bundle: String?)?
-    private var lastSource: (count: Int, name: String?)?
+    private var lastSource: (count: Int, name: String?, url: String?)?
     // Never write recovery data or editable objects to the pasteboard. Keep
     // just the sealed rectangles for our own write, even with history off.
     private var lastMasks: (count: Int, data: Data)?
@@ -358,6 +361,20 @@ private extension Set where Element == String {
     var onImage: (LibraryItem) -> Void = { _ in }
     var onDenied: () -> Void = {}
     var didCopy: (() -> Void)?
+    private var hintsEnabled = false
+    var onHint: ((ClipboardHint, Int) -> Void)?
+    var dismissHint: (() -> Void)?
+
+    func configureHints(enabled: Bool) {
+        hintsEnabled = enabled
+        hintBoundary = board.count
+        dismissHint?()
+    }
+
+    func canOpenHint(_ generation: Int) -> Bool {
+        hintsEnabled && generation == observed && generation != hintBoundary && generation == board.count && !board.denied
+    }
+
     init(store: LibraryStore, board: any PasteboardAccess) {
         self.store = store
         self.board = board
@@ -405,7 +422,7 @@ private extension Set where Element == String {
         let count = board.count
         guard count != observed, let bundle, !allowed(bundle) else { return }
         observed = count
-        lastSource = (count, bundle)
+        lastSource = (count, bundle, nil)
         didCopy?()
     }
     /// Start a new observation boundary. A copy that happened while recording was
@@ -457,7 +474,7 @@ private extension Set where Element == String {
         guard !app.secure else { return }
         guard allowed(app.bundle) else {
             // Retain only the observed source for an explicit {{clipboard}} read.
-            lastSource = (count, app.bundle)
+            lastSource = (count, app.bundle, nil)
             return
         }
         do {
@@ -475,7 +492,7 @@ private extension Set where Element == String {
             try requireReadAccess()
             guard count == board.count, epoch == recordingEpoch else { return }
             if markers.contains(where: { !$0.isEmpty && !allowed($0) }) {
-                if let marker, !marker.isEmpty { lastSource = (count, marker) }
+                if let marker, !marker.isEmpty { lastSource = (count, marker, nil) }
                 return
             }
             let payload = try current()
@@ -499,8 +516,12 @@ private extension Set where Element == String {
             guard count == board.count, epoch == recordingEpoch, allowed(app.bundle),
                 markers.allSatisfy({ $0.isEmpty || allowed($0) })
             else { return }
-            lastSource = (count, name)
+            lastSource = (count, name, url)
             save(payload, app: name, url: url)
+            // Only passive history observation offers a hint. Explicit copies
+            // and paste delivery share save/write, but already own their UI.
+            let fromSelf = Bundle.main.bundleIdentifier.map { app.bundle == $0 || markers.contains($0) } ?? false
+            if !fromSelf, canOpenHint(count) { onHint?(ClipboardHint(payload), count) }
         } catch is CancellationError {} catch InputFailure.sensitive {} catch InputFailure.unsupported {
         } catch InputFailure.noCopy {} catch {
             onMessage(error.localizedDescription)
@@ -536,20 +557,33 @@ private extension Set where Element == String {
     /// second identical image cannot bypass the union of both sets of masks.
     /// Passive observation already merges these on write and needs no lookup.
     func resolvingMasks(_ value: PasteContent) async throws -> PasteContent {
-        guard let image = value.image else { return value }
-        let resolved: PasteContent = try await withCheckedThrowingContinuation { continuation in
+        guard value.image != nil else { return value }
+        return try await matchingHistory(value).value
+    }
+
+    func peekSource(near anchor: CGRect) throws -> ContentSource {
+        let value = try current()
+        let source = lastSource?.count == board.count ? lastSource : nil
+        return ContentSource(value: value, app: source?.name, url: source?.url, origin: "剪贴板", anchor: anchor)
+    }
+
+    func matchingHistory(_ value: PasteContent) async throws -> (value: PasteContent, id: UUID?) {
+        let resolved: (PasteContent, UUID?) = try await withCheckedThrowingContinuation { continuation in
             queue.async { [store] in
                 continuation.resume(with: Result {
-                    guard let stored = try store.clipboardImageMarkup(for: image) else { return value }
+                    let match = try store.clipboardMatch(text: value.text, files: value.files, image: value.image)
                     var result = value
-                    result.masks = try ImageProtection.merge(stored, value.masks)
-                    return result
+                    if value.image != nil, let stored = match?.markup {
+                        result.masks = try ImageProtection.merge(stored, value.masks)
+                    }
+                    return (result, match?.id)
                 })
             }
         }
         try Task.checkCancellation()
         return resolved
     }
+
     func promptClipboard() -> (text: String?, app: String?) {
         let count = board.count
         guard let value = try? current(), value.isText, board.count == count else { return (nil, nil) }
@@ -604,9 +638,10 @@ private extension Set where Element == String {
             // Checking AX focus can block while a different copy finishes.
             try requireReadAccess()
             guard generation == board.count else { throw InputFailure.noCopy }
-            lastSource = (generation, name)
+            lastSource = (generation, name, nil)
             var copyID: UUID?
             if mayRecord, epoch == recordingEpoch, allowed(target.bundle) {
+                lastSource?.url = url
                 copyID = save(value, app: name, url: url)
             }
             return ContentSource(value: value, app: name, url: url, origin: "专用复制", copyEventID: copyID)
@@ -640,7 +675,7 @@ private extension Set where Element == String {
         observed = board.count
         ownWrite = observed
         lastMasks = content.masks.map { (observed, $0) }
-        lastSource = (observed, "AndThen")
+        lastSource = (observed, "AndThen", nil)
     }
     func send(_ value: PasteContent, from item: LibraryItem, to target: (any PasteDestination)?) throws {
         func validateClipboardRecord() throws {
@@ -727,8 +762,11 @@ extension ClipboardEngine {
     func copySelection(_ source: ContentSource, from target: any PasteDestination) throws {
         guard target.isCurrent else { throw InputFailure.noTarget }
         try write(source.value)
-        lastSource = (observed, source.app)
-        if allowed(target.bundle) { save(source.value, app: source.app, url: source.url) }
+        lastSource = (observed, source.app, nil)
+        if allowed(target.bundle) {
+            lastSource?.url = source.url
+            save(source.value, app: source.app, url: source.url)
+        }
     }
 }
 

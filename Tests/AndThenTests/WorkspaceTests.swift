@@ -364,7 +364,7 @@ private struct WorkspaceTestTransport: AITransport {
     }
     func testKeyboardAndQueue() {
         XCTAssertEqual(
-            GlobalAction.defaults.mapValues(\.description), ["截图": "⌥⇧A", "专用复制": "⌥⌘C", "快速粘贴": "⌥⌘V"])
+            GlobalAction.defaults.mapValues(\.description), ["截图": "⌥⇧A", "专用复制": "⌥⌘C", "剪贴板快览": "⌥⇧V", "快速粘贴": "⌥⌘V"])
         XCTAssertFalse(Shortcut(9, 256).valid)
         let items = (0..<3).map { LibraryItem(kind: .clipboard, text: String($0)) }
         var sequence = PasteSequence(entries: items.map { PastePlan($0) })
