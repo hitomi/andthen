@@ -8,16 +8,14 @@ struct PinSurface: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var showHandle: Bool {
-        !session.state.folded && !session.automaticallyMoving
+        session.foldTransition == nil && !session.state.folded && !session.automaticallyMoving
             && (!session.state.pass || session.interacting || session.editing || session.sampling)
             && (session.moving || over && (!session.sampling || optionDown))
     }
 
-    var body: some View {
+    private var content: some View {
         Group {
-            if session.state.folded {
-                PinIcon(session: session)
-            } else if let playback = session.playback, let video = session.state.video {
+            if let playback = session.playback, let video = session.state.video {
                 PinVideoSurface(playback: playback) { playback.restore(video) }
             } else if let text = session.state.text {
                 Group {
@@ -34,6 +32,30 @@ struct PinSurface: View {
                     .accessibilityLabel(session.title)
                     .accessibilityHint(session.sampling ? "点按图片添加取色点，按住 Option 拖动或调整贴窗大小。" : "拖动以移动贴窗。")
             }
+        }
+    }
+
+    var body: some View {
+        let transition = session.foldTransition
+        TimelineView(.animation(paused: transition == nil)) { _ in
+            let progress = transition?.progress ?? (session.state.folded ? 1 : 0)
+            let travel = transition?.travel ?? .zero
+            let opacity = transition == nil ? 1 : session.state.opacity
+            ZStack(alignment: .topLeading) {
+                if !session.state.folded || transition != nil {
+                    content
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .scaleEffect(1 - progress * (1 - (transition?.scale ?? 1)))
+                        .offset(x: travel.width * progress, y: travel.height * progress)
+                        .opacity(opacity * min(1, (1 - progress) * 4))
+                }
+                if session.state.folded || transition != nil {
+                    PinIcon(session: session)
+                        .opacity(min(1, max(0, (progress - 0.68) / 0.32)))
+                        .offset(transition?.iconOffset ?? .zero)
+                }
+            }
+            .allowsHitTesting(transition == nil)
         }
         .overlay(alignment: .bottomTrailing) {
             // While sampling, the last pixels in the lower right must remain
@@ -466,13 +488,13 @@ struct PinTools: View {
                 if layout == .full {
                     let gray = session.state.sampling.effect == .gray
                     ToolbarIconButton(gray ? String(localized: "恢复原色") : String(localized: "灰度预览"), "circle.lefthalf.filled", selected: gray) {
-                        session.apply(effect: gray ? .original : .gray)
+                        session.toggleGrayscale()
                     }
-                    ToolbarIconButton(String(localized: "识别文字"), "text.viewfinder", action: recognizeText)
+                    ToolbarIconButton(String(localized: "识别文字"), "text.viewfinder", action: session.recognizeText)
                     QRButton(detected: !session.editing && session.containsQR == true, action: code)
                     Divider().frame(height: 16)
                 }
-                if layout != .narrow { ToolbarIconButton(String(localized: "复制图片"), "doc.on.doc", action: copy) }
+                if layout != .narrow { ToolbarIconButton(String(localized: "复制图片"), "doc.on.doc", action: session.copyContent) }
             } else if session.state.text != nil {
                 if session.noteID != nil {
                     ToolbarIconButton(session.editingNote ? String(localized: "完成编辑") : String(localized: "编辑笔记"),
@@ -489,7 +511,7 @@ struct PinTools: View {
                         session.owner?.convertToNote(session)
                     }
                 }
-                if layout != .narrow { ToolbarIconButton(String(localized: "复制文字"), "doc.on.doc", action: copy) }
+                if layout != .narrow { ToolbarIconButton(String(localized: "复制文字"), "doc.on.doc", action: session.copyContent) }
                 if layout == .full { ToolbarIconButton(String(localized: "生成二维码"), "qrcode") { code() } }
             }
             if layout == .full && session.playback == nil { ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { ai() } }
@@ -502,17 +524,6 @@ struct PinTools: View {
             }
         }
         .fixedSize()
-    }
-
-    private func copy() {
-        session.setOptionsOpen(false)
-        if let text = session.state.text { session.owner?.copy(text: text) }
-        else { session.useCurrentImage { session.owner?.copy(document: $0) } }
-    }
-
-    private func recognizeText() {
-        session.setOptionsOpen(false)
-        session.useCurrentImage { session.owner?.onRecognizeText?($0, session) }
     }
 
     private func code() {
@@ -530,7 +541,7 @@ struct PinTools: View {
     private func options(_ layout: Layout) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if layout == .narrow && session.playback == nil {
-                Button(session.state.text == nil ? "复制图片" : "复制文字", systemImage: "doc.on.doc", action: copy)
+                Button(session.state.text == nil ? "复制图片" : "复制文字", systemImage: "doc.on.doc", action: session.copyContent)
                 if session.document != nil {
                     Button("标注", systemImage: "pencil.tip") {
                         session.setOptionsOpen(false)
@@ -572,18 +583,14 @@ struct PinTools: View {
             }
             if layout != .full && session.playback == nil {
                 if session.document != nil {
-                    Button("识别文字", systemImage: "text.viewfinder", action: recognizeText)
+                    Button("识别文字", systemImage: "text.viewfinder", action: session.recognizeText)
                 }
                 Button(session.state.text == nil ? "识别二维码" : "生成二维码", systemImage: "qrcode", action: code)
                 Button("AI 模板", systemImage: "sparkles", action: ai)
             }
             Divider()
             Button(session.state.pass ? "关闭鼠标穿透" : "开启鼠标穿透", systemImage: "cursorarrow") {
-                session.setOptionsOpen(false)
-                session.setPass(!session.state.pass)
-                if session.state.pass {
-                    session.owner?.message(String(localized: "按住 \(session.motionPreferences.pauseKey.title) 临时解除穿透，或在「管理贴窗」中关闭。"))
-                }
+                session.toggleClickThrough()
             }
         }.buttonStyle(.borderless).padding(16).frame(width: 268)
     }

@@ -561,6 +561,7 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
 final class PinPanel: NSPanel {
     var onKey: ((NSEvent) -> Bool)?
     var onClick: ((NSEvent) -> Bool)?
+    var onContextClick: ((NSEvent) -> Bool)?
     override var canBecomeKey: Bool { !ignoresMouseEvents }
     override var canBecomeMain: Bool { false }
 
@@ -579,6 +580,11 @@ final class PinPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if let onContextClick, event.type == .rightMouseDown ||
+            (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
+            if !onContextClick(event) { super.sendEvent(event) }
+            return
+        }
         if event.type == .leftMouseDown, onClick?(event) == true { return }
         if event.type == .keyDown, !(firstResponder is NSTextView) {
             let adjustsControl = (firstResponder is NSSegmentedControl || firstResponder is NSSlider)

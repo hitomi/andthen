@@ -41,6 +41,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     private var trajectory: PinTrajectory?
 
     private var dismissedOutside = false
+    private var trackingContextMenu = false
     private var hovering = false
     private var hoveringTools = false
     private var hoveringClose = false
@@ -63,6 +64,8 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     private var updatingFrame = false
     private var draggingImage = false
     private var clickedIcon = false
+    @Published private(set) var foldTransition: PinFoldTransition?
+    private var foldCompletion: Task<Void, Never>?
     private var motionFrame = CGRect.zero
     private var motionScreens: [PinScreen] = []
     private(set) var layoutRevision: UInt = 0
@@ -117,8 +120,10 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func present() {
         render()
         panel.delegate = self
+        panel.onContextClick = { [weak self] event in self?.showContextMenu(event) ?? false }
         panel.onClick = { [weak self] event in
             guard let self else { return false }
+            if foldTransition?.collapsing == true { return true }
             // A double-click on the icon must not immediately fold the
             // restored image under the pointer.
             if clickedIcon && event.clickCount == 2 { return true }
@@ -172,8 +177,28 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         applyWindowSettings()
     }
 
+    private func showContextMenu(_ event: NSEvent) -> Bool {
+        guard !shutdownStarted, !moving, !composingNote, let view = panel.contentView else { return false }
+        // Keep the system's spelling, selection and edit commands in text views.
+        if !state.folded, state.text != nil,
+           let editor = view.hitTest(event.locationInWindow) as? NSTextView,
+           editor.isEditable || editor.selectedRange().length > 0 { return false }
+
+        if foldTransition != nil { reposition(on: screens()) }
+        trackingContextMenu = true
+        setOptionsOpen(false)
+        syncMouseAccess()
+        defer {
+            trackingContextMenu = false
+            syncMouseAccess()
+        }
+        NSMenu.popUpContextMenu(contextMenu(), with: event, for: view)
+        return true
+    }
+
     func reposition(on screens: [PinScreen]) {
         guard !screens.isEmpty else { return }
+        cancelFoldTransition()
         trajectory = nil
         updatingFrame = true
         layoutRevision &+= 1
@@ -204,7 +229,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
             if optionsOpen { optionsOpen = false }
             owner?.hideAlignment()
         }
-        panel.alphaValue = state.folded ? 1 : state.opacity
+        syncOpacity()
         syncMouseAccess()
         if let owner { owner.motionClock.refresh(owner) }
         if state.hidden {
@@ -222,7 +247,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     }
 
     private var usingControls: Bool {
-        moving || editing || editingNote || composingNote || sampling || optionsOpen
+        moving || editing || editingNote || composingNote || sampling || optionsOpen || trackingContextMenu
     }
 
     var automaticallyMoving: Bool {
@@ -260,7 +285,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     }
 
     func advanceMotion(seconds: Double, pointer: CGPoint, screens: [PinScreen]) {
-        guard automaticallyMoving, trajectory?.resting(mode: motionMode, pointer: pointer) != true,
+        guard foldTransition == nil, automaticallyMoving, trajectory?.resting(mode: motionMode, pointer: pointer) != true,
               panel.isVisible, !screens.isEmpty else { return }
         if trajectory == nil, let screen = PinScreen.best(for: panel.frame, screens: screens) {
             trajectory = PinTrajectory(frame: panel.frame, screen: screen, size: state.placement.frame.size)
@@ -303,7 +328,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         case .toolbar: hoveringTools = active
         case .close: hoveringClose = active
         }
-        guard !shutdownStarted, !state.hidden, !state.folded, !panel.ignoresMouseEvents,
+        guard !shutdownStarted, foldTransition == nil, !state.hidden, !state.folded, !panel.ignoresMouseEvents,
               !moving, !editing || sampling else { return }
         toolDismiss?.cancel()
         if hovering || hoveringTools || hoveringClose || optionsOpen || sampling || panel.isKeyWindow || tools.isKeyWindow {
@@ -420,6 +445,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     }
 
     func beginMotion() {
+        if foldTransition != nil { reposition(on: screens()) }
         motionScreens = screens()
         motionFrame = panel.frame
         moving = true
@@ -508,8 +534,10 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     }
 
     func fold() {
-        guard !composingNote else { return }
+        guard !shutdownStarted, !composingNote else { return }
         let screens = screens()
+        if foldTransition != nil { reposition(on: screens) }
+        let source = panel.frame
         if state.folded {
             state.icon = nil
         } else {
@@ -518,11 +546,48 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
             let frame = PinState.iconFrame(for: anchor)
             state.icon = PinPlacement(frame, screens: screens)
         }
-        reposition(on: screens)
+        let target = state.displayFrame(on: screens)
+        let expanded = state.folded ? source : target
+        let icon = state.folded ? target : source
+        // A travelling pin may have its saved anchor on another display.
+        // Never animate through a different window or across screen gaps.
+        guard panel.isVisible, !state.hidden, !moving, !editing,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              expanded.insetBy(dx: -1, dy: -1).contains(icon), expanded.size != icon.size else {
+            reposition(on: screens)
+            applyWindowSettings()
+            return
+        }
+
+        // Commit the logical state immediately. The panel changes size only
+        // once, before opening or after closing, never during a frame.
+        if !state.folded { reposition(on: screens) }
+        let transition = PinFoldTransition(collapsing: state.folded, expanded: panel.frame, icon: icon)
+        foldTransition = transition
+        hideControls()
         applyWindowSettings()
+        foldCompletion = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(transition.duration))
+            guard !Task.isCancelled, let self else { return }
+            if transition.collapsing {
+                reposition(on: self.screens())
+            } else {
+                cancelFoldTransition()
+                hover(hovering)
+            }
+        }
+    }
+
+    private func cancelFoldTransition() {
+        guard foldTransition != nil else { return }
+        foldCompletion?.cancel()
+        foldCompletion = nil
+        foldTransition = nil
+        syncOpacity()
     }
 
     func hide(_ hide: Bool) {
+        if hide, foldTransition != nil { reposition(on: screens()) }
         state.hidden = hide
         applyWindowSettings()
     }
@@ -536,7 +601,13 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
 
     func setOpacity(_ value: Double) {
         state.opacity = value
-        panel.alphaValue = state.folded ? 1 : value
+        syncOpacity()
+    }
+
+    private func syncOpacity() {
+        // During the crossfade only the expanded layer inherits the user's
+        // opacity. The small icon remains fully visible in both directions.
+        panel.alphaValue = state.folded || foldTransition != nil ? 1 : state.opacity
     }
 
     func edit() {
@@ -994,6 +1065,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func shutdown() {
         guard !shutdownStarted else { return }
         shutdownStarted = true
+        cancelFoldTransition()
         qrProbe?.cancel()
         if let owner { owner.motionClock.refresh(owner) }
         playback?.close()
