@@ -1,4 +1,5 @@
 import CoreImage
+import CoreML
 import Foundation
 import Vision
 
@@ -181,6 +182,17 @@ struct VisionImageReader: CaptureImageReading {
             guard !available.isEmpty else { throw MissingRecognitionLanguage() }
             request.recognitionLanguages = available
         }
+        #if DEBUG
+        // Hosted macOS runners may not expose a usable GPU or Neural Engine.
+        // Exercise real Vision OCR there without changing release inference.
+        if ProcessInfo.processInfo.environment["ANDTHEN_TEST_OCR_CPU"] == "1" {
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                for case .cpu(let cpu) in devices {
+                    request.setComputeDevice(.cpu(cpu), for: stage)
+                }
+            }
+        }
+        #endif
         try await perform(request, on: prepared.image)
         return (request.results ?? []).filter { prepared.permits($0.boundingBox, text: true) }
             .compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")

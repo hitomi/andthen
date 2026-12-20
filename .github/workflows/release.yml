@@ -48,7 +48,7 @@ jobs:
       - name: Test core and macOS app
         run: |
           swift test --package-path Packages/AndThenCore
-          swift test -j 6
+          ANDTHEN_TEST_OCR_CPU=1 swift test -j 6
 
       - name: Build universal app
         env:
