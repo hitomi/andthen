@@ -5,7 +5,16 @@ import SwiftUI
     var onSave: ((CaptureDocument, CaptureAction) async throws -> Void)?
     var onRecord: ((FrozenDesktop, CGRect, CaptureWindow?, @escaping (RecordingSetupOutcome) -> Void) throws -> Void)?
     var onCopyText: ((String) throws -> Void)?
-    var onQR: ((CaptureController, CaptureDocument, [CaptureQR]) -> Void)?
+    var onQR: ((CaptureController, [CaptureQR]?) -> Void)?
+    var onOCR: ((CaptureController, OCRResult) -> Void)?
+    weak var recognitionTip: TextTipPanel? {
+        didSet {
+            if oldValue != nil, recognitionTip == nil { stopReading() }
+        }
+    }
+    private(set) var recognitionAnchor = CGRect.zero
+    @Published private(set) var detectedCodes: [CaptureQR] = []
+    private var detection: Task<Void, Never>?
     var onMessage: ((String) -> Void)?
     var onFreezeFailure: ((Error, Bool) -> Void)?
     var pinWindowIDs: () -> [CGWindowID] = { [] }
@@ -116,6 +125,7 @@ import SwiftUI
         onSave = owner.onSave
         onCopyText = owner.onCopyText
         onQR = owner.onQR
+        onOCR = owner.onOCR
         onMessage = owner.onMessage
         session = UUID()
         historical = true
@@ -479,6 +489,7 @@ import SwiftUI
         work?.cancel()
         work = nil
         invalidateRecognition()
+        stopDetection()
         dismissPanels(pinnedRegion: pinnedRegion)
         desktop = nil
         canvas = nil
@@ -517,11 +528,17 @@ import SwiftUI
         editor.preferences = preferences
         if editing?.image !== editor.session { editing = CaptureEditSession(image: editor.session) }
         canvas = editor
+        detectCodes(in: editor)
         var last = editor.revision
+        var editingMark = editor.hasUnfinishedEdit
         var masked = editor.hasMasks
         editor.onChange = { [weak self, weak editor] in
             guard let self, let editor, self.canvas === editor else { return }
             if editor.hasUnfinishedEdit { cancelPendingRecognition() }
+            if editingMark != editor.hasUnfinishedEdit || editor.revision != last {
+                editingMark = editor.hasUnfinishedEdit
+                detectCodes(in: editor)
+            }
             if editor.revision != last {
                 last = editor.revision
                 invalidateRecognition()
@@ -980,6 +997,7 @@ import SwiftUI
         if capturingWindow { cancel(); return }
         guard !busy else { return }
         if !all {
+            if let recognitionTip { recognitionTip.close(); return }
             if editorCrop != nil { cancelCrop(); return }
             if canvas?.editingText == true { canvas?.finishText(commit: false); return }
             if picking {
@@ -1230,13 +1248,44 @@ import SwiftUI
         if host.rootView.overDimmedDesktop != dimmed { host.rootView.overDimmedDesktop = dimmed }
     }
 
-    private func invalidateRecognition() {
+    private func stopDetection() {
+        detection?.cancel()
+        detection = nil
+        if !detectedCodes.isEmpty { detectedCodes = [] }
+    }
+
+    private func detectCodes(in editor: MarkupCanvas) {
+        stopDetection()
+        guard onQR != nil, !editor.hasUnfinishedEdit else { return }
+        let revision = editor.revision
+        detection = Task(priority: .utility) { [weak self, weak editor, reader] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                guard let editor, self?.canvas === editor, editor.revision == revision else { return }
+                let input = try await editor.session.recognitionInput()
+                let codes = try await reader.visibleCodes(in: input)
+                guard let self, !Task.isCancelled, canvas === editor, editor.revision == revision,
+                      !editor.hasUnfinishedEdit, !codes.isEmpty else { return }
+                detectedCodes = codes
+                if status.isEmpty, !busy, !suspended, !picking, gesture == nil, editorCrop == nil,
+                   recognitionID == nil, recognitionTip == nil {
+                    message(String(localized: "检测到二维码，可从工具栏查看内容。"))
+                }
+            } catch { /* Background detection is advisory. The manual command reports errors. */ }
+        }
+    }
+
+    private func stopReading() {
         recognitionID = nil
         recognition?.cancel()
         recognition = nil
     }
+    private func invalidateRecognition() {
+        stopReading()
+        recognitionTip?.close()
+    }
     private func cancelPendingRecognition() {
-        guard recognitionID != nil else { return }
+        guard recognitionID != nil || recognitionTip != nil else { return }
         invalidateRecognition()
         clearMessage()
     }
@@ -1245,10 +1294,27 @@ import SwiftUI
             canvas.finishText(), !canvas.hasUnfinishedEdit
         else { return }
         invalidateRecognition()
+        recognitionAnchor = RecognitionHost.pointer
+        if let palette, palette.isVisible {
+            recognitionAnchor.origin.y = palette.frame.minY
+            recognitionAnchor.size.height = palette.frame.height
+        }
+        clearMessage()
+        if qr {
+            guard let onQR else { message(String(localized: "暂时无法显示二维码结果。")); return }
+            detection?.cancel()
+            onQR(self, detectedCodes.isEmpty ? nil : detectedCodes)
+            return
+        }
         let token = UUID()
         recognitionID = token
         let revision = canvas.revision
-        message(qr ? String(localized: "正在识别二维码…") : String(localized: "正在识别文字…"), progress: true)
+        let result = OCRResult()
+        if let onOCR {
+            onOCR(self, result)
+        } else {
+            message(String(localized: "正在识别文字…"), progress: true)
+        }
         recognition = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -1259,34 +1325,28 @@ import SwiftUI
             }
             do {
                 try Task.checkCancellation()
-                let document = try await canvas.encodedSnapshot()
-                guard recognitionID == token, canvas.revision == revision else { return }
-                if qr {
-                    let codes = try await reader.detectQR(document)
-                    guard recognitionID == token, canvas.revision == revision else { return }
-                    guard !codes.isEmpty else {
-                        message(String(localized: "没有识别到二维码。"))
-                        return
-                    }
-                    guard let onQR else {
-                        message(String(localized: "二维码结果窗口暂不可用。"))
-                        return
-                    }
-                    clearMessage()
-                    suspend()
-                    onQR(self, document, codes)
-                } else {
-                    let text = try await reader.recognizeText(document)
-                    guard recognitionID == token, canvas.revision == revision else { return }
-                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        message(String(localized: "未识别到文字，可调整选区后重试。"))
-                        return
-                    }
+                let input = try await canvas.session.recognitionInput()
+                let text = try await reader.recognizeText(input)
+                guard recognitionID == token, canvas.revision == revision, !Task.isCancelled,
+                      onOCR == nil || recognitionTip != nil else { return }
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    let reason = String(localized: "未识别到文字，可调整选区后重试。")
+                    result.state = .error(reason)
+                    if onOCR == nil { message(reason) }
+                    return
+                }
+                do {
                     try copyResultText(text)
-                    message(String(localized: "已复制识别文字，点 ✓ 仅保存截图。"))
+                    result.state = .text(text, copied: true)
+                    if onOCR == nil { message(String(localized: "已复制识别文字，点 ✓ 仅保存截图。")) }
+                } catch {
+                    result.state = .text(text, copied: false)
+                    message(error.localizedDescription)
                 }
             } catch {
-                if recognitionID == token { message(String(localized: "识别或复制失败，选区已保留。") + error.localizedDescription) }
+                guard recognitionID == token else { return }
+                let reason = String(localized: "识别或复制失败，选区已保留。") + error.localizedDescription
+                if onOCR == nil { message(reason) } else { result.state = .error(reason) }
             }
         }
     }

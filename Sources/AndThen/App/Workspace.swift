@@ -18,7 +18,7 @@ import SwiftUI
     lazy var followUpEditor = FollowUpEditor(catalog: followUps, ai: ai, scripts: scripts)
     let ai: AIController
     let recorder: RecordingController
-    let libraryHost = WindowHost(), settingsHost = WindowHost(), codeHost = WindowHost(), scanHost = WindowHost()
+    let libraryHost = WindowHost(), settingsHost = WindowHost(), codeHost = WindowHost(), scanHost = RecognitionHost()
     let settings: SettingsRoute
     let accessHost = WindowHost()
     let permissions = Permissions(MacAccess())
@@ -117,7 +117,7 @@ import SwiftUI
         input = InputCoordinator(engine: clipboard, prefs: prefs, keys: keys, notice: notice)
         let reader = prefs.recognitionReader
         catalog = ImageCatalog(store: store, reader: reader)
-        pins = PinController(store: store, defaults: prefs.defaults)
+        pins = PinController(store: store, defaults: prefs.defaults, reader: reader)
         let freezer = ScreenKitFreezer(excludedAccessories: { [weak pins] in pins?.accessoryWindowIDs ?? [] })
         capture = CaptureController(reader: reader, freezer: freezer, defaults: prefs.defaults, store: store)
         pins.markupPreferences = capture.preferences
@@ -205,8 +205,11 @@ import SwiftUI
             guard let self else { throw CancellationError() }
             try await output.save(doc, action: action, source: self.capture.sourceApplication)
         }
-        capture.onQR = { [weak self] owner, doc, codes in
-            self?.scanSelection(doc, codes: codes, in: owner)
+        capture.onOCR = { [weak self] owner, result in
+            self?.showRecognition(.ocr(result), sourceCapture: owner)
+        }
+        capture.onQR = { [weak self] owner, codes in
+            self?.scanSelection(codes: codes, in: owner)
         }
         pins.allowsAlignment = { [weak self] in
             guard let self else { return false }
@@ -221,6 +224,7 @@ import SwiftUI
             self?.runner.startImageAI(AIInput(images: [AIImage(data: doc.composite)], origin: "贴图"), doc: doc)
         }
         pins.onRecognize = { [weak self] in self?.scan($0, pin: $1) }
+        pins.onRecognizeText = { [weak self] in self?.readText($0, pin: $1) }
         pins.onTextAI = { text in startAI(text, String(localized: "贴文")) }
         pins.onQR = qr
         recorder.pinWindowIDs = pinIDs
@@ -312,6 +316,7 @@ import SwiftUI
         if !startupMessages.isEmpty { notice.show(startupMessages.joined(separator: "\n")) }
     }
     func shutdown() {
+        scanHost.close()
         library.flush()
         library.cancelReload()
         library.quickVideo = nil
@@ -414,22 +419,43 @@ import SwiftUI
             view, title: String(localized: "生成二维码"), size: CGSize(width: 410, height: 580), min: CGSize(width: 378, height: 550),
             present: present, onClose: { [weak self] in self?.generator = nil })
     }
-    func scanSelection(_ doc: CaptureDocument, codes: [CaptureQR], in owner: CaptureController? = nil, present: Bool = true) {
+    func scanSelection(codes: [CaptureQR]?, in owner: CaptureController? = nil, present: Bool = true) {
         let capture = owner ?? self.capture
         guard let canvas = capture.canvas else { return }
-        scan(doc, codes: codes, sourceCapture: capture, present: present) { [weak capture, weak canvas] in
-            // Published changes arrive before the replacement canvas is set.
-            // Never resume a different selection from an old result window.
-            Task { @MainActor in
-                guard let canvas, capture?.canvas === canvas else { return }
-                capture?.resume()
-            }
-        }
+        let request = QRScanRequest(editor: canvas.session, supplied: codes)
+        showRecognition(.qr(request), sourceCapture: capture, present: present)
     }
 
     func scan(
         _ doc: CaptureDocument, codes: [CaptureQR]? = nil, pin: PinSession? = nil,
-        item: LibraryItem? = nil, sourceCapture: CaptureController? = nil,
+        item: LibraryItem? = nil, present: Bool = true, onClose: (() -> Void)? = nil
+    ) {
+        showRecognition(.qr(QRScanRequest(doc, supplied: codes)), pin: pin, item: item,
+                        present: present, onClose: onClose)
+    }
+
+    // A one-off preview never writes to the source item or the clipboard.
+    private func readText(_ doc: CaptureDocument, pin: PinSession? = nil, item: LibraryItem? = nil) {
+        let reading = OCRResult()
+        let task = Task { [reader = catalog.reader] in
+            do {
+                let text = try await reader.recognizeText(doc)
+                guard !Task.isCancelled else { return }
+                reading.state = text.isEmpty ? .error(String(localized: "没有识别到文字")) : .text(text, copied: false)
+            } catch {
+                if !Task.isCancelled { reading.state = .error(error.localizedDescription) }
+            }
+        }
+        showRecognition(.ocr(reading), pin: pin, item: item) { task.cancel() }
+    }
+
+    enum Recognition {
+        case qr(QRScanRequest)
+        case ocr(OCRResult)
+    }
+
+    func showRecognition(
+        _ result: Recognition, pin: PinSession? = nil, item: LibraryItem? = nil, sourceCapture: CaptureController? = nil,
         present: Bool = true, onClose: (() -> Void)? = nil
     ) {
         let selection = sourceCapture?.canvas
@@ -477,30 +503,53 @@ import SwiftUI
             if active { self?.scanHost.close() }
             return false
         }
-        let view = ScanCodeView(
-            doc: doc, reader: catalog.reader, results: codes, input: input, isCurrent: isCurrent, canAct: canAct
-        ) { [weak self, weak sourceCapture] action, text in
-            guard let self, canAct() else { return }
-            if case .copy = action, let sourceCapture {
-                perform {
-                    try sourceCapture.copyResultText(text)
-                    self.notice.show(String(localized: "已复制原文，点 ✓ 仅保存截图。"))
-                }
-                return
-            }
-            process(action, source: ContentSource(value: PasteContent(text: text), origin: "二维码"))
+        let anchor = sourceCapture?.recognitionAnchor ?? RecognitionHost.pointer
+        let dismiss = { [weak self] in
+            if active { self?.scanHost.close() }
         }
-        scanHost.show(
-            view, title: String(localized: "识别二维码"), size: CGSize(width: 560, height: 480), min: CGSize(width: 425, height: 380),
-            present: present
-        ) { [weak self, weak pin] in
+        let closed = { [weak self, weak pin, weak sourceCapture] in
             active = false
             selectionObserver?.cancel()
             selectionObserver = nil
             self?.scanSourceIsCurrent = nil
             pin?.onScanInvalidated = nil
+            sourceCapture?.recognitionTip = nil
             onClose?()
         }
+        let performAction = { [weak self, weak sourceCapture] (action: ContentAction, text: String) in
+            guard let self, canAct() else { return }
+            let origin: String
+            switch result {
+            case .qr: origin = "二维码"
+            case .ocr: origin = "OCR"
+            }
+            if case .copy = action {
+                self.perform {
+                    if let sourceCapture {
+                        try sourceCapture.copyResultText(text)
+                    } else {
+                        try self.clipboard.copyText(text)
+                    }
+                    if case .ocr(let reading) = result { reading.state = .text(text, copied: true) }
+                    self.notice.show(sourceCapture == nil ? String(localized: "已复制") :
+                        String(localized: "已复制原文，点 ✓ 仅保存截图。"))
+                }
+                return
+            }
+            let source = ContentSource(value: PasteContent(text: text), origin: origin, anchor: anchor)
+            dismiss()
+            self.process(action, source: source)
+        }
+        switch result {
+        case .qr(let request):
+            let view = ScanCodeView(request: request, reader: catalog.reader, input: input,
+                                    isCurrent: isCurrent, canAct: canAct, dismiss: dismiss, action: performAction)
+            scanHost.show(view, anchor: anchor, present: present, onClose: closed)
+        case .ocr(let reading):
+            let view = OCRTip(result: reading, input: input, active: canAct, dismiss: dismiss, action: performAction)
+            scanHost.show(view, anchor: anchor, present: present, onClose: closed)
+        }
+        sourceCapture?.recognitionTip = scanHost.window
         if let selection, let sourceCapture, active {
             selectionObserver = sourceCapture.$canvas.dropFirst().map { _ in () }
                 .merge(with: selection.session.$revision.dropFirst().map { _ in () })
@@ -540,6 +589,7 @@ import SwiftUI
             case .followUp(let item, let arguments):
                 try runner.run(item, source: source, arguments: arguments)
             case .chooseScript: scripts.open(text, near: source.anchor)
+            case .ocr: if let doc { readText(doc, item: source.item) }
             case .qr: if let doc { scan(doc, item: source.item) } else { generate(text) }
             case .pin:
                 if let doc {

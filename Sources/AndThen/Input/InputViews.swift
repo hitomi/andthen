@@ -431,6 +431,7 @@ struct HistoryView: View {
             if item.filePaths.isEmpty {
                 ToolbarIconButton(String(localized: "贴屏"), "pin", action: input.historyCommand(.pin, for: item))
                 if item.imageID != nil {
+                    ToolbarIconButton(String(localized: "识别文字"), "text.viewfinder", action: input.historyCommand(.ocr, for: item))
                     ToolbarIconButton(String(localized: "AI 模板"), "sparkles", action: input.historyCommand(.chooseAI, for: item))
                 } else {
                     ToolbarIconButton(String(localized: "保存为笔记"), "square.and.pencil", action: input.historyCommand(.note, for: item))

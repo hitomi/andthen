@@ -22,7 +22,14 @@ struct LibraryRoot: View {
     @State private var filters = false
     @FocusState private var searching: Bool
     private var w: Workspace { model.workspace }
+    private var codeCandidate: LibraryPictureRequest? {
+        guard model.state.chosen.count == 1, let item = model.active, item.imageID != nil,
+              model.page.missing[item.id] == nil else { return nil }
+        return LibraryPictureRequest(item)
+    }
+
     var body: some View {
+        let candidate = codeCandidate
         NavigationSplitView(columnVisibility: $columns) {
             List(
                 selection: Binding<LibrarySection?>(
@@ -124,6 +131,9 @@ struct LibraryRoot: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(model.error ?? "")
+        }
+        .task(id: candidate, priority: .utility) {
+            await model.qrHint.inspect(candidate, in: model.store, reader: w.catalog.reader)
         }
         .onDisappear { model.flush() }
     }

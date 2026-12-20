@@ -53,6 +53,8 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     private var profileWatch: DispatchSourceFileSystemObject?
     private weak var editCanvas: MarkupCanvas?
     private var scannedRevision = 0
+    @Published private(set) var containsQR: Bool?
+    private var qrProbe: Task<Void, Never>?
     var onScanInvalidated: (() -> Void)? {
         didSet { scannedRevision = editCanvas?.revision ?? 0 }
     }
@@ -307,6 +309,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         if hovering || hoveringTools || hoveringClose || optionsOpen || sampling || panel.isKeyWindow || tools.isKeyWindow {
             positionTools()
             tools.presentFloatingControls()
+            probeForCodes()
         } else {
             toolDismiss = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(340))
@@ -317,7 +320,22 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         }
     }
 
+    private func probeForCodes() {
+        guard containsQR == nil, qrProbe == nil, !editing, let document, let reader = owner?.reader else { return }
+        qrProbe = Task(priority: .utility) { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+                let codes = try await reader.detectQR(document)
+                try Task.checkCancellation()
+                self?.containsQR = codes.contains { !$0.payload.isEmpty }
+            } catch { /* Leave failed probes available for manual retry. */ }
+            if !Task.isCancelled { self?.qrProbe = nil }
+        }
+    }
+
     private func hideControls() {
+        qrProbe?.cancel()
+        qrProbe = nil
         toolDismiss?.cancel()
         hoveringTools = false
         hoveringClose = false
@@ -601,6 +619,9 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
         guard !shutdownStarted, document != nil else { return }
         onScanInvalidated?()
         savedDraftRevision = nil
+        qrProbe?.cancel()
+        qrProbe = nil
+        containsQR = nil
         document = edited
         persist(document: edited)
     }
@@ -973,6 +994,7 @@ final class PinSession: NSObject, ObservableObject, NSWindowDelegate, Identifiab
     func shutdown() {
         guard !shutdownStarted else { return }
         shutdownStarted = true
+        qrProbe?.cancel()
         if let owner { owner.motionClock.refresh(owner) }
         playback?.close()
         owner?.stopSampling(self)

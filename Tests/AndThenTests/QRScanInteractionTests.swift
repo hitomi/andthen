@@ -111,7 +111,7 @@ final class QRScanInteractionTests: XCTestCase {
         let unreadable = try await binary.load(with: VisionImageReader())
         XCTAssertEqual(unreadable.warning, CaptureError.unreadableQR.localizedDescription)
         XCTAssertNotNil(unreadable.image)
-        XCTAssertNil(QRScanRequest(source, supplied: binary.supplied, attempt: 1).supplied)
+        XCTAssertNil(binary.retry(1).supplied)
         let nfc = QRScanRequest(source, supplied: [CaptureQR(payload: "é", bounds: top)])
         let nfd = QRScanRequest(source, supplied: [CaptureQR(payload: "e\u{301}", bounds: top)])
         XCTAssertNotEqual(nfc, nfd)
@@ -168,7 +168,7 @@ final class QRScanInteractionTests: XCTestCase {
             var doc = name == "real" ? real : scene
             if name == "offline" { doc.composite = Data() }
             panel.appearance = NSAppearance(named: name == "dark" ? .darkAqua : .aqua)
-            let view = ScanCodeView(doc: doc, reader: VisionImageReader(), results: codes) { _, _ in
+            let view = ScanCodeView(request: QRScanRequest(doc, supplied: codes), reader: VisionImageReader()) { _, _ in
                 XCTFail("预览不得触发操作")
             }
             .environment(\.openURL, OpenURLAction { _ in XCTFail("未点按钮不得打开网址"); return .discarded })

@@ -111,6 +111,15 @@ import Foundation
             return doc
         }
 
+        // Automatic detection must not encode the full original or flatten
+        // the editable document into PNG just to decode it for Vision.
+        @concurrent func recognitionInput() async throws -> RecognitionInput {
+            try Task.checkCancellation()
+            let rendered = try annotatedImage()
+            try Task.checkCancellation()
+            return try RecognitionInput(image: visible.frameStyle?.render(rendered) ?? rendered, markup: editable)
+        }
+
         @concurrent func encodeInBackground() async throws -> CaptureDocument {
             try Task.checkCancellation()
             return try encode()
@@ -128,6 +137,14 @@ import Foundation
         let doc = try frozenFrame.encode()
         original = doc.original
         return doc
+    }
+
+    func recognitionInput() async throws -> RecognitionInput {
+        let version = revision
+        let input = try await frozenFrame.recognitionInput()
+        try Task.checkCancellation()
+        guard version == revision, !editingStyle else { throw CancellationError() }
+        return input
     }
 
     func encodedSnapshot() async throws -> CaptureDocument {

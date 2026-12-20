@@ -160,14 +160,46 @@ final class CaptureFailureTests: XCTestCase {
 private actor DelayedReader: CaptureImageReading {
     private var continuation: CheckedContinuation<String, Never>?
     var entered: Bool { continuation != nil }
+    private(set) var cancelled: Bool?
     func recognizeText(_ prepared: RecognitionInput) async throws -> String {
-        await withCheckedContinuation { continuation = $0 }
+        let text: String = await withCheckedContinuation { continuation = $0 }
+        cancelled = Task.isCancelled
+        return text
     }
     func release() {
         continuation?.resume(returning: "过期文字")
         continuation = nil
     }
     func detectQR(_ prepared: RecognitionInput) async throws -> [CaptureQR] { [] }
+}
+
+extension WorkspaceTests {
+    func testClosingOCRBeforeCompletionLeavesClipboardAndSelectionAlone() async throws {
+        try await withWorkspace { w, board in
+            let gate = DelayedReader()
+            let owner = CaptureController(reader: gate, defaults: w.prefs.defaults)
+            let screen = CaptureScreen(id: 1, frame: CGRect(x: -900, y: 0, width: 900, height: 700), scale: 1)
+            let editor = try MarkupCanvas(document: QRArtwork(text: "Sample", side: 256).document)
+            owner.prepareEditor(editor, on: screen)
+            defer { owner.cancel() }
+            let count = board.changeCount
+            owner.onCopyText = { try w.clipboard.copyText($0) }
+            owner.onOCR = { source, result in
+                w.showRecognition(.ocr(result), sourceCapture: source, present: false)
+            }
+            owner.recognize(qr: false)
+            XCTAssertNotNil(w.scanHost.window)
+            try await waitUntil { await gate.entered }
+            w.scanHost.close()
+            await gate.release()
+            try await waitUntil { await gate.cancelled != nil }
+            let cancelled = await gate.cancelled
+            XCTAssertEqual(cancelled, true)
+            XCTAssertTrue(owner.canvas === editor)
+            XCTAssertFalse(owner.hasCopiedResult)
+            XCTAssertEqual(board.changeCount, count)
+        }
+    }
 }
 
 extension CaptureFailureTests {

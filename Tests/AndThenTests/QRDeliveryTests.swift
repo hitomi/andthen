@@ -14,7 +14,7 @@ extension WorkspaceTests {
             defer { w.scanHost.close(); pin.shutdown() }
             var closed = 0
             w.scan(original, codes: [], pin: pin, present: false) { closed += 1 }
-            let first = try XCTUnwrap(w.scanHost.window?.contentViewController as? NSHostingController<ScanCodeView>)
+            let first = try XCTUnwrap(w.scanHost.window?.contentView as? NSHostingView<ScanCodeView>)
             XCTAssertTrue(first.rootView.canAct())
             let oldDismiss = try XCTUnwrap(pin.onScanInvalidated)
             w.scan(next, codes: [], present: false) { closed += 1 }
@@ -39,7 +39,7 @@ extension WorkspaceTests {
             let session = QRScanSession()
             await session.read(key, with: VisionImageReader())
             w.scan(art.document, codes: codes, item: item, present: false)
-            let host = try XCTUnwrap(w.scanHost.window?.contentViewController as? NSHostingController<ScanCodeView>)
+            let host = try XCTUnwrap(w.scanHost.window?.contentView as? NSHostingView<ScanCodeView>)
             let canAct = host.rootView.canAct
             XCTAssertEqual(session.text(for: key, at: 0, canAct: canAct), source)
             item.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 1, height: 1)]).encoded()

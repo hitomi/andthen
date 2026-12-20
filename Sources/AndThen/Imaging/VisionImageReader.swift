@@ -15,6 +15,13 @@ protocol CaptureImageReading: Sendable {
 }
 
 extension CaptureImageReading {
+    func visibleCodes(in input: RecognitionInput) async throws -> [CaptureQR] {
+        try Task.checkCancellation()
+        let codes = try await detectQR(input)
+        try Task.checkCancellation()
+        return codes.filter { !$0.payload.isEmpty && input.permits($0) }
+    }
+
     func recognizeText(_ document: CaptureDocument) async throws -> String {
         try Task.checkCancellation()
         let text = try await recognizeText(RecognitionInput(document))
@@ -23,9 +30,10 @@ extension CaptureImageReading {
     }
     func detectQR(_ document: CaptureDocument) async throws -> [CaptureQR] {
         try Task.checkCancellation()
-        let codes = try await detectQR(RecognitionInput(document))
+        let input = try RecognitionInput(document)
+        let codes = try await detectQR(input)
         try Task.checkCancellation()
-        return codes
+        return codes.filter { input.permits($0) }
     }
 }
 
@@ -36,9 +44,12 @@ struct RecognitionInput: Sendable {
 
     init(_ document: CaptureDocument) throws {
         try Task.checkCancellation()
-        let input = try CaptureBitmap.image(document.composite)
+        try self.init(image: CaptureBitmap.image(document.composite), markup: CaptureMarkup.decode(document.markup))
+    }
+
+    init(image input: CGImage, markup: CaptureMarkup) throws {
+        try Task.checkCancellation()
         try CaptureBitmap.validateSize(input.captureSize)
-        let markup = try CaptureMarkup.decode(document.markup)
         let rects = markup.recognitionMasks(size: input.captureSize)
         let w = CGFloat(input.width)
         let h = CGFloat(input.height)
@@ -95,6 +106,17 @@ struct RecognitionInput: Sendable {
 
     fileprivate var fullyMasked: Bool {
         masks.contains { $0.contains(CGRect(x: 0, y: 0, width: 1, height: 1)) }
+    }
+
+    /// Recheck supplied results and alternative readers against the visible
+    /// image. Even an existence hint must not disclose a covered code.
+    func permits(_ code: CaptureQR) -> Bool {
+        let box = code.bounds
+        guard !box.isInfinite, box.size.width > 0, box.size.height > 0,
+              box.minX.isFinite, box.maxX.isFinite, box.minY.isFinite, box.maxY.isFinite else { return masks.isEmpty }
+        let vision = CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
+        if !masks.isEmpty && !CGRect(x: 0, y: 0, width: 1, height: 1).contains(vision) { return false }
+        return permits(vision)
     }
 
     func permits(_ box: CGRect, text: Bool = false) -> Bool {

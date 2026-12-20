@@ -334,18 +334,41 @@ struct GenerateCodeView: View {
 /// consult the original, a lower resolution thumbnail, or a later clipboard value.
 struct QRScanRequest: Equatable, Sendable {
     let id: UUID
-    let pixels: Data
-    let markup: Data?
-    let supplied: [CaptureQR]?
-    let attempt: Int
+    private let pixels: Data?
+    private let markup: Data?
+    private let prepare: (@MainActor @Sendable () async throws -> RecognitionInput)?
+    private(set) var supplied: [CaptureQR]?
+    private(set) var attempt: Int
 
-    init(_ doc: CaptureDocument, supplied: [CaptureQR]? = nil, attempt: Int = 0) {
+    init(_ doc: CaptureDocument, supplied: [CaptureQR]? = nil) {
         id = doc.id
+        prepare = nil
         pixels = doc.composite
         markup = doc.markup
-        // A retry must consult the reader, not replay a failed preflight.
-        self.supplied = attempt == 0 ? supplied : nil
-        self.attempt = attempt
+        self.supplied = supplied
+        attempt = 0
+    }
+
+    /// Open the bubble immediately. Build a redacted frame on demand, with
+    /// no PNG round trip and no reference to the desktop in the result.
+    @MainActor init(editor: MarkupSession, supplied: [CaptureQR]?) {
+        id = UUID()
+        pixels = nil
+        markup = nil
+        self.supplied = supplied
+        attempt = 0
+        prepare = { [weak editor, revision = editor.revision] in
+            guard let editor, editor.revision == revision else { throw CancellationError() }
+            return try await editor.recognitionInput()
+        }
+    }
+
+    // A retry must consult the reader, not replay a failed preflight.
+    func retry(_ number: Int) -> Self {
+        var request = self
+        request.attempt = number
+        if number != 0 { request.supplied = nil }
+        return request
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -360,21 +383,18 @@ struct QRScanRequest: Equatable, Sendable {
         }
     }
 
-    private static func visible(_ code: CaptureQR, input: RecognitionInput) -> Bool {
-        guard let box = QRPreviewLayout.validBox(code.bounds) else { return input.masks.isEmpty }
-        let vision = CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
-        if !input.masks.isEmpty && !CGRect(x: 0, y: 0, width: 1, height: 1).contains(vision) { return false }
-        return input.permits(vision)
-    }
-
     func load(with reader: any CaptureImageReading) async throws -> QRScanResult {
         try Task.checkCancellation()
-        guard !pixels.isEmpty else {
-            return QRScanResult(request: self, warning: String(localized: "原图不可用，请连接图片卷后重新打开。"))
-        }
         var image: CGImage?
         do {
-            let input = try RecognitionInput(CaptureDocument(original: pixels, composite: pixels, markup: markup))
+            let input: RecognitionInput
+            if let prepare {
+                input = try await prepare()
+            } else if let pixels, !pixels.isEmpty {
+                input = try RecognitionInput(CaptureDocument(original: pixels, composite: pixels, markup: markup))
+            } else {
+                return QRScanResult(request: self, warning: String(localized: "原图不可用，请连接图片卷后重新打开。"))
+            }
             try Task.checkCancellation()
             image = try previewImage(input.image)
             let candidates: [CaptureQR]
@@ -386,7 +406,7 @@ struct QRScanRequest: Equatable, Sendable {
             }
             try Task.checkCancellation()
             // Even a warning would disclose a code hidden by a mask.
-            let visible = candidates.filter { Self.visible($0, input: input) }
+            let visible = candidates.filter { input.permits($0) }
             let codes = visible.filter { !$0.payload.isEmpty }
             if codes.isEmpty, !visible.isEmpty { throw CaptureError.unreadableQR }
             return QRScanResult(request: self, image: image, codes: codes)
@@ -650,14 +670,20 @@ struct ScanPreview: View {
     }
 }
 
-struct ScanCodeView: View {
-    let doc: CaptureDocument
+struct ScanCodeView: TextTipContent {
+    let request: QRScanRequest
     let reader: any CaptureImageReading
-    let results: [CaptureQR]?
     var input: InputCoordinator?
     var isCurrent: () -> Bool = { true }
     var canAct: () -> Bool = { true }
+    var dismiss: () -> Void = {}
+    var heightLimit: CGFloat = .infinity
+    var widthLimit: CGFloat = .infinity
+    var resize: (CGSize) -> Void = { _ in }
     let action: (ContentAction, String) -> Void
+    var active: () -> Bool { isCurrent }
+    func handleShortcut(_ event: NSEvent) -> Bool { false }
+    @State private var preview = false
     @StateObject private var session = QRScanSession()
     @State private var attempt = 0
     @Environment(\.openURL) private var openURL
@@ -686,110 +712,89 @@ struct ScanCodeView: View {
         }.controlSize(.small)
     }
 
-    private func tool(_ title: String, _ symbol: String, _ choice: ContentAction, key: QRScanRequest, at selected: Int) -> some View {
-        ToolbarIconButton(title, symbol) {
-            if let value = session.text(for: key, at: selected, canAct: canAct) { action(choice, value) }
-        }
-    }
-
-    private func result(_ codes: [CaptureQR], key: QRScanRequest, at selected: Int) -> some View {
+    private func result(_ response: QRScanResult, key: QRScanRequest, at selected: Int) -> some View {
+        let codes = response.codes
         let text = codes[selected].payload
-        let url = QRScanSession.browserURL(text)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                if let url {
-                    Button {
-                        guard let value = session.text(for: key, at: selected, canAct: canAct),
-                              let destination = QRScanSession.browserURL(value), destination == url else { return }
-                        openURL(destination)
-                    } label: {
-                        Label("在浏览器打开", systemImage: "arrow.up.forward.square")
-                    }.buttonStyle(.link).help(url.absoluteString)
-                } else {
-                    Label("识别结果", systemImage: "text.alignleft")
-                        .font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                }
+        let showImage = heightLimit >= 280 && (preview || codes.count > 1)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 3) {
+                Label("二维码", systemImage: "qrcode.viewfinder")
+                    .font(.callout.weight(.medium)).lineLimit(1)
                 Spacer(minLength: 0)
-                if QRPreviewLayout.visibleBox(codes[selected].bounds) != nil {
+                if codes.count > 1 { controls(codes, selected: selected, key: key) }
+                if codes.count == 1 && heightLimit >= 280 {
+                    ToolbarIconButton(String(localized: "二维码预览"), "photo", selected: preview) {
+                        preview.toggle()
+                    }
+                }
+                if showImage, QRPreviewLayout.visibleBox(codes[selected].bounds) != nil {
                     let title = session.zoomed ? String(localized: "显示整张图片") : String(localized: "放大所选二维码")
                     ToolbarIconButton(title, session.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass") {
                         session.toggleZoom(for: key, at: selected, canAct: canAct)
                     }
                 }
-                if codes.count > 1 { controls(codes, selected: selected, key: key) }
+                close
             }
-            let content = Text(verbatim: QRScanSession.preview(text)).font(.system(size: 14)).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            ViewThatFits(in: .vertical) {
-                content
-                ScrollView { content }
-            }.id(selected).frame(minHeight: 32, idealHeight: 70, maxHeight: 155, alignment: .top)
+            if showImage, let image = response.image {
+                ScanPreview(image: image, codes: codes, index: selected, zoomed: session.zoomed) {
+                    session.select($0, for: key, canAct: canAct)
+                }
+                .onMoveCommand { session.move($0, for: key, canAct: canAct) }
+                .frame(height: min(130, heightLimit - 178))
+            }
+            TipText(text: QRScanSession.preview(text),
+                    maximumHeight: max(32, min(showImage ? 68 : 168, heightLimit - (showImage ? 238 : 106))))
+                .id(selected)
             Divider()
-            HStack(spacing: 8) {
-                HStack(spacing: 3) {
-                    tool(String(localized: "贴成文字"), "pin", .pin, key: key, at: selected)
-                    tool(String(localized: "存笔记"), "square.and.pencil", .note, key: key, at: selected)
-                    if let input {
-                        FollowUpStrip(input: input, text: text) { choice in
-                            {
-                                guard let value = session.text(for: key, at: selected, canAct: canAct) else { return }
-                                action(choice, value)
-                            }
-                        }.layoutPriority(-1)
-                    }
-                }.padding(4).floatingToolbar()
-                Spacer(minLength: 0)
-                Button("复制原文", systemImage: "doc.on.doc") {
-                    if let value = session.text(for: key, at: selected, canAct: canAct) { action(.copy, value) }
-                }.buttonStyle(.borderedProminent)
+            HStack(spacing: 3) {
+                if let url = QRScanSession.browserURL(text) {
+                    ToolbarIconButton(String(localized: "在浏览器打开"), "arrow.up.forward.square") {
+                        guard let value = session.text(for: key, at: selected, canAct: canAct),
+                              let destination = QRScanSession.browserURL(value), destination == url else { return }
+                        openURL(destination)
+                    }.help(url.absoluteString)
+                }
+                RecognitionActions(input: input, text: text) { choice in
+                    if let value = session.text(for: key, at: selected, canAct: canAct) { action(choice, value) }
+                }
             }
         }
     }
 
+    private var close: some View {
+        ToolbarIconButton(String(localized: "关闭"), "xmark", shortcut: "Esc", action: dismiss)
+    }
+
     var body: some View {
-        let key = QRScanRequest(doc, supplied: results, attempt: attempt)
-        VStack(alignment: .leading, spacing: 14) {
+        let key = request.retry(attempt)
+        VStack(alignment: .leading, spacing: 6) {
             if let response = session.response, response.request == key {
-                if let image = response.image {
-                    ScanPreview(image: image, codes: response.codes, index: session.index, zoomed: session.zoomed) {
-                        session.select($0, for: key, canAct: canAct)
-                    }
-                    .onMoveCommand { session.move($0, for: key, canAct: canAct) }
-                    .frame(minHeight: 90, idealHeight: 290)
-                }
                 if response.codes.indices.contains(session.index) {
-                    result(response.codes, key: key, at: session.index)
-                } else if let warning = response.warning {
-                    if response.image == nil {
-                        ContentUnavailableView("图片不可用", systemImage: "photo.badge.exclamationmark",
-                                               description: Text(verbatim: warning))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        HStack(spacing: 9) {
-                            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                            let explanation = Text(verbatim: warning).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            ViewThatFits(in: .vertical) {
-                                explanation.fixedSize(horizontal: false, vertical: true)
-                                ScrollView { explanation }
-                            }.frame(maxHeight: 70)
-                            Button("重试") {
-                                guard canAct() else { return }
-                                session.clear()
-                                attempt += 1
-                            }
-                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
-                    }
+                    result(response, key: key, at: session.index)
                 } else {
-                    Label("没有找到可读取的二维码", systemImage: "qrcode.viewfinder")
-                        .frame(maxWidth: .infinity).foregroundStyle(.secondary).padding(.vertical, 8)
+                    HStack {
+                        Label("二维码", systemImage: "qrcode.viewfinder").font(.callout.weight(.medium))
+                        Spacer()
+                        Button("重试") {
+                            guard canAct() else { return }
+                            session.clear()
+                            attempt += 1
+                        }.controlSize(.small)
+                        close
+                    }
+                    TipText(text: response.warning ?? String(localized: "没有找到可读取的二维码"),
+                            font: .callout, maximumHeight: min(100, heightLimit - 58))
                 }
             } else {
-                ProgressView("正在本地识别…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在本地识别…").font(.callout)
+                    Spacer()
+                    close
+                }
             }
         }
-        .padding(16)
+        .modifier(RecognitionSurface(widthLimit: widthLimit, resize: resize))
         .task(id: key) { await session.read(key, with: reader, isCurrent: isCurrent) }
         .onDisappear { session.clear() }
     }

@@ -167,6 +167,23 @@ extension LibraryModel {
     }
 }
 
+/// A single probe for the selected image, shared by the inspector and both
+/// toolbars. Scrolling through a grid never starts one job per thumbnail.
+@MainActor @Observable final class LibraryQRHint {
+    private(set) var match: LibraryPictureRequest?
+
+    func inspect(_ request: LibraryPictureRequest?, in store: LibraryStore, reader: any CaptureImageReading) async {
+        guard !Task.isCancelled else { return }
+        match = nil
+        guard let request else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(400))
+            guard try await request.containsCode(in: store, reader: reader), !Task.isCancelled else { return }
+            match = request
+        } catch { /* Missing or offline images never produce a hint. */ }
+    }
+}
+
 struct LibraryActions: View {
     @ObservedObject var model: LibraryModel
     var item: LibraryItem
@@ -200,8 +217,13 @@ struct LibraryActions: View {
                     icon(String(localized: "编辑标注"), "pencil.tip") { model.imageAction(item, .edit) }
                     icon(String(localized: "取色"), "eyedropper") { model.imageAction(item, .sample) }
                 }
-                icon(picture ? String(localized: "识别二维码") : String(localized: "生成二维码"), "qrcode") { model.perform(.qr, item) }
-                if picture { icon(String(localized: "AI 模板"), "sparkles") { model.perform(.chooseAI, item) } }
+                if picture {
+                    icon(String(localized: "识别文字"), "text.viewfinder") { model.recognize(item, force: false) }
+                    QRButton(detected: model.qrHint.match == LibraryPictureRequest(item)) { model.perform(.qr, item) }
+                    icon(String(localized: "AI 模板"), "sparkles") { model.perform(.chooseAI, item) }
+                } else {
+                    icon(String(localized: "生成二维码"), "qrcode") { model.perform(.qr, item) }
+                }
             } else {
                 if PinController.singleVideo(in: item.filePaths) != nil {
                     icon(String(localized: "贴视频"), "pin") { model.perform(.pin, item) }
@@ -241,15 +263,20 @@ struct LibraryActions: View {
 }
 
 extension LibraryModel {
-    func recognize(_ item: LibraryItem) {
+    func recognize(_ item: LibraryItem, force: Bool = true) {
         let request = LibraryPictureRequest(item)
         guard active.map(LibraryPictureRequest.init) == request else { return }
-        workspace.catalog.recognize(item, force: true) { [weak self] result in
-            guard let self, active.map(LibraryPictureRequest.init) == request else { return }
+        let reading = OCRResult()
+        workspace.showRecognition(.ocr(reading), item: item)
+        guard let panel = workspace.scanHost.window else { return }
+        workspace.catalog.recognize(item, force: force) { [weak self, weak panel] result in
+            guard let self, let panel, workspace.scanHost.window === panel else { return }
+            guard active.map(LibraryPictureRequest.init) == request else { panel.close(); return }
             switch result {
-            case .success(let text): workspace.notice.show(text.isEmpty ? String(localized: "没有识别到文字") : String(localized: "已更新识别文字"))
-            case .failure(is CancellationError): break
-            case .failure(let e): self.error = e.localizedDescription
+            case .success(let text):
+                reading.state = text.isEmpty ? .error(String(localized: "没有识别到文字")) : .text(text, copied: false)
+            case .failure(is CancellationError): panel.close()
+            case .failure(let e): reading.state = .error(e.localizedDescription)
             }
         }
     }
@@ -526,6 +553,15 @@ struct LibraryPictureRequest: Hashable, Sendable {
         original = item.originalID
         attachments = item.attachments
         markup = item.markup
+    }
+
+    @concurrent func containsCode(in store: LibraryStore, reader: any CaptureImageReading) async throws -> Bool {
+        try checkRevision(in: store)
+        guard let image, let data = try store.image(id: image) else { return false }
+        let doc = CaptureDocument(original: data, composite: data, markup: markup)
+        let codes = try await reader.detectQR(doc)
+        try checkRevision(in: store)
+        return codes.contains { !$0.payload.isEmpty }
     }
 
     func checkRevision(in store: LibraryStore, ocr: String? = nil) throws {

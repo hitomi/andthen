@@ -119,7 +119,7 @@ enum InputKeyPolicy {
 enum ContentAction {
     case followUp(FollowUpAction, arguments: [String: String]? = nil)
     case chooseAI
-    case pin, qr
+    case pin, qr, ocr
     case chooseScript
     case note, history, copy
     case copyText(String)

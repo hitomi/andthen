@@ -34,11 +34,16 @@ final class PinController: NSObject, ObservableObject, NSWindowDelegate {
     var onSave: ((CaptureDocument) async throws -> Void)?
     var onAI: ((CaptureDocument) -> Void)?
     var onRecognize: ((CaptureDocument, PinSession) -> Void)?
+    var onRecognizeText: ((CaptureDocument, PinSession) -> Void)?
     var onTextAI: ((String) -> Void)?
     var onQR: ((String) -> Void)?
     var onMessage: ((String) -> Void)?
 
-    init(store: LibraryStore, defaults: UserDefaults = .standard) {
+    let reader: any CaptureImageReading
+
+    init(store: LibraryStore, defaults: UserDefaults = .standard,
+         reader: any CaptureImageReading = VisionImageReader()) {
+        self.reader = reader
         self.defaults = defaults
         motionPreferences = PinMotionPreferences(defaults: defaults)
         recovery = PinRecovery(store: store)

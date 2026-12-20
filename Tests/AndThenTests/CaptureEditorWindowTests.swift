@@ -333,7 +333,7 @@ extension WorkspaceTests {
             let source = try XCTUnwrap(w.capture.editors.first)
             XCTAssertFalse(w.capture.isActive)
             XCTAssertTrue(w.busy)
-            w.scanSelection(doc, codes: [], in: source, present: false)
+            w.scanSelection(codes: [], in: source, present: false)
             XCTAssertNotNil(w.scanHost.window)
             w.capture.edit(doc, on: screen, present: false)
             let other = try XCTUnwrap(w.capture.editors.last)

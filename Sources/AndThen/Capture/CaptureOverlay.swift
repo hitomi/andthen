@@ -453,11 +453,11 @@ struct CaptureFloatingBar: View {
                 separator
                 MarkupToolbar(canvas: canvas, compact: compact, useCaptureLayout: true,
                               showsCorrectionButton: true, spacing: 0, prefs: owner.preferences)
-                    .environment(\.toolbarButtonWidth, compact ? 26 : 30)
                 separator
                 if !compact {
                     ToolbarIconButton(pickerTitle, "eyedropper") { owner.togglePicker() }
                     ToolbarIconButton(String(localized: "复制识别文字"), "text.viewfinder") { owner.recognize(qr: false) }
+                    QRButton(detected: !owner.detectedCodes.isEmpty) { owner.recognize(qr: true) }
                     ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { owner.commit(.ai) }
                 }
                 let showEditor = !compact || !owner.historical
@@ -465,9 +465,7 @@ struct CaptureFloatingBar: View {
                     if compact {
                         Button(pickerTitle, systemImage: "eyedropper") { owner.togglePicker() }
                         Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
-                    }
-                    Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
-                    if compact {
+                        Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
                         Button("AI 模板…", systemImage: "sparkles") { owner.commit(.ai) }
                     }
                     if !showEditor {
@@ -481,7 +479,7 @@ struct CaptureFloatingBar: View {
                     }
                     Divider()
                     CaptureAlternateSaveButton(owner: owner)
-                }
+                }.qrIndicator(compact && !owner.detectedCodes.isEmpty)
                 if showEditor || !owner.historical {
                     separator
                     if !owner.historical {
@@ -522,6 +520,6 @@ struct CaptureFloatingBar: View {
         }
         .environment(\.toolbarButtonWidth, actionWidth)
         .padding(4).floatingToolbar(backdrop: backdrop).disabled(owner.busy)
-        .padding(.horizontal, compact ? 4 : 6).padding(.vertical, 7)
+        .padding(.horizontal, 4).padding(.vertical, 7)
     }
 }

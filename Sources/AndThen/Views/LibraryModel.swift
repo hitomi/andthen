@@ -308,6 +308,7 @@ struct FrozenBatch: Identifiable {
 @MainActor final class LibraryModel: ObservableObject {
     let storageActivity = StorageActivity()
     let inspectorDrafts = InspectorDrafts()
+    let qrHint = LibraryQRHint()
     unowned let workspace: Workspace
     var store: LibraryStore { workspace.store }
     @Published private(set) var section = LibrarySection.all

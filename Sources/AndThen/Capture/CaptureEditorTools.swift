@@ -106,17 +106,18 @@ struct CaptureEditorActions: View {
                         .monospacedDigit().font(.callout).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     ToolbarIconButton(String(localized: "复制识别文字"), "text.viewfinder") { owner.recognize(qr: false) }
+                    QRButton(detected: !owner.detectedCodes.isEmpty) { owner.recognize(qr: true) }
                     ToolbarIconButton(String(localized: "AI 模板"), "sparkles") { owner.commit(.ai) }
                 }
                 ToolbarMenu(String(localized: "更多操作")) {
                     if compact {
                         Button("复制识别文字", systemImage: "text.viewfinder") { owner.recognize(qr: false) }
+                        Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
                         Button("AI 模板…", systemImage: "sparkles") { owner.commit(.ai) }
                     }
-                    Button("识别二维码", systemImage: "qrcode.viewfinder") { owner.recognize(qr: true) }
                     Divider()
                     CaptureAlternateSaveButton(owner: owner)
-                }
+                }.qrIndicator(compact && !owner.detectedCodes.isEmpty)
                 Divider().frame(height: 20).padding(.horizontal, 4)
                 ToolbarIconButton(String(localized: "贴屏"), "pin") { owner.commit(.pin) }
                 Button { owner.commit(.export) } label: {

@@ -470,7 +470,8 @@ struct PinTools: View {
                     ToolbarIconButton(gray ? String(localized: "恢复原色") : String(localized: "灰度预览"), "circle.lefthalf.filled", selected: gray) {
                         session.apply(effect: gray ? .original : .gray)
                     }
-                    ToolbarIconButton(String(localized: "识别二维码"), "qrcode.viewfinder") { code() }
+                    ToolbarIconButton(String(localized: "识别文字"), "text.viewfinder", action: recognizeText)
+                    QRButton(detected: !session.editing && session.containsQR == true, action: code)
                     separator
                 }
                 if layout != .narrow { ToolbarIconButton(String(localized: "复制图片"), "doc.on.doc", action: copy) }
@@ -497,6 +498,7 @@ struct PinTools: View {
             ToolbarIconButton(String(localized: "贴窗选项"), "ellipsis", selected: session.optionsOpen) {
                 session.setOptionsOpen(!session.optionsOpen)
             }
+            .qrIndicator(layout != .full && !session.editing && session.containsQR == true)
             .popover(isPresented: Binding(get: { session.optionsOpen }, set: session.setOptionsOpen)) {
                 options(layout)
             }
@@ -508,6 +510,11 @@ struct PinTools: View {
         session.setOptionsOpen(false)
         if let text = session.state.text { session.owner?.copy(text: text) }
         else { session.useCurrentImage { session.owner?.copy(document: $0) } }
+    }
+
+    private func recognizeText() {
+        session.setOptionsOpen(false)
+        session.useCurrentImage { session.owner?.onRecognizeText?($0, session) }
     }
 
     private func code() {
@@ -566,6 +573,9 @@ struct PinTools: View {
                 Stepper("字号  \(Int(session.state.fontSize))", value: $session.state.fontSize, in: 10...48)
             }
             if layout != .full && session.playback == nil {
+                if session.document != nil {
+                    Button("识别文字", systemImage: "text.viewfinder", action: recognizeText)
+                }
                 Button(session.state.text == nil ? "识别二维码" : "生成二维码", systemImage: "qrcode", action: code)
                 Button("AI 模板", systemImage: "sparkles", action: ai)
             }

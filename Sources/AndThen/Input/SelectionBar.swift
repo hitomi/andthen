@@ -154,7 +154,10 @@ struct SelectionBar: View {
             }
             if suggestion?.destination != nil { Button("复制地址") { act(.copyText(source.value.text)) } }
             if case .rgb = suggestion { Button("复制 HEX") { act(.copyText(source.value.text)) } }
-            if source.value.image != nil && !recommendations { Button("识别二维码") { act(.qr) } }
+            if source.value.image != nil {
+                Button("识别文字") { act(.ocr) }
+                if !recommendations { Button("识别二维码") { act(.qr) } }
+            }
             if source.value.files.isEmpty {
                 buttons.overflow
                 if source.value.isText {

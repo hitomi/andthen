@@ -157,7 +157,7 @@ final class QRPresentationTests: XCTestCase {
         }
         let scene = try pair()
         let detected = try await VisionImageReader().detectQR(scene)
-        let panel = ScanCodeView(doc: scene, reader: VisionImageReader(), results: detected) { _, _ in
+        let panel = ScanCodeView(request: QRScanRequest(scene, supplied: detected), reader: VisionImageReader()) { _, _ in
             XCTFail("识别结果不应自动触发操作")
         }
         try await snapshot(panel, "qr-scan", size: CGSize(width: 425, height: 380))

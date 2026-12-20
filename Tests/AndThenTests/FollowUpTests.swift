@@ -100,8 +100,8 @@ extension WorkspaceTests {
             defer { w.scanHost.close() }
             let scan = try XCTUnwrap(w.scanHost.window)
             XCTAssertFalse(scan.isVisible)
-            let controller = try XCTUnwrap(scan.contentViewController as? NSHostingController<ScanCodeView>)
-            XCTAssertTrue(controller.rootView.input === w.input)
+            let scanView = try XCTUnwrap(scan.contentView as? NSHostingView<ScanCodeView>)
+            XCTAssertTrue(scanView.rootView.input === w.input)
             scan.setContentSize(CGSize(width: 425, height: 380))
             let items = [LibraryItem(kind: .note, text: "First"), LibraryItem(kind: .note, text: "Second")]
             let source = ContentSource(value: PasteContent(text: "First\nSecond"), origin: "合并文本",
@@ -114,11 +114,11 @@ extension WorkspaceTests {
             panel.setContentSize(host.fittingSize)
             try await Task.sleep(for: .milliseconds(140))
             host.layoutSubtreeIfNeeded()
-            controller.view.layoutSubtreeIfNeeded()
-            XCTAssertLessThanOrEqual(controller.view.bounds.width, 426)
+            scanView.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(scanView.bounds.width, 426)
             XCTAssertLessThanOrEqual(host.fittingSize.width, 558)
             try saveSnapshot(host, name: "follow-ups-merge")
-            try saveSnapshot(controller.view, name: "follow-ups-scan")
+            try saveSnapshot(scanView, name: "follow-ups-scan")
             XCTAssertNil(w.scripts.tip)
             XCTAssertEqual(board.changeCount, count)
             XCTAssertTrue(try w.store.items().isEmpty)

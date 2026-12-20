@@ -18,7 +18,84 @@ extension WorkspaceTests {
     private func hiddenScan(_ workspace: Workspace) throws -> ScanCodeView {
         let window = try XCTUnwrap(workspace.scanHost.window)
         XCTAssertFalse(window.isVisible)
-        return try XCTUnwrap(window.contentViewController as? NSHostingController<ScanCodeView>).rootView
+        return try XCTUnwrap(window.contentView as? NSHostingView<ScanCodeView>).rootView
+    }
+
+    func testQRBoundaryAutomaticHintNeverDeliversAndCannotSurviveAMask() async throws {
+        try await withWorkspace { w, board in
+            let doc = try QRArtwork(text: "https://example.invalid/sample", side: 256).document
+            let screen = CaptureScreen(id: 1, frame: CGRect(x: -900, y: 0, width: 900, height: 700), scale: 1)
+            let owner = w.capture
+            let canvas = try MarkupCanvas(document: doc)
+            let count = board.changeCount
+            defer { owner.cancel() }
+            owner.prepareEditor(canvas, on: screen)
+            try await waitUntil { !owner.detectedCodes.isEmpty }
+            let codes = owner.detectedCodes
+            XCTAssertEqual(codes.map(\.payload), ["https://example.invalid/sample"])
+            XCTAssertNil(w.scanHost.window)
+            XCTAssertEqual(board.changeCount, count)
+
+            canvas.tool = .mask
+            canvas.begin(at: CGPoint(x: 70, y: 70), clicks: 1)
+            canvas.end(at: CGPoint(x: 140, y: 140), shift: false)
+            XCTAssertTrue(owner.detectedCodes.isEmpty)
+            // An adapter may return a location even after the image was redacted.
+            let adapter = QRHandoffReader(edit: {}, previous: codes)
+            let input = try await canvas.session.recognitionInput()
+            let covered = try await adapter.visibleCodes(in: input)
+            XCTAssertTrue(covered.isEmpty)
+            canvas.undoStep()
+            try await waitUntil { !owner.detectedCodes.isEmpty }
+            owner.onQR = { [weak w] owner, supplied in
+                XCTAssertEqual(supplied, codes)
+                w?.scanSelection(codes: supplied, in: owner, present: false)
+            }
+            owner.recognize(qr: true)
+            try await waitUntil { w.scanHost.window != nil }
+            XCTAssertEqual(board.changeCount, count)
+            owner.escape()
+            XCTAssertTrue(owner.canvas === canvas)
+            XCTAssertNil(w.scanHost.window)
+        }
+    }
+
+    func testConfirmAfterCopyInEitherRecognitionTipKeepsTextAndSavesOnlyItsImage() async throws {
+        try await withWorkspace { w, board in
+            let screen = try XCTUnwrap(CaptureScreen.current.first)
+            for qr in [false, true] {
+                let text = qr ? "https://example.invalid/qr" : "第一行\n第二行"
+                let doc = try QRArtwork(text: text, side: 256).document
+                w.capture.edit(doc, on: screen, present: false)
+                let editor = try XCTUnwrap(w.capture.editors.last)
+                let before = board.changeCount
+                XCTAssertFalse(editor.hasCopiedResult)
+                if qr {
+                    let codes = try await VisionImageReader().detectQR(doc)
+                    w.scanSelection(codes: codes, in: editor, present: false)
+                    let view = try self.hiddenScan(w)
+                    XCTAssertEqual(board.changeCount, before)
+                    view.action(.copy, try XCTUnwrap(codes.first).payload)
+                } else {
+                    let result = OCRResult()
+                    result.state = .text(text, copied: false)
+                    w.showRecognition(.ocr(result), sourceCapture: editor, present: false)
+                    let view = try XCTUnwrap(w.scanHost.window?.contentView as? NSHostingView<OCRTip>)
+                    XCTAssertEqual(board.changeCount, before)
+                    view.rootView.action(.copy, text)
+                }
+                XCTAssertTrue(editor.hasCopiedResult)
+                XCTAssertEqual(board.string(forType: .string), text)
+                let copied = board.changeCount
+                editor.confirm()
+                try await waitUntil { !editor.busy }
+                XCTAssertNil(w.scanHost.window)
+                XCTAssertNil(editor.canvas)
+                XCTAssertNotNil(try w.store.item(id: doc.id, withEvents: false)?.imageID)
+                XCTAssertEqual(board.changeCount, copied)
+                XCTAssertEqual(board.string(forType: .string), text)
+            }
+        }
     }
 
     func testConfirmAfterCopyingQRKeepsClipboardAndSavesCapture() async throws {
@@ -29,7 +106,7 @@ extension WorkspaceTests {
             let owner = w.capture
             defer { w.scanHost.close(); owner.cancel() }
             owner.prepareEditor(try MarkupCanvas(document: doc), on: screen)
-            w.scanSelection(doc, codes: codes, present: false)
+            w.scanSelection(codes: codes, present: false)
             let scan = try self.hiddenScan(w)
             XCTAssertFalse(owner.hasCopiedResult)
             scan.action(.copy, try XCTUnwrap(codes.first).payload)
@@ -60,20 +137,20 @@ extension WorkspaceTests {
             }
             let canvas = try MarkupCanvas(document: doc)
             w.capture.prepareEditor(canvas, on: screen)
-            w.scanSelection(doc, codes: codes, present: false)
+            w.scanSelection(codes: codes, present: false)
             let first = try self.hiddenScan(w)
             XCTAssertTrue(first.canAct())
             w.capture.cancel()
             XCTAssertNil(w.scanHost.window)
             XCTAssertFalse(first.canAct())
             w.capture.prepareEditor(canvas, on: screen)
-            w.scanSelection(doc, codes: codes, present: false)
+            w.scanSelection(codes: codes, present: false)
             let second = try self.hiddenScan(w)
             let next = try MarkupCanvas(document: doc)
             w.capture.prepareEditor(next, on: screen)
             XCTAssertNil(w.scanHost.window)
             XCTAssertFalse(second.canAct())
-            w.scanSelection(doc, codes: codes, present: false)
+            w.scanSelection(codes: codes, present: false)
             let third = try self.hiddenScan(w)
             next.tool = .mask
             XCTAssertTrue(third.canAct())
@@ -133,7 +210,7 @@ extension WorkspaceTests {
             }
             w.scan(doc, codes: [], present: false)
             let current = try self.hiddenScan(w)
-            XCTAssertEqual(current.doc.id, replacement.id)
+            XCTAssertEqual(current.request.id, replacement.id)
             XCTAssertTrue(current.canAct())
             pin.shutdown()
             XCTAssertEqual(closed, 1)

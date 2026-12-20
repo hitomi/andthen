@@ -150,7 +150,7 @@ final class QRResultPanelTests: XCTestCase {
         ] {
             let pair = [CaptureQR(payload: payload, bounds: region), CaptureQR(payload: "海鸥", bounds: .zero)]
             let view = ScanCodeView(
-                doc: doc, reader: VisionImageReader(), results: pair,
+                request: QRScanRequest(doc, supplied: pair), reader: VisionImageReader(),
                 canAct: {
                     XCTFail("查看不可触发来源操作")
                     return false
