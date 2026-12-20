@@ -49,7 +49,8 @@ import XCTest
         let new = try controller.makeDraft(for: screen)
         let file = try await prepare(new)
         XCTAssertEqual(file?.deletingLastPathComponent().path, custom.path)
-        XCTAssertEqual(file?.pathExtension, "mp4")
+        let filename = try XCTUnwrap(file?.lastPathComponent)
+        XCTAssertNotNil(filename.wholeMatch(of: #/AndThen [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}\.[0-9]{2}\.[0-9]{2} [1-9][0-9]{5}\.mp4/#))
         let reopened = RecordingDirectorySettings(defaults: defaults, defaultFolder: root)
         XCTAssertEqual(reopened.fullPath, custom.path)
         new.destination = elsewhere

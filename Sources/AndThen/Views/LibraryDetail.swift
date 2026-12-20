@@ -149,7 +149,7 @@ extension LibraryModel {
                 do {
                     try ImageExport.png(
                         CaptureBitmap.png(CaptureBitmap.image(doc.composite)),
-                        name: current.kind == .capture ? current.title : String(localized: "图片"))
+                        name: MediaFilename.imagePrefix(for: current))
                 } catch is CancellationError {}
             }
         }

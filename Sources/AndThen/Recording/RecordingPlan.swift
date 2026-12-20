@@ -295,11 +295,7 @@ struct RecordingLocation: Sendable {
 
     static func nextFile(in directory: URL) throws -> URL {
         try validate(directory)
-        let date = DateFormatter()
-        date.locale = Locale(identifier: "en_US_POSIX")
-        date.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return directory.appendingPathComponent(
-            "AndThen " + date.string(from: Date()) + " " + UUID().uuidString.prefix(6) + ".mp4")
+        return directory.appendingPathComponent(MediaFilename.make("AndThen", extension: "mp4"))
     }
 }
 

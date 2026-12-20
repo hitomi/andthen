@@ -118,25 +118,6 @@ private actor QRRenderer {
     }
 }
 
-@MainActor enum ImageExport {
-    static func destination(name: String) throws -> URL {
-        let dialog = NSSavePanel()
-        dialog.allowedContentTypes = [.png]
-        dialog.nameFieldStringValue = name + ".png"
-        dialog.canCreateDirectories = true
-        guard dialog.runModal() == .OK, let url = dialog.url else { throw CancellationError() }
-        return url
-    }
-
-    static func png(_ bytes: Data, name: String) throws {
-        try bytes.write(to: destination(name: name), options: .atomic)
-    }
-
-    @concurrent static func writePNG(_ bytes: Data, to url: URL) async throws {
-        try bytes.write(to: url, options: .atomic)
-    }
-}
-
 @MainActor @Observable final class QRGeneration {
     // Restoring identical bytes can reuse a preview, but must not authorize a
     // command from before the edit, size change or input-method composition.

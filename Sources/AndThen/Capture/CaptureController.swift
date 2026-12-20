@@ -1383,12 +1383,9 @@ import SwiftUI
         guard let canvas, !busy, !picking, !suspended, gesture == nil,
             canvas.finishText(), !canvas.hasUnfinishedEdit else { return }
         cancelPendingRecognition()
-        let dialog = NSSavePanel()
-        dialog.nameFieldStringValue = "AndThen.png"
-        dialog.allowedContentTypes = [.png]
         suspend()
         busy = true
-        guard dialog.runModal() == .OK, let url = dialog.url else {
+        guard let url = try? ImageExport.destination(name: String(localized: "截图")) else {
             busy = false
             resume()
             return

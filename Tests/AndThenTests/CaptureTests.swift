@@ -15,6 +15,21 @@ final class CaptureTests: XCTestCase {
     let green = CaptureColor(red: 0, green: 1, blue: 0)
     let white = CaptureColor(red: 1, green: 1, blue: 1)
 
+    func testRepeatedImageExportsUseLocalTimeAndFreshNumericSuffixes() throws {
+        let calendar = Calendar(identifier: .gregorian)
+        let date = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 20, hour: 15, minute: 4, second: 8)))
+        let capture = LibraryItem(kind: .capture, title: "截图 12/20/26, 3:04 PM")
+        XCTAssertEqual(MediaFilename.imagePrefix(for: capture), String(localized: "截图"))
+        let imported = LibraryItem(kind: .capture, title: "海岸.jpg")
+        let prefix = MediaFilename.imagePrefix(for: imported)
+        let names = (0..<8).map { _ in MediaFilename.make(prefix, extension: "png", at: date) }
+        XCTAssertGreaterThan(Set(names).count, 1)
+        for name in names {
+            XCTAssertNotNil(name.wholeMatch(of: #/海岸 2026-12-20 15\.04\.08 [1-9][0-9]{5}\.png/#))
+        }
+    }
+
     func testNegativeCoordinatesRotatedScreenScaleAndGaps() throws {
         let left = CaptureScreen(
             id: 1, frame: CGRect(x: -40, y: -30, width: 40, height: 80), scale: 1, rotation: 90)
