@@ -10,8 +10,15 @@ if [[ -z "$identity" && -f .andthen-signing-identity ]]; then
         exit 1
     fi
 fi
-swift build -c "$configuration" --product AndThen
-binary="$(swift build -c "$configuration" --show-bin-path)/AndThen"
+build_args=(-c "$configuration")
+if [[ "${ANDTHEN_UNIVERSAL:-0}" == 1 ]]; then
+    build_args+=(--arch arm64 --arch x86_64)
+fi
+swift build "${build_args[@]}" --product AndThen
+binary="$(swift build "${build_args[@]}" --show-bin-path)/AndThen"
+if [[ "${ANDTHEN_UNIVERSAL:-0}" == 1 ]]; then
+    for arch in arm64 x86_64; do lipo "$binary" -verify_arch "$arch"; done
+fi
 bundle="${ANDTHEN_OUTPUT_DIR:-$PWD/dist}/AndThen.app"
 # Check the linked binary as well as Info.plist. An older SDK marker can
 # select the compatibility appearance even on a new Mac.

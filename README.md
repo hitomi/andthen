@@ -6,6 +6,31 @@ AndThen 把截图、剪贴板和选中文字接到同一套工具上。你可以
 
 应用使用 AppKit 和 SwiftUI，依赖 Apple 系统框架。无需配置 AI 即可使用截图、录屏、OCR、二维码、贴窗和资料库。
 
+## 下载与安装
+
+从 [GitHub Releases](https://github.com/hitomi/andthen/releases) 下载同一版本的 `AndThen-…-macOS-universal.zip` 和 `.zip.sha256`。通用包支持 Apple Silicon 和 Intel。标为 Pre-release 的版本适合试用。
+
+在下载目录打开终端。以下示例使用 `v0.1.0-rc.2`，其他版本请替换标签。先检查压缩包，再解压到新目录并验证签名。
+
+```sh
+(
+  set -e
+  tag=v0.1.0-rc.2
+  zip="AndThen-$tag-macOS-universal.zip"
+  shasum -a 256 -c "$zip.sha256"
+  folder="$(mktemp -d ./AndThen.XXXXXXXX)"
+  ditto -x -k "$zip" "$folder"
+  codesign --verify --strict --all-architectures "$folder/AndThen.app"
+  codesign -d --extract-certificates="$folder/leaf-" "$folder/AndThen.app"
+  shasum -a 256 "$folder/leaf-0"
+  open -R "$folder/AndThen.app"
+)
+```
+
+将最后输出的证书 SHA-256 与该版本源码中的 [发布证书指纹](.github/release-certificate.sha256) 核对，匹配后再把应用拖入「应用程序」。校验失败或来源不明时请勿打开。
+
+发布包使用 AndThen 的自签名证书，未经 Apple 公证。macOS 首次打开时可能会拦截，请参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。无需将证书安装为系统信任根。由本地开发签名版切换到发布版后，系统可能再次询问权限。
+
 ## 从源码运行
 
 在 Mac 上安装带 **macOS 27.3 或更高版本 SDK** 的 Xcode，并将命令行工具指向它。应用最低运行系统为 macOS 26.0。项目使用 SwiftPM，无第三方包。

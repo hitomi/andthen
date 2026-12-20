@@ -1,0 +1,109 @@
+name: Release macOS
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    environment: release
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source and SDK
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            scripts/release-version.sh "$GITHUB_REF_NAME"
+          fi
+          if [[ -d /Applications/Xcode_27.3.app ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk"
+          awk -F. '{ exit !($1 > 27 || ($1 == 27 && $2 >= 3)) }' <<< "$sdk"
+
+      - name: Test core and macOS app
+        run: |
+          swift test --package-path Packages/AndThenCore
+          swift test -j 6
+
+      - name: Build universal app
+        env:
+          ANDTHEN_OUTPUT_DIR: ${{ runner.temp }}/build
+          ANDTHEN_SIGN_IDENTITY: '-'
+          ANDTHEN_UNIVERSAL: '1'
+        run: scripts/build-app.sh release
+
+      - name: Sign and verify both slices of the archived app
+        env:
+          ANDTHEN_P12_BASE64: ${{ secrets.ANDTHEN_P12_BASE64 }}
+          ANDTHEN_P12_PASSWORD: ${{ secrets.ANDTHEN_P12_PASSWORD }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: scripts/package-release.sh "$RUNNER_TEMP/build/AndThen.app" "$RUNNER_TEMP/release" "$RELEASE_TAG"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: signed-macos
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: signed-macos
+
+      - name: Publish the verified tag without replacing existing releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$BUILT_COMMIT" ]]
+          archive="AndThen-$tag-macOS-universal.zip"
+          sha256sum --check "$archive.sha256"
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
+          cat > notes.md <<EOF
+          **macOS 26+ · Apple Silicon / Intel**
+
+          下载下方的 **$archive**。这是 AndThen 自签名构建，未经 Apple 公证，首次打开时可能出现系统提示。[安装与校验](https://github.com/$GH_REPO/blob/$BUILT_COMMIT/README.md#下载与安装)
+
+          Download **$archive** below. This build is self-signed and has not been notarized by Apple.
+          EOF
+          gh release create "$tag" "$archive" "$archive.sha256" \
+            --verify-tag --title "AndThen $tag" --generate-notes "${flags[@]}" --notes-file notes.md
