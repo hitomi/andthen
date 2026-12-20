@@ -98,27 +98,19 @@ final class IntelligenceTests: TemporaryRootTestCase {
         text = "B"
         c.request(s)
         XCTAssertEqual(reads, 1)
-        XCTAssertEqual(s.review?.prompt.text, "资料 {{image}}\n附加 B\n问题")
-        c.cancelReview(s)
-        XCTAssertTrue(try c.store.items(kind: .conversation).isEmpty)
+        XCTAssertTrue(s.busy)
         text = "C"
-        c.request(s)
-        XCTAssertEqual(s.review?.reason, "核对引用内容")
-        text = "D"
-        c.confirm(s)
-        XCTAssertNil(s.review)
         try await wait(s)
         let first = try XCTUnwrap(s.history.first)
         XCTAssertEqual(first.status, .complete)
-        XCTAssertEqual(first.prompt.text, "资料 {{image}}\n附加 C\n问题")
+        XCTAssertEqual(first.prompt.text, "资料 {{image}}\n附加 B\n问题")
         settings.templates.removeAll()
         try c.saveSettings(settings)
         s.question = "不该丢失的草稿"
         c.request(s, retry: first)
-        XCTAssertEqual(s.review?.prompt, first.prompt)
-        c.confirm(s)
         try await wait(s)
-        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(s.history.last?.prompt, first.prompt)
+        XCTAssertEqual(reads, 1)
         XCTAssertEqual(s.question, "不该丢失的草稿")
         let record = try XCTUnwrap(c.store.item(id: s.id))
         let stored = try AIConversation.decode(record)
@@ -127,47 +119,42 @@ final class IntelligenceTests: TemporaryRootTestCase {
         XCTAssertEqual(stored.turns.last?.retryOf, first.id)
     }
 
-    @MainActor func testChangesToReviewedFollowUpAndRetryContext() async throws {
+    @MainActor func testSwitchModelAndRetryKeepCorrectFollowUpContext() async throws {
         let c = try configured()
         let s = c.makeSession(AIInput())
         s.question = "原始"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let first = try XCTUnwrap(s.history.first)
         s.question = "追问一"
         c.switchModel(s, to: c.settings.targets[1].id)
-        XCTAssertEqual(s.review?.history.map(\.id), [first.id])
-        c.confirm(s)
+        XCTAssertFalse(s.busy)
+        XCTAssertEqual(s.history, [first])
         s.question = "改写追问"
         c.request(s)
-        XCTAssertEqual(s.review?.reason, "核对变更后的输入")
-        c.confirm(s)
         try await wait(s)
+        let second = try XCTUnwrap(s.history.last)
+        XCTAssertEqual(second.context, [first.id])
+        XCTAssertEqual(second.prompt.text, "改写追问")
         c.request(s, retry: first)
-        XCTAssertEqual(s.review?.target, first.target)
-        c.confirm(s)
         try await wait(s)
         XCTAssertEqual(s.targetID, c.settings.targets[1].id)
         let retry = try XCTUnwrap(s.history.last)
+        XCTAssertEqual(retry.target, first.target)
         s.question = "继续"
         c.request(s)
-        XCTAssertEqual(s.review?.foreign, [retry.id])
-        c.cancelReview(s)
-        XCTAssertEqual(s.question, "继续")
-        c.request(s)
-        c.confirm(s)
         try await wait(s)
+        XCTAssertEqual(s.history.last?.context, [first.id, second.id, retry.id])
         s.question = "同一地址"
         c.request(s)
-        XCTAssertNil(s.review)
         try await wait(s)
         XCTAssertEqual(s.history.count, 5)
         let restored = AIController(store: c.store, credentials: EmptyVault(), transport: transport)
         let old = try XCTUnwrap(restored.session(item: c.store.item(id: s.id), draftID: nil))
         old.question = "重新打开"
         restored.request(old)
-        XCTAssertNotNil(old.review)
+        try await wait(old)
+        XCTAssertEqual(old.history.last?.prompt.text, "重新打开")
     }
 
     @MainActor func testWriteBeforeSendAndRecovery() async throws {
@@ -176,7 +163,6 @@ final class IntelligenceTests: TemporaryRootTestCase {
         s.question = "事务"
         c.request(s)
         try c.store.db.run("PRAGMA query_only=ON")
-        c.confirm(s)
         try await wait(s)
         XCTAssertTrue(s.history.isEmpty)
         XCTAssertNotNil(s.error)
@@ -185,7 +171,6 @@ final class IntelligenceTests: TemporaryRootTestCase {
         try c.store.db.run("PRAGMA query_only=OFF")
         await transport.configure(.slow)
         c.request(s)
-        c.confirm(s)
         try await waitUntil { s.history.last?.answer.isEmpty == false }
         let item = try XCTUnwrap(c.store.item(id: s.id))
         XCTAssertEqual(try AIConversation.decode(item).turns.first?.status, .running)
@@ -227,16 +212,13 @@ final class IntelligenceTests: TemporaryRootTestCase {
         XCTAssertNotNil(c.blockingReason(s))
         s.question = "比较"
         c.switchModel(s, to: c.settings.targets[1].id)
-        c.confirm(s)
         XCTAssertNotNil(c.blockingReason(s))
         c.switchModel(s, to: c.settings.targets[2].id)
         XCTAssertNotNil(c.blockingReason(s))
         XCTAssertEqual(s.input.images.count, 2)
         c.switchModel(s, to: c.settings.targets[0].id)
-        c.confirm(s)
         c.request(s)
-        XCTAssertEqual(s.review?.reason, "确认图片与顺序")
-        c.confirm(s)
+        XCTAssertTrue(s.busy)
         try await wait(s)
         let item = try XCTUnwrap(c.store.item(id: s.id))
         XCTAssertEqual(item.attachments.count, 2)
@@ -246,7 +228,6 @@ final class IntelligenceTests: TemporaryRootTestCase {
             AIInput(images: [AIImage(id: item.attachments[0]), AIImage(id: "missing")]), templateID: id)
         missing.question = "离线"
         c.request(missing)
-        c.confirm(missing)
         try await wait(missing)
         XCTAssertTrue(missing.history.isEmpty)
         XCTAssertEqual(missing.input.images.count, 2)
@@ -279,18 +260,15 @@ final class IntelligenceTests: TemporaryRootTestCase {
         let input = AIInput(text: "文字", origin: "截图", beforeSend: { saves += 1 }, onAbandon: { restores += 1 })
         let s = c.makeSession(input)
         s.question = "测试"
-        c.request(s)
-        c.cancelReview(s)
+        c.discardDraft(s.id)
         XCTAssertEqual(restores, 1)
         XCTAssertEqual(saves, 0)
         let submitted = c.makeSession(input)
         submitted.question = "提交"
         c.request(submitted)
-        c.confirm(submitted)
         try await wait(submitted)
         XCTAssertEqual(saves, 1)
         c.request(submitted, retry: submitted.history[0])
-        c.confirm(submitted)
         try await wait(submitted)
         XCTAssertEqual(saves, 1)
         XCTAssertEqual(restores, 1)
@@ -370,19 +348,17 @@ extension IntelligenceTests {
         let draft = c.makeSession(AIInput(text: "首轮素材"))
         draft.question = "说明"
         let known = c.makeSession(AIInput())
-        known.question = "让第二个目标先通过核对"
+        known.question = "先向第二个目标提问"
         c.switchModel(known, to: c.settings.targets[1].id)
-        c.confirm(known)
         c.request(known)
-        c.confirm(known)
         try await wait(known)
         var updated = c.settings
         updated.services[0].address = updated.services[1].address
         try c.saveSettings(updated)
         c.request(draft)
-        XCTAssertEqual(draft.review?.reason, "核对服务地址")
-        c.cancelReview(draft)
-        XCTAssertEqual(draft.question, "说明")
+        try await wait(draft)
+        XCTAssertEqual(draft.history.last?.target.url, updated.targets[0].url)
+        XCTAssertTrue(draft.history.last?.prompt.text.contains("说明") == true)
         var restores = 0
         var opens = 0
         c.onOpen = { _ in opens += 1 }
@@ -404,7 +380,6 @@ extension IntelligenceTests {
         let second = c.makeSession(AIInput(text: literal, origin: "剪贴板"), templateID: translate.id)
         for s in [first, second] {
             c.request(s)
-            c.confirm(s)
             try await wait(s)
         }
         XCTAssertEqual(first.history.first?.prompt, second.history.first?.prompt)
@@ -415,9 +390,11 @@ extension IntelligenceTests {
         updated.templates[index].body = "新正文 {{text}}"
         updated.templates[index].modelID = updated.targets[1].id
         try c.saveSettings(updated)
-        XCTAssertEqual(draft.review?.target.url, updated.targets[1].url)
-        XCTAssertEqual(draft.review?.prompt.text, "新正文 " + literal)
-        c.confirm(draft)
+        XCTAssertFalse(draft.busy)
+        c.request(draft)
+        try await wait(draft)
+        XCTAssertEqual(draft.history.last?.target.url, updated.targets[1].url)
+        XCTAssertEqual(draft.history.last?.prompt.text, "新正文 " + literal)
         XCTAssertEqual(draft.template, updated.templates[index])
         XCTAssertEqual(
             c.makeSession(AIInput(text: literal, origin: "剪贴板"), templateID: translate.id).template, draft.template)
@@ -442,14 +419,13 @@ extension IntelligenceTests {
         XCTAssertNil(c.blockingReason(textOnly))
         XCTAssertEqual(reads, 0)
         c.request(textOnly)
-        XCTAssertEqual(textOnly.review?.prompt.text, "离线 OCR\n浏览器\nhttps://example.org\n英文\n请翻译\n确认内容")
-        c.confirm(textOnly)
         try await wait(textOnly)
+        XCTAssertEqual(textOnly.history.last?.prompt.text, "离线 OCR\n浏览器\nhttps://example.org\n英文\n请翻译\n确认内容")
         XCTAssertEqual(reads, 1)
         let messages = await transport.messages
-        XCTAssertEqual(messages.count, 3)
-        XCTAssertTrue(messages[2].images.isEmpty)
-        XCTAssertEqual(messages[2].target.model.maxImages, 0)
+        XCTAssertEqual(messages.count, 4)
+        XCTAssertTrue(messages[3].images.isEmpty)
+        XCTAssertEqual(messages[3].target.model.maxImages, 0)
     }
 
     @MainActor func testBackgroundContinuationAndFourIndependentCalls() async throws {
@@ -459,7 +435,6 @@ extension IntelligenceTests {
         s.quick = true
         s.question = "第一轮"
         c.request(s)
-        c.confirm(s)
         c.panelClosed(s)
         try await wait(s)
         XCTAssertEqual(s.history.map(\.status), [.complete])
@@ -481,7 +456,6 @@ extension IntelligenceTests {
         await transport.configure(.normal)
         let failed = try XCTUnwrap(s.history.last)
         c.request(s, retry: failed)
-        c.confirm(s)
         try await wait(s)
         try c.store.delete(id: clip.id)
         let reopened = AIController(store: c.store, credentials: EmptyVault(), transport: transport)
@@ -529,7 +503,6 @@ extension IntelligenceTests {
         let s = c.makeSession(AIInput())
         s.question = "测试"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let item = try XCTUnwrap(store.item(id: s.id))
         XCTAssertNil(item.metadata?.range(of: Data(key.utf8)))
@@ -554,9 +527,8 @@ extension IntelligenceTests {
         let template = try XCTUnwrap(c.templates.first { $0.name == "翻译" })
         c.choose(template, for: draft)
         c.request(draft)
-        XCTAssertFalse(try XCTUnwrap(draft.review).prompt.text.contains(draft.question))
-        c.confirm(draft)
         try await wait(draft)
+        XCTAssertFalse(try XCTUnwrap(draft.history.first).prompt.text.contains(draft.question))
         let sent = await transport.messages
         XCTAssertEqual(sent.first?.prompt.text, "将下文译成简体中文，保留段落和代码。只输出译文。\n选文")
         XCTAssertEqual(draft.question, "另一个任务的保密问题")
@@ -567,7 +539,6 @@ extension IntelligenceTests {
         let s = c.makeSession(AIInput())
         s.question = "先提交"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         s.question = "下一轮"
         c.request(s)
@@ -588,17 +559,16 @@ extension IntelligenceTests {
         let s = c.makeSession(AIInput())
         s.question = "会话甲"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let turn = try XCTUnwrap(s.history.first)
         let other = c.makeSession(AIInput())
         c.request(other, retry: turn)
-        XCTAssertNil(other.review)
+        XCTAssertFalse(other.busy)
         XCTAssertNotNil(other.error)
         let missing = UUID()
         s.conversation?.turns[0].context = [missing]
         c.request(s, retry: try XCTUnwrap(s.history.first))
-        XCTAssertNil(s.review)
+        XCTAssertFalse(s.busy)
         XCTAssertNotNil(s.error)
         let sent = await transport.messages
         XCTAssertEqual(sent.count, 1)
@@ -621,12 +591,13 @@ extension IntelligenceTests {
         XCTAssertNil(c.blockingReason(s))
         XCTAssertEqual(reads, 0)
         c.request(s)
-        XCTAssertEqual(s.review?.prompt.text, "甲")
-        c.cancelReview(s)
+        try await wait(s)
+        XCTAssertEqual(s.history.last?.prompt.text, "甲")
         clipboard = "超长"
-        c.request(s)
-        XCTAssertNil(s.review)
-        XCTAssertNotNil(s.error)
+        let oversized = c.makeSession(AIInput(), templateID: template.id)
+        c.request(oversized)
+        XCTAssertFalse(oversized.busy)
+        XCTAssertNotNil(oversized.error)
         XCTAssertEqual(reads, 2)
     }
 }
@@ -637,7 +608,6 @@ extension IntelligenceTests {
         let s = c.makeSession(AIInput())
         s.question = "已发送"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let previous = try XCTUnwrap(s.history.first)
         var service = c.settings.services[0]
@@ -648,11 +618,10 @@ extension IntelligenceTests {
         XCTAssertNotNil(c.blockingReason(s))
         c.request(s, retry: previous)
         XCTAssertNotNil(s.error)
-        XCTAssertNil(s.review)
+        XCTAssertFalse(s.busy)
         XCTAssertEqual(s.question, "待核对")
         c.switchModel(s, to: c.settings.targets[0].id)
-        XCTAssertEqual(s.review?.target.model.name, "replacement")
-        c.confirm(s)
+        XCTAssertEqual(c.settings.target(s.targetID)?.model.name, "replacement")
         XCTAssertNil(c.blockingReason(s))
         let sent = await transport.messages
         XCTAssertEqual(sent.count, 1)
@@ -668,24 +637,21 @@ extension IntelligenceTests {
             sourceRecordID: record.id, sourceVersion: record.version)
         let sent = c.makeSession(input, templateID: template.id)
         c.request(sent)
-        c.confirm(sent)
         try await wait(sent)
         let first = try XCTUnwrap(sent.history.first)
         let fresh = AIController(store: c.store, credentials: EmptyVault(), transport: transport)
         let pending = fresh.makeSession(input, templateID: template.id)
         fresh.request(pending)
-        XCTAssertEqual(pending.review?.reason, "首次使用此地址")
+        XCTAssertTrue(pending.busy)
         record.version += 1
         record.imageID = try c.store.putImage(Data("重新遮挡".utf8))
         record.ocr = "新图文字"
         try c.store.save(record)
-        fresh.confirm(pending)
         try await wait(pending)
         XCTAssertNotNil(pending.error)
         XCTAssertTrue(pending.history.isEmpty)
         XCTAssertNil(try c.store.item(id: pending.id))
         c.request(sent, retry: first)
-        c.confirm(sent)
         try await wait(sent)
         let calls = await transport.messages
         XCTAssertEqual(calls.count, 2)
@@ -696,17 +662,18 @@ extension IntelligenceTests {
     @MainActor func testPastedTextRetainsImageSourceWithoutMixingSourceFields() async throws {
         let c = try configured()
         let input = AIInput(
-            images: [AIImage(data: Data("图".utf8))], origin: "剪贴板", app: "受限应用", url: "https://example.org/")
+            images: [AIImage(data: try QRArtwork(text: "图", side: 256).png)], origin: "剪贴板",
+            app: "受限应用", url: "https://example.org/")
         let s = c.makeSession(input)
         s.pasteText("新文字", app: "另一应用")
         XCTAssertEqual(s.input.app, "另一应用")
         XCTAssertNil(s.input.url)
         s.question = "分析"
         c.request(s)
-        XCTAssertEqual(s.review?.reason, "首次使用此地址")
-        XCTAssertTrue(s.review?.sources.contains("受限应用") == true)
-        c.cancelReview(s)
-        XCTAssertTrue(s.history.isEmpty)
+        try await wait(s)
+        let turn = try XCTUnwrap(s.history.first)
+        XCTAssertTrue(turn.sources.contains("受限应用"))
+        XCTAssertTrue(turn.sources.contains("另一应用"))
     }
 }
 
@@ -720,7 +687,6 @@ extension IntelligenceTests {
         let s = c.makeSession(AIInput())
         s.question = "停止"
         c.request(s)
-        c.confirm(s)
         try await waitUntil { s.history.last?.answer == "哈喽" }
         XCTAssertEqual(s.history.last?.answer, "哈喽")
         c.stop(s)
@@ -732,7 +698,7 @@ extension IntelligenceTests {
 }
 
 extension IntelligenceTests {
-    @MainActor func testOfflineVolumeRetainsOCRAndChecksReplacementAtConfirmation() async throws {
+    @MainActor func testOfflineVolumeRetainsOCRAndChecksReplacementDuringSubmission() async throws {
         let c = try configured()
         let imageID = try c.store.putImage(QRArtwork(text: "带标注的图像", side: 256).png)
         var item = try c.store.save(LibraryItem(kind: .capture, imageID: imageID, ocr: "最初识别的内容"))
@@ -748,17 +714,15 @@ extension IntelligenceTests {
         let template = try XCTUnwrap(c.templates.first { $0.name == "翻译" })
         let accepted = c.makeSession(source, templateID: template.id)
         c.request(accepted)
-        XCTAssertEqual(accepted.review?.reason, "首次使用此地址")
-        c.confirm(accepted)
+        XCTAssertTrue(accepted.busy)
         try await wait(accepted)
         XCTAssertEqual(accepted.history.last?.status, .complete)
         let fresh = AIController(store: c.store, credentials: EmptyVault(), transport: transport)
         let old = fresh.makeSession(source, templateID: template.id)
         fresh.request(old)
-        XCTAssertEqual(old.review?.reason, "首次使用此地址")
+        XCTAssertTrue(old.busy)
         item.ocr = "重新识别得到的文本"
         try c.store.save(item)
-        fresh.confirm(old)
         try await wait(old)
         XCTAssertTrue(old.history.isEmpty)
         XCTAssertTrue(old.error?.contains("识别文字已更新") == true)
@@ -789,7 +753,6 @@ extension IntelligenceTests {
         c.request(s)
         second.version += 1
         try c.store.save(second)
-        c.confirm(s)
         try await wait(s)
         XCTAssertTrue(s.history.isEmpty)
         XCTAssertNotNil(s.error)
@@ -798,7 +761,6 @@ extension IntelligenceTests {
         XCTAssertTrue(blocked.isEmpty)
         s.replaceImages(try BatchSelection([first, second]).images())
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let sent = await transport.messages
         XCTAssertEqual(sent.count, 1)
@@ -836,16 +798,16 @@ extension IntelligenceTests {
         XCTAssertEqual(try c.store.items(kind: .conversation).count, 41)
     }
 
-    @MainActor func testBrowsingOtherChatsKeepsDraftReviewExclusionsAndUnsavedAnswer() async throws {
+    @MainActor func testBrowsingOtherChatsKeepsDraftRetryExclusionsAndUnsavedAnswer() async throws {
         let c = try configured()
         let rows = try (0..<5).map { try savedChat(c, text: "历史记录 \($0)") }
         let edit = try XCTUnwrap(c.session(item: rows[0], draftID: nil))
         edit.question = "未发出的追问"
         let excluded = try XCTUnwrap(c.session(item: rows[1], draftID: nil))
         excluded.excluded = [try XCTUnwrap(excluded.history.first?.id)]
-        let review = try XCTUnwrap(c.session(item: rows[2], draftID: nil))
-        c.request(review, retry: try XCTUnwrap(review.history.first))
-        let reviewID = try XCTUnwrap(review.review?.id)
+        let retrying = try XCTUnwrap(c.session(item: rows[2], draftID: nil))
+        c.request(retrying, retry: try XCTUnwrap(retrying.history.first))
+        XCTAssertTrue(retrying.busy)
         let unsaved = try XCTUnwrap(c.session(item: rows[3], draftID: nil))
         unsaved.conversation?.turns[0].answer = "未保存的回复"
         try c.store.db.run("PRAGMA query_only=ON")
@@ -854,17 +816,17 @@ extension IntelligenceTests {
         XCTAssertTrue(unsaved.unsaved)
         let selected = try XCTUnwrap(c.session(item: rows[4], draftID: nil))
         c.switchModel(selected, to: c.settings.targets[1].id)
-        c.confirm(selected)
         for i in 0..<24 {
             let row = try savedChat(c, text: "另一个会话 \(i)")
             XCTAssertNotNil(c.session(item: row, draftID: nil))
         }
-        for (index, session) in [edit, excluded, review, unsaved, selected].enumerated() {
+        for (index, session) in [edit, excluded, retrying, unsaved, selected].enumerated() {
             XCTAssertTrue(c.session(item: rows[index], draftID: nil) === session)
         }
         XCTAssertEqual(edit.question, "未发出的追问")
         XCTAssertTrue(excluded.context.isEmpty)
-        XCTAssertEqual(review.review?.id, reviewID)
+        try await wait(retrying)
+        XCTAssertEqual(retrying.history.last?.retryOf, retrying.history.first?.id)
         XCTAssertEqual(selected.targetID, c.settings.targets[1].id)
         c.checkpoint(unsaved)
         XCTAssertFalse(unsaved.unsaved)
@@ -898,19 +860,16 @@ extension IntelligenceTests {
 }
 
 extension IntelligenceTests {
-    @MainActor func testReopeningApprovedContextStillFlagsOnlyNewForeignRetry() async throws {
+    @MainActor func testReopeningContextAfterCrossServiceRetryKeepsSelectedModel() async throws {
         let c = try configured()
         let s = c.makeSession(AIInput())
         s.question = "首次提问"
         c.request(s)
-        c.confirm(s)
         try await wait(s)
         let first = try XCTUnwrap(s.history.first)
         s.question = "换到乙"
         c.switchModel(s, to: c.settings.targets[1].id)
-        c.confirm(s)
         c.request(s)
-        if s.review != nil { c.confirm(s) }
         try await wait(s)
         XCTAssertEqual(s.history.last?.context, [first.id])
         let row = try XCTUnwrap(c.store.item(id: s.id))
@@ -920,23 +879,22 @@ extension IntelligenceTests {
         XCTAssertFalse(current === s)
         current.question = "仍在乙"
         c.request(current)
-        XCTAssertNil(current.review)
         try await wait(current)
         c.request(current, retry: first)
-        XCTAssertEqual(current.review?.target, first.target)
-        c.confirm(current)
         try await wait(current)
         let retried = try XCTUnwrap(current.history.last)
         XCTAssertEqual(retried.retryOf, first.id)
+        XCTAssertEqual(retried.target, first.target)
         c.checkpoint(s) // Late action from the old detail view cannot overwrite later turns.
         XCTAssertNotNil(c.session(item: other, draftID: nil))
         let back = try XCTUnwrap(c.session(item: row, draftID: nil))
         XCTAssertFalse(back === current)
         back.question = "再给乙"
         c.request(back)
-        XCTAssertEqual(back.review?.foreign, [retried.id])
-        XCTAssertEqual(back.review?.target.id, c.settings.targets[1].id)
+        try await wait(back)
+        XCTAssertEqual(back.history.last?.context.last, retried.id)
+        XCTAssertEqual(back.history.last?.target.id, c.settings.targets[1].id)
         let messages = await transport.messages
-        XCTAssertEqual(messages.count, 4)
+        XCTAssertEqual(messages.count, 5)
     }
 }

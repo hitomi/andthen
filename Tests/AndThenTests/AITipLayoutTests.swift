@@ -34,28 +34,14 @@ import XCTest
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let input = AIInput(text: AILayoutFixture.cjk, origin: "划词")
         let session = ai.makeSession(input, templateID: ai.templates[0].id)
-        let panel = ai.makeTextPanel(for: session, near: CGRect(x: 440, y: 460, width: 110, height: 15))
-        defer { panel.close() }
-        let review = try XCTUnwrap(session.review)
-        XCTAssertTrue(review.target.address.hasPrefix(AILayoutFixture.address))
-        let preview = try await measure(panel, "review")
-        XCTAssertEqual(preview.width, 316)
-        XCTAssertLessThanOrEqual(preview.height, 385)
-        let areas = try scrollingAreas(panel)
-        XCTAssertEqual(areas.count, 2)
-        for area in areas {
-            let document = try XCTUnwrap(area.documentView)
-            let end = document.frame.height - area.contentSize.height
-            area.contentView.scroll(to: CGPoint(x: 0, y: end))
-            area.reflectScrolledClipView(area.contentView)
-            XCTAssertEqual(area.documentVisibleRect.maxY, document.frame.height, accuracy: 1)
-        }
-        _ = try await measure(panel, "review-end")
-        session.review = nil
+        let target = try XCTUnwrap(ai.settings.targets.first)
+        XCTAssertTrue(target.address.hasPrefix(AILayoutFixture.address))
         let turn = AITurn(
-            target: review.target, prompt: review.prompt, context: [], status: .complete, answer: "晨曦")
+            target: target, prompt: AIPrompt(before: AILayoutFixture.cjk), context: [], status: .complete, answer: "晨曦")
         session.conversation = AIConversation(
             id: session.id, origin: "划词", template: session.template, turns: [turn])
+        let panel = ai.makeTextPanel(for: session, near: CGRect(x: 440, y: 460, width: 110, height: 15))
+        defer { panel.close() }
         let short = try await measure(panel, "short")
         XCTAssertLessThan(short.width, 250)
         XCTAssertEqual(short.height, 38)
@@ -95,7 +81,7 @@ import XCTest
                 characters: text, charactersIgnoringModifiers: text, isARepeat: repeatKey, keyCode: code))
     }
 
-    func testFocusedPanelOnlyShortcutsNeverSendOrOverwriteSelectedText() async throws {
+    func testFocusedPanelShortcutsScopeCopyAndRetryOnce() async throws {
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         var copied = [String]()
         var opened = [UUID]()
@@ -126,33 +112,35 @@ import XCTest
         session.busy = false
         XCTAssertTrue(panel.handleKey(copy))
         XCTAssertEqual(copied, [AILayoutFixture.address])
+        try ai.store.saveConversation(XCTUnwrap(session.conversation), firstSource: session.input)
         XCTAssertTrue(panel.handleKey(retry))
-        XCTAssertEqual(session.review?.prompt, turn.prompt)
-        XCTAssertEqual(session.review?.retryOf, turn.id)
+        XCTAssertTrue(session.busy)
         XCTAssertFalse(panel.handleKey(copy))
         XCTAssertFalse(panel.handleKey(retry))
         XCTAssertTrue(panel.handleKey(expand))
         XCTAssertEqual(opened, [session.id])
         XCTAssertEqual(session.history, [turn])
-        XCTAssertEqual(session.review?.retryOf, turn.id)
+        try await waitUntil { !session.busy }
+        XCTAssertEqual(session.history.last?.retryOf, turn.id)
+        XCTAssertEqual(session.history.last?.prompt, turn.prompt)
         XCTAssertFalse(panel.handleKey(copy))
         XCTAssertFalse(panel.handleKey(expand))
         XCTAssertFalse(panel.isVisible)
         XCTAssertNil(panel.contentView)
     }
 
-    func testEscapeClosesOnlyTheAddressedTipWithoutSubmittingAReview() async throws {
+    func testEscapeClosesOnlyTheAddressedTipWithoutChoosingAnAction() async throws {
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
-        let session = ai.makeSession(AIInput(text: "first light"), templateID: ai.templates[0].id)
+        let session = ai.makeSession(AIInput(text: "first light"))
         let panel = ai.makeTextPanel(for: session, near: .zero)
         defer { panel.close() }
         let escape = try key(53, "\u{1B}", [], in: panel)
-        XCTAssertNotNil(session.review)
+        XCTAssertTrue(session.template.isFree)
         XCTAssertFalse(panel.handleKey(try key(36, "\r", [], in: panel)))
         XCTAssertFalse(panel.handleKey(try key(15, "r", .command, in: panel)))
         XCTAssertTrue(panel.handleKey(escape))
         XCTAssertFalse(panel.handleKey(escape))
-        XCTAssertNil(session.review)
+        XCTAssertNil(ai.session(item: nil, draftID: session.id))
         XCTAssertNil(panel.contentView)
         XCTAssertFalse(session.busy)
         XCTAssertTrue(session.history.isEmpty)

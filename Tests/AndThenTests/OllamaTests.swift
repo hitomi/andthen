@@ -107,21 +107,18 @@ private final class TimedLoopback: AITransport {
             }
             defer { observer.cancel() }
             controller.request(session)
-            XCTAssertEqual(session.review?.target.url, service.endpoint)
             XCTAssertTrue(try store.items(kind: .conversation).isEmpty)
-            controller.confirm(session)
             let first = try await settle("首轮", session, controller: controller)
+            XCTAssertEqual(first.target.url, service.endpoint)
             XCTAssertTrue(first.prompt.text.contains(sample))
             XCTAssertGreaterThan(fragments.count, 1)
             session.question = "上一条的三位数字是什么？只回答数字。"
             controller.request(session)
-            if session.review != nil { controller.confirm(session) }
             let second = try await settle("追问", session, controller: controller)
             XCTAssertEqual(second.context, [first.id])
             controller.request(session, retry: first)
-            XCTAssertEqual(session.review?.prompt, first.prompt)
-            controller.confirm(session)
             let retry = try await settle("重试", session, controller: controller)
+            XCTAssertEqual(retry.prompt, first.prompt)
             XCTAssertEqual(retry.retryOf, first.id)
             XCTAssertEqual(retry.context, first.context)
             XCTAssertEqual(Set(session.history.map(\.id)).count, 3)
@@ -131,7 +128,6 @@ private final class TimedLoopback: AITransport {
                 AIInput(images: [AIImage(data: png)], origin: "截图"), templateID: vision.id)
             imageID = other.id
             controller.request(other)
-            if other.review != nil { controller.confirm(other) }
             let result = try await settle("图片", other, controller: controller)
             XCTAssertEqual(result.prompt.images.count, 1)
             print(
@@ -176,7 +172,6 @@ extension OllamaTests {
             let panel = controller.makeTextPanel(for: session, near: CGRect(x: 90, y: 80, width: 60, height: 20))
             defer { panel.close() }
             XCTAssertFalse(panel.isVisible)
-            if session.review != nil { controller.confirm(session) }
             let turn = try await settle(template.name, session, controller: controller)
             let received = try XCTUnwrap(transport.first.withLock { $0 })
             let visible = try XCTUnwrap(published)

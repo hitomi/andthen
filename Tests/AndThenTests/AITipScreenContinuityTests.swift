@@ -9,7 +9,7 @@ private struct ScreenTipStub: AITransport, AICredentials {
     func complete(
         _ request: AIRequest, credentials: any AICredentials, receive: @escaping @Sendable (String) async -> Void
     ) async throws {
-        XCTFail("仅供核对，不发送")
+        XCTFail("布局测试不应触发请求")
     }
 }
 
@@ -30,10 +30,14 @@ private struct ScreenTipStub: AITransport, AICredentials {
         settings.defaultModelID = settings.targets.first?.id
         try ai.saveSettings(settings)
         let session = ai.makeSession(AIInput(text: text, origin: "划词"), templateID: ai.templates[0].id)
+        let turn = AITurn(
+            target: try XCTUnwrap(settings.targets.first), prompt: AIPrompt(before: text), context: [],
+            status: .complete, answer: text)
+        session.conversation = AIConversation(id: session.id, origin: "划词", template: session.template, turns: [turn])
         return (ai, session, ai.makeTextPanel(for: session, near: anchor, visibleFrame: screen))
     }
 
-    private func layout(_ panel: AITextPanel, in screen: CGRect, scrollCount: Int = 2) async throws {
+    private func layout(_ panel: AITextPanel, in screen: CGRect, scrollCount: Int = 1) async throws {
         let view = try XCTUnwrap(panel.contentView)
         for _ in 0..<5 {
             view.layoutSubtreeIfNeeded()
@@ -88,19 +92,14 @@ private struct ScreenTipStub: AITransport, AICredentials {
         }
     }
 
-    func testTransferFromReviewToWaitingToStreamKeepsSameEdge() async throws {
+    func testTransferFromWaitingToStreamKeepsSameEdge() async throws {
         let screen = CGRect(x: 0, y: -800, width: 1280, height: 770)
         let anchor = CGRect(x: 1195.5, y: -694.5, width: 70.5, height: 15)
         let (_, session, panel) = try makeTip(at: anchor, screen: screen)
         defer { panel.close() }
-        let review = try XCTUnwrap(session.review)
-        try await layout(panel, in: screen)
-        XCTAssertEqual(panel.frame.minY, anchor.maxY + 8, accuracy: 1)
-        session.review = nil
         session.busy = true
-        session.conversation = AIConversation(
-            id: session.id, origin: "划词", template: session.template,
-            turns: [AITurn(target: review.target, prompt: review.prompt, context: [], status: .running)])
+        session.conversation?.turns[0].status = .running
+        session.conversation?.turns[0].answer = ""
         try await layout(panel, in: screen, scrollCount: 0)
         XCTAssertEqual(panel.frame.minY, anchor.maxY + 8, accuracy: 1)
         session.conversation?.turns[0].answer = text
@@ -118,20 +117,20 @@ private struct ScreenTipStub: AITransport, AICredentials {
         XCTAssertLessThanOrEqual(fitting.width, panel.frame.width + 1)
     }
 
-    func testScreenChangeReflowsAnUnchangedReviewAndKeepsTheSameHost() async throws {
+    func testScreenChangeReflowsAnUnchangedAnswerAndKeepsTheSameHost() async throws {
         let upper = CGRect(x: 0, y: 0, width: 1920, height: 1050)
         let lower = CGRect(x: -20, y: -260, width: 300, height: 235)
         let anchor = CGRect(x: 95.5, y: 800.5, width: 90.5, height: 16)
         let (_, session, panel) = try makeTip(at: anchor, screen: upper)
         defer { panel.close() }
-        let review = try XCTUnwrap(session.review)
+        let turn = try XCTUnwrap(session.history.last)
         let host = try XCTUnwrap(panel.contentView)
         try await layout(panel, in: upper)
         let original = panel.frame
         panel.relayout(in: lower)
         try await layout(panel, in: lower)
         XCTAssertTrue(host === panel.contentView)
-        XCTAssertEqual(session.review?.id, review.id)
+        XCTAssertEqual(session.history.last, turn)
         panel.relayout(in: upper)
         try await layout(panel, in: upper)
         XCTAssertEqual(panel.frame, original)

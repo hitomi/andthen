@@ -1,28 +1,22 @@
 import AppKit
 import SwiftUI
 
-struct AIReview: Identifiable {
-    var id = UUID()
-    var target: AITarget
-    var template: AITemplate
-    var prompt: AIPrompt
-    var history: [AITurn]
-    var sources: [String]
-    var retryOf: UUID?
-    var reason = ""
-    var foreign = Set<UUID>()
-    var switching = false
-    var revision = 0
-    var draftRevision: Int
-    var source: AIInput?
+private struct AISubmission {
+    let target: AITarget
+    let template: AITemplate
+    let prompt: AIPrompt
+    let history: [AITurn]
+    let sources: [String]
+    let retryOf: UUID?
+    let revision: Int
+    let source: AIInput?
 }
 
 @MainActor
 final class AISession: ObservableObject, Identifiable {
     let id: UUID
     let created = Date()
-    // A pasteboard provider may run a nested event loop. A late field edit
-    // can also arrive after a review is displayed but before confirmation.
+    // A pasteboard provider may run a nested event loop during submission.
     fileprivate private(set) var draftRevision = 0
     fileprivate var readingClipboard = false
     @Published var input: AIInput {
@@ -43,22 +37,19 @@ final class AISession: ObservableObject, Identifiable {
     }
     @Published var arguments: [String: String] = [:] { didSet { draftRevision += 1 } }
     @Published var awaitingParameters = false
-    func arguments(for item: AITemplate) -> [String: String] {
-        item == template ? arguments : [:]
-    }
     @Published var targetID: UUID? { didSet { draftRevision += 1 } }
-    @Published var question = "" { didSet { draftRevision += 1 } }
+    // Losing focus can commit the same text again.
+    // Only a change to the actual UTF-8 payload invalidates an in-progress clipboard read.
+    @Published var question = "" {
+        didSet { if !question.utf8.elementsEqual(oldValue.utf8) { draftRevision += 1 } }
+    }
     @Published var fields: [AITemplate.Field: String] = [:] { didSet { draftRevision += 1 } }
     @Published var excluded: Set<UUID> = [] { didSet { draftRevision += 1 } }
-    @Published var review: AIReview?
     @Published var error: String?
     @Published var busy = false
     @Published var unsaved = false
     @Published var quick = false
     fileprivate var tipOnly = false
-    var approved: [String: Set<UUID>] = [:]
-    var switched: AIReview?
-    var destinationChanged = false
     var lastCheckpoint = Date()
     fileprivate var pendingAnswer = ""
     fileprivate var progressWrite: Task<Void, Never>?
@@ -157,7 +148,6 @@ final class AIController: ObservableObject {
     private var windows = [UUID: NSPanel]()
     var onManageTemplates: (() -> Void)?
     private var tasks = [UUID: (turn: UUID, work: Task<Void, Never>)]()
-    private var trusted = Set<String>()
     private var revision = 0
     private let preferencesKey = "settings"
 
@@ -213,27 +203,7 @@ final class AIController: ObservableObject {
         templates = orderedTemplates()
         issue = nil
         for s in sessions.values {
-            // Defer the address review until a button supplies the actual prompt.
-            if s.tipOnly && s.template.isFree && s.conversation == nil {
-                let id = new.preferred(s.template)
-                if let old = previous.target(s.targetID), new.target(id)?.url != old.url {
-                    s.destinationChanged = true
-                }
-                s.targetID = id
-                continue
-            }
-            if let old = previous.target(s.targetID), new.target(s.targetID)?.url != old.url {
-                // UI services can be edited in place, keeping the model UUID.
-                // A previously trusted URL still needs a fresh review for this input.
-                s.destinationChanged = true
-                s.switched = nil
-            }
-            guard !s.busy else { continue }
-            if s.review != nil {
-                s.review = nil
-                s.error = String(localized: "设置已更新，请重新核对后提交。")
-            }
-            guard s.conversation == nil else { continue }
+            guard !s.busy, s.conversation == nil else { continue }
             guard
                 let item = s.template.isFree ? s.template : new.templates.first(where: { $0.id == s.template.id })
             else {
@@ -241,15 +211,8 @@ final class AIController: ObservableObject {
                 continue
             }
             if item != s.template || previous.preferred(item) != new.preferred(item) || s.targetID == nil {
-                let id = new.preferred(item)
-                if let id, let target = new.target(id),
-                    previous.target(s.targetID)?.url != target.url
-                {
-                    switchModel(s, to: id, template: item)
-                } else {
-                    s.template = item
-                    s.targetID = id
-                }
+                s.template = item
+                s.targetID = new.preferred(item)
             }
         }
         updateDrafts()
@@ -320,9 +283,6 @@ final class AIController: ObservableObject {
     func makeSession(_ input: AIInput, templateID: UUID? = nil) -> AISession {
         let template = templates.first(where: { $0.id == templateID }) ?? AITemplate.free(input)
         let s = AISession(input: input, template: template, targetID: settings.preferred(template))
-        // A direct template shortcut starts with no picker, but it must apply
-        // the same address review as choosing that template from the picker.
-        s.destinationChanged = settings.changesAddress(from: settings.defaultModelID, to: s.targetID)
         if templateID != nil && template.isFree { s.error = String(localized: "模板已删除，请重新选择。") }
         sessions[s.id] = s
         return s
@@ -347,11 +307,6 @@ final class AIController: ObservableObject {
             id: item.id, input: AIInput(origin: conversation.origin), template: conversation.template,
             targetID: conversation.targetID)
         s.conversation = conversation
-        // Forwarding consent covered exactly the turns sent to each address.
-        // Reopening a saved transcript must not extend it to newer answers.
-        for turn in conversation.turns {
-            s.approved[turn.target.address, default: []].formUnion(turn.context)
-        }
         sessions[s.id] = s
         return s
     }
@@ -363,8 +318,7 @@ final class AIController: ObservableObject {
             guard id != librarySessionID, windows[id] == nil, !session.quick,
                   let chat = session.conversation, !session.busy, !session.unsaved,
                   session.question.isEmpty, session.fields.isEmpty, session.excluded.isEmpty,
-                  session.review == nil, session.switched == nil, session.error == nil,
-                  !session.destinationChanged, session.targetID == chat.targetID else { continue }
+                  session.error == nil, session.targetID == chat.targetID else { continue }
             sessions.removeValue(forKey: id)
         }
     }
@@ -420,12 +374,9 @@ final class AIController: ObservableObject {
     }
 
     func runTextAction(_ template: AITemplate, in s: AISession, askForParameters: Bool = false) {
-        guard sessions[s.id] === s, s.template.isFree, !s.busy, s.conversation == nil, s.review == nil,
+        guard sessions[s.id] === s, s.template.isFree, !s.busy, s.conversation == nil,
             template.pinned, templates.contains(template), template.canRunInTip(s.input) else { return }
         let id = settings.preferred(template)
-        if settings.changesAddress(from: s.targetID, to: id) {
-            s.destinationChanged = true
-        }
         s.template = template
         s.targetID = id
         s.awaitingParameters = askForParameters && !template.inputs(language: settings.language).isEmpty
@@ -473,10 +424,8 @@ final class AIController: ObservableObject {
     }
 
     func makeQuickPanel(for s: AISession) -> AIQuickPanel? {
-        guard sessions[s.id] === s, s.quick, !s.busy, s.conversation == nil, s.review == nil else { return nil }
+        guard sessions[s.id] === s, s.quick, !s.busy, s.conversation == nil else { return nil }
         if let current = windows[s.id] {
-            // “More templates” changes the surface, not the input. Recreating
-            // the session would lose any pending destination change review.
             guard let tip = current as? AITextPanel, tip.onDismiss != nil, s.tipOnly, s.template.isFree
             else { return nil }
             tip.onDismiss = nil
@@ -517,10 +466,8 @@ final class AIController: ObservableObject {
         panel.makeKeyAndOrderFront(nil)
     }
     func panelClosed(_ s: AISession) {
-        let wasTip = windows.removeValue(forKey: s.id) is AITextPanel
+        windows.removeValue(forKey: s.id)
         guard s.quick else { return }
-        // A review opened in the library belongs to that live session too.
-        if !wasTip || s.tipOnly { s.review = nil }
         if s.conversation != nil {
             s.quick = false
             releaseSavedTip(s)
@@ -548,48 +495,17 @@ final class AIController: ObservableObject {
         if s.conversation == nil { activateDraft(s.id) }
         onOpen?(s.id)
     }
-    func cancelReview(_ s: AISession) {
-        s.review = nil
-        if s.input.onAbandon != nil && !s.busy {
-            if let window = windows[s.id] { window.close() } else { discardDraft(s.id) }
-        }
+    func choose(_ template: AITemplate, for s: AISession) {
+        guard sessions[s.id] === s, !s.busy, s.conversation == nil else { return }
+        s.template = template
+        switchModel(s, to: settings.preferred(template))
+    }
+    func switchModel(_ s: AISession, to id: UUID?) {
+        guard sessions[s.id] === s, !s.busy else { return }
+        if s.targetID != id { s.targetID = id }
+        s.error = id != nil && settings.target(id) == nil ? String(localized: "指定的模型已不可用，请重新选择。") : nil
     }
 
-    func choose(_ template: AITemplate, for s: AISession) {
-        guard sessions[s.id] === s, !s.busy, s.conversation == nil, s.review == nil else { return }
-        guard let id = settings.preferred(template) else {
-            s.template = template
-            s.targetID = nil
-            return
-        }
-        switchModel(s, to: id, template: template)
-    }
-    func switchModel(_ s: AISession, to id: UUID, template: AITemplate? = nil) {
-        guard sessions[s.id] === s, !s.busy, s.review == nil else { return }
-        s.error = nil
-        let item = template ?? s.template
-        guard let next = settings.target(id) else {
-            s.template = item
-            s.targetID = id
-            s.error = String(localized: "指定的模型已不可用，请重新选择。")
-            return
-        }
-        let old = settings.target(s.targetID)
-        if old?.url == next.url {
-            s.template = item
-            s.targetID = id
-            return
-        }
-        let prompt =
-            (s.conversation == nil
-                ? try? item.expand(
-                    values: s.values(language: settings.language), images: s.input.images, arguments: s.arguments(for: item), preview: true)
-                : nil) ?? AIPrompt(before: s.question)
-        let context = s.context
-        s.review = AIReview(
-            target: next, template: item, prompt: prompt, history: context, sources: sources(s, context),
-            reason: String(localized: "切换服务"), switching: true, revision: revision, draftRevision: s.draftRevision)
-    }
     private func sources(_ s: AISession, _ history: [AITurn]) -> [String] {
         Array(Set(history.flatMap(\.sources) + s.input.sourceApps + [s.input.app].compactMap { $0 }))
     }
@@ -601,7 +517,7 @@ final class AIController: ObservableObject {
         s.readingClipboard = true
         defer { s.readingClipboard = false }
         let snapshot = readClipboard()
-        guard sessions[s.id] === s, s.review == nil else { return nil }
+        guard sessions[s.id] === s else { return nil }
         guard revision == settingsVersion, s.draftRevision == draftVersion else {
             s.error = String(localized: "输入或设置已变更，请重试。")
             return nil
@@ -610,7 +526,7 @@ final class AIController: ObservableObject {
     }
 
     func pasteText(in s: AISession) {
-        guard sessions[s.id] === s, !s.busy, s.review == nil, s.conversation == nil,
+        guard sessions[s.id] === s, !s.busy, s.conversation == nil,
             s.input.text == nil, s.input.beforeSend == nil, let snapshot = clipboardSnapshot(for: s)
         else { return }
         guard let text = snapshot.text, !text.aiTrimmed.isEmpty else {
@@ -657,7 +573,7 @@ final class AIController: ObservableObject {
     }
 
     func request(_ s: AISession, retry: AITurn? = nil) {
-        guard sessions[s.id] === s, !s.busy, !s.unsaved, !s.readingClipboard, s.review == nil else { return }
+        guard sessions[s.id] === s, !s.busy, !s.unsaved, !s.readingClipboard else { return }
         s.error = nil
         do {
             if retry == nil, let problem = blockingReason(s) { throw AIError(problem) }
@@ -701,65 +617,14 @@ final class AIController: ObservableObject {
                 prompt = try s.template.expand(values: values, images: s.input.images, arguments: s.arguments)
             }
             try validate(target, history: context, prompt: prompt)
-            let extra = Set(
-                context.filter {
-                    $0.target.url != target.url && s.approved[target.address]?.contains($0.id) != true
-                }
-                .map(\.id))
-            var reason = ""
-            if !trusted.contains(target.address) { reason = String(localized: "首次使用此地址") }
-            if s.destinationChanged { reason = String(localized: "核对服务地址") }
-            if let switched = s.switched, switched.target.url != target.url || switched.prompt != prompt {
-                reason = String(localized: "核对变更后的输入")
-            }
-            if s.history.last(where: { $0.retryOf == nil })?.target.url != target.url && s.conversation != nil
-                && s.switched?.target.url != target.url
-            {
-                reason = String(localized: "核对服务地址")
-            }
-            if retry == nil && s.conversation == nil
-                && s.template.fields.contains(where: { [.clipboard, .url].contains($0) })
-            {
-                reason = String(localized: "核对引用内容")
-            }
-            if prompt.images.count > 1 { reason = String(localized: "确认图片与顺序") }
-            if !extra.isEmpty { reason = String(localized: "确认新增上下文") }
-            if retry != nil { reason = String(localized: "确认重试") }
-            let plan = AIReview(
+            let plan = AISubmission(
                 target: target, template: s.template, prompt: prompt, history: context, sources: apps,
-                retryOf: retry?.id, reason: reason, foreign: extra, revision: revision, draftRevision: s.draftRevision,
-                source: s.conversation == nil ? s.input : nil)
-            if reason.isEmpty { execute(plan, in: s) } else { s.review = plan }
+                retryOf: retry?.id, revision: revision, source: s.conversation == nil ? s.input : nil)
+            execute(plan, in: s)
         } catch { s.error = error.localizedDescription }
     }
 
-    func confirm(_ s: AISession) {
-        guard sessions[s.id] === s, let plan = s.review, !s.busy else { return }
-        if plan.revision != revision {
-            s.review = nil
-            s.error = String(localized: "设置已变更，请重新核对。")
-            return
-        }
-        if plan.draftRevision != s.draftRevision {
-            s.review = nil
-            s.error = String(localized: "输入已变更，请重新核对。")
-            return
-        }
-        if plan.switching {
-            s.targetID = plan.target.id
-            s.template = plan.template
-            s.switched = plan
-            s.destinationChanged = false
-            s.approved[plan.target.address, default: []].formUnion(plan.history.map(\.id))
-            s.review = nil
-            s.error = nil
-            return
-        }
-        s.review = nil
-        execute(plan, in: s)
-    }
-
-    private nonisolated static func prepare(_ plan: AIReview, store: LibraryStore) async throws -> AIRequest {
+    private nonisolated static func prepare(_ plan: AISubmission, store: LibraryStore) async throws -> AIRequest {
         var request = AIRequest(target: plan.target, history: plan.history, prompt: plan.prompt)
         typealias Snapshot = (reusableID: String?, bytes: Data)
         var loaded = [String: Snapshot]()
@@ -823,7 +688,7 @@ final class AIController: ObservableObject {
         }
     }
 
-    private func execute(_ plan: AIReview, in s: AISession) {
+    private func execute(_ plan: AISubmission, in s: AISession) {
         guard !s.busy else { return }
         let submittedQuestion = s.question
         let turnID = UUID()
@@ -861,11 +726,7 @@ final class AIController: ObservableObject {
                 s.conversation = conversation
                 s.lastCheckpoint = Date()
                 s.unsaved = false
-                s.approved[plan.target.address, default: []].formUnion(plan.history.map(\.id))
-                trusted.insert(plan.target.address)
                 if plan.retryOf == nil {
-                    s.switched = nil
-                    s.destinationChanged = false
                     if !first || plan.template.fields.contains(.input), s.question == submittedQuestion {
                         s.question = ""
                     }

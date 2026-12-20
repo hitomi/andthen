@@ -160,11 +160,6 @@ struct AISettings: Codable, Equatable, Sendable {
         guard let id = preferred(template) else { return String(localized: "未设置模型") }
         return target(id)?.label ?? String(localized: "指定的模型不可用")
     }
-
-    func changesAddress(from initial: UUID?, to chosen: UUID?) -> Bool {
-        guard initial != chosen, let from = target(initial), let to = target(chosen) else { return false }
-        return from.url != to.url
-    }
 }
 
 struct AIError: LocalizedError, Equatable, Sendable {

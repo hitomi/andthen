@@ -57,8 +57,7 @@ final class BatchRetryTests: XCTestCase {
         async throws
     {
         controller.request(session, retry: retry)
-        XCTAssertNotNil(session.review)
-        controller.confirm(session)
+        XCTAssertTrue(session.busy)
         try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
     }
@@ -111,7 +110,7 @@ final class BatchRetryTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty)
     }
 
-    @MainActor func testMaskChangeAfterReviewRejectsWholeBatch() async throws {
+    @MainActor func testMaskChangeDuringPreparationRejectsWholeBatch() async throws {
         let transport = BatchRetryTransport()
         let controller = try configured(transport)
         defer { controller.cancelAll() }
@@ -121,10 +120,9 @@ final class BatchRetryTests: XCTestCase {
         let session = controller.makeSession(AIInput(images: images))
         session.question = "按顺序比较"
         controller.request(session)
-        XCTAssertEqual(session.review?.prompt.images, images)
+        XCTAssertTrue(session.busy)
         second.markup = try CaptureMarkup(sealedMasks: [CGRect(x: 0, y: 0, width: 0.25, height: 1)]).encoded()
         try store.save(second)
-        controller.confirm(session)
         try await waitUntil { !session.busy }
         XCTAssertTrue(session.history.isEmpty)
         XCTAssertEqual(session.input.images, images)

@@ -27,7 +27,6 @@ final class PresentationPerformanceTests: XCTestCase {
             let session = ai.makeSession(AIInput())
             session.question = "测试尾部"
             ai.request(session)
-            ai.confirm(session)
             try await waitUntil { !session.busy }
             XCTAssertFalse(session.busy)
             let record = try AIConversation.decode(XCTUnwrap(ai.store.item(id: session.id)))
@@ -49,7 +48,6 @@ final class PresentationPerformanceTests: XCTestCase {
         defer { observer.cancel() }
         session.question = "测试"
         ai.request(session)
-        ai.confirm(session)
         try await waitUntil(timeout: .seconds(6)) { !session.busy }
         XCTAssertFalse(session.busy)
         let record = try AIConversation.decode(XCTUnwrap(ai.store.item(id: session.id)))

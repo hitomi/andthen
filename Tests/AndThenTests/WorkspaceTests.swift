@@ -224,14 +224,11 @@ private struct WorkspaceTestTransport: AITransport {
             w.prefs.record = true
             let session = ai.makeSession(AIInput(text: "测试", app: app), templateID: template.id)
             ai.request(session)
-            XCTAssertEqual(session.review?.reason, "首次使用此地址")
+            XCTAssertTrue(session.busy)
             w.prefs.record = false
-            ai.confirm(session)
             @MainActor func check(_ s: AISession, count: Int) async throws {
-                XCTAssertNil(s.review?.reason)
                 try await waitUntil { !s.busy }
                 XCTAssertFalse(s.busy)
-                XCTAssertNil(s.review?.reason)
                 XCTAssertNil(s.error)
                 let stored = try AIConversation.decode(XCTUnwrap(w.store.item(id: s.id)))
                 XCTAssertEqual(stored.turns.count, count)
@@ -249,8 +246,7 @@ private struct WorkspaceTestTransport: AITransport {
             ai.request(excluded)
             try await check(excluded, count: 1)
             ai.request(excluded, retry: try XCTUnwrap(excluded.history.first))
-            XCTAssertEqual(excluded.review?.reason, "确认重试")
-            ai.confirm(excluded)
+            XCTAssertTrue(excluded.busy)
             try await check(excluded, count: 2)
             XCTAssertTrue(try w.store.items(kind: .clipboard).isEmpty)
         }
@@ -905,7 +901,6 @@ extension WorkspaceTests {
             session.quick = true
             session.question = "请概括"
             ai.request(session)
-            ai.confirm(session)
             try await waitUntil { !session.busy }
             XCTAssertTrue(session.unsaved)
             XCTAssertEqual(session.history.last?.answer, "已回答")
@@ -938,7 +933,6 @@ extension WorkspaceTests {
             let s = try XCTUnwrap(ai.session(item: nil, draftID: id))
             s.question = "先提交"
             ai.request(s)
-            ai.confirm(s)
             let next = ai.newDraft()
             w.library.navigate(.conversations, id: next)
             try await waitUntil { !s.busy }

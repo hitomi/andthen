@@ -33,9 +33,7 @@ private struct TipWaitStub: AITransport, AICredentials {
     func testWaitingWhitespaceAndPreparingRetryRemainOneLine() async throws {
         let ai = try controller()
         let s = ai.makeSession(AIInput(text: "First light"), templateID: ai.templates[0].id)
-        ai.request(s)
-        let review = try XCTUnwrap(s.review)
-        s.review = nil
+        let target = try XCTUnwrap(ai.settings.targets.first)
         let panel = AITextPanel(
             anchor: CGRect(x: -180, y: 41, width: 170, height: 18),
             visibleFrame: CGRect(x: -960, y: -200, width: 960, height: 500))
@@ -56,7 +54,7 @@ private struct TipWaitStub: AITransport, AICredentials {
         s.busy = true
         s.conversation = AIConversation(
             id: s.id, origin: "划词", template: s.template,
-            turns: [AITurn(target: review.target, prompt: review.prompt, context: [], status: .running)])
+            turns: [AITurn(target: target, prompt: AIPrompt(before: "First light"), context: [], status: .running)])
         let first = try await layout("first")
         XCTAssertLessThanOrEqual(first.height, 48)
         s.conversation?.turns[0].created = Date().addingTimeInterval(-72)
@@ -93,8 +91,6 @@ private struct TipWaitStub: AITransport, AICredentials {
         var copied: [String] = []
         ai.onCopy = { copied.append($0) }
         ai.request(session)
-        let initial = try XCTUnwrap(session.review)
-        ai.confirm(session)
         defer { if session.busy { ai.stop(session) } }
         try await waitUntil { session.history.last?.answer.isEmpty == false }
         XCTAssertEqual(session.history.last?.answer, "  \n")
@@ -112,11 +108,16 @@ private struct TipWaitStub: AITransport, AICredentials {
         }
         XCTAssertFalse(panel.handleKey(try key(8, "C", [.command, .shift])))
         XCTAssertTrue(copied.isEmpty)
+        let initial = try XCTUnwrap(session.history.last)
         XCTAssertTrue(panel.handleKey(try key(15, "r", .command)))
-        XCTAssertEqual(session.review?.retryOf, session.history.last?.id)
-        XCTAssertEqual(session.review?.prompt, initial.prompt)
+        XCTAssertTrue(session.busy)
         XCTAssertFalse(panel.handleKey(try key(15, "r", .command)))
-        XCTAssertEqual(session.history.count, 1)
+        try await waitUntil { session.history.count == 2 }
+        XCTAssertEqual(session.history.last?.retryOf, initial.id)
+        XCTAssertEqual(session.history.last?.prompt, initial.prompt)
+        ai.stop(session)
+        try await waitUntil { !session.busy }
+        XCTAssertEqual(session.history.count, 2)
         XCTAssertFalse(panel.isVisible)
     }
 }

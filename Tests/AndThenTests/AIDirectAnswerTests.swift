@@ -37,8 +37,7 @@ private actor DirectAnswerProbe: AITransport {
         try controller.saveSettings(settings)
     }
 
-    private func complete(_ session: AISession, _ controller: AIController) async throws -> AITurn {
-        if session.review != nil { controller.confirm(session) }
+    private func complete(_ session: AISession) async throws -> AITurn {
         try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         XCTAssertNil(session.error)
@@ -66,7 +65,7 @@ private actor DirectAnswerProbe: AITransport {
         let session = controller.makeSession(AIInput(text: "first light", origin: "划词"),
                                              templateID: AITemplate.defaults[0].id)
         controller.request(session)
-        let first = try await complete(session, controller)
+        let first = try await complete(session)
         let encoded = try JSONEncoder().encode(first)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         let target = try XCTUnwrap(json["target"] as? [String: Any])
@@ -76,11 +75,11 @@ private actor DirectAnswerProbe: AITransport {
         let original = try JSONDecoder().decode(AITurn.self, from: encoded)
         try configure(controller, .all)
         controller.request(session, retry: original)
-        XCTAssertEqual(session.review?.reason, "确认重试")
-        _ = try await complete(session, controller)
+        XCTAssertTrue(session.busy)
+        _ = try await complete(session)
         session.question = "换个说法"
         controller.request(session)
-        _ = try await complete(session, controller)
+        _ = try await complete(session)
         let sent = try await modes()
         XCTAssertEqual(sent, [nil, nil, "none"])
     }
@@ -96,13 +95,13 @@ private actor DirectAnswerProbe: AITransport {
         let panel = reopened.makeTextPanel(for: s, near: CGRect(x: 200, y: 180, width: 42, height: 14))
         defer { panel.close() }
         XCTAssertFalse(panel.isVisible)
-        XCTAssertNotNil(s.review)
-        let first = try await complete(s, reopened)
+        XCTAssertTrue(s.busy)
+        let first = try await complete(s)
         XCTAssertEqual(first.target.directAnswer, true)
         s.question = "再解释一句"
         reopened.request(s)
-        XCTAssertNil(s.review)
-        let next = try await complete(s, reopened)
+        XCTAssertTrue(s.busy)
+        let next = try await complete(s)
         XCTAssertEqual(next.context, [first.id])
         XCTAssertNil(next.target.directAnswer)
         try configure(reopened, nil)
@@ -111,8 +110,8 @@ private actor DirectAnswerProbe: AITransport {
         let restored = try open()
         let session = try XCTUnwrap(restored.session(item: history, draftID: nil))
         restored.request(session, retry: first)
-        XCTAssertEqual(session.review?.target.directAnswer, true)
-        let retry = try await complete(session, restored)
+        let retry = try await complete(session)
+        XCTAssertEqual(retry.target.directAnswer, true)
         XCTAssertEqual(retry.retryOf, first.id)
         XCTAssertEqual(retry.prompt, first.prompt)
         let sent = try await modes()
@@ -131,7 +130,7 @@ private actor DirectAnswerProbe: AITransport {
             let s = controller.makeSession(AIInput(text: "coast", origin: "划词"), templateID: id)
             if id != quick.id { s.question = "解释" }
             controller.request(s)
-            _ = try await complete(s, controller)
+            _ = try await complete(s)
         }
         let sent = try await modes()
         XCTAssertEqual(sent, [nil, nil, "none"])
@@ -146,7 +145,6 @@ private actor DirectAnswerProbe: AITransport {
         controller.onCompleted = { completions += 1 }
         await transport.reply([" ", "\r\n", "　", "\t"])
         controller.request(s)
-        controller.confirm(s)
         try await waitUntil { !s.busy }
         XCTAssertFalse(s.busy)
         let first = try XCTUnwrap(s.history.first)
@@ -160,7 +158,7 @@ private actor DirectAnswerProbe: AITransport {
         await transport.reply(["    ", "if ready:", "\n", "        pass\n"])
         s.question = "保留缩进"
         controller.request(s)
-        let next = try await complete(s, controller)
+        let next = try await complete(s)
         XCTAssertTrue(next.context.isEmpty)
         XCTAssertEqual(next.answer, "    if ready:\n        pass\n")
         XCTAssertEqual(completions, 1)

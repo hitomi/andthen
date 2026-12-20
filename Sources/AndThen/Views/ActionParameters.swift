@@ -17,8 +17,10 @@ struct ParameterFields: View {
     private var fields: some View {
         VStack(spacing: 6) {
             ForEach(definitions) { field in
-                let value = Binding(get: { values[field.key] ?? field.defaultValue },
-                                    set: { values[field.key] = $0 })
+                let current = { values[field.key] ?? field.defaultValue }
+                let value = Binding(get: current, set: { new in
+                    if !current().utf8.elementsEqual(new.utf8) { values[field.key] = new }
+                })
                 HStack(spacing: 10) {
                     Text(verbatim: field.displayLabel).lineLimit(1).help(field.displayLabel)
                     if field.kind != .text { Spacer(minLength: 0) }

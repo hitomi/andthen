@@ -39,7 +39,7 @@ final class AIInputHandoffTests: TemporaryRootTestCase {
         return (c, s)
     }
 
-    @MainActor func testClipboardReadCannotReplaceNewServiceReview() async throws {
+    @MainActor func testClipboardReadCannotRedirectToAnotherService() async throws {
         let (c, s) = try makeDraft()
         let next = c.settings.targets[1].id
         c.readClipboard = { [unowned c] in
@@ -47,10 +47,10 @@ final class AIInputHandoffTests: TemporaryRootTestCase {
             return ("旧操作读到的内容", "新来源")
         }
         c.request(s)
-        let review = try XCTUnwrap(s.review)
-        XCTAssertTrue(review.switching)
-        XCTAssertEqual(review.target.id, next)
-        XCTAssertFalse(review.prompt.text.contains("旧操作读到的内容"))
+        XCTAssertEqual(s.targetID, next)
+        XCTAssertNotNil(s.error)
+        let sent = await service.requests
+        XCTAssertTrue(sent.isEmpty)
         XCTAssertFalse(s.busy)
     }
 
@@ -62,7 +62,6 @@ final class AIInputHandoffTests: TemporaryRootTestCase {
             return ("额外内容", "乙")
         }
         c.request(s)
-        XCTAssertNil(s.review)
         XCTAssertNotNil(s.error)
         XCTAssertFalse(s.busy)
         c.readClipboard = {
@@ -70,16 +69,47 @@ final class AIInputHandoffTests: TemporaryRootTestCase {
             return (nil, nil)
         }
         c.request(s)
-        XCTAssertEqual(s.review?.sources, ["程序甲"])
-        XCTAssertEqual(s.review?.prompt.text, "将下文译成简体中文，保留段落和代码。只输出译文。\n选文 {{image}}")
+        try await waitUntil { !s.busy }
+        XCTAssertEqual(s.history.last?.sources, ["程序甲"])
+        XCTAssertEqual(s.history.last?.prompt.text, "将下文译成简体中文，保留段落和代码。只输出译文。\n选文 {{image}}")
     }
 
-    @MainActor func testChangedQuestionDuringReviewIsNeverErasedOrSentWithoutReview() async throws {
+    @MainActor func testRecommittingUnchangedQuestionKeepsSnapshot() async throws {
         let (c, s) = try makeDraft()
+        let question = "café"
+        s.question = question
+        c.readClipboard = {
+            s.question = question
+            return ("附加文字", nil)
+        }
         c.request(s)
-        XCTAssertEqual(s.review?.prompt.text, "选文 {{image}} | 程序甲 | https://a.invalid/page | 另一个事件 | 甲")
-        s.question = "乙"
-        c.confirm(s)
+        s.question = question
+        try await waitUntil { !s.busy }
+        let sent = await service.requests
+        XCTAssertEqual(sent.map(\.prompt.text), ["选文 {{image}} | 程序甲 | https://a.invalid/page | 附加文字 | café"])
+    }
+
+    @MainActor func testCanonicallyEquivalentQuestionWithDifferentBytesInvalidatesClipboardRead() async throws {
+        let (c, s) = try makeDraft()
+        s.question = "café"
+        c.readClipboard = {
+            s.question = "cafe\u{301}"
+            return ("附加文字", nil)
+        }
+        c.request(s)
+        XCTAssertFalse(s.busy)
+        XCTAssertNotNil(s.error)
+        let sent = await service.requests
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    @MainActor func testChangedQuestionDuringClipboardReadIsNeverErasedOrSent() async throws {
+        let (c, s) = try makeDraft()
+        c.readClipboard = {
+            s.question = "乙"
+            return ("附加文字", nil)
+        }
+        c.request(s)
         try await waitUntil { !s.busy }
         XCTAssertNil(s.conversation)
         XCTAssertEqual(s.question, "乙")
@@ -88,14 +118,16 @@ final class AIInputHandoffTests: TemporaryRootTestCase {
         XCTAssertTrue(sent.isEmpty)
     }
 
-    @MainActor func testQueuedMenuCannotRedirectPendingConfirmation() async throws {
+    @MainActor func testQueuedMenuCannotRedirectActiveSubmission() async throws {
         let (c, s) = try makeDraft()
         c.request(s)
-        let original = try XCTUnwrap(s.review)
+        let original = try XCTUnwrap(s.targetID)
         c.switchModel(s, to: c.settings.targets[1].id)
-        XCTAssertEqual(s.review?.id, original.id)
+        XCTAssertEqual(s.targetID, original)
         c.choose(try XCTUnwrap(c.templates.first), for: s)
         XCTAssertEqual(s.template, template)
+        try await waitUntil { !s.busy }
+        XCTAssertEqual(s.history.last?.target.id, original)
     }
 }
 
@@ -121,7 +153,8 @@ extension AIInputHandoffTests {
         XCTAssertNil(empty.input.url)
         empty.question = "翻译"
         c.request(empty)
-        XCTAssertEqual(empty.review?.sources, ["应用乙"])
+        try await waitUntil { !empty.busy }
+        XCTAssertEqual(empty.history.last?.sources, ["应用乙"])
     }
 
     @MainActor func testExplicitPasteDoesNotOverwriteNewSelectionDuringProviderRead() async throws {
@@ -138,7 +171,7 @@ extension AIInputHandoffTests {
         XCTAssertNotNil(empty.error)
     }
 
-    @MainActor func testNestedSubmissionReadsOnlyOnceAndSendsReviewedSnapshot() async throws {
+    @MainActor func testNestedSubmissionReadsOnlyOnceAndSendsOneSnapshot() async throws {
         let (c, s) = try makeDraft()
         var reads = 0
         c.readClipboard = { [unowned c] in
@@ -147,17 +180,14 @@ extension AIInputHandoffTests {
             return ("读到第\(reads)次", "乙")
         }
         c.request(s)
-        let plan = try XCTUnwrap(s.review)
         XCTAssertEqual(reads, 1)
-        XCTAssertEqual(plan.prompt.text, "选文 {{image}} | 程序甲 | https://a.invalid/page | 读到第1次 | 甲")
         c.readClipboard = {
-            XCTFail("确认不得重读")
+            XCTFail("提交后不得重读")
             return (nil, nil)
         }
-        c.confirm(s)
         try await waitUntil { !s.busy }
         let sent = await service.requests
-        XCTAssertEqual(sent.map(\.prompt), [plan.prompt])
-        XCTAssertEqual(sent.map(\.target), [plan.target])
+        XCTAssertEqual(sent.map(\.prompt.text), ["选文 {{image}} | 程序甲 | https://a.invalid/page | 读到第1次 | 甲"])
+        XCTAssertEqual(sent.map(\.target.id), [c.settings.targets[0].id])
     }
 }

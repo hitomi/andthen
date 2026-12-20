@@ -60,7 +60,6 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         let s = c.makeSession(AIInput())
         s.question = "第一次"
         c.request(s)
-        c.confirm(s)
         try await waitUntil { await self.service.waiting(1) }
         return s
     }
@@ -166,11 +165,9 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         }, onAbandon: { XCTFail("截图已保存，不可再次恢复选区") }))
         s.question = "解释"
         c.request(s)
-        c.confirm(s)
         try await waitUntil { release != nil }
         c.stop(s)
         c.request(s)
-        c.confirm(s)
         release?.resume()
         try await waitUntil { !s.busy }
         XCTAssertEqual(s.question, "解释")
@@ -180,7 +177,6 @@ final class AIRequestLifetimeBoundaryTests: XCTestCase {
         let calls = await service.calls
         XCTAssertEqual(calls, 0)
         c.request(s)
-        c.confirm(s)
         try await waitUntil { await self.service.waiting(1) }
         await service.finish(1)
         try await waitUntil { !s.busy }

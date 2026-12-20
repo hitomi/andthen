@@ -211,13 +211,12 @@ extension BatchIntegrityTests {
         let session = controller.makeSession(AIInput(images: expected, origin: "资料库"), templateID: template.id)
         controller.request(session)
         XCTAssertNotNil(session.error)
-        XCTAssertNil(session.review)
+        XCTAssertFalse(session.busy)
         controller.switchModel(session, to: settings.targets[1].id)
         controller.request(session)
-        XCTAssertEqual(session.review?.prompt.images, expected)
+        XCTAssertTrue(session.busy)
         let away = root.appendingPathComponent("移走")
         try FileManager.default.moveItem(at: volume.file, to: away)
-        controller.confirm(session)
         try await waitUntil { !session.busy }
         let partial = await transport.requests
         XCTAssertTrue(partial.isEmpty)
@@ -227,7 +226,6 @@ extension BatchIntegrityTests {
         XCTAssertEqual(Set(selected.inspect(for: .ai, in: store, excluding: []).keys), [first.id])
         try FileManager.default.moveItem(at: away, to: volume.file)
         controller.request(session)
-        controller.confirm(session)
         try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
         let sent = await transport.requests

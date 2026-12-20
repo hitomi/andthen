@@ -38,7 +38,7 @@ class TextTipPanel: NSPanel {
     private var monitors: [Any] = []
     private var shortcut: ((NSEvent) -> Bool)?
     static let standardWidth: CGFloat = 316
-    static let reviewHeight: CGFloat = 205
+    static let standardHeight: CGFloat = 205
     static let compactHeight: CGFloat = 160
     var onDismiss: (() -> Void)?
     override var canBecomeKey: Bool { true }
@@ -66,20 +66,17 @@ class TextTipPanel: NSPanel {
         }
     }
 
-    // Keep the same side while the bubble changes between review, wait and
-    // answer. Only move sideways if a normal review cannot fit vertically.
+    // Keep the same side while a waiting bubble grows into an answer.
     private func layout(in screen: CGRect, width: CGFloat) -> (sideX: CGFloat?, height: CGFloat) {
         let area = screen.insetBy(dx: 6, dy: 6)
         // The old anchor can be outside the new screen after disconnection.
         let span = max(anchor.minY - area.minY, area.maxY - anchor.maxY) - 8
         let available = floor(min(area.height, span))
-        if available < Self.reviewHeight,
+        if available < Self.standardHeight,
             let x = Placement.sideX(width: width, anchor: anchor, in: area, minimum: Self.standardWidth)
         {
             return (x, area.height)
         }
-        // The compact review puts the destination in the header, reserving
-        // two prompt lines and full-size confirmation buttons at 160 pt.
         return (nil, min(area.height, max(Self.compactHeight, available)))
     }
 
@@ -197,7 +194,6 @@ class TextTipPanel: NSPanel {
 struct TipText: View {
     let text: String
     var font: Font = .system(size: 14)
-    var minimumHeight: CGFloat = 30
     var maximumHeight: CGFloat = 198
     var followTail = false
     @State private var height: CGFloat = 20
@@ -223,6 +219,6 @@ struct TipText: View {
             else { return }
             position.scrollTo(edge: .bottom)
         }
-        .frame(minHeight: min(minimumHeight, height), idealHeight: height, maxHeight: height)
+        .frame(minHeight: min(30, height), idealHeight: height, maxHeight: height)
     }
 }

@@ -31,14 +31,14 @@ struct AITextTip: TextTipContent {
     }
 
     private var actionableTurn: AITurn? {
-        guard !session.busy, session.review == nil, let turn = session.history.last, turn.hasAnswerText else {
+        guard !session.busy, let turn = session.history.last, turn.hasAnswerText else {
             return nil
         }
         return turn
     }
 
     private var retryTurn: AITurn? {
-        guard !session.busy, !session.unsaved, session.review == nil, let turn = session.history.last,
+        guard !session.busy, !session.unsaved, let turn = session.history.last,
             turn.status != .running, turn.status != .complete || !turn.hasAnswerText
         else { return nil }
         return turn
@@ -62,7 +62,7 @@ struct AITextTip: TextTipContent {
         return true
     }
 
-    private var compact: Bool { heightLimit < AITextPanel.reviewHeight }
+    private var compact: Bool { heightLimit < AITextPanel.standardHeight }
 
     var body: some View {
         Group {
@@ -84,9 +84,7 @@ struct AITextTip: TextTipContent {
             } else {
                 VStack(alignment: .leading, spacing: compact ? 4 : 7) {
                     header
-                    if let plan = session.review {
-                        review(plan)
-                    } else if session.awaitingParameters && !controller.settings.targets.isEmpty {
+                    if session.awaitingParameters && !controller.settings.targets.isEmpty {
                         ParameterPrompt(definitions: session.template.inputs(language: controller.settings.language),
                                         values: $session.arguments, limit: heightLimit, error: session.error, title: String(localized: "发送")) {
                             if active(), session.awaitingParameters { controller.request(session) }
@@ -114,7 +112,7 @@ struct AITextTip: TextTipContent {
     }
 
     private var shortAnswer: String? {
-        guard !session.busy, session.review == nil, session.error == nil,
+        guard !session.busy, session.error == nil,
             let turn = actionableTurn, turn.status == .complete,
             fitsInline(turn.answer)
         else { return nil }
@@ -167,17 +165,9 @@ struct AITextTip: TextTipContent {
                 Image(systemName: session.template.fields.contains(.language) ? "translate" : "text.alignleft")
                     .foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            if compact, let plan = session.review {
-                Text(plan.target.label).font(.callout.weight(.medium))
-                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
-                    .help(session.title + " · " + plan.target.label)
-            } else {
-                Text(session.title).font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                    .lineLimit(1).padding(.leading, 3)
-                    .help(
-                        session.history.last?.target.label ?? controller.settings.target(session.targetID)?.label ?? ""
-                    )
-            }
+            Text(session.title).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                .lineLimit(1).padding(.leading, 3)
+                .help(session.history.last?.target.label ?? controller.settings.target(session.targetID)?.label ?? "")
             Spacer(minLength: 4)
             if session.busy {
                 let runningID = visibleTurn?.id
@@ -197,7 +187,7 @@ struct AITextTip: TextTipContent {
                     // A committed turn ends immediately. Preparation may still be unwinding.
                     stopping = session.busy
                 }.disabled(stopping)
-            } else if session.review == nil {
+            } else {
                 if actionableTurn != nil { answerActions }
                 if let retryTurn {
                     icon(String(localized: "按原快照重试"), "arrow.clockwise", shortcut: "⌘R") {
@@ -247,54 +237,15 @@ struct AITextTip: TextTipContent {
                     controller.request(session)
                 }.foregroundStyle(.tint)
             } else {
-                Button("展开并核对输入与模型") {
+                Button("展开完整对话") {
                     if active() { controller.expand(session) }
                 }.foregroundStyle(.tint)
-            }
-        }
-    }
-
-    // Expanding transfers this very review to the library. A queued click
-    // from the detached panel must not confirm or cancel it there.
-    func canReview(_ plan: AIReview) -> Bool {
-        active() && !session.busy && session.review?.id == plan.id
-    }
-
-    private func review(_ plan: AIReview) -> some View {
-        let extra = max(0, heightLimit - AITextPanel.compactHeight)
-        return VStack(alignment: .leading, spacing: compact ? 4 : 8) {
-            if !compact {
-                Text(plan.target.label).font(.callout.weight(.medium)).lineLimit(2).help(plan.target.label)
-            }
-            TipText(text: plan.target.address, font: .system(size: 12, design: .monospaced),
-                    minimumHeight: compact ? 20 : 30, maximumHeight: min(50, 20 + extra))
-                .id(plan.target.address)
-            Divider()
-            TipText(text: plan.prompt.text, minimumHeight: compact ? 40 : 30).id(plan.id)
-            HStack {
-                Text(plan.reason).foregroundStyle(.secondary).font(.caption)
-                Spacer()
-                Button("取消") {
-                    guard canReview(plan) else { return }
-                    if session.conversation == nil { dismiss() } else { controller.cancelReview(session) }
-                }.buttonStyle(.bordered)
-                if !plan.history.isEmpty || !plan.prompt.images.isEmpty {
-                    Button("展开核对") {
-                        if canReview(plan) { controller.expand(session) }
-                    }.buttonStyle(.borderedProminent)
-                } else {
-                    Button(plan.switching ? "切换服务" : "发送") {
-                        guard canReview(plan) else { return }
-                        controller.confirm(session)
-                    }.buttonStyle(.borderedProminent)
-                }
             }
         }
     }
 }
 
 private extension AITurn {
-
     var tipFailure: String? {
         if let failure, !failure.aiTrimmed.isEmpty { return failure }
         if status == .complete && !hasAnswerText { return String(localized: "服务没有返回文字内容。") }

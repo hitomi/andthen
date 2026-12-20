@@ -51,36 +51,26 @@ private actor TipHandoffTransport: AITransport {
         try await body(ai, transport)
     }
 
-    func testDirectAndPickedTemplatesBothReviewTrustedNondefaultAddress() async throws {
+    func testDirectAndPickedTemplatesUseNondefaultServiceDirectly() async throws {
         try await isolated { ai, transport in
             let template = ai.templates[1]
-            let seed = ai.makeSession(input, templateID: template.id)
-            ai.request(seed)
-            ai.confirm(seed)
-            try await waitForCompletion(seed)
-
             let direct = ai.makeSession(input, templateID: template.id)
             let panel = ai.makeTextPanel(for: direct, near: .zero, visibleFrame: screen)
             defer { panel.close() }
             let picked = ai.makeSession(input)
             ai.runTextAction(template, in: picked)
             for session in [direct, picked] {
-                let plan = try XCTUnwrap(session.review)
-                XCTAssertEqual(plan.reason, "核对服务地址")
-                XCTAssertEqual(plan.target.id, template.modelID)
-                XCTAssertFalse(session.busy)
-                XCTAssertTrue(session.history.isEmpty)
+                try await waitForCompletion(session)
+                XCTAssertEqual(session.history.first?.target.id, template.modelID)
+                XCTAssertEqual(session.history.count, 1)
             }
-            XCTAssertEqual(direct.review?.prompt, picked.review?.prompt)
-            ai.cancelReview(direct)
-            ai.request(direct)
-            XCTAssertEqual(direct.review?.reason, "核对服务地址")
+            XCTAssertEqual(direct.history.first?.prompt, picked.history.first?.prompt)
             let count = await transport.count
-            XCTAssertEqual(count, 1)
+            XCTAssertEqual(count, 2)
         }
     }
 
-    func testTrustedSameEndpointKeepsOneClickAcrossDifferentModels() async throws {
+    func testSameEndpointKeepsOneClickAcrossDifferentModels() async throws {
         try await isolated { ai, transport in
             var settings = ai.settings
             settings.services[0].models.append(AIModel(name: "另一模型"))
@@ -88,13 +78,12 @@ private actor TipHandoffTransport: AITransport {
             try ai.saveSettings(settings)
             let first = ai.makeSession(input, templateID: ai.templates[0].id)
             ai.request(first)
-            XCTAssertEqual(first.review?.reason, "首次使用此地址")
-            ai.confirm(first)
+            XCTAssertTrue(first.busy)
             try await waitForCompletion(first)
             let next = ai.makeSession(input, templateID: ai.templates[1].id)
             let panel = ai.makeTextPanel(for: next, near: .zero, visibleFrame: screen)
             defer { panel.close() }
-            XCTAssertNil(next.review)
+            XCTAssertTrue(next.busy)
             try await waitForCompletion(next)
             XCTAssertEqual(next.history.first?.target.model.name, "另一模型")
             let count = await transport.count
@@ -102,20 +91,15 @@ private actor TipHandoffTransport: AITransport {
         }
     }
 
-    func testMoreTemplatesKeepsReviewAfterDefaultChangesToTrustedAddress() async throws {
+    func testMoreTemplatesUsesUpdatedDefaultWithoutSendingOnSwitch() async throws {
         try await isolated { ai, transport in
-            let seed = ai.makeSession(input, templateID: ai.templates[1].id)
-            ai.request(seed)
-            ai.confirm(seed)
-            try await waitForCompletion(seed)
-
             let s = ai.makeSession(input)
             let tip = ai.makeTextPanel(for: s, near: .zero, visibleFrame: screen)
             defer { tip.close() }
             var settings = ai.settings
             settings.defaultModelID = settings.targets[1].id
             try ai.saveSettings(settings)
-            XCTAssertTrue(s.destinationChanged)
+            XCTAssertEqual(s.targetID, settings.defaultModelID)
 
             let panel = try XCTUnwrap(ai.makeQuickPanel(for: s))
             defer { panel.close() }
@@ -128,29 +112,23 @@ private actor TipHandoffTransport: AITransport {
             XCTAssertEqual(editor.input.url, input.url)
             XCTAssertEqual(editor.input.app, input.app)
             editor.question = "译成英文"
-            ai.request(editor)
-            let review = try XCTUnwrap(editor.review)
-            XCTAssertEqual(review.reason, "核对服务地址")
-            XCTAssertEqual(review.target.id, settings.defaultModelID)
-            XCTAssertEqual(review.prompt.text, "海岸 {{clipboard}}\n译成英文")
-            XCTAssertFalse(editor.busy)
             let calls = await transport.count
-            XCTAssertEqual(calls, 1)
-            ai.confirm(editor)
+            XCTAssertEqual(calls, 0)
+            ai.request(editor)
             try await waitForCompletion(editor)
             let row = try XCTUnwrap(ai.store.item(id: s.id))
             let conversation = try AIConversation.decode(row)
             XCTAssertEqual(conversation.origin, input.origin)
             XCTAssertEqual(conversation.turns.count, 1)
-            XCTAssertEqual(conversation.turns.first?.prompt, review.prompt)
-            XCTAssertEqual(conversation.turns.first?.target.url, review.target.url)
+            XCTAssertEqual(conversation.turns.first?.prompt.text, "海岸 {{clipboard}}\n译成英文")
+            XCTAssertEqual(conversation.turns.first?.target.id, settings.defaultModelID)
             XCTAssertEqual(conversation.turns.first?.sources, ["示例"])
-            let confirmedCalls = await transport.count
-            XCTAssertEqual(confirmedCalls, 2)
+            let submittedCalls = await transport.count
+            XCTAssertEqual(submittedCalls, 1)
         }
     }
 
-    func testCancelledReviewExpandsSameDraftAndStillRequiresConsent() async throws {
+    func testExpandingDraftDoesNotSendUntilRequested() async throws {
         try await isolated { ai, transport in
             let s = ai.makeSession(input)
             let tip = ai.makeTextPanel(for: s, near: .zero, visibleFrame: screen)
@@ -158,24 +136,21 @@ private actor TipHandoffTransport: AITransport {
             let panel = try XCTUnwrap(ai.makeQuickPanel(for: s))
             defer { panel.close() }
             s.question = "提取要点"
-            ai.request(s)
-            let review = try XCTUnwrap(s.review)
-            ai.cancelReview(s)
             ai.expand(s)
             XCTAssertFalse(s.quick)
             XCTAssertNil(panel.onClose)
             XCTAssertEqual(ai.activeDraftID, s.id)
             XCTAssertEqual(ai.session(item: nil, draftID: s.id)?.question, s.question)
             XCTAssertNil(ai.makeQuickPanel(for: s))
-            ai.request(s)
-            XCTAssertEqual(s.review?.prompt, review.prompt)
-            XCTAssertEqual(s.review?.target.url, review.target.url)
             let calls = await transport.count
             XCTAssertEqual(calls, 0)
+            ai.request(s)
+            try await waitForCompletion(s)
+            XCTAssertEqual(s.history.first?.prompt.text, "海岸 {{clipboard}}\n提取要点")
         }
     }
 
-    func testDelayedMoreActionCannotDisplaceAnotherPickerOrReview() async throws {
+    func testDelayedMoreActionCannotDisplaceAnotherPickerOrRequest() async throws {
         try await isolated { ai, _ in
             let first = ai.makeSession(input)
             let old = ai.makeTextPanel(for: first, near: .zero, visibleFrame: screen)
@@ -185,11 +160,12 @@ private actor TipHandoffTransport: AITransport {
             defer { current.close() }
             XCTAssertNil(ai.makeQuickPanel(for: first))
             ai.runTextAction(ai.templates[0], in: other)
-            let pending = try XCTUnwrap(other.review)
+            XCTAssertTrue(other.busy)
             XCTAssertNil(ai.makeQuickPanel(for: other))
             XCTAssertNotNil(current.onDismiss)
-            XCTAssertEqual(other.review?.id, pending.id)
-            XCTAssertTrue(pending.prompt.text.contains("另一段"))
+            try await waitForCompletion(other)
+            XCTAssertEqual(other.history.count, 1)
+            XCTAssertTrue(other.history.first?.prompt.text.contains("另一段") == true)
         }
     }
 }

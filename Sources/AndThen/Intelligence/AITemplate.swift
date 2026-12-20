@@ -70,9 +70,9 @@ struct AITemplate: Identifiable, Codable, Equatable, Sendable {
             case .image: return String(localized: "按预览顺序插入全部图片。截图使用带标注的合成图。正文中只能出现一次。")
             case .input: return String(localized: "执行模板时要填写的问题或指令。")
             case .ocr: return String(localized: "当前图片有效的本地识别文字。单独引用时不发送图片，原件离线仍可使用。")
-            case .clipboard: return String(localized: "提交核对时读取一次当前剪贴板纯文本，确认后才发送。重试沿用快照。")
+            case .clipboard: return String(localized: "提交时读取一次剪贴板纯文本。重试沿用原快照。")
             case .app: return String(localized: "本次输入关联的来源应用。历史记录按选择的复制事件取值。")
-            case .url: return String(localized: "与来源应用同一次输入的网页地址，发送前可核对。")
+            case .url: return String(localized: "与来源应用同一次输入的网页地址。")
             case .language: return String(localized: "设置中的目标语言，可在本次执行时修改。")
             }
         }

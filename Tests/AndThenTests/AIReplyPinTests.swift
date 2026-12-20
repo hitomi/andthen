@@ -21,7 +21,6 @@ extension WorkspaceTests {
             XCTAssertNil(ai.pinAction(for: session))
             let panel = ai.makeTextPanel(for: session, near: .zero)
             defer { panel.close() }
-            ai.confirm(session)
             try await waitUntil { !session.busy }
             let row = try XCTUnwrap(w.store.item(id: session.id))
             let answer = try XCTUnwrap(session.history.last?.answer)

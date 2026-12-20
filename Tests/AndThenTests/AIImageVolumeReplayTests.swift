@@ -43,7 +43,6 @@ private actor ReplayReceiver: AITransport {
 
     private func submit(_ ai: AIController, _ session: AISession, retry: AITurn? = nil) async throws {
         ai.request(session, retry: retry)
-        if session.review != nil { ai.confirm(session) }
         try await waitUntil { !session.busy }
         XCTAssertFalse(session.busy)
     }

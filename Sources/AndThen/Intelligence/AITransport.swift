@@ -114,7 +114,7 @@ protocol AITransport: Sendable {
 }
 
 private final class AIConnectionPolicy: NSObject, URLSessionTaskDelegate {
-    // A redirect would transfer a reviewed payload to an unreviewed URL.
+    // Keep credentials and request content on the configured endpoint.
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void

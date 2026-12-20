@@ -3,7 +3,7 @@ import XCTest
 
 @testable import AndThen
 
-private struct CompactReviewStub: AITransport, AICredentials {
+private struct CompactStub: AITransport, AICredentials {
     func key(serviceID: UUID, endpoint: URL) throws -> String? { throw AIError("禁止访问") }
     func write(_ key: String?, serviceID: UUID, endpoint: URL) throws { throw AIError("禁止访问") }
     func complete(
@@ -11,7 +11,7 @@ private struct CompactReviewStub: AITransport, AICredentials {
     ) async throws { throw AIError("禁止发送") }
 }
 
-@MainActor final class AITipCompactReviewTests: XCTestCase {
+@MainActor final class AITipCompactTests: XCTestCase {
     private let screen = CGRect(x: -800, y: -200, width: 800, height: 380)
     private let paragraph = String(repeating: "海面刚亮，岸上还静悄悄的。等第一艘渡轮靠岸，沿着港口往东走。\n", count: 32)
     private func setupTip(_ anchor: CGRect) throws -> (AIController, AISession, AITextPanel) {
@@ -19,7 +19,7 @@ private struct CompactReviewStub: AITransport, AICredentials {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let ai = AIController(
-            store: try LibraryStore(root: root), credentials: CompactReviewStub(), transport: CompactReviewStub())
+            store: try LibraryStore(root: root), credentials: CompactStub(), transport: CompactStub())
         var settings = ai.settings
         settings.services = [
             AIService(
@@ -29,7 +29,6 @@ private struct CompactReviewStub: AITransport, AICredentials {
         settings.defaultModelID = settings.targets.first?.id
         try ai.saveSettings(settings)
         let session = ai.makeSession(AIInput(text: paragraph, origin: "划词"), templateID: ai.templates[0].id)
-        ai.request(session)
         let panel = AITextPanel(anchor: anchor, visibleFrame: screen)
         panel.onDismiss = {}
         panel.install(controller: ai, session: session)
@@ -59,36 +58,36 @@ private struct CompactReviewStub: AITransport, AICredentials {
         return scroll
     }
 
-    func testTallSelectionLeavesReviewAndScrollingAnswerBesideIt() async throws {
+    func testTallSelectionLeavesScrollingAnswerBesideIt() async throws {
         let anchor = CGRect(x: -680, y: -70, width: 120, height: 120)
-        let (_, s, p) = try setupTip(anchor)
+        let (ai, s, p) = try setupTip(anchor)
         defer { p.close() }
-        let review = try XCTUnwrap(s.review)
-        let areas = try await check(p, anchor, "review")
-        XCTAssertEqual(areas.count, 2)
-        XCTAssertEqual(p.frame.minX, anchor.maxX + 8)
-        s.review = nil
         s.busy = true
         s.conversation = AIConversation(
             id: s.id, origin: "划词", template: s.template,
-            turns: [AITurn(target: review.target, prompt: review.prompt, context: [], status: .running)])
+            turns: [AITurn(target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: paragraph),
+                           context: [], status: .running)])
         try await check(p, anchor, "waiting")
         s.conversation?.turns[0].answer = paragraph
         try await check(p, anchor, "stream")
+        XCTAssertEqual(p.frame.minX, anchor.maxX + 8)
         s.conversation?.turns[0].status = .failed
         s.conversation?.turns[0].failure = "连接中断，回答不完整。"
         s.busy = false
         try await check(p, anchor, "failed")
     }
 
-    func testFullWidthSelectionStillLeavesReviewAndAnswerReadable() async throws {
+    func testFullWidthSelectionStillLeavesAnswerReadable() async throws {
         let anchor = CGRect(x: -790, y: -25, width: 766, height: 30)
-        let (_, s, p) = try setupTip(anchor)
+        let (ai, s, p) = try setupTip(anchor)
         defer { p.close() }
-        let review = try XCTUnwrap(s.review)
-        let areas = try await check(p, anchor, "wide-review")
-        XCTAssertEqual(areas.count, 2)
-        // A trailing newline can otherwise fill the entire prompt viewport.
+        let turn = AITurn(
+            target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: paragraph), context: [],
+            status: .complete, answer: paragraph)
+        s.conversation = AIConversation(id: s.id, origin: "划词", template: s.template, turns: [turn])
+        let areas = try await check(p, anchor, "wide-answer")
+        XCTAssertEqual(areas.count, 1)
+        // A trailing newline can otherwise fill the entire answer viewport.
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(areas.map { $0.frame.height }.max()), 40)
         for area in areas {
             let height = try XCTUnwrap(area.documentView?.frame.height)
@@ -98,14 +97,8 @@ private struct CompactReviewStub: AITransport, AICredentials {
             XCTAssertEqual(area.documentVisibleRect.maxY, height, accuracy: 1)
         }
         try await check(p, anchor, "wide-end")
-        s.review = nil
-        s.conversation = AIConversation(
-            id: s.id, origin: "划词", template: s.template,
-            turns: [
-                AITurn(
-                    target: review.target, prompt: review.prompt, context: [], status: .failed, answer: paragraph,
-                    failure: "回复中断，请稍后重试。")
-            ])
+        s.conversation?.turns[0].status = .failed
+        s.conversation?.turns[0].failure = "回复中断，请稍后重试。"
         try await check(p, anchor, "wide-failed")
     }
 
@@ -114,10 +107,9 @@ private struct CompactReviewStub: AITransport, AICredentials {
         let (ai, s, p) = try setupTip(anchor)
         defer { p.close() }
         p.appearance = NSAppearance(named: .darkAqua)
-        let plan = try XCTUnwrap(s.review)
-        s.review = nil
         let turn = AITurn(
-            target: plan.target, prompt: plan.prompt, context: [], status: .failed, answer: paragraph,
+            target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: paragraph),
+            context: [], status: .failed, answer: paragraph,
             failure: "服务暂时不可用。请稍后再试。")
         s.conversation = AIConversation(id: s.id, origin: "划词", template: s.template, turns: [turn])
         var copied = [String]()
@@ -140,12 +132,15 @@ private struct CompactReviewStub: AITransport, AICredentials {
         XCTAssertTrue(copied.isEmpty)
         XCTAssertTrue(try press(8, "C", [.command, .shift]))
         XCTAssertEqual(copied, [paragraph])
+        try ai.store.saveConversation(XCTUnwrap(s.conversation), firstSource: s.input)
         XCTAssertTrue(try press(15, "r", .command))
-        try await check(p, anchor, "dark-retry")
-        XCTAssertEqual(s.review?.prompt, plan.prompt)
-        XCTAssertEqual(s.review?.retryOf, turn.id)
+        XCTAssertTrue(s.busy)
         XCTAssertFalse(try press(8, "C", [.command, .shift]))
         XCTAssertFalse(try press(36, "\r", []))
+        try await waitUntil { !s.busy }
+        try await check(p, anchor, "dark-retry")
+        XCTAssertEqual(s.history.last?.prompt, turn.prompt)
+        XCTAssertEqual(s.history.last?.retryOf, turn.id)
         XCTAssertFalse(s.busy)
     }
 }

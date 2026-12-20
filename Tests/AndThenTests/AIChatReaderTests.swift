@@ -55,12 +55,12 @@ import XCTest
     func testExpandedThreadProtectsReadingPositionAndRetryInNarrowColumn() async throws {
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let s = ai.makeSession(AIInput(text: "First light"), templateID: ai.templates[1].id)
+        let turn = AITurn(
+            target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: "First light"),
+            context: [], status: .running, answer: AILayoutFixture.cjk)
+        s.conversation = AIConversation(id: s.id, origin: "划词", template: s.template, turns: [turn])
         let bubble = ai.makeTextPanel(for: s, near: .zero)
         defer { bubble.close() }
-        let plan = try XCTUnwrap(s.review)
-        s.review = nil
-        let turn = AITurn(target: plan.target, prompt: plan.prompt, context: [], status: .running, answer: AILayoutFixture.cjk)
-        s.conversation = AIConversation(id: s.id, origin: "划词", template: s.template, turns: [turn])
         s.busy = true
         ai.expand(s)
         XCTAssertNil(bubble.contentView)
@@ -89,9 +89,11 @@ import XCTest
         XCTAssertEqual(area.documentVisibleRect.minY, 60, accuracy: 1)
         s.busy = false
         s.conversation?.turns[0].status = .stopped
+        try ai.store.saveConversation(XCTUnwrap(s.conversation), firstSource: s.input)
         ai.request(s, retry: try XCTUnwrap(s.history.last))
         try await layout(host.view, "retry")
-        XCTAssertEqual(s.review?.retryOf, turn.id)
+        try await waitUntil { !s.busy }
+        XCTAssertEqual(s.history.last?.retryOf, turn.id)
         XCTAssertLessThanOrEqual(host.sizeThatFits(in: size).width, size.width + 1)
     }
 

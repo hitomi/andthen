@@ -62,7 +62,7 @@ extension WorkspaceTests {
         }
     }
 
-    func testParameterTipWaitsForExplicitRunAndChecksReviewRevision() async throws {
+    func testParameterTipWaitsForExplicitRunAndFreezesSubmittedValues() async throws {
         try await withWorkspace { w, board in
             var settings = w.ai.settings
             let template = AITemplate(name: "改写", body: "{{param.tone}} {{param.prefix}} {{text}}", pinned: true,
@@ -77,7 +77,6 @@ extension WorkspaceTests {
             defer { panel.close() }
             w.ai.runTextAction(template, in: s, askForParameters: true)
             XCTAssertTrue(s.awaitingParameters)
-            XCTAssertNil(s.review)
             XCTAssertFalse(s.busy)
             XCTAssertNotNil(w.ai.blockingReason(s))
             let view = try XCTUnwrap(panel.contentView)
@@ -90,17 +89,11 @@ extension WorkspaceTests {
             XCTAssertLessThanOrEqual(view.bounds.width, 318)
             s.arguments = ["tone": "轻松", "prefix": "你好"]
             w.ai.request(s)
-            XCTAssertEqual(s.review?.prompt.text, "轻松 你好 正文")
+            XCTAssertTrue(s.busy)
             s.arguments["prefix"] = "再见"
-            w.ai.confirm(s)
-            XCTAssertNil(s.review)
-            XCTAssertFalse(s.busy)
-            XCTAssertNil(s.conversation)
             w.ai.request(s)
-            XCTAssertEqual(s.review?.prompt.text, "轻松 再见 正文")
-            w.ai.confirm(s)
             try await waitUntil { !s.busy }
-            XCTAssertEqual(s.history.first?.prompt.text, "轻松 再见 正文")
+            XCTAssertEqual(s.history.map(\.prompt.text), ["轻松 你好 正文"])
             XCTAssertTrue(s.arguments.isEmpty)
             XCTAssertEqual(board.changeCount, before)
         }

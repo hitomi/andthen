@@ -20,12 +20,11 @@ import XCTest
         return find(host)
     }
 
-    func testReviewAndResultStayClearOfSelectionOnShallowDisplay() async throws {
+    func testResultAndPartialErrorStayClearOfSelectionOnShallowDisplay() async throws {
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let s = ai.makeSession(AIInput(text: AILayoutFixture.cjk), templateID: ai.templates[0].id)
         let desk = CGRect(x: -960, y: -200, width: 960, height: 500)
         let anchor = CGRect(x: -180, y: 41, width: 170, height: 18)
-        ai.request(s)
         let tip = AITextPanel(anchor: anchor, visibleFrame: desk)
         tip.onDismiss = {}
         tip.install(controller: ai, session: s)
@@ -35,17 +34,14 @@ import XCTest
             XCTAssertFalse(frame.intersects(anchor), "\(frame) and \(anchor)")
             XCTAssertLessThanOrEqual(frame.height, 227)
         }
-        let review = try XCTUnwrap(s.review)
-        let areas = try await layout(tip, "review")
-        XCTAssertEqual(areas.count, 2)
-        check()
-        s.review = nil
         s.conversation = AIConversation(
             id: s.id, origin: "划词", template: s.template,
             turns: [
-                AITurn(target: review.target, prompt: review.prompt, context: [], status: .complete, answer: AILayoutFixture.cjk)
+                AITurn(target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: AILayoutFixture.cjk),
+                       context: [], status: .complete, answer: AILayoutFixture.cjk)
             ])
-        _ = try await layout(tip, "complete")
+        let areas = try await layout(tip, "complete")
+        XCTAssertEqual(areas.count, 1)
         check()
         s.conversation?.turns[0].status = .failed
         s.conversation?.turns[0].failure = "生成中断。" + AILayoutFixture.cjk
@@ -55,36 +51,18 @@ import XCTest
         for area in failed + areas { XCTAssertGreaterThanOrEqual(area.frame.height, 30) }
     }
 
-    func testDetachedReviewCannotActOnSamePlanInLibrary() throws {
-        let ai = try AILayoutFixture.controller(root: makeTestDirectory())
-        let session = ai.makeSession(AIInput(text: "First light"), templateID: ai.templates[0].id)
-        let panel = ai.makeTextPanel(for: session, near: .zero)
-        defer { panel.close() }
-        let tip = AITextTip(
-            controller: ai, session: session, heightLimit: 380,
-            active: { panel.onDismiss != nil }, dismiss: { panel.close() })
-        let plan = try XCTUnwrap(session.review)
-        XCTAssertTrue(tip.canReview(plan))
-        ai.expand(session)
-        XCTAssertEqual(session.review?.id, plan.id)
-        XCTAssertFalse(tip.canReview(plan))
-        XCTAssertNil(panel.contentView)
-        XCTAssertTrue(session.history.isEmpty)
-    }
-
     func testReadingAtBottomFollowsNewChunksWhileEarlierReadingPositionStaysPut() async throws {
         let ai = try AILayoutFixture.controller(root: makeTestDirectory())
         let s = ai.makeSession(AIInput(text: AILayoutFixture.cjk), templateID: ai.templates[1].id)
-        let tip = ai.makeTextPanel(for: s, near: CGRect(x: 380, y: 510, width: 90, height: 20))
-        defer { tip.close() }
-        let review = try XCTUnwrap(s.review)
-        s.review = nil
         s.busy = true
         s.conversation = AIConversation(
             id: s.id, origin: "划词", template: s.template,
             turns: [
-                AITurn(target: review.target, prompt: review.prompt, context: [], status: .running, answer: AILayoutFixture.cjk)
+                AITurn(target: try XCTUnwrap(ai.settings.targets.first), prompt: AIPrompt(before: AILayoutFixture.cjk),
+                       context: [], status: .running, answer: AILayoutFixture.cjk)
             ])
+        let tip = ai.makeTextPanel(for: s, near: CGRect(x: 380, y: 510, width: 90, height: 20))
+        defer { tip.close() }
         let areas = try await layout(tip, "stream")
         let area = try XCTUnwrap(areas.first)
         let doc = try XCTUnwrap(area.documentView)

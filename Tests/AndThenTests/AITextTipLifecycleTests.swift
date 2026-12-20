@@ -65,23 +65,18 @@ private actor TipProbe: AITransport {
         XCTAssertFalse(session.busy)
     }
 
-    func testNextTipReplacesPendingReviewAndRejectsStaleCallbacks() async throws {
+    func testNextTipReplacesPickerAndRejectsStaleCallbacks() async throws {
         try await isolated { ai, probe in
-            let template = try XCTUnwrap(ai.textActions(input).first)
-            let (old, first) = panel(ai, template: template)
-            XCTAssertNotNil(old.review)
+            let (old, first) = panel(ai)
             let (current, next) = panel(ai)
             defer {
                 first.close()
                 next.close()
             }
-            XCTAssertNil(old.review)
             XCTAssertNil(ai.session(item: nil, draftID: old.id))
             ai.request(old)
-            ai.confirm(old)
             try await wait(old)
             XCTAssertTrue(old.history.isEmpty)
-            XCTAssertNil(old.review)
             XCTAssertTrue(current.template.isFree)
             let count = await probe.requests.count
             XCTAssertEqual(count, 0)
@@ -93,7 +88,6 @@ private actor TipProbe: AITransport {
             await probe.hold(true)
             let (session, first) = panel(ai, template: ai.templates[0])
             defer { first.close() }
-            ai.confirm(session)
             try await waitUntil { session.history.last?.answer == "第一段" }
             let pending = try XCTUnwrap(ai.store.item(id: session.id))
             XCTAssertEqual(try AIConversation.decode(pending).turns.last?.status, .running)
@@ -114,15 +108,12 @@ private actor TipProbe: AITransport {
         try await isolated { ai, probe in
             await probe.failNext()
             let (session, tip) = panel(ai, template: ai.templates[1])
-            ai.confirm(session)
             try await wait(session)
             let failed = try XCTUnwrap(session.history.first)
             XCTAssertEqual(failed.status, .failed)
             let row = try XCTUnwrap(ai.store.item(id: session.id))
             ai.request(session, retry: failed)
-            XCTAssertEqual(session.review?.reason, "确认重试")
-            XCTAssertEqual(session.review?.prompt, failed.prompt)
-            ai.confirm(session)
+            XCTAssertTrue(session.busy)
             tip.close()
             try await wait(session)
             let reopened = try XCTUnwrap(ai.session(item: row, draftID: nil))
@@ -139,7 +130,6 @@ private actor TipProbe: AITransport {
             ai.onOpen = { if let id = $0 { opened.append(id) } }
             let (session, tip) = panel(ai, template: ai.templates[0])
             defer { tip.close() }
-            ai.confirm(session)
             ai.expand(session)
             try await wait(session)
             XCTAssertEqual(opened, [session.id])
@@ -151,7 +141,6 @@ private actor TipProbe: AITransport {
         try await isolated { ai, probe in
             let (session, tip) = panel(ai, template: ai.templates[0])
             defer { tip.close() }
-            ai.confirm(session)
             ai.stop(session)
             try await wait(session)
             XCTAssertTrue(session.history.isEmpty)
@@ -159,82 +148,78 @@ private actor TipProbe: AITransport {
             let count = await probe.requests.count
             XCTAssertEqual(count, 0)
             ai.request(session)
-            ai.confirm(session)
             try await wait(session)
             XCTAssertEqual(session.history.map(\.status), [.complete])
         }
     }
 
-    func testSelectingAnotherServiceInActionTipRequiresReviewEvenWhenTrusted() async throws {
+    func testSelectingAnotherServiceInActionTipUsesTemplateModel() async throws {
         try await isolated { ai, _ in
             var settings = ai.settings
             settings.templates[1].modelID = settings.targets[1].id
             try ai.saveSettings(settings)
             let (seed, first) = panel(ai, template: ai.templates[1])
-            ai.confirm(seed)
             try await wait(seed)
             first.close()
             let (current, next) = panel(ai)
             defer { next.close() }
             ai.runTextAction(ai.templates[1], in: current)
-            XCTAssertEqual(current.review?.target.id, settings.targets[1].id)
-            XCTAssertFalse(current.busy)
-            XCTAssertTrue(current.history.isEmpty)
+            try await wait(current)
+            XCTAssertEqual(current.history.first?.target.id, settings.targets[1].id)
+            XCTAssertEqual(current.history.count, 1)
         }
     }
 
-    func testActionPickerFollowsSettingsWithoutHiddenReview() async throws {
+    func testActionPickerFollowsSettingsWithoutSubmitting() async throws {
         try await isolated { ai, probe in
             var settings = ai.settings
             settings.templates[1].modelID = settings.targets[1].id
             try ai.saveSettings(settings)
             let (seed, first) = panel(ai, template: ai.templates[1])
-            ai.confirm(seed)
             try await wait(seed)
             first.close()
             let (current, tip) = panel(ai)
             defer { tip.close() }
             settings.defaultModelID = settings.targets[1].id
             try ai.saveSettings(settings)
-            XCTAssertNil(current.review)
+            XCTAssertFalse(current.busy)
             XCTAssertEqual(current.targetID, settings.defaultModelID)
             ai.runTextAction(ai.templates[0], in: current)
-            XCTAssertEqual(current.review?.target.id, settings.defaultModelID)
-            XCTAssertTrue(current.review?.prompt.text.contains("first light") == true)
             try await wait(current)
+            XCTAssertEqual(current.history.first?.target.id, settings.defaultModelID)
+            XCTAssertTrue(current.history.first?.prompt.text.contains("first light") == true)
             let count = await probe.requests.count
-            XCTAssertEqual(count, 1)
+            XCTAssertEqual(count, 2)
             XCTAssertFalse(AITemplate(name: "未知变量", body: "{{text}} {{bad}}").canRunInTip(input))
         }
     }
 
-    func testClosingTipPreservesPendingReviewInLibrary() async throws {
+    func testClosingTipPreservesModelSelectionInLibrary() async throws {
         try await isolated { ai, _ in
             let (session, tip) = panel(ai, template: ai.templates[0])
-            ai.confirm(session)
             try await wait(session)
             let saved = try XCTUnwrap(ai.store.item(id: session.id))
             let editing = try XCTUnwrap(ai.session(item: saved, draftID: nil))
             editing.question = "下一步"
             ai.switchModel(editing, to: ai.settings.targets[1].id)
-            let review = try XCTUnwrap(editing.review)
-            XCTAssertTrue(review.switching)
+            XCTAssertFalse(editing.busy)
             tip.close()
-            XCTAssertEqual(editing.review?.id, review.id)
+            XCTAssertEqual(editing.targetID, ai.settings.targets[1].id)
             XCTAssertEqual(editing.question, "下一步")
             XCTAssertFalse(editing.quick)
-            ai.cancelReview(editing)
+            XCTAssertEqual(editing.history.count, 1)
         }
     }
 
-    func testLongAddressLeavesReviewControlsWithinTip() async throws {
+    func testLongAddressDoesNotEnlargeTip() async throws {
         try await isolated { ai, _ in
             var settings = ai.settings
             settings.services[0].address = "https://one.invalid/" + String(repeating: "team/path/", count: 100)
             try ai.saveSettings(settings)
             let (session, tip) = panel(ai, template: ai.templates[0])
             defer { tip.close() }
-            XCTAssertNotNil(session.review)
+            try await wait(session)
+            XCTAssertEqual(session.history.first?.target.url, settings.targets[0].url)
             for _ in 0..<4 {
                 tip.contentView?.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(25))

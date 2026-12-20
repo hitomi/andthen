@@ -198,7 +198,7 @@ struct LibraryBatch: View {
                 if let target = settings.target(settings.defaultModelID) {
                     Text("默认目标  \(target.label)  ·  \(target.model.capability)").lineLimit(1)
                 }
-                Text("在对话中选择模板和模型，核对全部图片后一次发送。").foregroundStyle(.secondary)
+                Text("在对话中选择模板和模型，按下方顺序一次发送全部图片。").foregroundStyle(.secondary)
             }
             ScrollView {
                 LazyVStack(spacing: 0) {

@@ -41,7 +41,6 @@ private struct TipTransport: AITransport {
             session.quick = true
             let panel = controller.makeTextPanel(for: session, near: .zero)
             XCTAssertFalse(panel.isVisible)
-            if session.review != nil { controller.confirm(session) }
             if mode == "生成中收起" { panel.close() }
             try await waitUntil { !session.busy }
             let saved = try XCTUnwrap(controller.store.item(id: session.id))
@@ -92,18 +91,13 @@ private struct TipTransport: AITransport {
         let templates = controller.textActions(input)
         XCTAssertEqual(templates.prefix(2).map(\.name), ["翻译", "提炼要点"])
         controller.runTextAction(try XCTUnwrap(templates.first), in: session)
-        XCTAssertEqual(session.review?.reason, "首次使用此地址")
+        XCTAssertTrue(session.busy)
         XCTAssertTrue(session.history.isEmpty)
-        let preview = try await measure("初次使用")
-        XCTAssertLessThanOrEqual(preview.height, 386)
-        XCTAssertEqual(preview.width, 316)
-        controller.confirm(session)
         try await waitUntil { !session.busy }
         XCTAssertEqual(session.history.last?.answer, "晨曦")
         let short = try await measure("短译文")
         XCTAssertTrue((36...48).contains(short.height), "实际高度 \(short.height)")
         XCTAssertLessThan(short.width, 250)
-        XCTAssertLessThan(short.height, preview.height)
         let saved = try XCTUnwrap(controller.store.item(id: session.id))
         let turn = try XCTUnwrap(session.history.first)
         session.conversation?.turns[0].answer = String(repeating: "这是一段需要滚动查看的译文。\n", count: 60)
@@ -120,7 +114,7 @@ private struct TipTransport: AITransport {
         let next = controller.makeSession(input)
         next.quick = true
         controller.runTextAction(templates[1], in: next)
-        XCTAssertNil(next.review)
+        XCTAssertTrue(next.busy)
         try await waitUntil { !next.busy }
         XCTAssertEqual(next.history.last?.status, .complete)
         XCTAssertEqual(opened, [session.id])

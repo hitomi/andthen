@@ -70,7 +70,7 @@ struct AISettingsView: View {
                     } label: {
                         Label("添加服务", systemImage: "plus")
                     }.fixedSize()
-                    Text("密钥保存在本机钥匙串中。首次发送或更换地址时会核对目标和输入。")
+                    Text("密钥保存在本机钥匙串中。运行 AI 操作时，内容会直接发送到所选服务。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

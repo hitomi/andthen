@@ -68,16 +68,9 @@ struct AISessionView: View {
                 }
                 .floatingFeedback(feedback(problem), progress: preparing)
                 composer(problem)
-            }.disabled(session.review != nil || details)
-            if let plan = session.review {
-                AIReviewView(
-                    controller: controller, session: session, plan: plan,
-                    close: {
-                        if session.review?.id == plan.id { controller.cancelReview(session) }
-                    })
-                    .id(plan.id)
-            } else if details {
-                AIReviewView(controller: controller, session: session, plan: nil, close: { details = false })
+            }.disabled(details)
+            if details {
+                AIConversationDetails(controller: controller, session: session, close: { details = false })
             }
         }
         .frame(minWidth: 300, minHeight: 290)
@@ -85,16 +78,8 @@ struct AISessionView: View {
             if !session.quick { controller.updateDrafts() }
         }
         .onChange(of: session.fields) { _, _ in if !session.quick { controller.updateDrafts() } }
-        .onChange(of: session.review?.id) { _, new in
-            if new != nil {
-                details = false
-                composerFocused = false
-            }
-        }
         .onExitCommand {
-            if session.review != nil {
-                controller.cancelReview(session)
-            } else if details {
+            if details {
                 details = false
             } else if !embedded {
                 NSApp.keyWindow?.performClose(nil)
@@ -173,10 +158,10 @@ struct AISessionView: View {
                 if phase == .interacting || phase == .tracking { following = false }
             }
             .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { old, new in
-                // TextKit can finish measuring a long answer after the first
-                // lazy-stack layout. Follow actual growth, not token counts.
+                // The scroller can change the available width and shift the
+                // offset after this callback, even when the bottom is visible.
                 if old.contentSize != new.contentSize || old.containerSize != new.containerSize {
-                    if following && new.visibleRect.maxY < new.contentSize.height - 1 {
+                    if following {
                         scroll.scrollTo("bottom", anchor: .bottom)
                     }
                 } else {
@@ -327,7 +312,7 @@ private struct AIInputView: View {
                     case .ocr:
                         Text(input.ocr ?? String(localized: "当前图片没有可用的 OCR 文字。")).textSelection(.enabled)
                     case .clipboard:
-                        Label("提交时读取一次剪贴板纯文本，确认后才发送。", systemImage: "doc.on.clipboard")
+                        Label("发送时会包含当前剪贴板的纯文本。", systemImage: "doc.on.clipboard")
                             .font(.caption).foregroundStyle(.secondary)
                     default: EmptyView()
                     }
@@ -341,9 +326,10 @@ private struct AIInputView: View {
     }
 
     private func fieldEditor(_ field: AITemplate.Field, multiple: Bool = false) -> some View {
-        let value = Binding<String>(
-            get: { session.fields[field] ?? (field == .language ? controller.settings.language : "") },
-            set: { session.fields[field] = $0 })
+        let current = { session.fields[field] ?? (field == .language ? controller.settings.language : "") }
+        let value = Binding<String>(get: current, set: { new in
+            if !current().utf8.elementsEqual(new.utf8) { session.fields[field] = new }
+        })
         return VStack(alignment: .leading, spacing: 5) {
             Text(field.label).font(.caption).foregroundStyle(.secondary)
             TextField(String(localized: "输入\(field.label)"), text: value, axis: multiple ? .vertical : .horizontal)
@@ -371,7 +357,7 @@ private struct AIInputView: View {
                         return AIImage(data: data, title: url.lastPathComponent)
                     }
                 }.value
-                if session.conversation == nil && !session.busy && session.review == nil {
+                if session.conversation == nil && !session.busy {
                     replaceImages(input.images + selected)
                 }
             } catch { session.error = String(localized: "无法读取所选图片，未更改当前素材。") }
@@ -391,7 +377,7 @@ private struct AIImagesView: View {
             ForEach(images.indices, id: \.self) { i in
                 HStack {
                     AIPreviewImage(store: controller.store, image: images[i])
-                        // Refresh just the disk-backed preview. Keep the review,
+                        // Refresh just the disk-backed preview. Keep the
                         // reply selection and conversation scroll position intact.
                         .id(images[i].data == nil ? volumeGeneration : 0)
                     Text("\(i+1). " + images[i].title).lineLimit(1).truncationMode(.middle)
@@ -584,10 +570,9 @@ private struct AITurnView: View {
     }
 }
 
-private struct AIReviewView: View {
+private struct AIConversationDetails: View {
     @ObservedObject var controller: AIController
     @ObservedObject var session: AISession
-    let plan: AIReview?
     let close: () -> Void
 
     var body: some View {
@@ -595,7 +580,7 @@ private struct AIReviewView: View {
             Color.black.opacity(0.15).ignoresSafeArea().onTapGesture { close() }
             VStack(spacing: 10) {
                 HStack {
-                    Text(plan?.reason ?? String(localized: "会话详情")).font(.headline)
+                    Text("会话详情").font(.headline)
                     Spacer()
                     Button(action: close) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                         .accessibilityLabel("关闭")
@@ -603,19 +588,19 @@ private struct AIReviewView: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if let target = plan?.target ?? controller.settings.target(session.targetID) {
+                        if let target = controller.settings.target(session.targetID) {
                             Text(target.label).fontWeight(.medium)
                             Text(target.address).font(.system(.caption, design: .monospaced)).textSelection(
                                 .enabled)
                         }
-                        let template = plan?.template ?? session.template
+                        let template = session.template
                         DisclosureGroup(String(localized: "模板 · ") + template.name) { Text(template.body).textSelection(.enabled) }
-                        if plan == nil && !session.context.isEmpty {
+                        if !session.context.isEmpty {
                             Text("勾选后续追问需要的已完成轮次。原记录和重试快照不变。").font(.caption).foregroundStyle(.secondary)
                         }
-                        ForEach(plan?.history ?? session.history) { turn in
+                        ForEach(session.history) { turn in
                             Divider()
-                            if plan == nil && turn.status == .complete {
+                            if turn.status == .complete {
                                 Toggle(
                                     "纳入上下文",
                                     isOn: Binding(
@@ -628,41 +613,18 @@ private struct AIReviewView: View {
                                             }
                                         }))
                             }
-                            if plan?.foreign.contains(turn.id) == true { Text("新增转发").foregroundStyle(.orange) }
                             Text(
                                 turn.target.label + " · " + turn.status.label + " · " + turn.created.formatted()
                             )
                             .font(.caption).foregroundStyle(.secondary)
-                            if plan == nil || turn.target.url != plan?.target.url {
-                                Text(turn.target.address).font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary).textSelection(.enabled)
-                            }
+                            Text(turn.target.address).font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary).textSelection(.enabled)
                             if turn.retryOf != nil { Text("重试 · 原输入快照").font(.caption) }
                             input(turn.prompt)
                             Text(turn.answer).textSelection(.enabled)
                             if let error = turn.failure { Text(error).foregroundStyle(.orange) }
                         }
-                        if let plan {
-                            Divider()
-                            Text(plan.switching ? "切换时预览" : "本轮输入").fontWeight(.medium)
-                            input(plan.prompt)
-                            if plan.switching {
-                                Text("确认后仍可修改，发送时检查最终输入。").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
-                }
-                if let plan {
-                    Divider()
-                    HStack {
-                        Spacer()
-                        Button("取消", action: close).keyboardShortcut(.cancelAction)
-                        Button(plan.switching ? "确认切换" : plan.retryOf == nil ? "确认发送" : "重新生成") {
-                            guard session.review?.id == plan.id else { return }
-                            controller.confirm(session)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
                 }
             }.padding(18).frame(maxWidth: 520).floatingGlass(radius: 22, interactive: false)
                 .padding(14)
@@ -690,11 +652,14 @@ struct AIAnswerText: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
     func makeNSView(context: Context) -> NSTextView {
-        // SwiftUI proposes several widths before placing the view. Tracking its
-        // old frame here can reset the measured width and report zero lines.
+        // Only the placed view determines the width used for drawing. SwiftUI
+        // can probe wider sizes even after it has chosen the transcript width.
         let view = NSTextView(usingTextLayoutManager: false)
-        view.textContainer?.widthTracksTextView = false
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.textContainer?.widthTracksTextView = true
         view.textContainer?.heightTracksTextView = false
+        view.textStorage?.addLayoutManager(context.coordinator.measurement)
         view.isEditable = false
         view.isSelectable = true
         view.isRichText = false
@@ -730,9 +695,9 @@ struct AIAnswerText: NSViewRepresentable {
         }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: NSTextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite, width > 0, let layout = view.layoutManager,
-            let container = view.textContainer
-        else { return nil }
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let layout = context.coordinator.measurement
+        let container = context.coordinator.container
         if container.containerSize.width != width {
             container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         }
@@ -781,7 +746,16 @@ struct AIAnswerText: NSViewRepresentable {
         var selection: Binding<String>
         var source = ""
         var updating = false
-        init(selection: Binding<String>) { self.selection = selection }
+        // Share the rendered text with a second layout manager, never the
+        // live text container or its selection.
+        let measurement = NSLayoutManager()
+        let container = NSTextContainer()
+
+        init(selection: Binding<String>) {
+            self.selection = selection
+            container.lineFragmentPadding = 0
+            measurement.addTextContainer(container)
+        }
         func textViewDidChangeSelection(_ notification: Notification) {
             guard !updating, let view = notification.object as? NSTextView else { return }
             let range = view.selectedRange()

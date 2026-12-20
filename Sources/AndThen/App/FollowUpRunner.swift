@@ -70,7 +70,7 @@ import Foundation
         Task { [weak session, reader] in
             guard let text = try? await reader.recognizeText(doc), !text.isEmpty,
                 let session, session.input.images == input.images, session.conversation == nil,
-                !session.busy, session.review == nil
+                !session.busy
             else { return }
             var updated = session.input
             updated.ocr = text

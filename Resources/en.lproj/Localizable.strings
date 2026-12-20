@@ -4,7 +4,6 @@
 "会话详情与上下文" = "Chat Details and Context";
 "停止生成" = "Stop Generating";
 "关闭" = "Close";
-"切换时预览" = "Preview on Switch";
 "前移" = "Move Forward";
 "勾选后续追问需要的已完成轮次。原记录和重试快照不变。" = "Select completed turns for the next question. Original records and retry snapshots stay unchanged.";
 "原始顺序" = "Original Order";
@@ -22,8 +21,7 @@
 "按原快照重试" = "Retry Original Request";
 "按模板发送" = "Send with Template";
 "按此顺序发送" = "Send in This Order";
-"提交时读取一次剪贴板纯文本，确认后才发送。" = "Reads plain text from the clipboard once. Sends only after confirmation.";
-"新增转发" = "Newly Shared";
+"发送时会包含当前剪贴板的纯文本。" = "Includes the current clipboard text when you send.";
 "新建对话" = "New Chat";
 "无法读取会话" = "Unable to Read Chat";
 "无法读取所选图片。" = "Can’t read the selected image.";
@@ -31,7 +29,6 @@
 "无法预览" = "Preview Unavailable";
 "本次输入预览" = "Input Preview";
 "本轮不发送图片" = "No Images This Turn";
-"本轮输入" = "Input for This Turn";
 "模板 · " = "Template · ";
 "正在处理本地输入" = "Processing Local Input";
 "正在生成" = "Generating";
@@ -39,9 +36,6 @@
 "添加图片…" = "Add Images…";
 "生成二维码" = "Create QR Code";
 "用作新输入" = "Use as New Input";
-"确认切换" = "Confirm Switch";
-"确认发送" = "Confirm Send";
-"确认后仍可修改，发送时检查最终输入。" = "You can still make changes. Final input is checked when sending.";
 "移除此图" = "Remove Image";
 "等待服务响应" = "Waiting for Service";
 "管理模板…" = "Manage Templates…";
@@ -60,7 +54,6 @@
 "追问" = "Follow Up";
 "选择会话或开始新对话" = "Choose a Chat or Start a New One";
 "选择模型" = "Choose Model";
-"重新生成" = "Regenerate";
 "重试" = "Retry";
 "重试 · 原输入快照" = "Retry · Original Input";
 "重试保存" = "Retry Save";
@@ -68,7 +61,6 @@
 /* AIController */
 "「%@」%@。请接回图片卷、移除此图或缩小上下文。" = "“%@” · %@. Reconnect the volume, remove the image, or reduce the context.";
 "「%@」图片损坏或无法读取，未发送请求。请检查原件后重试。" = "“%@” is damaged or unreadable. Nothing sent. Check the original and try again.";
-"切换服务" = "Switch Service";
 "剪贴板没有纯文字。" = "No plain text on the clipboard.";
 "包含 %lld 张图片，所选模型%@。请调整素材、上下文或模型。" = "Images · %lld. Model support · %@. Adjust the input, context, or model.";
 "历史图片缺少原件标识，请缩小上下文。" = "An earlier image lacks an original ID. Reduce the context.";
@@ -92,25 +84,15 @@
 "服务没有返回文字内容。" = "The service returned no text.";
 "未能保存设置或还原钥匙串，请重新设置此服务的密钥。" = "Can’t save settings or restore Keychain. Set this service’s key again.";
 "未能完全标记上次中断的调用，请检查资料库是否可写。" = "Some interrupted requests couldn’t be marked. Check library write access.";
-"核对变更后的输入" = "Review Changed Input";
-"核对引用内容" = "Review Included Content";
-"核对服务地址" = "Review Endpoint";
 "模型不可用，请重新选择。" = "Model unavailable. Choose another.";
 "模板已删除，请重新选择。" = "Template deleted. Choose another.";
-"确认图片与顺序" = "Confirm Images and Order";
-"确认新增上下文" = "Confirm Added Context";
-"确认重试" = "Confirm Retry";
-"设置已变更，请重新核对。" = "Settings changed. Review them again.";
-"设置已更新，请重新核对后提交。" = "Settings changed. Review before sending.";
 "设置有变，请核对服务和输入后重试。" = "Settings changed. Review the service and input before retrying.";
 "请先在设置中添加 AI 服务。" = "Add an AI service in Settings first.";
 "请填写目标语言。" = "Enter a target language.";
 "请选择含 {{image}} 且不含 {{ocr}} 的模板，以便按顺序发送全部图片。" = "Choose a template with {{image}} and without {{ocr}} to send all images in order.";
 "超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。" = "Context limit exceeded. Shorten the input, reduce context, or start a new chat.";
-"输入已变更，请重新核对。" = "Input changed. Review it again.";
 "输入或设置已变更，请重试。" = "Input or settings changed. Try again.";
 "连接服务失败，请检查网络和服务地址。" = "Connection failed. Check your network and service URL.";
-"首次使用此地址" = "First Use of This URL";
 
 /* AIModels */
 " · 直接回答" = " · Direct Answer";
@@ -159,7 +141,7 @@
 "基础地址" = "Base URL";
 "多图" = "Multiple Images";
 "如何裁切？" = "How should I crop this?";
-"密钥保存在本机钥匙串中。首次发送或更换地址时会核对目标和输入。" = "Keys stay in your Mac’s Keychain. Review the destination and input on first use or when changing URLs.";
+"密钥保存在本机钥匙串中。运行 AI 操作时，内容会直接发送到所选服务。" = "Keys stay in your Mac’s Keychain. Running an AI action sends its input directly to the selected service.";
 "工作室" = "Studio";
 "应用" = "Apply";
 "所有请求都将使用直接回答，包括追问和图片。" = "Direct answers for all requests, including follow-ups and images.";
@@ -221,14 +203,14 @@
 "〔发送时读取剪贴板〕" = "[Read clipboard when sending]";
 "〔图片〕" = "[Image]";
 "〔待补充%@〕" = "[Enter %@]";
-"与来源应用同一次输入的网页地址，发送前可核对。" = "The page URL captured with the source app. Review it before sending.";
+"与来源应用同一次输入的网页地址。" = "The page URL captured with the source app.";
 "剪贴板文字" = "Clipboard Text";
 "变量括号不匹配。" = "Unmatched variable braces.";
 "图片" = "Images";
 "当前图片有效的本地识别文字。单独引用时不发送图片，原件离线仍可使用。" = "Current OCR text. Used alone, it sends no image and works with the original offline.";
 "执行模板时要填写的问题或指令。" = "A question or instruction entered when running the template.";
 "按预览顺序插入全部图片。截图使用带标注的合成图。正文中只能出现一次。" = "Inserts all images in preview order. Screenshots include annotations. Use once per prompt.";
-"提交核对时读取一次当前剪贴板纯文本，确认后才发送。重试沿用快照。" = "Reads plain text once for review. Sends only after confirmation. Retries use the original snapshot.";
+"提交时读取一次剪贴板纯文本。重试沿用原快照。" = "Reads the clipboard’s plain text once when you send. Retries use the original snapshot.";
 "无法识别变量。请检查双花括号中的内容。" = "Unknown variable. Check the text inside the double braces.";
 "未知变量 {{%@}}。" = "Unknown variable {{%@}}.";
 "未设置可用的默认模型。模板可先保存，发送前需选择模型。" = "No default model available. Save the template now and choose a model before sending.";
@@ -251,8 +233,6 @@
 /* AITextTip */
 "准备中" = "Preparing";
 "复制回答" = "Copy Answer";
-"展开并核对输入与模型" = "Review Input and Model";
-"展开核对" = "Review Details";
 "已等待 %lld 秒" = "Waiting · %lld s";
 "正在停止" = "Stopping";
 "生成失败" = "Generation Failed";
@@ -824,7 +804,7 @@
 "分隔符" = "Separator";
 "合并文本" = "Merge Text";
 "同名文件过多，请改选目录。" = "Too many files with this name. Choose another folder.";
-"在对话中选择模板和模型，核对全部图片后一次发送。" = "Choose a template and model in the chat. Review all images and send together.";
+"在对话中选择模板和模型，按下方顺序一次发送全部图片。" = "Choose a template and model in the chat to send all images together in the order shown.";
 "多图发送" = "Send Images";
 "导出" = "Export";
 "导出图片" = "Export Images";
