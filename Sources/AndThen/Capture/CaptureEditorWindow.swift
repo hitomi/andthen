@@ -14,6 +14,7 @@ import SwiftUI
     private var wantsInspector = true
 
     private let zoomControl = NSSegmentedControl()
+    private let zoomMenu = NSPopUpButton(frame: .zero, pullsDown: true)
     private let zoomLevels: [CGFloat] = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8, 16]
     var displayScale: CGFloat { surface.displayScale }
 
@@ -70,20 +71,23 @@ import SwiftUI
     }
 
     private func installTitlebarControls() {
-        zoomControl.segmentCount = 3
+        zoomControl.segmentCount = 2
         zoomControl.trackingMode = .momentary
         zoomControl.segmentStyle = .texturedRounded
         zoomControl.target = self
         zoomControl.action = #selector(stepZoom)
-        zoomControl.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        for (segment, icon, label) in [(0, "minus", String(localized: "缩小 (⌘−)")), (2, "plus", String(localized: "放大 (⌘+)"))] {
+        zoomMenu.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        for (segment, icon, label) in [(0, "minus", String(localized: "缩小 (⌘−)")), (1, "plus", String(localized: "放大 (⌘+)"))] {
             zoomControl.setImage(NSImage(systemSymbolName: icon, accessibilityDescription: label), forSegment: segment)
             zoomControl.setWidth(26, forSegment: segment)
             zoomControl.setToolTip(label, forSegment: segment)
         }
-        zoomControl.setWidth(74, forSegment: 1)
-        zoomControl.setToolTip(String(localized: "显示比例 · 适应窗口 (⌘0) · 实际像素 (⌘1)"), forSegment: 1)
+        zoomControl.sizeToFit()
+        zoomMenu.bezelStyle = .texturedRounded
+        zoomMenu.toolTip = String(localized: "显示比例 · 适应窗口 (⌘0) · 实际像素 (⌘1)")
         let menu = NSMenu()
+        // A pull-down's first item is its fixed-width title, independent of menu selection.
+        menu.addItem(withTitle: "100%", action: nil, keyEquivalent: "")
         for (index, value) in ([CGFloat(0)] + zoomLevels).enumerated() {
             let label = value == 0 ? String(localized: "适应窗口") : value == 1 ? String(localized: "100% · 实际像素") : "\(Int(value * 100))%"
             let item = menu.addItem(withTitle: label, action: #selector(chooseZoom(_:)),
@@ -92,9 +96,10 @@ import SwiftUI
             item.tag = index
             if index == 0 { menu.addItem(.separator()) }
         }
-        zoomControl.setMenu(menu, forSegment: 1)
-        zoomControl.setShowsMenuIndicator(true, forSegment: 1)
-        zoomControl.sizeToFit()
+        zoomMenu.menu = menu
+        zoomMenu.sizeToFit()
+        zoomMenu.setFrameSize(NSSize(width: 80, height: zoomMenu.frame.height))
+        zoomMenu.setFrameOrigin(NSPoint(x: zoomControl.frame.maxX + 6, y: 0))
         inspectorButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: String(localized: "标注样式与画布"))
         inspectorButton.bezelStyle = .texturedRounded
         inspectorButton.setButtonType(.pushOnPushOff)
@@ -103,12 +108,20 @@ import SwiftUI
         inspectorButton.action = #selector(toggleInspector)
         inspectorButton.toolTip = String(localized: "标注样式与画布")
         inspectorButton.sizeToFit()
-        inspectorButton.setFrameOrigin(NSPoint(x: zoomControl.frame.width + 10, y: 0))
+        let actualSize = NSButton(title: "1:1", target: self, action: #selector(showActualSize))
+        actualSize.bezelStyle = .texturedRounded
+        actualSize.toolTip = String(localized: "100% · 实际像素") + " (⌘1)"
+        actualSize.setAccessibilityLabel(String(localized: "100% · 实际像素"))
+        actualSize.sizeToFit()
+        actualSize.setFrameOrigin(NSPoint(x: zoomMenu.frame.maxX + 6, y: 0))
+        inspectorButton.setFrameOrigin(NSPoint(x: actualSize.frame.maxX + 10, y: 0))
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
-        let container = NSView(frame: CGRect(x: 0, y: 0, width: inspectorButton.frame.maxX + 10,
-                                              height: max(zoomControl.frame.height, inspectorButton.frame.height)))
-        for control in [zoomControl as NSControl, inspectorButton] {
+        let controls: [NSControl] = [zoomControl, zoomMenu, actualSize, inspectorButton]
+        let height = controls.map(\.frame.height).max() ?? 0
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: inspectorButton.frame.maxX + 10, height: height))
+        for control in controls {
+            control.setFrameOrigin(NSPoint(x: control.frame.minX, y: floor((height - control.frame.height) / 2)))
             control.autoresizingMask = [.minYMargin, .maxYMargin]
             container.addSubview(control)
         }
@@ -129,15 +142,15 @@ import SwiftUI
     fileprivate func updateZoomControl() {
         let value = displayScale
         let text = value < 0.01 ? "<1%" : "\(Int((value * 100).rounded()))%"
-        guard zoomControl.segmentCount == 3 else { return }
-        if zoomControl.label(forSegment: 1) != text { zoomControl.setLabel(text, forSegment: 1) }
+        guard zoomControl.segmentCount == 2 else { return }
+        if zoomMenu.title != text { zoomMenu.title = text }
         if zoomControl.isEnabled(forSegment: 0) != (value > surface.minimum) {
             zoomControl.setEnabled(value > surface.minimum, forSegment: 0)
         }
-        if zoomControl.isEnabled(forSegment: 2) != (value < surface.maximum) {
-            zoomControl.setEnabled(value < surface.maximum, forSegment: 2)
+        if zoomControl.isEnabled(forSegment: 1) != (value < surface.maximum) {
+            zoomControl.setEnabled(value < surface.maximum, forSegment: 1)
         }
-        for item in zoomControl.menu(forSegment: 1)?.items ?? [] where !item.isSeparatorItem {
+        for item in zoomMenu.itemArray.dropFirst() where !item.isSeparatorItem {
             let match = item.tag == 0 ? surface.fixedScale == nil : surface.fixedScale == zoomLevels[item.tag - 1]
             if (item.state == .on) != match { item.state = match ? .on : .off }
         }
@@ -147,10 +160,12 @@ import SwiftUI
         setDisplayScale(item.tag == 0 ? nil : zoomLevels[item.tag - 1])
     }
 
+    @objc private func showActualSize() { setDisplayScale(1) }
+
     @objc private func stepZoom() {
         switch zoomControl.selectedSegment {
         case 0: step(increasing: false)
-        case 2: step(increasing: true)
+        case 1: step(increasing: true)
         default: break
         }
     }
@@ -170,7 +185,7 @@ import SwiftUI
             case "+", "=": step(increasing: true)
             case "-": step(increasing: false)
             case "0" where flags == .command: setDisplayScale(nil)
-            case "1" where flags == .command: setDisplayScale(1)
+            case "1" where flags == .command: showActualSize()
             default: return super.performKeyEquivalent(with: event)
             }
             return true
@@ -226,7 +241,17 @@ import SwiftUI
     required init?(coder: NSCoder) { nil }
 
     // 100% maps one source pixel to one backing pixel, including on Retina.
-    private(set) var fixedScale: CGFloat?
+    private enum Zoom { case automatic, fit, fixed(CGFloat) }
+    private var zoomMode: Zoom = .automatic
+    var fixedScale: CGFloat? {
+        switch zoomMode {
+        case .automatic:
+            // Use the full surface before shrinking just to leave a margin.
+            return layoutSize.width <= bounds.width * backing && layoutSize.height <= bounds.height * backing ? 1 : nil
+        case .fit: return nil
+        case .fixed(let value): return value
+        }
+    }
     private var offset = CGPoint.zero
     private var backing: CGFloat { window?.backingScaleFactor ?? 1 }
     private var fit: CGFloat {
@@ -267,7 +292,7 @@ import SwiftUI
         guard value?.isFinite != false else { return }
         owner?.canvas?.dismissSizeHint()
         let old = outputRect
-        fixedScale = value.map { min(maximum, max(minimum, $0)) }
+        zoomMode = value.map { .fixed(min(maximum, max(minimum, $0))) } ?? .fit
         let anchor = point ?? CGPoint(x: bounds.midX, y: bounds.midY)
         let ratio = outputRect.width / old.width
         offset = CGPoint(x: anchor.x - bounds.midX + (old.midX - anchor.x) * ratio,

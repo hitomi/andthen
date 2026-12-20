@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import CoreText
 import Foundation
+import struct SwiftUI.RoundedRectangle
 
 enum MarkupRenderer {
     private static let filters = CIContext(options: [.cacheIntermediates: false])
@@ -44,6 +45,39 @@ enum MarkupRenderer {
         for mark in solids { try draw(mark, in: context, source: original) }
         guard let image = context.makeImage() else { throw CaptureError.invalidImage }
         return image
+    }
+
+    // Each new mark already has a random UUID. Reuse it across live drawing,
+    // undo, archive reload and export so the sampling pattern never flickers.
+    private static func obscured(_ input: CIImage, mark: CaptureMark) -> CIImage {
+        let block = max(2, mark.style.strength.rounded())
+        let id = mark.id.uuid
+        let center = CIVector(x: floor(CGFloat(id.0) * block / 256), y: floor(CGFloat(id.1) * block / 256))
+
+        // A small two-channel tile supplies independent horizontal and vertical
+        // offsets. Its cost stays bounded even when the mark spans a full screen.
+        var seed = withUnsafeBytes(of: id) { $0.reduce(UInt32(0)) { ($0 &* 16_777_619) ^ UInt32($1) } }
+        let side = 64
+        var bytes = Data(count: side * side * 2)
+        for index in bytes.indices {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            bytes[index] = UInt8(seed >> 24)
+        }
+        let displacement = CIImage(bitmapData: bytes, bytesPerRow: side * 2,
+                                   size: CGSize(width: side, height: side), format: .RG8, colorSpace: nil)
+            .applyingFilter("CIAffineTile")
+            .transformed(by: CGAffineTransform(scaleX: block, y: block))
+
+        // Clamp samples to the selected pixels. Discard detail before smoothing
+        // so blur is not a Gaussian computed directly from the original text.
+        let blocks = input.clampedToExtent()
+            .applyingFilter("CIDisplacementDistortion", parameters: [
+                "inputDisplacementImage": displacement, kCIInputScaleKey: block * 1.5
+            ])
+            .applyingFilter("CIPixellate", parameters: [kCIInputScaleKey: block, kCIInputCenterKey: center])
+            .cropped(to: input.extent)
+        guard mark.tool == .blur else { return blocks }
+        return blocks.clampedToExtent().applyingGaussianBlur(sigma: block)
     }
 
     static func label(
@@ -133,11 +167,8 @@ enum MarkupRenderer {
             let clip = box.integral.intersection(CGRect(origin: .zero, size: source.captureSize))
             guard !clip.isEmpty else { return }
             guard let bitmap = c.makeImage() else { throw CaptureError.invalidImage }
-            let mosaic = mark.tool == .mosaic
-            let input = CIImage(cgImage: bitmap).cropped(to: clip).clampedToExtent()
-            let filtered = input.applyingFilter(
-                mosaic ? "CIPixellate" : "CIGaussianBlur",
-                parameters: [mosaic ? kCIInputScaleKey : kCIInputRadiusKey: max(1, style.strength)])
+            let input = CIImage(cgImage: bitmap).cropped(to: clip)
+            let filtered = obscured(input, mark: mark)
             guard let part = filters.createCGImage(filtered, from: clip) else {
                 throw CaptureError.invalidImage
             }
@@ -227,7 +258,10 @@ extension CaptureBeauty {
             context.fill(CGRect(origin: .zero, size: size))
         }
         let r = min(radius, rect.width * 0.5, rect.height * 0.5)
-        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        let windowEdges = edgeStyle == .window
+        let path = windowEdges
+            ? RoundedRectangle(cornerRadius: r, style: .continuous).path(in: rect).cgPath
+            : CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         if shadow > 0 {
             context.saveGState()
             // Draw only the exterior shadow. Its opaque casting shape must
@@ -235,12 +269,21 @@ extension CaptureBeauty {
             context.addRect(CGRect(origin: .zero, size: size))
             context.addPath(path)
             context.clip(using: .evenOdd)
+            // A native window has a fine contact edge and a softer shadow below it.
+            let drop = windowEdges ? (shadow * 0.4).rounded() : shadow * 0.3
             context.setShadow(
-                offset: CGSize(width: 0, height: -shadow * scale * 0.3), blur: shadow * scale,
-                color: CGColor(gray: 0, alpha: 0.4))
+                offset: CGSize(width: 0, height: -drop * scale), blur: shadow * scale,
+                color: CGColor(gray: 0, alpha: windowEdges ? 0.22 : 0.4))
             context.setFillColor(background.color)
             context.addPath(path)
             context.fillPath()
+            if windowEdges {
+                context.setShadow(offset: .zero, blur: 0, color: nil)
+                context.setStrokeColor(CGColor(gray: 0, alpha: 0.13))
+                context.setLineWidth(2) // The exterior clip keeps just one output pixel.
+                context.addPath(path)
+                context.strokePath()
+            }
             context.restoreGState()
         }
         context.addPath(path)

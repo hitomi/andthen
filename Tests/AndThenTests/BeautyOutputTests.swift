@@ -68,7 +68,8 @@ final class BeautyOutputTests: XCTestCase {
         }
         let source = try image(124, 87)
         let pixels = try CaptureBitmap.png(source)
-        let style = CaptureBeauty(padding: 20)
+        // Old documents omit edgeStyle. Reopening must retain the legacy shadow.
+        let style = CaptureBeauty(radius: 24, padding: 20, shadow: 24, edgeStyle: nil)
         let legacy = LegacyDocument(id: UUID(), original: pixels, composite: pixels,
                                     markup: try XCTUnwrap(CaptureMarkup(beauty: style).encoded()),
                                     beautified: try CaptureBitmap.png(style.render(source)))

@@ -427,10 +427,14 @@ struct CaptureBeauty: Codable, Equatable, Sendable {
     var background = CaptureColor(red: 0.92, green: 0.94, blue: 0.96)
     var gradient = true
     var second = CaptureColor(red: 0.65, green: 0.74, blue: 0.83)
-    var radius: CGFloat = 24
+    var radius: CGFloat = 18
     var padding: CGFloat = 64
-    var shadow: CGFloat = 24
+    var shadow: CGFloat = 17
     var ratio: CGFloat = 0
+    // Missing in older documents and presets, which keep their original edges.
+    enum EdgeStyle: String, Codable, Sendable { case window }
+    var edgeStyle: EdgeStyle? = .window
+
     var isValid: Bool {
         background.isFinite && second.isFinite && (ratio == 0 || (0.01...100).contains(ratio))
             && [radius, padding, shadow].allSatisfy { (0...32768).contains($0) }

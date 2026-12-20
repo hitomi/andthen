@@ -24,10 +24,22 @@ import XCTest
         let window = try XCTUnwrap(owner.editorWindow)
         let canvas = try XCTUnwrap(owner.canvas)
         let content = try XCTUnwrap(window.contentView)
+        window.setContentSize(CGSize(width: 420, height: 260))
+        content.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(window.displayScale, 1)
+        let reduced = try XCTUnwrap(owner.selection)
+        XCTAssertTrue(window.frame.contains(reduced))
         window.setContentSize(CGSize(width: 620, height: 420))
         content.layoutSubtreeIfNeeded()
-        let fitted = try XCTUnwrap(owner.selection)
         let scale = window.backingScaleFactor
+        let surfaceSize = try XCTUnwrap(content.subviews.first).bounds.size
+        if surfaceSize.width * scale >= 920 && surfaceSize.height * scale >= 540 {
+            XCTAssertEqual(window.displayScale, 1)
+        } else {
+            XCTAssertLessThan(window.displayScale, 1)
+        }
+        window.setDisplayScale(nil)
+        let fitted = try XCTUnwrap(owner.selection)
         XCTAssertEqual(window.displayScale, fitted.width * scale / 920, accuracy: 0.001)
         func key(_ string: String, _ code: UInt16) throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(

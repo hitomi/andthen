@@ -25,6 +25,29 @@ final class MarkupIntegrityTests: XCTestCase {
         return try XCTUnwrap(context.makeImage())
     }
 
+    func testFilterSamplingVariesPerMarkButSurvivesReopening() throws {
+        let context = try CaptureBitmap.context(size)
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(origin: .zero, size: size))
+        MarkupRenderer.label("ANDTHEN", at: CGPoint(x: 120, y: 60), font: 38,
+                             color: CGColor(gray: 0, alpha: 1), center: true, in: context)
+        let image = try XCTUnwrap(context.makeImage())
+        for tool: CaptureTool in [.mosaic, .blur] {
+            var mark = CaptureMark(tool: tool, start: CGPoint(x: 16, y: 30), end: CGPoint(x: 224, y: 90))
+            // Hold the grid origin constant and vary only the local offsets.
+            mark.id = try XCTUnwrap(UUID(uuidString: "9107A2A5-4329-49D8-A583-A3E190A93EE4"))
+            let first = CaptureMarkup(marks: [mark])
+            let result = try MarkupRenderer.render(image, first)
+            let data = try CaptureBitmap.png(result)
+            let reopened = try CaptureMarkup.decode(first.encoded())
+            XCTAssertEqual(try CaptureBitmap.png(MarkupRenderer.render(image, reopened)), data)
+            mark.id = try XCTUnwrap(UUID(uuidString: "9107A2A5-4329-49D8-A583-A3E190A93EE5"))
+            let other = try MarkupRenderer.render(image, CaptureMarkup(marks: [mark]))
+            XCTAssertNotEqual(try CaptureBitmap.png(other), data)
+            XCTAssertEqual(CaptureBitmap.pixel(result, x: 120, yFromTop: 29)?.hex, "#FFFFFF")
+        }
+    }
+
     func testFiltersCannotSpreadCoveredPixelsBeyondSolidMaskOrIntoMagnifier() throws {
         let red = try base(red: true)
         let green = try base(red: false)
