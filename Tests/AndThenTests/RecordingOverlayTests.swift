@@ -60,7 +60,7 @@ import XCTest
                                       windows: [try XCTUnwrap(draft.window)])
             let target = RecordingSetup(draft: draft, desktop: scene, owners: [3: 100], initial: 0)
             let commands = RecordingCommands(.preview(target, start: { _, _ in XCTFail() }, snapshot: { _ in false }))
-            let setup = RecordingSetupBar(setup: target, commands: commands, onMessage: { _ in }, onCancel: {})
+            let setup = RecordingSetupBar(setup: target, commands: commands, onMessage: { _ in }, onBack: {}, onClose: {})
             let panel = ToolPanel()
             let host = NSHostingView(rootView: setup.fixedSize())
             let initial = host.fittingSize
@@ -153,7 +153,7 @@ import XCTest
             try await LibraryMedia.register(output, cover: cover, store: store)
         }
         var accepted = false
-        try recorder.chooseFromCapture(scene, region: panel.frame, window: window) { accepted = $0 }
+        try recorder.chooseFromCapture(scene, region: panel.frame, window: window) { accepted = $0 == .started }
         try await Task.sleep(for: .milliseconds(230))
         let setup = try XCTUnwrap(NSApp.keyWindow as? ToolPanel)
         try await VisualTest.saveWindow(setup, name: "recording-inline", includeShadow: false)

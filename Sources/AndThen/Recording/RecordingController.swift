@@ -32,6 +32,10 @@ enum RecordingPhase {
     }
 }
 
+enum RecordingSetupOutcome {
+    case backToCapture, closed, started
+}
+
 enum RecordingResult {
     case saved(URL)
     case warning(RecordingWarning)
@@ -87,7 +91,7 @@ struct RecordingWarning {
         onStatus?(message)
     }
 
-    private var captureCompletion: ((Bool) -> Void)?
+    private var captureCompletion: ((RecordingSetupOutcome) -> Void)?
     private var previous: NSRunningApplication?
     private var setup: Task<Void, Never>?
     // A start callback can outlive finalization. Keep the system stop signal
@@ -195,7 +199,7 @@ struct RecordingWarning {
     }
 
     func chooseFromCapture(_ desktop: FrozenDesktop, region: CGRect, window: CaptureWindow?,
-                           completion: @escaping (Bool) -> Void) throws {
+                           completion: @escaping (RecordingSetupOutcome) -> Void) throws {
         guard !isActive else { throw RecordingIssue.busy }
         guard let screen = desktop.screens.first(where: { $0.frame.contains(region) }) else {
             throw RecordingIssue.area
@@ -212,7 +216,7 @@ struct RecordingWarning {
 
     private func present(_ desktop: FrozenDesktop,
                          capture: (draft: RecordingDraft, rect: CGRect, window: CaptureWindow?)? = nil,
-                         completion: ((Bool) -> Void)? = nil) throws {
+                         completion: ((RecordingSetupOutcome) -> Void)? = nil) throws {
         let rows =
             CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements],
@@ -257,9 +261,12 @@ struct RecordingWarning {
             draft.checkMic()
             captureCompletion = completion
             captureDraft = draft
-            let view = RecordingSetupBar(setup: setup, commands: controls,
-                                         onMessage: { [weak self] in self?.onMessage?($0) },
-                                         onCancel: cancel)
+            let view = RecordingSetupBar(
+                setup: setup, commands: controls, onMessage: { [weak self] in self?.onMessage?($0) },
+                onBack: cancel, onClose: { [weak self] in
+                    guard self?.session === token else { return }
+                    self?.cancelChooser(.closed)
+                })
             let tools = RecordingOverlay(screen: screen, bounds: capture.rect, preparing: true, content: view)
             overlay = tools
             chooser = tools.bar
@@ -323,13 +330,13 @@ struct RecordingWarning {
         previous = nil
     }
 
-    private func cancelChooser() {
+    private func cancelChooser(_ outcome: RecordingSetupOutcome = .backToCapture) {
         guard !isRecording else { return }
         let completion = captureCompletion
         captureCompletion = nil
         closeChooser()
         reset()
-        completion?(false)
+        completion?(outcome)
     }
 
     func begin(_ target: RecordingPlan, url: URL) {
@@ -340,7 +347,7 @@ struct RecordingWarning {
         plan = target
         let showControls = chooser != nil
         closeChooser()
-        captureCompletion?(true)
+        captureCompletion?(.started)
         captureCompletion = nil
         if showControls {
             let progress = RecordingProgress()

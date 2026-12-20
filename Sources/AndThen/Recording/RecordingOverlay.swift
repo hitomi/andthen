@@ -88,14 +88,17 @@ struct RecordingSetupBar: View {
     let setup: RecordingSetup
     @ObservedObject var commands: RecordingCommands
     let onMessage: (String) -> Void
-    let onCancel: () -> Void
+    let onBack: () -> Void
+    let onClose: () -> Void
+    private var availableWidth: CGFloat { RecordingPlacement.visibleArea(on: screen).width }
     private var screen: CaptureScreen { setup.screen }
     private var draft: RecordingDraft { setup.draft }
     private var plan: RecordingPlan? { setup.plan() }
 
     private var target: some View {
         HStack(spacing: 3) {
-            ToolbarIconButton(String(localized: "返回截图"), "chevron.backward", shortcut: "Esc", action: onCancel)
+            ToolbarIconButton(String(localized: "关闭录屏和截图"), "xmark", action: onClose)
+            ToolbarIconButton(String(localized: "返回截图"), "chevron.backward", shortcut: "Esc", action: onBack)
                 .keyboardShortcut(.cancelAction)
             if let plan {
                 let pixels = plan.outputPixels
@@ -106,11 +109,14 @@ struct RecordingSetupBar: View {
                             Text(plan.includePins ? "固定范围" : "跟随窗口").font(.callout.weight(.semibold))
                             size
                         }
-                        Text(plan.includePins ? "移动或缩放窗口会停止录制" : "移出本屏或关闭窗口会停止录制")
+                        Text(plan.includePins ? "移动或缩放会停止录制" : "移出本屏或关闭会停止录制")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    .frame(width: 156)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+                    .frame(width: 186)
                     .accessibilityElement(children: .combine)
+                    .help(plan.includePins ? "移动或缩放窗口会停止录制" : "移出本屏或关闭窗口会停止录制")
                 } else {
                     size.padding(.horizontal, 5).help("录制实时画面，截图标注和遮挡不会录入")
                 }
@@ -148,8 +154,8 @@ struct RecordingSetupBar: View {
                         if draft.checking != nil { ProgressView().controlSize(.small) }
                         else { Image(systemName: "record.circle") }
                     }.frame(width: 16, height: 16)
-                    Text("开始录制")
-                }
+                    Text(availableWidth < 525 ? "录制" : "开始录制")
+                }.fixedSize()
             }
             .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.red)
             .toolbarTooltip(String(localized: "开始录制"), shortcut: commands.toggle?.description ?? "")
@@ -162,7 +168,7 @@ struct RecordingSetupBar: View {
         // The overlay measures once. Keep both window modes the same width
         // and move the controls to a second row on narrow displays.
         Group {
-            if RecordingPlacement.visibleArea(on: screen).width < (draft.kind == .window ? 515 : 445) {
+            if availableWidth < (draft.kind == .window ? 610 : 490) {
                 VStack(spacing: 4) { target; controls }
             } else {
                 HStack(spacing: 3) {

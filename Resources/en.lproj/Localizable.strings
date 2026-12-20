@@ -1443,6 +1443,10 @@
 "视频已保存，未能加入资料库" = "Video saved but not added to the library";
 
 /* RecordingOverlay */
+"关闭录屏和截图" = "Close Recording Setup and Screenshot";
+"录制" = "Record";
+"移动或缩放会停止录制" = "Stops on move or resize";
+"移出本屏或关闭会停止录制" = "Stops on close or screen change";
 "停止" = "Stop";
 "再点麦克风可打开系统设置。" = "Click the microphone again to open System Settings.";
 "固定范围" = "Fixed Region";

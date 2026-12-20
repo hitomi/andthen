@@ -29,7 +29,7 @@ import XCTest
             let draft = RecordingDraft(folder: FileManager.default.temporaryDirectory, screen: screen)
             try draft.useCapture(bounds, window: window, in: scene, owners: [9: 31])
             plans.append(try XCTUnwrap(draft.plan(for: screen, bounds: draft.bounds(on: screen), owners: [9: 31])))
-            done(plans.count == 2)
+            done(plans.count == 2 ? .started : .backToCapture)
         }
         owner.chooseRecording()
         let window = try XCTUnwrap(plans.first)
@@ -75,7 +75,7 @@ import XCTest
         canvas.begin(at: CGPoint(x: 15, y: 10), clicks: 1)
         canvas.end(at: CGPoint(x: 85, y: 70), shift: false)
         let revision = canvas.revision
-        var completion: ((Bool) -> Void)?
+        var completion: ((RecordingSetupOutcome) -> Void)?
         var requests = 0
         owner.onRecord = { [rect] _, box, window, callback in
             requests += 1
@@ -86,11 +86,13 @@ import XCTest
         owner.chooseRecording()
         owner.chooseRecording()
         XCTAssertEqual(requests, 1)
-        completion?(false)
+        completion?(.backToCapture)
         XCTAssertTrue(owner.canvas === canvas)
         XCTAssertEqual(canvas.revision, revision)
         owner.chooseRecording()
         XCTAssertEqual(requests, 2)
-        completion?(false)
+        completion?(.closed)
+        XCTAssertFalse(owner.isActive)
+        XCTAssertNil(owner.canvas)
     }
 }

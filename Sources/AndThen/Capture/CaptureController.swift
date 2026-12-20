@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor final class CaptureController: ObservableObject {
     var onSave: ((CaptureDocument, CaptureAction) async throws -> Void)?
-    var onRecord: ((FrozenDesktop, CGRect, CaptureWindow?, @escaping (Bool) -> Void) throws -> Void)?
+    var onRecord: ((FrozenDesktop, CGRect, CaptureWindow?, @escaping (RecordingSetupOutcome) -> Void) throws -> Void)?
     var onCopyText: ((String) throws -> Void)?
     var onQR: ((CaptureController, CaptureDocument, [CaptureQR]) -> Void)?
     var onMessage: ((String) -> Void)?
@@ -1298,14 +1298,17 @@ import SwiftUI
         guard canvas.finishText(), !canvas.hasUnfinishedEdit else { message(String(localized: "请先完成当前标注。")); return }
         if layoutIsStale { layoutChanged(); return }
         cancelPendingRecognition()
-        // Keep the original canvas, including undo history, until the user
-        // confirms recording. Only unannotated desktop pixels reach the chooser.
+        // Back restores the original canvas and its undo history. Only
+        // unannotated desktop pixels reach the recording chooser.
         let token = session
         suspend()
         do {
-            try onRecord(desktop, selection, selectedWindow) { [weak self] started in
+            try onRecord(desktop, selection, selectedWindow) { [weak self] outcome in
                 guard let self, session == token, suspended else { return }
-                if started { finish(pinnedRegion: nil) } else { resume() }
+                switch outcome {
+                case .backToCapture: resume()
+                case .closed, .started: finish(pinnedRegion: nil)
+                }
             }
         } catch {
             resume()
