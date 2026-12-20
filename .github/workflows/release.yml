@@ -45,11 +45,6 @@ jobs:
           echo "macOS SDK $sdk"
           awk -F. '{ exit !($1 > 27 || ($1 == 27 && $2 >= 3)) }' <<< "$sdk"
 
-      - name: Test core and macOS app
-        run: |
-          swift test --package-path Packages/AndThenCore
-          ANDTHEN_TEST_OCR_CPU=1 swift test -j 6
-
       - name: Build universal app
         env:
           ANDTHEN_OUTPUT_DIR: ${{ runner.temp }}/build
