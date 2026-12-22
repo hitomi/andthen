@@ -71,6 +71,10 @@ impl Request {
 
 impl Panel {
     fn receive(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Source::Panel(source, _, ticket) = &request.source {
+            crate::quick::active::receiving(source, ticket, window, cx);
+        }
         match request.prepare(self, cx) {
             Ok((content, mount)) => {
                 self.receiving = Some(mount);
@@ -114,12 +118,16 @@ impl Panel {
             Ok(()) => {
                 match mount.source {
                     Source::External { accepted, .. } => cx.defer(move |_| accepted()),
-                    Source::Panel(source, revision, _ticket) => {
+                    Source::Panel(source, revision, ticket) => {
                         if let Some(source) = source.upgrade()
                             && source.read(cx).revision == revision
                             && let Some(done) = source.read(cx).transferred.clone()
                         {
-                            cx.defer(move |_| done());
+                            cx.defer(move |_| {
+                                // Keep the focus handoff valid through the source's final check.
+                                done();
+                                drop(ticket);
+                            });
                         }
                     }
                 }

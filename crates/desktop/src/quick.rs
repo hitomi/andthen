@@ -235,6 +235,11 @@ impl Quick {
                 };
                 let s = view.read(cx);
                 if s.processing.is_some() {
+                    if event.keystroke.key == "escape"
+                        && matches!(s.data.mode.as_str(), "selection" | "special")
+                    {
+                        crate::platform::processing_escape();
+                    }
                     return;
                 }
                 let stroke = &event.keystroke;
@@ -592,20 +597,26 @@ impl Render for Quick {
         if let Some(panel) = &self.processing {
             #[cfg(windows)]
             {
+                use active::Popup;
                 let token = self.token;
+                let popup = Popup::current(token);
+                // The first frame may still be the toolbar or a loading indicator.
+                // Measure against the display limit, never the last window height.
                 return div()
-                    .size_full()
+                    .w_full()
+                    .h(px(popup.map_or(Popup::MAX_HEIGHT, Popup::max_height)))
+                    .p(px(Popup::PADDING))
                     .flex()
                     .flex_col()
+                    .items_center()
                     .text_size(px(13.))
                     .text_color(cx.theme().foreground)
                     .child(panel.clone())
                     .on_children_prepainted(move |children, _, cx| {
-                        if let Some(child) = children.first() {
-                            let height = f32::from(child.size.height).ceil();
-                            if height > 0. {
-                                active::fit_processing(token, f64::from(height), cx);
-                            }
+                        if let (Some(layout), Some(child)) = (popup, children.first())
+                            && child.size.height > px(0.)
+                        {
+                            layout.fit(token, child.size.height.into(), cx);
                         }
                     });
             }

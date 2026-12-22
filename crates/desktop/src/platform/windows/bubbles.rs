@@ -38,6 +38,7 @@ thread_local! {
     static OWNER:RefCell<Option<ClipboardOwner>>=const{RefCell::new(None)};
     static MODE:Cell<(i32,bool)>=const{Cell::new((0,false))};
     static REQUEST:Cell<u64>=const{Cell::new(0)};
+    static ESCAPE_HELD: Cell<bool> = const { Cell::new(false) };
 }
 /// No visible window is required. A message-only owner survives a closed
 /// library or a dismissed picker and is released on its creating UI thread.
@@ -305,7 +306,7 @@ struct Native {
 
 impl TargetPort for Native {
     fn processing_focus(&self, frame: u64) -> bool {
-        active::processing_focus(frame)
+        active::processing_focus(pin_panel::foreground()) == Some(frame)
     }
 
     fn target(&self, op: Op, ticket: u64, generation: i64) -> Option<Reading> {
@@ -487,6 +488,17 @@ fn under_pointer() -> i64 {
         GetAncestor(WindowFromPoint(point), GA_ROOT) as isize as i64
     }
 }
+
+/// GPUI can collapse the panel before the next poll sees the key-down.
+/// Record that same press so it cannot dismiss the underlying toolbar too.
+pub(crate) fn processing_escape() {
+    ESCAPE_HELD.set(true);
+}
+
+fn escape_pressed(down: bool, processing: bool) -> bool {
+    !ESCAPE_HELD.replace(down) && down && !processing
+}
+
 /// Do not ask UI Automation for the selection on every ordinary click.
 /// Mouse-up after a drag or double-click, Shift-click and selection
 /// shortcuts are the only automatic probes.
@@ -494,28 +506,55 @@ fn under_pointer() -> i64 {
 struct Gestures {
     held: Option<(Point, bool)>,
     previous: Option<(Point, std::time::Instant)>,
-    shortcut: Option<u16>,
+    // The key and whether its press was sent to the selection monitor.
+    shortcut: Option<(u16, bool)>,
     right: bool,
-    escape: bool,
 }
 impl Gestures {
-    fn update(&mut self, mode: i32) {
+    fn focus_changed(&mut self) {
+        // A held key cannot start or finish a selection in another window.
+        *self = Self {
+            shortcut: self.shortcut.map(|(key, _)| (key, false)),
+            ..Self::default()
+        };
+    }
+
+    fn selection(&mut self, key: Option<u16>, blocked: bool) -> Option<(i32, u16)> {
+        if blocked {
+            self.shortcut = key.map(|code| (code, false));
+            return None;
+        }
+        let previous = self.shortcut;
+        if key == previous.map(|(code, _)| code) {
+            return None;
+        }
+        self.shortcut = key.map(|code| (code, true));
+        match (key, previous) {
+            (Some(code), _) => Some((5, code)),
+            (None, Some((code, true))) => Some((6, code)),
+            _ => None,
+        }
+    }
+
+    fn update(&mut self, mode: i32, foreground: isize) {
         let left = key(VK_LBUTTON);
         let right = key(VK_RBUTTON);
-        let escape = matches!(mode, 5 | 6) && key(VK_ESCAPE);
+        let toolbar = matches!(mode, 5 | 6);
+        let processing = toolbar && active::processing_focus(foreground).is_some();
+        let escape = (toolbar || ESCAPE_HELD.get()) && key(VK_ESCAPE);
+        let dismiss = escape_pressed(escape, processing);
         let event = if left && self.held.is_none() {
             1
         } else if !left && self.held.is_some() {
             2
         } else if right && !self.right {
             3
-        } else if escape && !self.escape {
+        } else if dismiss {
             5
         } else {
             0
         };
         self.right = right;
-        self.escape = escape;
         if event != 0 {
             let p = pin_panel::mouse();
             let target = if event == 5 { -1 } else { under_pointer() };
@@ -557,7 +596,7 @@ impl Gestures {
                 );
             }
         }
-        if left || right || escape || !matches!(mode, 0 | 5 | 6) {
+        if !matches!(mode, 0 | 5 | 6) {
             self.shortcut = None;
             return;
         }
@@ -572,14 +611,12 @@ impl Gestures {
         } else {
             None
         };
-        if selecting != self.shortcut {
-            let Some(code) = selecting.or(self.shortcut) else {
-                return;
-            };
-            self.shortcut = selecting;
+        if let Some((event, code)) =
+            self.selection(selecting, processing || left || right || escape)
+        {
             bubbles::gesture(
                 Gesture {
-                    event: if selecting.is_some() { 5 } else { 6 },
+                    event,
                     mode,
                     key: code,
                     selects: true,
@@ -610,13 +647,13 @@ pub(super) fn install(cx: &AsyncApp) {
                     continue;
                 }
                 owner = current;
-                gestures = Gestures::default();
+                gestures.focus_changed();
                 if pid != std::process::id() {
                     super::tips::outside(owner);
                     bubbles::activated(pid as i32, std::process::id() as i32);
                 }
             }
-            gestures.update(MODE.get().0);
+            gestures.update(MODE.get().0, current);
             let (mode, queued) = MODE.get();
             if mode != 0 || queued {
                 use andthen_application::preferences::hotkeys::windows::{ALT, CTRL, SHIFT};
@@ -633,4 +670,38 @@ pub(super) fn install(cx: &AsyncApp) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_selection_cannot_start_an_external_probe_even_across_focus_changes() {
+        let mut gestures = Gestures::default();
+        for code in [VK_A, VK_LEFT] {
+            assert_eq!(gestures.selection(Some(code), true), None);
+            gestures.focus_changed();
+            assert_eq!(gestures.selection(Some(code), false), None);
+            assert_eq!(gestures.selection(None, false), None);
+            assert_eq!(gestures.selection(Some(code), false), Some((5, code)));
+            assert_eq!(gestures.selection(None, false), Some((6, code)));
+        }
+        assert_eq!(gestures.selection(Some(VK_A), false), Some((5, VK_A)));
+        gestures.focus_changed();
+        assert_eq!(gestures.selection(None, false), None);
+    }
+
+    #[test]
+    fn escape_closes_only_one_layer_in_either_event_order() {
+        processing_escape();
+        assert!(!escape_pressed(true, false));
+        assert!(!escape_pressed(false, false));
+        assert!(!escape_pressed(true, true));
+        assert!(!escape_pressed(true, false));
+        assert!(!escape_pressed(false, false));
+        assert!(escape_pressed(true, false));
+        assert!(!escape_pressed(true, false));
+        assert!(!escape_pressed(false, false));
+    }
 }

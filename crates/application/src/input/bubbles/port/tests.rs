@@ -450,6 +450,53 @@ fn paste_step(queue: &async_channel::Receiver<crate::workspace::jobs::Job>) {
 }
 
 #[test]
+fn deferred_enter_cannot_paste_the_row_selected_after_confirmation() {
+    use crate::{input::archive::Content, library::new_record_id, workspace::jobs};
+    use andthen_core::input::{DOWN, ENTER, Event, Route};
+    fixture(|_, mock| {
+        let store = DesktopWorkspace::store().unwrap();
+        for (text, stamp) in [("second", 1.), ("first", 2.)] {
+            Content {
+                text,
+                ..Default::default()
+            }
+            .save(&store, new_record_id(), stamp)
+            .unwrap();
+        }
+        let field = Rc::new(Field::default());
+        field.valid.set(true);
+        mock.local.replace(Some(field.clone()));
+        let queue = jobs::bind();
+        assert!(shortcut("paste", None));
+        let token = mock.window.get();
+        let press = |key| {
+            palette_key(
+                Event {
+                    mode: 1,
+                    key,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        };
+        assert_eq!(press(ENTER), Route::Confirm);
+        let first = surface::deferred_paste(token).unwrap();
+        assert_eq!(press(DOWN), Route::Next);
+        first();
+        assert!(queue.is_empty());
+        assert!(field.inserted.borrow().is_empty());
+
+        assert_eq!(press(ENTER), Route::Confirm);
+        let second = surface::deferred_paste(token).unwrap();
+        second();
+        paste_step(&queue);
+        jobs::shutdown();
+        assert_eq!(field.inserted.borrow().as_slice(), ["second"]);
+        assert_eq!(mock.palette.get(), 0);
+    });
+}
+
+#[test]
 fn stale_palette_and_repeated_commit_never_paste_to_a_new_target() {
     thread_local! {static BOARD:Cell<i64>=const{Cell::new(100)};}
     use crate::input::{archive::Content, output::Write, paste::native};

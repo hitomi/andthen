@@ -703,19 +703,45 @@ impl Render for Panel {
                 }
             })
         });
-        // A quick action owns its transparent popup. Only an embedded
-        // dialog needs a backdrop over the rest of the host window.
-        let popup = cfg!(windows) && self.transferred.is_some();
-        div()
-            .when(popup, |d| d.w_full().flex_shrink_0().p(px(12.)))
-            .when(!popup, |d| {
-                d.size_full().p_4().bg(gpui::black().opacity(0.20))
-            })
+        let card = div()
+            .w(px(482.))
+            .max_w_full()
+            .max_h_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_xl()
+            .bg(cx.theme().background)
+            .shadow_md()
+            .child(top)
+            .child(self.receipts(cx))
+            .when_some(self.issue.clone(), |d, issue| {
+                d.child(div().text_color(cx.theme().danger).child(issue))
+            })
+            .child(
+                div()
+                    .id(("operation-content", self.revision))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            );
+        // Quick supplies the popup's shadow padding and measures this card.
+        // Embedded dialogs need a backdrop over the rest of the host window.
+        let surface = if cfg!(windows) && self.transferred.is_some() {
+            card.min_h_0()
+        } else {
+            div()
+                .size_full()
+                .p_4()
+                .bg(gpui::black().opacity(0.20))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+        };
+        surface.track_focus(&self.focus).on_key_down(cx.listener(
+            |panel, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && panel
                         .focused_input(window, cx)
@@ -724,32 +750,7 @@ impl Render for Panel {
                     cx.emit(Closed);
                     cx.stop_propagation();
                 }
-            }))
-            .child(
-                div()
-                    .w(px(482.))
-                    .max_w_full()
-                    .when(popup, |d| d.max_h(px(620.)))
-                    .when(!popup, |d| d.max_h_full())
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(cx.theme().background)
-                    .shadow_md()
-                    .child(top)
-                    .child(self.receipts(cx))
-                    .when_some(self.issue.clone(), |d, issue| {
-                        d.child(div().text_color(cx.theme().danger).child(issue))
-                    })
-                    .child(
-                        div()
-                            .id(("operation-content", self.revision))
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body),
-                    ),
-            )
+            },
+        ))
     }
 }

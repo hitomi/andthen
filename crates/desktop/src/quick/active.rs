@@ -34,6 +34,8 @@ pub(super) struct Surface {
     pub(super) id: u64,
     owner: Option<(AnyWindowHandle, WeakEntity<Quick>)>,
     expansion_anchor: Option<Rect>,
+    #[cfg(windows)]
+    receiving: Option<Receiver>,
     pub(super) progress: Option<andthen_application::input::paste::Progress>,
     #[cfg(target_os = "macos")]
     pub(super) keys: Option<platform::PaletteKeys>,
@@ -88,19 +90,64 @@ pub(super) fn close_menu() -> bool {
     hide(item);
     had
 }
+// The results window takes focus before its first frame can acknowledge
+// the transfer. Only this request can keep its source alive during that gap.
+#[cfg(any(windows, test))]
+struct Receiver {
+    window: isize,
+    request: std::rc::Weak<()>,
+}
+
+#[cfg(any(windows, test))]
+impl Receiver {
+    fn focused(&self, foreground: isize) -> bool {
+        foreground != 0 && self.window == foreground && self.request.upgrade().is_some()
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn processing_focus(frame: u64) -> bool {
+pub(crate) fn receiving(
+    source: &WeakEntity<crate::operations::Panel>,
+    request: &std::rc::Rc<()>,
+    destination: &Window,
+    cx: &App,
+) {
+    let Some(window) = platform::hwnd(destination) else {
+        return;
+    };
+    LIVE.with_borrow_mut(|m| {
+        if let Some(toolbar) = m.toolbar.as_mut()
+            && toolbar.expansion_anchor.is_some()
+            && let Some((_, owner)) = &toolbar.owner
+            && let Some(owner) = owner.upgrade()
+            && let Some(panel) = &owner.read(cx).processing
+            && panel.downgrade() == *source
+        {
+            toolbar.receiving = Some(Receiver {
+                window: window as isize,
+                request: std::rc::Rc::downgrade(request),
+            });
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn processing_focus(foreground: isize) -> Option<u64> {
     LIVE.with_borrow(|m| {
-        m.toolbar.as_ref().is_some_and(|s| {
-            s.expansion_anchor.is_some()
-                && matches!(s.content, Content::Toolbar(id) if id == frame)
-                && s.panel
-                    .as_ref()
-                    .and_then(window_number)
-                    .is_some_and(|number| {
-                        number != 0 && number == platform::pin_panel::foreground() as i64
-                    })
-        })
+        let toolbar = m.toolbar.as_ref()?;
+        let Content::Toolbar(frame) = toolbar.content else {
+            return None;
+        };
+        toolbar.expansion_anchor?;
+        if toolbar
+            .receiving
+            .as_ref()
+            .is_some_and(|r| r.focused(foreground))
+        {
+            return Some(frame);
+        }
+        let number = window_number(toolbar.panel.as_ref()?)?;
+        (number != 0 && number == foreground as i64).then_some(frame)
     })
 }
 
@@ -122,6 +169,8 @@ pub(super) fn mount(content: Content, bounds: Rect, state: State) -> Option<u64>
             id,
             owner: None,
             expansion_anchor: None,
+            #[cfg(windows)]
+            receiving: None,
             content,
             bounds,
             panel: None,
@@ -180,37 +229,76 @@ pub(crate) fn operation_panel(
     view.read(cx).processing.clone()
 }
 
-#[cfg(windows)]
-fn popup_frame(panel: &Panel, anchor: Rect, height: f64) -> Option<Rect> {
-    let area = area(anchor)?;
-    let ratio = panel.dpi_ratio();
-    let width = 506. * ratio;
-    let height = height * ratio;
-    Some(andthen_input_fit(
-        Rect::new(anchor.x - width * 0.5, anchor.y - height, width, height),
-        area,
-    ))
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+pub(super) struct Popup {
+    anchor: Rect,
+    area: Rect,
+    ratio: f64,
+}
+
+#[cfg(any(windows, test))]
+impl Popup {
+    pub(super) const PADDING: f32 = 12.;
+    pub(super) const MAX_HEIGHT: f32 = 620. + 2. * Self::PADDING;
+
+    pub(super) fn max_height(self) -> f32 {
+        // GPUI measures the card in local points, rounded up before placement.
+        // Round the available space down so the last scroll row always fits.
+        Self::MAX_HEIGHT.min((self.area.height / self.ratio).floor() as f32)
+    }
+
+    fn measured_frame(self, card_height: f32) -> Rect {
+        self.frame(card_height + 2. * Self::PADDING)
+    }
+
+    fn frame(self, height: f32) -> Rect {
+        let width = f64::from(482. + 2. * Self::PADDING) * self.ratio;
+        let height = f64::from(height.ceil()) * self.ratio;
+        andthen_input_fit(
+            Rect::new(
+                self.anchor.x - width * 0.5,
+                self.anchor.y - height,
+                width,
+                height,
+            ),
+            self.area,
+        )
+    }
 }
 
 #[cfg(windows)]
-pub(super) fn fit_processing(token: u64, height: f64, cx: &mut App) {
-    let Some((panel, anchor)) = LIVE.with_borrow(|m| {
-        let s = m.find(token)?;
-        Some((s.panel.clone()?, s.expansion_anchor?))
-    }) else {
-        return;
-    };
-    let Some(frame) = popup_frame(&panel, anchor, height) else {
-        return;
-    };
-    if frame == panel.frame() {
-        return;
+impl Popup {
+    fn new(panel: &Panel, anchor: Rect) -> Option<Self> {
+        Some(Self {
+            anchor,
+            area: area(anchor)?,
+            ratio: panel.dpi_ratio(),
+        })
     }
-    cx.defer(move |_| {
-        if LIVE.with_borrow(|m| m.find(token).and_then(|s| s.expansion_anchor)) == Some(anchor) {
-            panel.place(frame);
+
+    pub(super) fn current(token: u64) -> Option<Self> {
+        let (panel, anchor) = LIVE.with_borrow(|m| {
+            let s = m.find(token)?;
+            Some((s.panel.clone()?, s.expansion_anchor?))
+        })?;
+        Self::new(&panel, anchor)
+    }
+
+    pub(super) fn fit(self, token: u64, card_height: f32, cx: &mut App) {
+        let Some(panel) = LIVE.with_borrow(|m| m.find(token)?.panel.clone()) else {
+            return;
+        };
+        let frame = self.measured_frame(card_height);
+        if frame == panel.frame() {
+            return;
         }
-    });
+        cx.defer(move |_| {
+            if LIVE.with_borrow(|m| m.find(token)?.expansion_anchor) == Some(self.anchor) {
+                panel.place(frame);
+            }
+        });
+    }
 }
 
 pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
@@ -219,6 +307,10 @@ pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
         if let Some(content) = m.find(token).map(|s| s.content)
             && let Some(s) = m.slot(content)
         {
+            #[cfg(windows)]
+            if !expanded {
+                s.receiving = None;
+            }
             s.expansion_anchor = anchor;
         }
     });
@@ -235,7 +327,7 @@ pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
         };
         let frame = if let Some(_point) = anchor {
             #[cfg(windows)]
-            let popup = popup_frame(&panel, _point, 420.);
+            let popup = Popup::new(&panel, _point).map(|layout| layout.frame(420.));
             #[cfg(target_os = "macos")]
             let popup = floating((560., 660.), bounds);
             popup.unwrap_or(bounds)
@@ -667,4 +759,52 @@ pub(crate) fn menu_hit(frame: u64, number: isize) -> bool {
                     .is_some_and(|n| n as isize == number)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Popup, Receiver, Rect};
+
+    #[test]
+    fn only_the_receiving_window_can_borrow_focus_until_the_request_ends() {
+        let ticket = std::rc::Rc::new(());
+        let receiver = Receiver {
+            window: 17,
+            request: std::rc::Rc::downgrade(&ticket),
+        };
+        assert!(receiver.focused(17));
+        assert!(!receiver.focused(18));
+        assert!(!receiver.focused(0));
+        drop(ticket);
+        assert!(!receiver.focused(17));
+    }
+
+    #[test]
+    fn processing_popup_reserves_shadow_space_on_short_high_dpi_display() {
+        let popup = Popup {
+            anchor: Rect::new(-12., -190., 0., 0.),
+            area: Rect::new(-1280., -720., 1274., 713.),
+            ratio: 1.5,
+        };
+        let card_height = popup.max_height() - 2. * Popup::PADDING;
+        assert_eq!(card_height, 451.);
+        let frame = popup.measured_frame(card_height);
+        assert_eq!(frame.height, 712.5);
+        assert_eq!(frame.width, 759.);
+        assert!(popup.area.encloses(frame));
+    }
+
+    #[test]
+    fn processing_popup_can_grow_after_loading_and_shrink_again() {
+        let popup = Popup {
+            anchor: Rect::new(500., 800., 0., 0.),
+            area: Rect::new(0., 0., 1440., 900.),
+            ratio: 1.,
+        };
+        assert_eq!(popup.frame(420.).height, 420.);
+        assert_eq!(popup.measured_frame(86.5).height, 111.);
+        assert_eq!(popup.max_height(), 644.);
+        assert_eq!(popup.measured_frame(620.).height, 644.);
+        assert_eq!(popup.measured_frame(151.).height, 175.);
+    }
 }

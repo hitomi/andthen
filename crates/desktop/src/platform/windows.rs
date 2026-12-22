@@ -58,7 +58,7 @@ pub(crate) fn manage_follow_ups() {
 mod bubbles;
 pub(super) use bubbles::NativeBoard;
 pub(crate) mod clipboard;
-pub(crate) use bubbles::{input_area, input_delay, pin_clipboard_video};
+pub(crate) use bubbles::{input_area, input_delay, pin_clipboard_video, processing_escape};
 pub(crate) mod quick_paste;
 pub(crate) mod recording;
 mod startup;

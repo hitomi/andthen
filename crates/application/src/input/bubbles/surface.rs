@@ -616,6 +616,18 @@ pub fn panel_event(token: u64, op: &str, id: &str) {
         d.command(op, id);
     }
 }
+
+/// Navigation can change the active row while the host waits for modifiers
+/// to be released. Enter only authorizes the frame and entry it confirmed.
+pub fn deferred_paste(token: u64) -> Option<impl FnOnce()> {
+    let selected = browser::active()?;
+    Some(move || {
+        if browser::active() == Some(selected) {
+            panel_event(token, "paste", "");
+        }
+    })
+}
+
 pub fn progress_event(token: u64, op: &str) {
     if let Some(d) = driver().filter(|d| d.surface.progress.get() == token) {
         d.progress_command(op);

@@ -346,9 +346,13 @@ pub(super) fn key(
     #[cfg(target_os = "macos")]
     surface::panel_event(token, op, "");
     #[cfg(windows)]
-    // The key route already updated the browser selection. A row command
-    // would require a preview ID and discard both sync and paste.
-    dispatch(token, op, move |op| surface::panel_event(token, op, ""));
+    if op == "paste" {
+        if let Some(confirm) = surface::deferred_paste(token) {
+            dispatch(token, op, move |_| confirm());
+        }
+    } else {
+        dispatch(token, op, move |op| surface::panel_event(token, op, ""));
+    }
     true
 }
 
