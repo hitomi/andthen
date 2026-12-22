@@ -703,13 +703,17 @@ impl Render for Panel {
                 }
             })
         });
+        // A quick action owns its transparent popup. Only an embedded
+        // dialog needs a backdrop over the rest of the host window.
+        let popup = cfg!(windows) && self.transferred.is_some();
         div()
-            .size_full()
+            .when(popup, |d| d.w_full().flex_shrink_0().p(px(12.)))
+            .when(!popup, |d| {
+                d.size_full().p_4().bg(gpui::black().opacity(0.20))
+            })
             .flex()
             .items_center()
             .justify_center()
-            .p_4()
-            .bg(gpui::black().opacity(0.20))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
@@ -725,7 +729,8 @@ impl Render for Panel {
                 div()
                     .w(px(482.))
                     .max_w_full()
-                    .max_h_full()
+                    .when(popup, |d| d.max_h(px(620.)))
+                    .when(!popup, |d| d.max_h_full())
                     .flex()
                     .flex_col()
                     .gap_3()

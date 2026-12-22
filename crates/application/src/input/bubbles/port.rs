@@ -55,6 +55,10 @@ pub enum Post {
 }
 
 pub trait TargetPort {
+    /// Whether the action panel for this exact frame took focus from the source.
+    fn processing_focus(&self, _frame: u64) -> bool {
+        false
+    }
     /// For Retain, generation is an existing handle; for Acquire/Bind it is the
     /// picker window, which may temporarily become key.
     fn target(&self, op: Op, ticket: u64, generation: i64) -> Option<Reading>;

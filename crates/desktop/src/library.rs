@@ -450,7 +450,7 @@ impl Library {
         w.focus(&browsing, cx);
         cx.on_release(|this, cx| {
             for (_, thumb) in this.images.drain() {
-                thumb.image.remove_asset(cx);
+                thumb.image.release_asset(cx);
             }
         })
         .detach();
@@ -508,17 +508,20 @@ impl Library {
                 {
                     images.insert(row.id.clone(), thumb);
                 } else if let Some(bytes) = bytes {
+                    // GPUI caches by encoded bytes, including across windows.
+                    let image = preview_image(Arc::unwrap_or_clone(bytes));
+                    image.claim_asset(cx);
                     images.insert(
                         row.id.clone(),
                         Thumbnail {
                             version: row.version,
-                            image: preview_image(Arc::unwrap_or_clone(bytes)),
+                            image,
                         },
                     );
                 }
             }
             for (_, thumb) in std::mem::replace(&mut self.images, images) {
-                thumb.image.remove_asset(cx);
+                thumb.image.release_asset(cx);
             }
             self.rows = rows;
         }

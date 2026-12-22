@@ -346,7 +346,9 @@ pub(super) fn key(
     #[cfg(target_os = "macos")]
     surface::panel_event(token, op, "");
     #[cfg(windows)]
-    command(token, op, "", "");
+    // The key route already updated the browser selection. A row command
+    // would require a preview ID and discard both sync and paste.
+    dispatch(token, op, move |op| surface::panel_event(token, op, ""));
     true
 }
 
@@ -374,7 +376,14 @@ pub(super) fn ready(token: u64, number: i64, mode: i32) {
     surface::ready(token, number);
 }
 pub(super) fn command(token: u64, op: &str, id: &str, value: &str) {
-    let (op, id, value) = (op.to_owned(), id.to_owned(), value.to_owned());
+    let (id, value) = (id.to_owned(), value.to_owned());
+    dispatch(token, op, move |op| {
+        surface::command(token, op, &id, &value)
+    });
+}
+
+fn dispatch(token: u64, op: &str, deliver: impl FnOnce(&str) + 'static) {
+    let op = op.to_owned();
     andthen_application::workspace::jobs::task(async move {
         #[cfg(windows)]
         if matches!(
@@ -389,7 +398,7 @@ pub(super) fn command(token: u64, op: &str, id: &str, value: &str) {
             }
         }
         if current(token) {
-            surface::command(token, &op, &id, &value);
+            deliver(&op);
         }
         Ok(())
     });

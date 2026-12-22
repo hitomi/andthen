@@ -33,7 +33,7 @@ pub(super) enum Content {
 pub(super) struct Surface {
     pub(super) id: u64,
     owner: Option<(AnyWindowHandle, WeakEntity<Quick>)>,
-    expanded: bool,
+    expansion_anchor: Option<Rect>,
     pub(super) progress: Option<andthen_application::input::paste::Progress>,
     #[cfg(target_os = "macos")]
     pub(super) keys: Option<platform::PaletteKeys>,
@@ -88,6 +88,22 @@ pub(super) fn close_menu() -> bool {
     hide(item);
     had
 }
+#[cfg(windows)]
+pub(crate) fn processing_focus(frame: u64) -> bool {
+    LIVE.with_borrow(|m| {
+        m.toolbar.as_ref().is_some_and(|s| {
+            s.expansion_anchor.is_some()
+                && matches!(s.content, Content::Toolbar(id) if id == frame)
+                && s.panel
+                    .as_ref()
+                    .and_then(window_number)
+                    .is_some_and(|number| {
+                        number != 0 && number == platform::pin_panel::foreground() as i64
+                    })
+        })
+    })
+}
+
 pub(crate) fn retire(frame: u64) {
     let toolbar = LIVE.with_borrow_mut(|m| {
         m.toolbar
@@ -105,7 +121,7 @@ pub(super) fn mount(content: Content, bounds: Rect, state: State) -> Option<u64>
         m.slot(content).replace(Surface {
             id,
             owner: None,
-            expanded: false,
+            expansion_anchor: None,
             content,
             bounds,
             panel: None,
@@ -164,18 +180,52 @@ pub(crate) fn operation_panel(
     view.read(cx).processing.clone()
 }
 
+#[cfg(windows)]
+fn popup_frame(panel: &Panel, anchor: Rect, height: f64) -> Option<Rect> {
+    let area = area(anchor)?;
+    let ratio = panel.dpi_ratio();
+    let width = 506. * ratio;
+    let height = height * ratio;
+    Some(andthen_input_fit(
+        Rect::new(anchor.x - width * 0.5, anchor.y - height, width, height),
+        area,
+    ))
+}
+
+#[cfg(windows)]
+pub(super) fn fit_processing(token: u64, height: f64, cx: &mut App) {
+    let Some((panel, anchor)) = LIVE.with_borrow(|m| {
+        let s = m.find(token)?;
+        Some((s.panel.clone()?, s.expansion_anchor?))
+    }) else {
+        return;
+    };
+    let Some(frame) = popup_frame(&panel, anchor, height) else {
+        return;
+    };
+    if frame == panel.frame() {
+        return;
+    }
+    cx.defer(move |_| {
+        if LIVE.with_borrow(|m| m.find(token).and_then(|s| s.expansion_anchor)) == Some(anchor) {
+            panel.place(frame);
+        }
+    });
+}
+
 pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
+    let anchor = expanded.then(mouse);
     LIVE.with_borrow_mut(|m| {
         if let Some(content) = m.find(token).map(|s| s.content)
             && let Some(s) = m.slot(content)
         {
-            s.expanded = expanded;
+            s.expansion_anchor = anchor;
         }
     });
     cx.spawn(async move |_| {
         let Some((panel, bounds, key)) = LIVE.with_borrow(|m| {
             let s = m.find(token)?;
-            (s.expanded == expanded).then_some((
+            (s.expansion_anchor == anchor).then_some((
                 s.panel.clone()?,
                 s.bounds,
                 matches!(s.content, Content::Palette(_)),
@@ -183,8 +233,12 @@ pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
         }) else {
             return;
         };
-        let frame = if expanded {
-            floating((560., 660.), bounds).unwrap_or(bounds)
+        let frame = if let Some(_point) = anchor {
+            #[cfg(windows)]
+            let popup = popup_frame(&panel, _point, 420.);
+            #[cfg(target_os = "macos")]
+            let popup = floating((560., 660.), bounds);
+            popup.unwrap_or(bounds)
         } else {
             bounds
         };
@@ -328,7 +382,7 @@ pub(crate) fn present(frame: u64, anchor: Rect) -> bool {
             .as_mut()
             .filter(|s| matches!(s.content,Content::Toolbar(id) if id==frame))?;
         s.bounds = bounds;
-        Some(s.panel.clone().filter(|_| !s.expanded))
+        Some(s.panel.clone().filter(|_| s.expansion_anchor.is_none()))
     });
     if let Some(panel) = existing {
         if let Some(panel) = panel {
@@ -484,6 +538,10 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
 /// A matching native window must not be mistaken for an outside click.
 /// Escape closes a nested menu before dismissing its parent.
 pub(crate) fn andthen_input_pointer(number: i64) -> bool {
+    pointer_hit(number, true)
+}
+
+pub(crate) fn pointer_hit(number: i64, dismiss: bool) -> bool {
     if number < 0 {
         return close_menu();
     }
@@ -498,7 +556,7 @@ pub(crate) fn andthen_input_pointer(number: i64) -> bool {
             owns(&m.palette) || owns(&m.progress),
         )
     });
-    if !hit.0 {
+    if dismiss && !hit.0 {
         close_menu();
     }
     hit.0 || hit.1 || hit.2 || hit.3

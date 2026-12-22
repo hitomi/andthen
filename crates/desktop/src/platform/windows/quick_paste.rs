@@ -79,12 +79,34 @@ impl Field {
         if !self.current(picker) {
             return false;
         }
-        if super::pin_panel::foreground() as HWND != self.top {
-            // SAFETY: only restore if our picker still owns focus.
-            unsafe {
-                SetForegroundWindow(self.top);
+        let foreground = super::pin_panel::foreground() as HWND;
+        if foreground == self.top {
+            return Self::read() == Some(self);
+        }
+        if picker == 0 || foreground as isize as i64 != picker {
+            return false;
+        }
+        // SAFETY: the picker still owns focus and the original HWND was
+        // checked above. No application data is sent to the other process.
+        unsafe {
+            SetForegroundWindow(self.top);
+            // Cross-queue activation is asynchronous. Give the target a
+            // chance to process activation before checking its child HWND.
+            // Never pump incoming messages during this transfer or retry Ctrl+V.
+            let active = GetForegroundWindow();
+            if self.pid != std::process::id() && (active.is_null() || active == self.top) {
+                SendMessageTimeoutW(
+                    self.top,
+                    WM_NULL,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    120,
+                    std::ptr::null_mut(),
+                );
             }
         }
+        // Only the exact original field authorizes delivery, even on timeout.
         Field::read() == Some(self)
     }
 }

@@ -304,6 +304,10 @@ struct Native {
 }
 
 impl TargetPort for Native {
+    fn processing_focus(&self, frame: u64) -> bool {
+        active::processing_focus(frame)
+    }
+
     fn target(&self, op: Op, ticket: u64, generation: i64) -> Option<Reading> {
         let lease = match op {
             Op::CopyTarget | Op::Acquire | Op::Shortcut | Op::Selection => {
@@ -514,11 +518,17 @@ impl Gestures {
         self.escape = escape;
         if event != 0 {
             let p = pin_panel::mouse();
-            let target = if escape { -1 } else { under_pointer() };
+            let target = if event == 5 { -1 } else { under_pointer() };
             if matches!(event, 1 | 3) {
                 super::tips::outside(target as isize);
             }
-            let outside = !active::andthen_input_pointer(target);
+            // GPUI can open a menu on click before this poll observes
+            // button-up. Only a new press may dismiss that menu.
+            let outside = if event == 2 {
+                !active::pointer_hit(target, false)
+            } else {
+                !active::andthen_input_pointer(target)
+            };
             let moved = |a: Point| (p.x - a.x).abs() > 2. || (p.y - a.y).abs() > 2.;
             let send = match event {
                 1 => {
@@ -592,14 +602,17 @@ pub(super) fn install(cx: &AsyncApp) {
                 .timer(Duration::from_millis(if busy { 24 } else { 55 }))
                 .await;
             let current = pin_panel::foreground();
-            if current != owner {
+            // Foreground can be NULL between deactivation and activation.
+            // That transition is not a switch to an external application.
+            if current != owner && current != 0 {
+                let pid = pid(current as HWND);
+                if pid == 0 {
+                    continue;
+                }
                 owner = current;
                 gestures = Gestures::default();
-                let pid = pid(owner as HWND);
                 if pid != std::process::id() {
-                    if pid != 0 {
-                        super::tips::outside(owner);
-                    }
+                    super::tips::outside(owner);
                     bubbles::activated(pid as i32, std::process::id() as i32);
                 }
             }

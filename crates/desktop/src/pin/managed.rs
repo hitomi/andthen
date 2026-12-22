@@ -49,6 +49,8 @@ enum Event {
     Scroll(u64, PinWheel, Point, f64),
     Dismiss(u64),
     Tick,
+    #[cfg(windows)]
+    DragPointer(u64),
     Finish(u64, Instant),
     #[cfg(target_os = "macos")]
     VideoFrame(u64, Instant, f64),
@@ -131,6 +133,8 @@ struct Display {
     last_tick: Cell<Option<Instant>>,
     generation: Cell<Option<u64>>,
     gesture: RefCell<Option<Gesture>>,
+    #[cfg(windows)]
+    pointer_pending: Cell<bool>,
     transition: Cell<Option<Transition>>,
 }
 fn post(event: Event) -> bool {
@@ -168,6 +172,8 @@ fn open(owner: &str) -> bool {
         last_tick: Default::default(),
         generation: Default::default(),
         gesture: Default::default(),
+        #[cfg(windows)]
+        pointer_pending: Cell::new(false),
         transition: Default::default(),
     });
     d.add(token, Part::Body, v.frame)
@@ -392,6 +398,19 @@ pub(crate) fn install(cx: &mut App) {
                         pins::expire(&d.owner, generation);
                     }
                 }
+                #[cfg(windows)]
+                Event::DragPointer(token) => {
+                    if let Some(d) = get(token) {
+                        d.pointer_pending.set(false);
+                        if d.gesture.borrow().is_some()
+                            && let Some(body) = d.panel()
+                            && let Some(p) = pins::view(&d.owner)
+                        {
+                            d.track_drag(&p, &body, os::mouse(), os::pressed());
+                        }
+                    }
+                    continue;
+                }
                 Event::Tick => {
                     TICK.set(false);
                     if screens.is_empty() {
@@ -443,6 +462,20 @@ pub(crate) fn is_body(token: u64) -> bool {
     get(token).is_some_and(|d| d.main == token)
 }
 
+// Sample the latest desktop position outside GPUI's mouse callback.
+// Keep the existing tick as a fallback for movement outside the canvas.
+#[cfg(windows)]
+pub(super) fn drag_pointer(token: u64) -> bool {
+    let Some(d) = get(token) else { return false };
+    if d.main != token || d.gesture.borrow().is_none() {
+        return false;
+    }
+    if !d.pointer_pending.replace(true) && !post(Event::DragPointer(token)) {
+        d.pointer_pending.set(false);
+    }
+    true
+}
+
 pub(super) fn context_menu(token: u64, anchor: Point) {
     // Convert the event before queuing it. The system cursor may have
     // moved by the time the menu opens, especially on a travelling pin.
@@ -489,12 +522,20 @@ pub(crate) fn manage(owner: &str, op: &str, value: &str) -> bool {
 
 pub(crate) fn ready(token: u64, w: &Window) -> bool {
     let Some(d) = get(token) else { return false };
-    let mut panels = d.panels.borrow_mut();
-    let Some((part, slot)) = panels.get_mut(&token) else {
+    let Some(layer) = d.panels.borrow().get(&token).map(|(part, _)| part.layer()) else {
         return false;
     };
-    let layer = part.layer();
     let Some(panel) = Panel::attach(w, layer) else {
+        return false;
+    };
+    // Owned popups stay above their own pin when its body is activated.
+    #[cfg(windows)]
+    if token != d.main {
+        let Some(body) = d.panel() else { return false };
+        body.mount(&panel);
+    }
+    let mut panels = d.panels.borrow_mut();
+    let Some((_, slot)) = panels.get_mut(&token) else {
         return false;
     };
     *slot = Some(panel);

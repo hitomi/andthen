@@ -551,6 +551,12 @@ impl Transient {
         if self.peek {
             return active.live(self.ticket) && active.state.peek.borrow().is_some();
         }
+        // The source was verified before expanding the action panel. Its
+        // own focus must not invalidate the immutable input during the job.
+        let frame = active.state.frame.get();
+        if frame != 0 && active.native.processing_focus(frame) {
+            return active.live(self.ticket);
+        }
         let Some(check) = active.native.read(
             if self.special {
                 Op::Position

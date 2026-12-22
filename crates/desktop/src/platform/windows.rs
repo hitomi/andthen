@@ -448,7 +448,7 @@ fn publish(
     write: impl FnOnce() -> bool,
 ) -> andthen_application::input::output::Write {
     use andthen_application::input::output::Write;
-    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    use windows_sys::Win32::System::DataExchange::{GetClipboardOwner, GetClipboardSequenceNumber};
     // Probe clicks must use their synthetic board, even if hit testing
     // accidentally lands on a neighbouring copy button.
     if cfg!(any(feature = "operation-probe", feature = "editor-probe")) {
@@ -460,19 +460,37 @@ fn publish(
         if OpenClipboard(owner) == 0 {
             return Write::Failed;
         }
-        let result =
-            if expected.is_some_and(|s| System.sequence() != Ok(s)) || EmptyClipboard() == 0 {
-                Write::Failed
-            } else if write() {
-                Write::Published {
-                    generation: i64::from(GetClipboardSequenceNumber()),
-                    application: self_id(),
-                }
-            } else {
-                Write::Cleared(i64::from(GetClipboardSequenceNumber()))
-            };
-        CloseClipboard();
-        result
+        if expected.is_some_and(|s| System.sequence() != Ok(s)) || EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Write::Failed;
+        }
+        let complete = write();
+        let locked = GetClipboardSequenceNumber();
+        if CloseClipboard() == 0 {
+            return Write::Unknown(-1);
+        }
+        // Windows can synthesize additional formats on close. Sample the
+        // finalized sequence before checking ownership so a racing writer
+        // cannot have its newer sequence credited to this publication.
+        let finalized = GetClipboardSequenceNumber();
+        let generation = if finalized != 0 && GetClipboardOwner() == owner {
+            finalized
+        } else {
+            // Keep only the sequence observed under the lock. The paste
+            // gate will reject a replacement before sending any keys.
+            locked
+        };
+        if generation == 0 {
+            return Write::Unknown(-1);
+        }
+        if complete {
+            Write::Published {
+                generation: i64::from(generation),
+                application: self_id(),
+            }
+        } else {
+            Write::Cleared(i64::from(generation))
+        }
     }
 }
 

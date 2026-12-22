@@ -25,6 +25,121 @@ pub(super) unsafe fn frameless(hwnd: HWND) {
     }
 }
 
+// GPUI answers WM_MOUSEACTIVATE with MA_ACTIVATE even for a passive
+// popup. Deliver the click without moving focus away from the source.
+unsafe extern "system" fn passive_input(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        if msg == WM_MOUSEACTIVATE
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0
+        {
+            return MA_NOACTIVATE as isize;
+        }
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(passive_input), id);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe fn render_shadow(hwnd: HWND, enabled: bool) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    // SAFETY: DWM reads the policy synchronously on the window thread.
+    unsafe {
+        let policy = if enabled {
+            DWMNCRP_ENABLED
+        } else {
+            DWMNCRP_DISABLED
+        };
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY as u32,
+            (&raw const policy).cast(),
+            size_of_val(&policy) as u32,
+        );
+    }
+}
+
+// Keep the DWM sizing frame for its shadow, but give GPUI the entire
+// rectangle. Resizing and hit testing belong to the pin canvas.
+unsafe extern "system" fn pin_frame(
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    unsafe {
+        // Use a window-local timer distinct from GPUI's own timers.
+        let timer = pin_frame as *const () as usize;
+        match msg {
+            WM_WINDOWPOSCHANGING => {
+                // Win32 supplies a writable WINDOWPOS for this message.
+                let pos = &mut *(lp as *mut WINDOWPOS);
+                let mut old = RECT::default();
+                if pos.flags & SWP_NOSIZE == 0
+                    && GetWindowRect(hwnd, &mut old) != 0
+                    && (old.right - old.left, old.bottom - old.top) != (pos.cx, pos.cy)
+                {
+                    // The GPUI surface catches up after WM_SIZE. Do not copy
+                    // the old pixels or outline the intermediate rectangle.
+                    pos.flags |= SWP_NOCOPYBITS;
+                    if IsWindowVisible(hwnd) != 0 && SetTimer(hwnd, timer, 120, None) != 0 {
+                        render_shadow(hwnd, false);
+                    }
+                }
+            }
+            WM_TIMER if wp == timer => {
+                KillTimer(hwnd, timer);
+                render_shadow(hwnd, true);
+                return 0;
+            }
+            WM_NCCALCSIZE => return 0,
+            WM_NCHITTEST => return HTCLIENT as isize,
+            WM_NCDESTROY => {
+                KillTimer(hwnd, timer);
+                RemoveWindowSubclass(hwnd, Some(pin_frame), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe fn pin_shadow(hwnd: HWND) {
+    use windows_sys::Win32::{
+        Graphics::Dwm::*,
+        UI::{Controls::MARGINS, Shell::SetWindowSubclass},
+    };
+    // SAFETY: installed on the owning thread, without borrowed callback data.
+    unsafe {
+        if SetWindowSubclass(hwnd, Some(pin_frame), 1, 0) == 0 {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME as isize);
+        render_shadow(hwnd, true);
+        DwmExtendFrameIntoClientArea(
+            hwnd,
+            &MARGINS {
+                cxLeftWidth: 1,
+                cxRightWidth: 1,
+                cyTopHeight: 1,
+                cyBottomHeight: 1,
+            },
+        );
+    }
+}
+
 pub(super) unsafe fn notify_size(hwnd: HWND) {
     unsafe {
         // SetWindowPos synchronously calls GPUI while it is already
@@ -215,6 +330,9 @@ impl Panel {
         // SAFETY: GPUI supplied this live HWND and owns its lifetime.
         unsafe {
             frameless(hwnd);
+            if layer == 0 {
+                pin_shadow(hwnd);
+            }
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW as isize);
             SetWindowPos(
@@ -249,7 +367,7 @@ impl Panel {
     pub(crate) fn scale(&self) -> f64 {
         scale()
     }
-    pub(super) fn dpi_ratio(&self) -> f64 {
+    pub(crate) fn dpi_ratio(&self) -> f64 {
         // SAFETY: this is the borrowed, live HWND attached to this panel.
         let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) };
         if dpi == 0 {
@@ -298,16 +416,13 @@ impl Panel {
                     prev.bottom - prev.top,
                 ) != (x, y, w, h)
             {
-                SetWindowPos(
-                    self.hwnd,
-                    std::ptr::null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-                if (prev.right - prev.left, prev.bottom - prev.top) != (w, h) {
+                let resize = (prev.right - prev.left, prev.bottom - prev.top) != (w, h);
+                let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+                if !resize {
+                    flags |= SWP_NOSIZE;
+                }
+                SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, w, h, flags);
+                if resize {
                     notify_size(self.hwnd);
                 }
             }
@@ -315,8 +430,16 @@ impl Panel {
     }
     pub(crate) fn input_panel(&self, key: bool) {
         // Keep passive toolbars from stealing focus from the source editor.
-        // SAFETY: borrowed GPUI HWND, we change only the activation flag.
+        // SAFETY: installed on the GPUI thread without borrowed data.
         unsafe {
+            if !key {
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                    self.hwnd,
+                    Some(passive_input),
+                    1,
+                    0,
+                );
+            }
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             let style = if key {
                 style & !WS_EX_NOACTIVATE
@@ -354,6 +477,14 @@ impl Panel {
             }
             if editing && visible {
                 SetForegroundWindow(self.hwnd);
+                // A popup first shown without activation can be foreground
+                // while keyboard focus still belongs to another HWND.
+                if GetForegroundWindow() == self.hwnd
+                    && GetFocus() != self.hwnd
+                    && next & WS_EX_NOACTIVATE == 0
+                {
+                    SetFocus(self.hwnd);
+                }
             }
             if visible
                 && (changed || editing)

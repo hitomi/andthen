@@ -225,7 +225,9 @@ impl Quick {
             let owner = w.window_handle().window_id();
             let weak = cx.weak_entity();
             let interceptor = cx.intercept_keystrokes(move |event, w, cx| {
-                if w.window_handle().window_id() != owner || !w.is_window_active() {
+                // GPUI may not have processed the activation notification yet.
+                // Dispatch is already scoped to the window receiving this key.
+                if w.window_handle().window_id() != owner {
                     return;
                 }
                 let Some(view) = weak.upgrade() else {
@@ -285,10 +287,10 @@ impl Quick {
         cx.on_release(|s, cx| {
             s.photo.clear(cx);
             if let Some(old) = s.image.take() {
-                old.remove_asset(cx);
+                old.release_asset(cx);
             }
             for (_, image) in s.images.drain() {
-                image.remove_asset(cx);
+                image.release_asset(cx);
             }
         })
         .detach();
@@ -328,6 +330,16 @@ impl Quick {
             photo: photo::Photo::default(),
         }
     }
+    fn replace_image(&mut self, next: Option<Arc<Image>>, cx: &mut App) {
+        // Claim first: the old and new preview may share a decoded asset.
+        if let Some(image) = &next {
+            image.claim_asset(cx);
+        }
+        if let Some(old) = std::mem::replace(&mut self.image, next) {
+            old.release_asset(cx);
+        }
+    }
+
     pub(crate) fn apply(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
         let mut data = match update {
             Update::State(state) => *state,
@@ -336,9 +348,7 @@ impl Quick {
                     && (bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(b"\x89PNG"))
                     && let Some(pic) = thumbnail_image(bytes)
                 {
-                    if let Some(old) = self.image.replace(pic) {
-                        old.remove_asset(cx);
-                    }
+                    self.replace_image(Some(pic), cx);
                     cx.notify();
                 }
                 return;
@@ -437,13 +447,10 @@ impl Quick {
             if self.processing.take().is_some() {
                 active::expand(self.token, false, cx);
             }
-            if let Some(old) = self.image.take() {
-                old.remove_asset(cx);
-            }
-            self.image = frames::thumbnail(frame);
+            self.replace_image(frames::thumbnail(frame), cx);
         }
-        if let Some(pic) = &menu.picture {
-            self.image = Some(pic.clone());
+        if data.mode == "menu" {
+            self.replace_image(menu.picture.clone(), cx);
         }
         self.menu = menu;
         let versions: HashMap<_, _> = self.data.rows.iter().map(|r| (&r.id, r.version)).collect();
@@ -452,13 +459,13 @@ impl Quick {
             if let Some(image) = (versions.get(&r.id) == Some(&r.version))
                 .then(|| self.images.remove(&r.id))
                 .flatten()
-                .or_else(|| frames::thumbnail(r.frame))
+                .or_else(|| frames::thumbnail(r.frame).inspect(|image| image.claim_asset(cx)))
             {
                 images.insert(r.id.clone(), image);
             }
         }
         for (_, image) in self.images.drain() {
-            image.remove_asset(cx);
+            image.release_asset(cx);
         }
         self.images = images;
         let refocus = data.focus != self.data.focus
@@ -583,6 +590,26 @@ impl Render for Quick {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _tips = crate::overlay::rendering_toolbar(w);
         if let Some(panel) = &self.processing {
+            #[cfg(windows)]
+            {
+                let token = self.token;
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .text_size(px(13.))
+                    .text_color(cx.theme().foreground)
+                    .child(panel.clone())
+                    .on_children_prepainted(move |children, _, cx| {
+                        if let Some(child) = children.first() {
+                            let height = f32::from(child.size.height).ceil();
+                            if height > 0. {
+                                active::fit_processing(token, f64::from(height), cx);
+                            }
+                        }
+                    });
+            }
+            #[cfg(target_os = "macos")]
             return surface(cx).child(panel.clone());
         }
         let width = f32::from(w.viewport_size().width);

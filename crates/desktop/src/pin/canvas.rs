@@ -156,6 +156,10 @@ impl Pin {
     }
 
     fn track(&mut self, position: Point<Pixels>, release: bool, w: &Window) {
+        #[cfg(windows)]
+        if managed::drag_pointer(self.token) {
+            return;
+        }
         let s = &self.data;
         if !s.ready || self.transition.is_some() || s.folded {
             return;
