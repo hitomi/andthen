@@ -10,10 +10,11 @@ if [[ -z "$identity" && -f .andthen-signing-identity ]]; then
         exit 1
     fi
 fi
-build_args=(--package-path "$PWD/platform/macos/adapter" -c "$configuration")
-if [[ "${ANDTHEN_UNIVERSAL:-0}" == 1 ]]; then
-    build_args+=(--arch arm64 --arch x86_64)
+if [[ "$(uname -m)" != arm64 ]]; then
+    echo "Build AndThen for macOS in a native Apple Silicon shell." >&2
+    exit 1
 fi
+build_args=(--package-path "$PWD/platform/macos/adapter" -c "$configuration")
 if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
     echo "Install a current stable Rust toolchain and make cargo and rustc available on PATH." >&2
     exit 1
@@ -21,9 +22,6 @@ fi
 source scripts/rust-build.sh
 build_rust_desktop
 binary="$PWD/.build/desktop/$configuration/andthen-mac"
-if [[ "${ANDTHEN_UNIVERSAL:-0}" == 1 ]]; then
-    for arch in arm64 x86_64; do lipo "$binary" -verify_arch "$arch"; done
-fi
 bundle="${ANDTHEN_OUTPUT_DIR:-$PWD/dist}/AndThen.app"
 # Check the linked binary as well as Info.plist. An older SDK marker can
 # select the compatibility appearance even on a new Mac.

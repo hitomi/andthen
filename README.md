@@ -1,6 +1,6 @@
 # AndThen
 
-**Rust · GPUI · macOS 26+ · Windows 开发中 · [MIT 许可证](LICENSE)**
+**Rust · GPUI · macOS 26+（Apple Silicon）· Windows x64 · [下载与安装](#下载与安装) · [MIT 许可证](LICENSE)**
 
 AndThen 把截图、录屏、剪贴板、选中文字、导入的文件和笔记放在同一条处理流程里。截下窗口后，可以标注、识别文字，再把译文贴在屏幕边缘。处理结果和资料库里找到的内容都能直接交给下一步。截图、录屏、OCR、二维码、贴窗和资料库无需配置 AI。
 
@@ -19,11 +19,11 @@ rustc -vV
 
 脚本会编译桌面应用与脚本进程，验证一次 QuickJS 调用，并输出新建的 `dist\AndThen-Windows-Validation-…` 目录。运行其中的 `AndThen.exe`，将 `andthen-worker.exe` 留在同一目录。若 GPUI 找不到着色器编译器，可将 `GPUI_FXC_PATH` 指向 SDK 中的 `fxc.exe`。
 
-Windows 脚本生成未签名的本地验证包。主窗口、资料库、设置和后续操作共用 GPUI，剪贴板、截图、识别、录制与播放有 Windows 设备实现。正式资源、原生链接、跨应用输入、多屏与媒体设备仍需在 Windows 上验证。
+脚本默认生成未签名的本地验证包。使用 x64 工具链时，加上 `-Package` 可生成与发布流程相同格式的便携 ZIP 和 SHA-256 校验文件，打包时不运行脚本进程。主窗口、资料库、设置和后续操作共用 GPUI，剪贴板、截图、识别、录制与播放有 Windows 设备实现。正式资源、原生链接、跨应用输入、多屏与媒体设备仍需在 Windows 上验证。
 
 ### macOS
 
-安装稳定版 Rust、Python 3 和带 **macOS 27.3 或更高版本 SDK** 的 Xcode，并将命令行工具指向该 Xcode。最低运行系统为 macOS 26.0。[构建脚本](scripts/build-app.sh) 使用 Cargo 编译主程序和脚本进程，用 SwiftPM 编译 [macOS 设备静态库](platform/macos/adapter/Package.swift) 并链接到主程序。
+在 Apple Silicon Mac 上安装稳定版 Rust、Python 3 和带 **macOS 27.3 或更高版本 SDK** 的 Xcode，并将命令行工具指向该 Xcode。最低运行系统为 macOS 26.0。[构建脚本](scripts/build-app.sh) 使用 Cargo 编译主程序和脚本进程，用 SwiftPM 编译 [macOS 设备静态库](platform/macos/adapter/Package.swift) 并链接到主程序。
 
 ```sh
 xcrun --sdk macosx --show-sdk-version
@@ -64,18 +64,22 @@ codesign --verify --deep --strict dist/Review/AndThen.app
 
 ## 下载与安装
 
-macOS 通用包适用于 Apple Silicon 和 Intel。安装发布包时，在下载目录中放好同一标签的 ZIP 和 `.zip.sha256` 文件。核对发布页与源码提交后，在终端输入对应的完整标签（含 `v` 前缀）。以下命令检查压缩包、解压到新目录并验证签名。
+从 [GitHub Releases](https://github.com/hitomi/andthen/releases) 下载对应平台的 ZIP 和同名的 `.zip.sha256` 文件。将两者放在同一目录，在该目录运行下面的命令，按提示输入完整版本标签（含 `v` 前缀）。旧版本的文件名与支持平台以当时的发布说明为准。
+
+### macOS 26+（仅 Apple Silicon）
+
+选择文件名以 `-macOS-arm64.zip` 结尾的压缩包。在终端中校验、解压并验证签名。
 
 ```sh
 (
-  set -e
+  set -eo pipefail
   printf '请输入发布标签 '
   read -r tag
-  zip="AndThen-$tag-macOS-universal.zip"
-  shasum -a 256 -c "$zip.sha256"
+  zip="AndThen-$tag-macOS-arm64.zip"
+  shasum -a 256 "$zip" | cmp - "$zip.sha256"
   folder="$(mktemp -d ./AndThen.XXXXXXXX)"
   ditto -x -k "$zip" "$folder"
-  codesign --verify --strict --all-architectures "$folder/AndThen.app"
+  codesign --verify --deep --strict "$folder/AndThen.app"
   codesign -d --extract-certificates="$folder/leaf-" "$folder/AndThen.app"
   shasum -a 256 "$folder/leaf-0"
   open -R "$folder/AndThen.app"
@@ -85,6 +89,27 @@ macOS 通用包适用于 Apple Silicon 和 Intel。安装发布包时，在下�
 将最后输出的证书 SHA-256 与该版本源码中的 [发布证书指纹](.github/release-certificate.sha256) 核对，匹配后再把应用拖入「应用程序」。校验失败或来源不明时请勿打开。
 
 发布包使用 AndThen 的自签名证书，未经 Apple 公证。macOS 首次打开时可能会拦截，请参考 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。无需将证书安装为系统信任根。由本地开发签名版切换到发布版后，系统可能再次询问权限。
+
+### Windows x64
+
+选择文件名以 `-Windows-x86_64.zip` 结尾的便携包。在 PowerShell 中核对 SHA-256 并完整解压到新目录。
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $tag = Read-Host '请输入发布标签'
+    $folder = "AndThen-$tag-Windows-x86_64"
+    $zip = "$folder.zip"
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    if ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -ne "$hash  $zip") {
+        throw '校验失败，请重新下载压缩包和对应的校验文件。'
+    }
+    if (Test-Path -LiteralPath $folder) { throw '目标目录已存在，请换一个空目录重试。' }
+    Expand-Archive -LiteralPath $zip -DestinationPath $folder
+}
+```
+
+在解压后的目录运行 `AndThen.exe`，将 `andthen-worker.exe` 保留在同一目录。包内附有许可证和第三方依赖说明。Windows 便携包未签名，首次启动可能出现系统提示。来源不明或校验失败时请勿运行。
 
 ## 第一次使用
 

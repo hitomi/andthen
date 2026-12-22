@@ -165,10 +165,11 @@ git status --short
 
 ### GitHub 自动发布
 
-[Release macOS](.github/workflows/release.yml) 使用 GitHub 托管的 [xcode-27 镜像](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)。本地普通构建保留原签名设置。发布包使用同一个独立自签名身份，最低系统版本以 `platform/macos/Resources/Info.plist` 为准。
+[Release macOS and Windows](.github/workflows/release.yml) 并行构建 macOS 和 Windows。macOS 使用 [xcode-27 镜像](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)，仅发布 Apple Silicon（arm64）包，最低系统版本以 `platform/macos/Resources/Info.plist` 为准。本地构建保留原签名设置，发布包使用独立自签名身份。Windows 使用 `windows-2025` 和 x64 MSVC 工具链生成未签名的便携包。
 
-1. 发布前在本机完成相关模块和平台验收，CI 不运行测试。核对应用版本、递增的构建号和 README，检查目标提交已进入 `main`。先在 Actions 里从 `main` 手动运行工作流可试打包，下载 `signed-macos` 验收。手动运行只生成保留 7 天的构件。
+1. 发布前在本机完成相关模块和平台验收。CI 不运行测试或 Worker 自检。Windows 本地脚本默认保留自检，CI 使用 `-Package`。核对应用版本、递增的构建号和 README，检查目标提交已进入 `main`。在 Actions 里从 `main` 手动运行只生成 `signed-macos` 和 `windows-x86_64` 两份构件，保留 7 天，分别下载验收。
 2. 仅在获得发布授权后推送指定标签。`scripts/release-version.sh "$tag"` 可在本地校验。版本须与 `CFBundleShortVersionString` 一致，`vX.Y.Z` 发布正式版，`-alpha.N`、`-beta.N` 和 `-rc.N` 生成预发布版。普通分支提交不发布。
-3. 工作流检查版本与源码，构建双架构应用，在临时钥匙串签名，核对压缩包解压后两个架构的证书，再由单独的发布任务复查标签提交和文件摘要。检查 GitHub Release 的版本、预发布标记、ZIP 和 SHA-256 文件。已发布标签不移动，修复后递增版本或候选编号。可见窗口和录制等实机验收仍需单独进行。
+3. 工作流检查版本与源码。macOS 在临时钥匙串签名，解压后核对主程序和 Worker 的签名及证书。Windows 核对 ZIP 内的两个程序、许可证和第三方依赖说明。两端成功后，单独的发布任务确认两个构建均来自当前标签指向的提交，复核两份 SHA-256，再创建同一条 GitHub Release。
+4. 检查发布版本、预发布标记、`AndThen-$tag-macOS-arm64.zip`、`AndThen-$tag-Windows-x86_64.zip` 和各自的 `.zip.sha256` 文件。按[下载与安装](README.md#下载与安装)验证。已发布标签不移动，修复后递增版本或候选编号。可见窗口和录制等实机验收仍需单独进行。
 
 **签名初始化与轮换**　日常发布不创建证书。新仓库先在 GitHub 建立 `release` Environment，部署来源限制为 `main` 分支和 `v*.*.*` 标签。只给可信维护者发布标签和修改工作流的权限。在仓库外使用 `scripts/create-release-certificate.sh /absolute/path/AndThen.p12` 创建加密备份，密码另存。把输出的 SHA-256 去掉冒号并转成小写，单独一行写入 `.github/release-certificate.sha256`。用 `gh secret set ANDTHEN_P12_PASSWORD --env release` 交互输入密码，再用 `/usr/bin/base64 -i /absolute/path/AndThen.p12 | gh secret set ANDTHEN_P12_BASE64 --env release` 保存证书。操作前确认 gh 指向正确的仓库。只提交公开指纹，禁止在日志、仓库或构件里存放私钥、密码和钥匙串。轮换会改变签名身份，需告知用户可能要重新授权。

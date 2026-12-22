@@ -16,7 +16,10 @@ tag="$("$scripts/release-version.sh" "$tag" "$info")"
 [[ "$(plutil -extract CFBundleIdentifier raw "$info")" == app.hitomi.AndThen ]]
 nested=(Helpers/andthen-worker)
 for part in MacOS/AndThen "${nested[@]}"; do
-    lipo "$app/Contents/$part" -verify_arch arm64 x86_64
+    if [[ "$(lipo -archs "$app/Contents/$part")" != arm64 ]]; then
+        echo "Expected an arm64-only $part." >&2
+        exit 1
+    fi
 done
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/andthen-sign.XXXXXXXX")"
 keychain="$work/signing.keychain-db"
@@ -51,17 +54,15 @@ codesign --force --keychain "$keychain" --sign "$identity" --timestamp=none --id
 security delete-keychain "$keychain"
 codesign --verify --deep --strict --all-architectures "$app"
 
-archive="AndThen-$tag-macOS-universal.zip"
+archive="AndThen-$tag-macOS-arm64.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$work/$archive"
 ditto -x -k "$work/$archive" "$work/check"
 unpacked="$work/check/AndThen.app"
 codesign --verify --deep --strict --all-architectures "$unpacked"
-for arch in arm64 x86_64; do
-    for binary in "$unpacked" "$unpacked/Contents/${nested[0]}"; do
-        prefix="$work/$arch-$(basename "$binary")-"
-        codesign -d --arch "$arch" --extract-certificates="$prefix" "$binary"
-        cmp "$work/leaf.der" "${prefix}0"
-    done
+for binary in "$unpacked" "$unpacked/Contents/${nested[0]}"; do
+    prefix="$work/$(basename "$binary")-"
+    codesign -d --arch arm64 --extract-certificates="$prefix" "$binary"
+    cmp "$work/leaf.der" "${prefix}0"
 done
 mkdir "$dest"
 mv "$work/$archive" "$dest/"

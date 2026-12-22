@@ -6,7 +6,7 @@ MACOSX_DEPLOYMENT_TARGET="$(plutil -extract LSMinimumSystemVersion raw platform/
 build_rust_desktop() {
     local stage="$PWD/.build/desktop/$configuration"
     local target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
-    local args=(--locked --target-dir "$target_dir") targets=() arch file
+    local args=(--locked --target-dir "$target_dir") file
     local swift_dir sdk archive digest binding
     if [[ "$configuration" = release ]]; then args+=(--release); fi
     mkdir -p "$stage"
@@ -23,30 +23,17 @@ build_rust_desktop() {
     find "$stage" -type l -name 'libAndThenMac-*.a' ! -name "libAndThenMac-$digest.a" -delete
     swift_dir="$(dirname "$(xcrun -f swiftc)")/../lib/swift/macosx"
     sdk="$(xcrun --sdk macosx --show-sdk-path)"
-    local slices=(host)
-    if [[ "${ANDTHEN_UNIVERSAL:-0}" == 1 ]]; then
-        slices=(aarch64-apple-darwin x86_64-apple-darwin)
-    fi
-    for arch in "${slices[@]}"; do
-        local options=("${args[@]}")
-        if [[ "$arch" = host ]]; then
-            targets+=("$target_dir/$configuration")
-        else
-            options+=(--target "$arch")
-            targets+=("$target_dir/$arch/$configuration")
-        fi
-        cargo rustc "${options[@]}" -p andthen-desktop --bin andthen-mac --features mac-adapter -- \
-            -L "native=$swift_dir" -L "native=$sdk/usr/lib/swift" \
-            -C link-arg=-Xlinker -C link-arg=-force_load -C link-arg=-Xlinker -C "link-arg=$binding" \
-            -C link-arg=-Wl,-rpath,/usr/lib/swift -C link-arg=-framework -C link-arg=AVKit
-        cargo build "${options[@]}" -p andthen-worker
-    done
+    cargo rustc "${args[@]}" -p andthen-desktop --bin andthen-mac --features mac-adapter -- \
+        -L "native=$swift_dir" -L "native=$sdk/usr/lib/swift" \
+        -C link-arg=-Xlinker -C link-arg=-force_load -C link-arg=-Xlinker -C "link-arg=$binding" \
+        -C link-arg=-Wl,-rpath,/usr/lib/swift -C link-arg=-framework -C link-arg=AVKit
+    cargo build "${args[@]}" -p andthen-worker
     for file in andthen-mac andthen-worker; do
-        if [[ "${#targets[@]}" -eq 2 ]]; then
-            lipo -create "${targets[0]}/$file" "${targets[1]}/$file" -output "$stage/$file"
-        else
-            cp "${targets[0]}/$file" "$stage/$file"
+        if [[ "$(lipo -archs "$target_dir/$configuration/$file")" != arm64 ]]; then
+            echo "Expected an arm64-only $file." >&2
+            exit 1
         fi
+        cp "$target_dir/$configuration/$file" "$stage/$file"
     done
 }
 
@@ -57,7 +44,7 @@ install_rust_desktop() {
     rm -f "$bundle/Contents/Frameworks/libandthen_desktop.dylib"
     install -m 755 "$stage/andthen-worker" "$bundle/Contents/Helpers/"
     install -m 644 LICENSE crates/desktop/LICENSE-LUCIDE "$bundle/Contents/Resources/"
-    cargo metadata --locked --format-version 1 --filter-platform "$(rustc -vV | awk '/^host:/ {print $2}')" |
+    cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin |
         python3 scripts/rust-notices.py > "$bundle/Contents/Resources/ThirdPartyNotices.txt"
     codesign --force --sign "${identity:--}" --timestamp=none "$bundle/Contents/Helpers/andthen-worker"
 }

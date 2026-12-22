@@ -14,11 +14,13 @@ concurrency:
 
 jobs:
   macos:
-    name: macOS universal
+    name: macOS Apple Silicon
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 90
     environment: release
+    env:
+      RUSTUP_TOOLCHAIN: stable-aarch64-apple-darwin
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
@@ -46,20 +48,18 @@ jobs:
           echo "macOS SDK $sdk"
           awk -F. '{ exit !($1 > 27 || ($1 == 27 && $2 >= 3)) }' <<< "$sdk"
 
-      - name: Prepare Rust for both macOS architectures
+      - name: Prepare Rust for Apple Silicon
         run: |
-          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
-          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
-          cargo +stable fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked --target aarch64-apple-darwin
 
-      - name: Build universal app
+      - name: Build native arm64 app and worker
         env:
           ANDTHEN_OUTPUT_DIR: ${{ runner.temp }}/build
           ANDTHEN_SIGN_IDENTITY: '-'
-          ANDTHEN_UNIVERSAL: '1'
         run: scripts/build-app.sh release
 
-      - name: Sign and verify both slices of the archived app
+      - name: Sign and verify the archived app and worker
         env:
           ANDTHEN_P12_BASE64: ${{ secrets.ANDTHEN_P12_BASE64 }}
           ANDTHEN_P12_PASSWORD: ${{ secrets.ANDTHEN_P12_PASSWORD }}
@@ -148,14 +148,14 @@ jobs:
             echo "Both builds must match the current release tag." >&2
             exit 1
           fi
-          mac="AndThen-$tag-macOS-universal.zip"
+          mac="AndThen-$tag-macOS-arm64.zip"
           win="AndThen-$tag-Windows-x86_64.zip"
           (cd macos && sha256sum "$mac" | cmp - "$mac.sha256")
           (cd windows && sha256sum "$win" | cmp - "$win.sha256")
           flags=(--verify-tag --title "AndThen $tag" --generate-notes --notes-file notes.md)
           if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
           cat > notes.md <<EOF
-          **macOS 26+ · Apple Silicon / Intel**
+          **macOS 26+ · Apple Silicon (arm64)**
 
           下载 **$mac**。这是 AndThen 自签名构建，未经 Apple 公证，首次打开时可能出现系统提示。[安装与校验](https://github.com/$GH_REPO/blob/$MACOS_COMMIT/README.md#下载与安装)
 
