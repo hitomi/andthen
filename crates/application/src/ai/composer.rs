@@ -11,7 +11,7 @@ use super::{
 use crate::{editor::Entry, workspace::DesktopWorkspace};
 use andthen_core::{
     actions::{inputs, library},
-    intelligence::{TemplateUsage, template_references, template_usage},
+    intelligence::{TemplateUsage, template_allowed, template_references, template_usage},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, rc::Rc};
@@ -176,14 +176,20 @@ impl Editor {
     }
     fn allows(&self, book: &Book, next: &Entry, b: &LibraryInput, tip: bool) -> bool {
         let ocr = b.ocr.as_deref().map(nonblank);
-        self.usage(book, next, b, ocr == Some(true))
-            .is_some_and(|usage| {
-                if tip {
-                    usage.text_tool()
-                } else {
-                    usage.allowed(self.has_text(b), b.rows.len(), ocr)
-                }
-            })
+        if tip {
+            return self
+                .usage(book, next, b, ocr == Some(true))
+                .is_some_and(|usage| usage.text_tool());
+        }
+        let Some((_, _, body, fields)) = next.prompt() else {
+            return false;
+        };
+        book.inventory(|_, language| {
+            let parameters = inputs(body, fields.to_vec(), Some(language));
+            let available = if b.can_recognize() { Some(true) } else { ocr };
+            template_allowed(body, &parameters, self.has_text(b), b.rows.len(), available)
+        })
+        .unwrap_or(false)
     }
     fn can_offer(&self, b: &LibraryInput) -> bool {
         self.tip_allowed && b.rows.is_empty() && b.text.as_deref().is_some_and(nonblank)
@@ -266,11 +272,7 @@ impl Session {
             return None;
         }
         let editable = if shortcut {
-            let requirements = self.capture_requirements(&book)?;
-            if requirements.needs_input && requirements.recognize {
-                self.document.borrow_mut().as_mut()?.recognize_on_open = true;
-            }
-            requirements.needs_input
+            self.capture_requirements(&book)?.needs_input
         } else {
             editable
         };
@@ -322,6 +324,7 @@ impl Session {
                 app: seed.input.app,
                 url: seed.input.url,
                 ocr: seed.input.ocr,
+                recognition: None,
                 source: seed.input.source,
                 temporary: seed.input.temporary,
                 rows: seed.input.images,

@@ -17,6 +17,10 @@ impl Operation {
                 Status::Parameters(self.parameters.iter().map(|f| f.key.clone()).collect()),
                 plans,
             ),
+            Err(status) if self.can_change_branch(selection, caps, &status) => (
+                Status::Parameters(self.parameters.iter().map(|f| f.key.clone()).collect()),
+                Vec::new(),
+            ),
             Err(status) => (status, Vec::new()),
         };
         Offer {
@@ -59,7 +63,9 @@ impl Operation {
         selection: &Selection,
         caps: &Capabilities,
     ) -> Result<Vec<Offer>, Status> {
-        if !selection.valid() {
+        if !selection.allows(self.purpose.permission())
+            || (self.purpose == UsePurpose::Ai && !selection.allows(Permission::Save))
+        {
             return Err(Forbidden(Reason::Stale));
         }
         Ok(selection
@@ -86,28 +92,7 @@ impl Operation {
         caps: &Capabilities,
         values: &HashMap<String, String>,
     ) -> Result<Vec<Plan>, Status> {
-        let usage = self
-            .template
-            .as_deref()
-            .map(|body| {
-                let items = selection.items();
-                let text = items.iter().any(|item| {
-                    item.text()
-                        .is_some_and(|s| !s.trim_matches(crate::whitespace).is_empty())
-                });
-                let images = items
-                    .iter()
-                    .filter(|item| item.kind() == Kind::Image)
-                    .count();
-                let ocr = items.iter().any(|item| {
-                    item.ocr()
-                        .is_some_and(|s| !s.trim_matches(crate::whitespace).is_empty())
-                });
-                intelligence::template_usage(body, &self.parameters, text, images, ocr, values)
-                    .map_err(|_| Forbidden(Reason::InvalidDefinition))
-            })
-            .transpose()?;
-        self.match_plans(selection, caps, usage.as_ref(), false)
+        self.match_plans(selection, caps, values, None)
     }
 
     /// A chat draft may contain typed text or inline attachments with no
@@ -121,7 +106,7 @@ impl Operation {
         if self.template.is_none() {
             return Err(Forbidden(Reason::InvalidDefinition));
         }
-        self.match_plans(selection, caps, Some(usage), true)?
+        self.match_plans(selection, caps, &HashMap::new(), Some(usage))?
             .pop()
             .ok_or(Forbidden(Reason::TemplateInput))
     }
@@ -130,8 +115,8 @@ impl Operation {
         &self,
         selection: &Selection,
         caps: &Capabilities,
-        usage: Option<&intelligence::TemplateUsage>,
-        draft: bool,
+        values: &HashMap<String, String>,
+        draft: Option<&intelligence::TemplateUsage>,
     ) -> Result<Vec<Plan>, Status> {
         if !self.enabled {
             return Err(Forbidden(Reason::Disabled));
@@ -139,7 +124,9 @@ impl Operation {
         if !self.valid() {
             return Err(Forbidden(Reason::InvalidDefinition));
         }
-        if !selection.valid() {
+        if !selection.allows(self.purpose.permission())
+            || (self.purpose == UsePurpose::Ai && !selection.allows(Permission::Save))
+        {
             return Err(Forbidden(Reason::Stale));
         }
         let items = selection.items();
@@ -149,7 +136,7 @@ impl Operation {
                     return Err(Forbidden(Reason::Quantity));
                 }
                 let plan = if self.purpose == UsePurpose::Ai {
-                    let plan = self.conversation(items, caps, usage, draft)?;
+                    let plan = self.ai_plan(selection, caps, values, draft)?;
                     if plan
                         .uses
                         .iter()
@@ -201,6 +188,22 @@ impl Operation {
             }
         };
         self.check_capabilities(selection, caps)?;
+        let produces_images = match self.outputs {
+            Outputs::Content(Kind::Image, _) => true,
+            Outputs::Ordered(kinds) => kinds.contains(&Kind::Image),
+            _ => false,
+        };
+        if self.purpose == UsePurpose::Transform
+            && produces_images
+            && plans.iter().any(|p| {
+                !p.uses
+                    .iter()
+                    .any(|u| u.representation == Rep::RenderedImage)
+                    && !p.uses.iter().all(|u| TEXT.contains(&u.representation))
+            })
+        {
+            return Err(Forbidden(Reason::Representation));
+        }
         Ok(plans)
     }
 
@@ -217,7 +220,7 @@ impl Operation {
         Ok(Plan { uses })
     }
 
-    fn slot(
+    pub(crate) fn slot(
         &self,
         item: &Selected,
         position: usize,
@@ -230,7 +233,11 @@ impl Operation {
         {
             return Err(Forbidden(Reason::Role));
         }
-        if !item.supports(representation) {
+        if !item.supports(representation)
+            || (representation == Rep::OcrText
+                && self.purpose != UsePurpose::Ai
+                && item.restriction() != Some(Rep::OcrText))
+        {
             return Err(Forbidden(Reason::Representation));
         }
         let ocr_revision = if representation == Rep::OcrText {
@@ -256,114 +263,6 @@ impl Operation {
             purpose: self.purpose,
             ocr_revision,
         })
-    }
-
-    fn conversation(
-        &self,
-        items: &[Selected],
-        caps: &Capabilities,
-        usage: Option<&intelligence::TemplateUsage>,
-        draft: bool,
-    ) -> Result<Plan, Status> {
-        let pixels = usage.is_none_or(|u| u.contains("image"));
-        let ocr = usage.is_some_and(|u| u.contains("ocr"));
-        let text = usage.is_none_or(|u| u.contains("text"));
-        let referenced = |key| {
-            self.template
-                .as_deref()
-                .is_some_and(|body| intelligence::template_references(body, key))
-        };
-        let mut uses = Vec::with_capacity(items.len());
-        let mut images = 0;
-        let mut texts = 0;
-        let mut recognized = false;
-        for (position, item) in items.iter().enumerate() {
-            let role = item.role_restriction().unwrap_or_else(|| {
-                if item.kind() == Kind::Image && items.len() > 1 {
-                    Role::Attachment
-                } else {
-                    Role::Primary
-                }
-            });
-            if item.representation() == Rep::OcrText && text && !pixels && !ocr {
-                uses.push(self.slot(item, position, role, Rep::OcrText)?);
-                texts += 1;
-            } else if item.kind() == Kind::Image || item.representation() == Rep::OcrText {
-                if !pixels && !ocr {
-                    // An explicit fallback may consume the selected text alone.
-                    // A text-only template must still reject an unrelated image.
-                    if !draft && text && (referenced("image") || referenced("ocr")) {
-                        continue;
-                    }
-                    return Err(Forbidden(Reason::TemplateInput));
-                }
-                if pixels {
-                    uses.push(self.slot(item, position, role, Rep::RenderedImage)?);
-                    images += 1;
-                }
-                if ocr {
-                    if recognized
-                        || item
-                            .ocr()
-                            .is_none_or(|s| s.trim_matches(crate::whitespace).is_empty())
-                    {
-                        return Err(Unavailable(Reason::Ocr));
-                    }
-                    uses.push(self.slot(item, position, role, Rep::OcrText)?);
-                    recognized = true;
-                }
-            } else {
-                if role == Role::Attachment {
-                    return Err(Forbidden(Reason::Role));
-                }
-                if !text
-                    && !(draft && usage.is_some_and(|u| u.contains("app") || u.contains("url")))
-                {
-                    if !draft && (pixels || ocr) && referenced("text") {
-                        continue;
-                    }
-                    return Err(if ocr {
-                        Unavailable(Reason::Ocr)
-                    } else {
-                        Forbidden(Reason::TemplateInput)
-                    });
-                }
-                let rep = TEXT
-                    .iter()
-                    .copied()
-                    .find(|&rep| item.supports(rep))
-                    .ok_or(Forbidden(Reason::Representation))?;
-                if item
-                    .text()
-                    .is_none_or(|s| s.trim_matches(crate::whitespace).is_empty())
-                {
-                    return Err(Forbidden(Reason::Empty));
-                }
-                uses.push(self.slot(item, position, role, rep)?);
-                texts += 1;
-            }
-        }
-        if let Some(usage) = usage {
-            if usage.contains("clipboard") && !caps.clipboard_read {
-                return Err(Forbidden(Reason::ClipboardRead));
-            }
-            if !draft && ocr && !recognized {
-                return Err(Unavailable(Reason::Ocr));
-            }
-            if uses.is_empty()
-                || texts > 1
-                || (!draft
-                    && ((text && texts != 1)
-                        || pixels != (images > 0)
-                        || !usage.allowed(texts > 0, images, recognized.then_some(true))))
-            {
-                return Err(Forbidden(Reason::TemplateInput));
-            }
-        }
-        if images > caps.max_images.ok_or(Unavailable(Reason::Model))? {
-            return Err(Forbidden(Reason::ImageLimit));
-        }
-        Ok(Plan { uses })
     }
 
     fn check_capabilities(&self, selection: &Selection, caps: &Capabilities) -> Result<(), Status> {

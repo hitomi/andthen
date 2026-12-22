@@ -53,14 +53,20 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
         if !binding.attached() {
             return;
         }
-        if result.is_ok() {
+        if result.is_ok()
+            || matches!(
+                result,
+                Err(Error::CommittedUnavailable(_) | Error::ImportPending(_))
+            )
+        {
             cx.update(super::refresh);
         }
         if !binding.current() {
             return;
         }
         match result {
-            Ok(input) => {
+            input @ (Ok(_) | Err(Error::CommittedUnavailable(_))) => {
+                let unread = input.is_err();
                 let displayed = cx.update(|cx| {
                     crate::shell::with_library(cx, |library, window, cx| {
                         if library.processing.is_some() {
@@ -69,7 +75,7 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
                         let panel = cx.new(|cx| {
                             let mut panel = Panel::new(app.tasks.clone(), window, cx);
                             panel.open(
-                                Ok(move || Ok(input)),
+                                Ok(move || input),
                                 move || binding.current(),
                                 None,
                                 window,
@@ -82,6 +88,9 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
                     })
                     .unwrap_or(false)
                 });
+                if unread && displayed {
+                    return;
+                }
                 let message = if displayed {
                     label("文本已保存。", "Text saved.")
                 } else {

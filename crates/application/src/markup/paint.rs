@@ -5,6 +5,7 @@
 mod archive;
 mod decoration;
 pub mod portable;
+pub(crate) use archive::reserved_masks;
 pub use archive::{catalog_labels, flattened, recognition_masks};
 mod effects;
 use super::*;

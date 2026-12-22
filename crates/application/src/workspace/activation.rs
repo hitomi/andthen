@@ -97,7 +97,7 @@ impl Application {
         english: bool,
         observe: impl FnOnce() -> Option<(String, String, String, andthen_core::Rect)>,
     ) -> Result<(), Failure> {
-        use crate::{ai::presenter, editor::menu::Selection, editor::pad};
+        use crate::{editor::menu::Selection, editor::pad};
         let generation = self.follow_up.begin();
         let editor = self.editor();
         // Freeze the selected revision before asking AX for anything. The
@@ -144,15 +144,11 @@ impl Application {
                 (!url.is_empty()).then_some(url),
             )
             .map_err(|_| Failure::Stale)?;
-        let arguments = editor
-            .invocation(entry.script, &selection)
-            .ok_or(Failure::Stale)?
-            .plan(entry.script, english)?;
-        presenter::dismiss();
         verify()?;
-        editor
-            .invocation(entry.script, &selection)
+        selection
+            .resolve(self, entry.script, &input)
             .ok_or(Failure::Stale)?;
+        let arguments = selection.overrides;
         let opened = if entry.script {
             pad::open(
                 pad::Request {

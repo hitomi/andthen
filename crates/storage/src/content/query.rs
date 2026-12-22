@@ -1,9 +1,7 @@
 use super::*;
-use andthen_core::{
-    search::{normalize, project},
-    storage::SearchPlan,
-};
+use andthen_core::search::{normalize, project};
 use std::ffi::CString;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Scope {
@@ -67,119 +65,370 @@ pub struct Page {
 }
 
 /// Constraints that affect grouping and order in a library chapter.
+#[derive(Clone, Copy)]
 pub struct Chapter<'a> {
     pub category: &'a str,
     pub recent: bool,
     pub images: bool,
 }
 
+/// Sorting is by (created,rowid) or (pinned,used,rowid). Resolve the edge
+/// inside the same catalog revision, never by a changing list index.
+#[derive(Clone, Copy, Default)]
+pub enum Boundary {
+    #[default]
+    First,
+    Last,
+    Before(Uuid),
+    After(Uuid),
+    At(Uuid),
+}
+pub struct Group {
+    pub owner: Uuid,
+    pub first: Option<Hit>,
+}
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub records: usize,
+    pub hits: usize,
+}
+pub struct HitPage {
+    pub hits: Vec<Hit>,
+    pub more: bool,
+}
+
+/// Count matches in the indexed spelling, but only highlight verified source
+/// boundaries. Advance a single cursor as the caller consumes the page. A fold
+/// such as ß → ss still contributes matches even without a one-to-one range.
+fn match_ranges<'a>(
+    text: &'a str,
+    folded: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = Option<std::ops::Range<usize>>> + 'a {
+    let aligned = text.eq_ignore_ascii_case(folded);
+    let mut source = text.graphemes(true);
+    let mut cursor = Some((0, 0));
+    folded.match_indices(needle).map(move |(start, matched)| {
+        let end = start + matched.len();
+        if aligned {
+            return Some(start..end);
+        }
+        // A disagreement with whole-field normalization invalidates later
+        // offsets, never the matches themselves.
+        let (mut raw, mut at) = cursor.take()?;
+        let mut begin = (at == start).then_some(raw);
+        while at < end {
+            let cluster = source.next()?;
+            let rest = &folded[at..];
+            if rest
+                .get(..cluster.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(cluster))
+            {
+                at += cluster.len();
+            } else {
+                let part = normalize(cluster);
+                if !rest.starts_with(&part) {
+                    return None;
+                }
+                if part.graphemes(true).nth(1).is_some() {
+                    begin = None;
+                }
+                at += part.len();
+            }
+            raw += cluster.len();
+            if at == start {
+                begin = Some(raw);
+            }
+        }
+        cursor = Some((raw, at));
+        begin.filter(|_| at == end).map(|raw_start| raw_start..raw)
+    })
+}
+
 impl Catalog<'_> {
-    /// Select one matching occurrence per retained version. Field, time and source
-    /// tests happen on that occurrence before deduplication, count and paging.
+    /// A counted material query has one result per version, or one per
+    /// clipboard timeline. It does not allocate an intermediate result set.
     pub fn search_content(&self, query: &Query<'_>, limit: usize, offset: usize) -> Result<Page> {
         self.search_content_while(query, limit, offset, || Ok(()))
     }
-
     pub fn search_content_while(
         &self,
         query: &Query<'_>,
         limit: usize,
         offset: usize,
-        check: impl FnMut() -> Result<()>,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<Page> {
         let mut page = Page::default();
-        self.visit_hits(query, None, check, |hit| {
-            if page.total >= offset && page.hits.len() < limit {
-                page.hits.push(hit)
+        let chapter = Chapter {
+            category: "",
+            recent: true,
+            images: false,
+        };
+        self.owners(query, chapter, Boundary::First, |id, clipboard| {
+            check()?;
+            let mut last = None;
+            self.visit_hits(query, chapter, id, clipboard, &mut check, |hit| {
+                if last != Some(hit.reference()) {
+                    last = Some(hit.reference());
+                    if page.total >= offset && page.hits.len() < limit {
+                        page.hits.push(hit)
+                    }
+                    page.total += 1;
+                }
+                !clipboard
+            })?;
+            Ok(true)
+        })?;
+        Ok(page)
+    }
+    /// Explicit aggregate only. The list never waits for this scan and it
+    /// needs no visited-ID set, even when one event has repeated members.
+    pub fn chapter_counts(
+        &self,
+        query: &Query<'_>,
+        chapter: Chapter<'_>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Counts> {
+        let mut counts = Counts::default();
+        self.owners(query, chapter, Boundary::First, |id, clipboard| {
+            check()?;
+            let prior = counts.hits;
+            self.visit_hits(query, chapter, id, clipboard, &mut check, |_| {
+                counts.hits += 1;
+                true
+            })?;
+            if prior < counts.hits {
+                counts.records += 1;
             }
-            page.total += 1;
-            Ok(())
+            Ok(true)
+        })?;
+        Ok(counts)
+    }
+
+    /// Only the first verified match accompanies a collapsed record.
+    /// The caller can request one additional row for a continuation probe.
+    pub fn chapter_page(
+        &self,
+        query: &Query<'_>,
+        chapter: Chapter<'_>,
+        edge: Boundary,
+        limit: usize,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Group>> {
+        if limit == 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut groups = Vec::new();
+        let verify = !normalize(query.text).is_empty()
+            || query.app.is_some()
+            || query.url.is_some()
+            || query.operation.is_some()
+            || query.kind.is_some()
+            || query.origin.is_some()
+            || query.from.is_some()
+            || query.until.is_some();
+        self.owners(query, chapter, edge, |id, clipboard| {
+            check()?;
+            let mut first = None;
+            if verify {
+                self.visit_hits(query, chapter, id, clipboard, &mut check, |hit| {
+                    first = Some(hit);
+                    false
+                })?;
+                if first.is_none() {
+                    return Ok(true);
+                }
+            }
+            groups.push(Group { owner: id, first });
+            Ok(groups.len() < limit)
+        })?;
+        Ok(groups)
+    }
+    /// An ordinal is local to one immutable group. Stream over skipped fields
+    /// without retaining matches, including repeated literals in one field.
+    pub fn group_hits(
+        &self,
+        query: &Query<'_>,
+        chapter: Chapter<'_>,
+        owner: Uuid,
+        offset: usize,
+        limit: usize,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<HitPage> {
+        if limit == 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut page = HitPage {
+            hits: vec![],
+            more: false,
+        };
+        self.owners(query, chapter, Boundary::At(owner), |id, clipboard| {
+            if id == owner {
+                let mut skip = offset;
+                self.visit_hits(query, chapter, id, clipboard, &mut check, |hit| {
+                    if skip > 0 {
+                        skip -= 1
+                    } else if page.hits.len() == limit {
+                        page.more = true;
+                        return false;
+                    } else {
+                        page.hits.push(hit)
+                    }
+                    true
+                })?;
+            }
+            Ok(false)
         })?;
         Ok(page)
     }
 
-    pub fn chapter_hits(
+    fn owners(
         &self,
         query: &Query<'_>,
         chapter: Chapter<'_>,
-        check: impl FnMut() -> Result<()>,
-        visit: impl FnMut(Hit) -> Result<()>,
+        edge: Boundary,
+        mut visit: impl FnMut(Uuid, bool) -> Result<bool>,
     ) -> Result<()> {
-        self.visit_hits(query, Some(chapter), check, visit)
-    }
-
-    fn visit_hits(
-        &self,
-        query: &Query<'_>,
-        chapter: Option<Chapter<'_>>,
-        mut check: impl FnMut() -> Result<()>,
-        mut visit: impl FnMut(Hit) -> Result<()>,
-    ) -> Result<()> {
-        check()?;
         if query.from.is_some_and(|s| !s.is_finite()) || query.until.is_some_and(|s| !s.is_finite())
         {
             return Err(INVALID_ARGUMENT);
         }
         let needle = normalize(query.text);
-        let kind = query.kind.map(|k| code(json!(k))).transpose()?;
-        let origin = query.origin.map(|k| code(json!(k))).transpose()?;
+        let mut params = vec![];
+        let mut sql = String::from("SELECT r.id,r.kind='clipboard' FROM ");
+        sql.push_str(if chapter.recent {
+            "ranking k CROSS JOIN records r ON r.id=k.item"
+        } else {
+            "records r"
+        });
+        sql.push_str(" WHERE r.kind<>'member'");
+        match chapter.category {
+            ""=>(),
+            "screenshot"=>sql.push_str(" AND EXISTS(SELECT 1 FROM content WHERE item=r.id AND origin='screenshot' AND kind='image')"),
+            "image"=>sql.push_str(" AND EXISTS(SELECT 1 FROM content WHERE item=r.id AND kind='image')"),
+            "conversation"|"clipboard"|"note"|"recording"|"content"=>{
+                sql.push_str(" AND r.kind=?");
+                params.push(Text(chapter.category));
+            }
+            _=>return Err(INVALID_ARGUMENT),
+        }
+        if chapter.images {
+            sql.push_str(" AND (EXISTS(SELECT 1 FROM image_refs WHERE owner=r.id)
+             OR (r.kind='clipboard' AND EXISTS(SELECT 1 FROM events a JOIN occurrences o ON o.id=a.id
+               JOIN image_refs i ON i.owner=o.item WHERE a.item=r.id)))");
+        }
+        let id;
+        if let Boundary::Before(anchor) | Boundary::After(anchor) | Boundary::At(anchor) = edge {
+            id = key(anchor);
+            let comparison = match edge {
+                Boundary::Before(_) => ">",
+                Boundary::At(_) => "<=",
+                _ => "<",
+            };
+            let columns = if chapter.recent {
+                "ifnull(k.pinned,-1e300),k.used,r.rowid"
+            } else {
+                "r.created,r.rowid"
+            };
+            sql.push_str(&format!(" AND ({columns}) {comparison} (SELECT {columns} FROM records r JOIN ranking k ON k.item=r.id WHERE r.id=?)"));
+            params.push(Text(&id));
+        }
+        if !needle.is_empty() {
+            // Seek owners in display order. An IN/UNION of every matching
+            // posting would materialize the whole index for common terms.
+            let n = params.len() + 1;
+            params.push(Blob(needle.as_bytes()));
+            sql.push_str(&format!(" AND (EXISTS(SELECT 1 FROM searchable s WHERE s.id=r.rowid AND instr(s.fields,?{n})>0)
+              OR (r.kind='clipboard' AND EXISTS(
+                  SELECT 1 FROM events a CROSS JOIN occurrences e ON e.id=a.id
+                  CROSS JOIN revisions v ON v.item=e.item AND v.version=e.version
+                  WHERE a.item=r.id AND (instr(e.fields,?{n})>0 OR instr(v.fields,?{n})>0)))
+              OR (r.kind<>'clipboard' AND (EXISTS(SELECT 1 FROM occurrences o WHERE o.item=r.id AND instr(o.fields,?{n})>0)"));
+            if query.scope == Scope::Retained {
+                sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM revisions v WHERE v.item=r.id AND instr(v.fields,?{n})>0)"));
+            }
+            sql.push_str("))");
+            if chapter.category == "conversation" {
+                sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM chat_turns t JOIN revisions v ON v.item=t.answer WHERE t.conversation=r.id AND instr(v.fields,?{n})>0)"));
+            }
+            sql.push(')');
+        }
+        let dir = if matches!(edge, Boundary::Before(_) | Boundary::Last) {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        if chapter.recent {
+            sql.push_str(&format!(
+                " ORDER BY ifnull(k.pinned,-1e300) {dir},k.used {dir},r.rowid {dir}"
+            ));
+        } else {
+            sql.push_str(&format!(" ORDER BY r.created {dir},r.rowid {dir}"));
+        }
+        let sql = CString::new(sql).map_err(|_| INVALID_ARGUMENT)?;
+        let mut done = false;
+        let result = self.0.query(&sql, &params, |row| {
+            done = !visit(parse_uuid(row.bytes(0)?)?, row.integer(1) != 0)?;
+            if done { Err(crate::CANCELLED) } else { Ok(()) }
+        });
+        if done { Ok(()) } else { result }
+    }
+
+    fn visit_hits(
+        &self,
+        query: &Query<'_>,
+        chapter: Chapter<'_>,
+        owner: Uuid,
+        clipboard: bool,
+        mut check: impl FnMut() -> Result<()>,
+        mut visit: impl FnMut(Hit) -> bool,
+    ) -> Result<()> {
+        check()?;
+        let needle = normalize(query.text);
         let app = query.app.map(normalize);
         let url = query.url.map(normalize);
-        let conversations = chapter
-            .as_ref()
-            .is_some_and(|c| c.category == "conversation");
-        let mut sql = String::from(
-            "SELECT r.id,v.version,e.id,e.app,e.url,r.kind,
-            CASE WHEN ?1 AND (v.version=c.version OR v.item IS NULL) THEN r.body END,
-            t.id,v.version<>c.version,CASE WHEN ?1 THEN v.title END,e.member,usage.item,
-            CASE WHEN ?1 THEN v.material END, CASE WHEN ?1 AND r.kind='member' THEN owner.body END,t.conversation
-          FROM records r JOIN ranking k ON k.item=r.id
-          LEFT JOIN content c ON r.id=c.item
-          LEFT JOIN revisions v ON v.item=c.item AND (?2 OR v.version=c.version OR r.kind='clipboard')
-          LEFT JOIN occurrences e ON e.item=v.item AND e.version=v.version
-          LEFT JOIN events usage ON usage.id=e.id
-          LEFT JOIN ranking timeline ON timeline.item=usage.item
-          LEFT JOIN records owner ON owner.id=usage.item
-          LEFT JOIN chat_turns t ON t.answer=v.item
-          LEFT JOIN ranking chat ON chat.item=t.conversation
-          WHERE (v.item IS NOT NULL OR r.kind='conversation')",
-        );
-        let mut params = vec![
-            Integer((!needle.is_empty()).into()),
-            Integer((query.scope == Scope::Retained).into()),
-        ];
-        if let Some(chapter) = &chapter {
-            match chapter.category {
-                "" => (),
-                "screenshot" => sql.push_str(" AND c.origin='screenshot' AND c.kind='image'"),
-                "image" => sql.push_str(" AND c.kind='image'"),
-                "conversation" => {
-                    sql.push_str(" AND (r.kind='conversation' OR t.conversation IS NOT NULL)")
-                }
-                "clipboard" | "note" | "recording" | "content" => {
-                    sql.push_str(" AND coalesce(owner.kind,r.kind)=?");
-                    params.push(Text(chapter.category));
-                }
-                _ => return Err(INVALID_ARGUMENT),
+        let kind = query.kind.map(|k| code(json!(k))).transpose()?;
+        let origin = query.origin.map(|k| code(json!(k))).transpose()?;
+        let id = key(owner);
+        let mut params = vec![Text(&id)];
+        let mut sql = String::from("SELECT r.id,v.version,e.id,e.app,e.url,r.kind,");
+        sql.push_str(if clipboard { "owner.body" } else { "r.body" });
+        sql.push_str(",t.id,v.version<>c.version,v.title,e.member,v.material FROM ");
+        if clipboard {
+            sql.push_str("records owner CROSS JOIN events a ON a.item=owner.id
+                CROSS JOIN occurrences e ON e.id=a.id CROSS JOIN records r ON r.id=e.item
+                CROSS JOIN content c ON c.item=e.item CROSS JOIN revisions v ON v.item=e.item AND v.version=e.version
+                LEFT JOIN chat_turns t ON t.answer=v.item WHERE owner.id=?1");
+        } else {
+            sql.push_str(
+                "records r LEFT JOIN content c ON r.id=c.item
+              LEFT JOIN revisions v ON v.item=c.item",
+            );
+            if query.scope != Scope::Retained {
+                sql.push_str(" AND v.version=c.version")
             }
-            if chapter.images {
-                sql.push_str(" AND EXISTS(SELECT 1 FROM image_refs WHERE owner=r.id)");
+            sql.push_str(" LEFT JOIN occurrences e ON e.item=v.item AND e.version=v.version
+                LEFT JOIN chat_turns t ON t.answer=v.item WHERE (v.item IS NOT NULL OR r.kind='conversation')");
+            if chapter.category == "conversation" {
+                sql.push_str(" AND (r.id=?1 OR r.id IN (SELECT answer FROM chat_turns WHERE conversation=?1))");
+            } else {
+                sql.push_str(" AND r.id=?1")
             }
         }
-        if let Some(kind) = kind.as_deref() {
+        if let Some(k) = kind.as_deref() {
             sql.push_str(" AND c.kind=?");
-            params.push(Text(kind));
+            params.push(Text(k));
         }
-        if let Some(origin) = origin.as_deref() {
+        if let Some(o) = origin.as_deref() {
             sql.push_str(" AND c.origin=?");
-            params.push(Text(origin));
+            params.push(Text(o));
         }
-        if let Some(operation) = query.operation {
+        if let Some(op) = query.operation {
             sql.push_str(
                 " AND EXISTS(SELECT 1 FROM outputs o JOIN executions x ON x.id=o.execution
-                WHERE o.item=v.item AND o.version=v.version AND x.operation=?)",
+              WHERE o.item=v.item AND o.version=v.version AND x.operation=?)",
             );
-            params.push(Text(operation));
+            params.push(Text(op));
         }
         if let Some(from) = query.from {
             sql.push_str(" AND COALESCE(e.stamp,r.created)>=?");
@@ -189,50 +438,18 @@ impl Catalog<'_> {
             sql.push_str(" AND COALESCE(e.stamp,r.created)<?");
             params.push(Real(until));
         }
-        let plan = SearchPlan::new(&needle);
-        let predicate = crate::catalog::predicate(self.0, &plan, needle.as_bytes(), &mut params)?;
-        if !needle.is_empty() {
-            sql.push_str(" AND ((v.version IS NULL OR v.version=c.version)");
-            sql.push_str(&predicate);
-            sql.push_str(
-                " OR (v.version<>c.version AND (instr(v.fields,?)>0 OR instr(e.fields,?)>0))
-                  OR (r.kind='member' AND EXISTS(SELECT 1 FROM searchable WHERE id=owner.rowid AND instr(fields,?)>0)))",
-            );
-            params.extend([
-                Blob(needle.as_bytes()),
-                Blob(needle.as_bytes()),
-                Blob(needle.as_bytes()),
-            ]);
+        sql.push_str(if clipboard {
+            " ORDER BY a.stamp DESC,a.serial DESC,e.member"
+        } else if chapter.category == "conversation" {
+            " ORDER BY t.position,v.version DESC,e.stamp DESC,e.id,e.member"
         } else {
-            sql.push_str(&predicate);
-        }
-        sql.push_str(if conversations && chapter.as_ref().is_some_and(|c|c.recent) {
-            " ORDER BY coalesce(chat.pinned,k.pinned) DESC, coalesce(chat.used,k.used) DESC,"
-        } else if chapter.as_ref().is_some_and(|c|!c.recent) {
-            " ORDER BY coalesce(owner.created,r.created) DESC,"
-        } else {
-            " ORDER BY coalesce(timeline.pinned,k.pinned) DESC, coalesce(timeline.used,k.used) DESC,"
+            " ORDER BY v.version DESC,e.stamp DESC,e.id,e.member"
         });
-        sql.push_str("coalesce(owner.rowid,r.rowid) DESC,CASE WHEN r.kind<>'member' THEN v.version END DESC,e.stamp DESC,usage.serial DESC,e.member,e.id");
         let sql = CString::new(sql).map_err(|_| INVALID_ARGUMENT)?;
-        let mut seen = std::collections::HashSet::new();
-        self.0.query(&sql, &params, |row| {
+        let mut done = false;
+        let mut history_ocr = None;
+        let result = self.0.query(&sql, &params, |row| {
             check()?;
-            let identity = (parse_uuid(row.bytes(0)?)?, row.integer(1));
-            let group = if row.bytes(5)? == b"member" {
-                (parse_uuid(row.bytes(11)?)?, 0)
-            } else {
-                identity
-            };
-            if seen.contains(&group) {
-                return Ok(());
-            }
-            let event = row.bytes(2)?;
-            let event = if event.is_empty() {
-                None
-            } else {
-                Some(parse_uuid(event)?)
-            };
             let source = string(row, 3)?;
             let address = string(row, 4)?;
             if app
@@ -244,23 +461,13 @@ impl Catalog<'_> {
             {
                 return Ok(());
             }
-            let answer = row.bytes(7)?;
-            let answer = if answer.is_empty() {
-                None
-            } else {
-                Some(parse_uuid(answer)?)
-            };
-            let mut hit = Hit {
-                // Keep the exact answer as the processing target. Only the
-                // conversation chapter groups it under the enclosing chat.
-                owner: if conversations && answer.is_some() {
-                    parse_uuid(row.bytes(14)?)?
-                } else {
-                    group.0
-                },
+            let event = optional_id(row, 2)?;
+            let answer = optional_id(row, 7)?;
+            let hit = Hit {
+                owner,
                 target: if row.bytes(5)? == b"conversation" {
                     Target::Navigation {
-                        conversation: identity.0,
+                        conversation: owner,
                     }
                 } else {
                     Target::Content {
@@ -273,42 +480,64 @@ impl Catalog<'_> {
                 turn: answer,
                 member: event.map(|_| row.integer(10) as usize),
             };
-            if !needle.is_empty() {
-                let clipboard = row.bytes(5)? == b"member";
+            if needle.is_empty() {
+                done = !visit(hit)
+            } else {
+                let member = hit.reference();
                 let mut consider = |name: &str, text: &str, turn: Option<Uuid>| {
-                    if hit.field.is_none() && normalize(text).contains(&needle) {
-                        hit.field = Some(if answer.is_some() { "answer" } else { name }.to_owned());
-                        hit.turn = turn.or(answer);
-                        // Only literal original byte ranges are safe for highlighting.
-                        hit.range = text
-                            .find(query.text)
-                            .map(|start| start..start + query.text.len());
+                    if done {
+                        return;
+                    }
+                    let folded = normalize(text);
+                    let field = if answer.is_some() && name == "text" {
+                        "answer"
+                    } else {
+                        name
+                    };
+                    for range in match_ranges(text, &folded, &needle) {
+                        if !visit(Hit {
+                            field: Some(field.to_owned()),
+                            turn: turn.or(answer),
+                            range,
+                            ..hit
+                        }) {
+                            done = true;
+                            break;
+                        }
                     }
                 };
+                let version = row.integer(1);
                 if row.integer(8) == 0 {
-                    let body = if clipboard {
-                        row.bytes(13)?
-                    } else {
-                        row.bytes(6)?
-                    };
-                    project(body, |name, text, turn| {
-                        if name == "answer" || (answer.is_some() && name == "title") {
+                    let mut recognized = false;
+                    project(row.bytes(6)?, |name, text, turn| {
+                        if clipboard && name == "ocr" {
+                            recognized = true;
                             return;
                         }
-                        if clipboard {
-                            if !matches!(name, "tags" | "comment") {
-                                return;
-                            }
-                        } else if matches!(name, "text" | "filePaths") {
+                        if name == "answer"
+                            || clipboard && !matches!(name, "tags" | "comment")
+                            || version > 0 && matches!(name, "text" | "filePaths" | "title")
+                            || event.is_some() && matches!(name, "source" | "url")
+                        {
                             return;
                         }
                         consider(name, text, turn)
                     })?;
+                    if recognized {
+                        if history_ocr.is_none() {
+                            history_ocr = Some(self.history_ocr(owner)?);
+                        }
+                        if let Some(Some((reference, text))) = &history_ocr
+                            && Some(*reference) == member
+                        {
+                            consider("ocr", text, None);
+                        }
+                    }
                 }
-                if identity.1 > 0 {
+                if version > 0 {
                     versions::project_revision(
                         &string(row, 9)?,
-                        &parse(row.bytes(12)?)?,
+                        &parse(row.bytes(11)?)?,
                         |name, text| {
                             if !(answer.is_some() && name == "title") {
                                 consider(name, text, None)
@@ -318,12 +547,17 @@ impl Catalog<'_> {
                 }
                 consider("source", &source, None);
                 consider("url", &address, None);
-                if hit.field.is_none() {
-                    return Ok(());
-                }
             }
-            seen.insert(group);
-            visit(hit)
-        })
+            if done { Err(crate::CANCELLED) } else { Ok(()) }
+        });
+        if done { Ok(()) } else { result }
+    }
+}
+fn optional_id(row: &mut Row, col: i32) -> Result<Option<Uuid>> {
+    let bytes = row.bytes(col)?;
+    if bytes.is_empty() {
+        Ok(None)
+    } else {
+        parse_uuid(bytes).map(Some)
     }
 }

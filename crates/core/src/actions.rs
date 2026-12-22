@@ -59,25 +59,15 @@ pub struct Candidate {
     pub script: bool,
     pub enabled: bool,
     pub original: bool,
-    pub template_allowed: bool,
 }
 
 const FORMAT_JSON: Uuid = Uuid::from_u128(0x00000000_0000_4000_8000_000000000103);
 const COMPACT_JSON: Uuid = Uuid::from_u128(0x00000000_0000_4000_8000_000000000104);
 
-pub fn choices(
-    items: &[Candidate],
-    pinned: usize,
-    text: bool,
-    files: bool,
-    suggestion: Option<Uuid>,
-) -> (Layout, usize) {
+pub fn choices(items: &[Candidate], pinned: usize, suggestion: Option<Uuid>) -> (Layout, usize) {
     let mut result = Layout::default();
-    if files {
-        return (result, 0);
-    }
     let mut seen = HashSet::new();
-    if text && let Some(id) = suggestion {
+    if let Some(id) = suggestion {
         for wanted in [Some(id), (id == FORMAT_JSON).then_some(COMPACT_JSON)]
             .into_iter()
             .flatten()
@@ -92,12 +82,7 @@ pub fn choices(
     }
     let promoted = result.toolbar.len();
     for (i, item) in items.iter().enumerate() {
-        let accepts = if item.script {
-            text
-        } else {
-            item.template_allowed
-        };
-        if item.enabled && accepts && seen.insert((item.script, item.id)) {
+        if item.enabled && seen.insert((item.script, item.id)) {
             if i < pinned {
                 result.toolbar.push(i);
             } else {

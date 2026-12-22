@@ -3,6 +3,9 @@
 use super::*;
 mod editor;
 pub use editor::{Edit, EditorPort};
+pub(crate) mod transform;
+pub(crate) use transform::orient;
+pub use transform::{Orientation, Transform};
 
 pub(crate) fn checked_seal(
     pixels: &[u8],
@@ -132,9 +135,12 @@ impl Request {
         owner: std::rc::Rc<Tasks>,
         action: Builtin,
         input: &Selection,
-        caps: &Capabilities,
     ) -> Result<Self, Error> {
-        let admission = owner.admit_media(Uuid::new_v4(), action, input, caps)?;
+        let mut caps = owner.capabilities();
+        // An existing editor already owns this interaction. Opening another
+        // editor is never a prerequisite to finishing its own transaction.
+        caps.editor |= action == Builtin::EditImage;
+        let admission = owner.admit_media(Uuid::new_v4(), action, input, &caps)?;
         Ok(Self {
             owner,
             admission: Some(admission),
@@ -161,8 +167,12 @@ impl Request {
         let image = self.owner.published_render(result)?;
         self.settle(|admission| admission.finish_image(image))
     }
-    pub(crate) fn preview(self, pixels: Arc<[u8]>) -> Result<Selection, Error> {
-        self.settle(|admission| admission.publish_image(pixels, None))
+    pub(crate) fn pool(&self) -> transform::Pool {
+        let run = &self.authorization().0;
+        transform::Pool::new(&run.content, run.cancel.clone())
+    }
+    pub(crate) fn preview(self, image: transform::Encoded) -> Result<Selection, Error> {
+        self.settle(|admission| admission.publish_image(image))
     }
     fn settle(mut self, receipt: impl FnOnce(Admission) -> Completion) -> Result<Selection, Error> {
         let admission = self.admission.take().ok_or(Error::Stale)?;
@@ -188,12 +198,27 @@ impl Drop for Request {
 }
 
 pub(crate) fn rendered(live: &Live, item: &Selected) -> Result<Rendered, Error> {
+    render_with(live, item, None, &mut Vec::new())
+}
+
+pub(super) fn render_with(
+    live: &Live,
+    item: &Selected,
+    pool: Option<&transform::Pool>,
+    held: &mut Vec<transform::Allocation>,
+) -> Result<Rendered, Error> {
     if item.representation() != Representation::RenderedImage {
         return Err(Error::Invalid);
     }
     let reference = item.reference();
-    if item.retention() == Retention::Session {
+    if item.reference().version().is_none() {
         let frame = item.session_image().ok_or(Error::Missing)?;
+        if let Some(pool) = pool {
+            held.push(pool.reserve(frame.pixels.len())?);
+            if let Some(markup) = &frame.markup {
+                held.push(pool.reserve(markup.len())?)
+            }
+        }
         return Ok(Rendered {
             reference,
             pixels: frame.pixels.clone(),
@@ -231,13 +256,35 @@ pub(crate) fn rendered(live: &Live, item: &Selected) -> Result<Rendered, Error> 
                     Ok(())
                 })?;
             }
-            let bytes = db.original_for_paste(live.root(), digest, reserved)?;
-            Ok(bytes.map(|bytes| Rendered {
-                reference,
-                pixels: bytes.into(),
-                markup: revision.markup.map(Into::into),
-                ocr,
-            }))
+            if let Some(pool) = pool {
+                let result: Result<Rendered, Error> = (|| {
+                    if let Some(markup) = &revision.markup {
+                        held.push(pool.reserve(markup.len())?);
+                    }
+                    let (pixels, charge) = pool.load(|sink| {
+                        db.stream_original(live.root(), digest, reserved, sink)
+                            .map_err(Error::Storage)
+                    })?;
+                    held.push(charge);
+                    Ok(Rendered {
+                        reference,
+                        pixels,
+                        markup: revision.markup.map(Into::into),
+                        ocr,
+                    })
+                })();
+                Ok(Some(result))
+            } else {
+                let bytes = db.original_for_paste(live.root(), digest, reserved)?;
+                Ok(bytes.map(|bytes| {
+                    Ok(Rendered {
+                        reference,
+                        pixels: bytes.into(),
+                        markup: revision.markup.map(Into::into),
+                        ocr,
+                    })
+                }))
+            }
         })
         .map_err(|e| {
             if e == andthen_storage::VOLUME_STALE {
@@ -246,6 +293,6 @@ pub(crate) fn rendered(live: &Live, item: &Selected) -> Result<Rendered, Error> 
                 Error::Storage(e)
             }
         })?
-        .ok_or(Error::Missing)?;
+        .ok_or(Error::Missing)??;
     Ok(frame)
 }

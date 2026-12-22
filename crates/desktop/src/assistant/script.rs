@@ -574,11 +574,13 @@ impl Assistant {
         if d.actionable {
             controls = controls.child(
                 self.copy_pin(style::capsule(cx))
-                    .child(self.action(
-                        "note",
-                        IconName::NotebookPen,
-                        label("保存为笔记", "Save as note"),
-                    ))
+                    .when(!d.unsaved, |row| {
+                        row.child(self.action(
+                            "note",
+                            IconName::NotebookPen,
+                            label("保存为笔记", "Save as note"),
+                        ))
+                    })
                     .child(self.action(
                         "qr",
                         IconName::QrCode,

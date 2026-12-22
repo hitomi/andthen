@@ -6,7 +6,7 @@ use crate::{
         archive::validate_seal,
         monitor::{Monitor, NativeSnapshot},
     },
-    platform::Sequence,
+    platform::{ReadError, Sequence},
     workspace::DesktopWorkspace,
 };
 use andthen_core::content::RecognitionGrant;
@@ -49,6 +49,28 @@ pub struct Position {
 pub struct NativeRead {
     pub material: NativeSnapshot,
     pub positions: Vec<Position>,
+}
+
+/// The QR composer still owns its edit revision. A pin owns an independent
+/// first-frame receipt, even if the triggering window has gone away.
+pub enum ClipboardItem {
+    Qr(String),
+    Pin(crate::workspace::tasks::Subscription),
+}
+
+impl NativeRead {
+    pub(crate) fn verified(
+        mut self,
+        app: &Application,
+        generation: i64,
+    ) -> Result<(NativeSnapshot, RecognitionGrant), i32> {
+        let items = match &mut self.material {
+            NativeSnapshot::Group(group) => group.as_mut_slice(),
+            one => std::slice::from_mut(one),
+        };
+        let grant = app.verify_clipboard_read(generation, &self.positions, items)?;
+        Ok((self.material, grant))
+    }
 }
 
 impl Layout {
@@ -389,6 +411,72 @@ impl Application {
         Ok(grant)
     }
 
+    /// Both QR-or-pin shortcuts carry the sequence sampled at the gesture.
+    /// The device's asynchronous read and the subsequent decode can each be
+    /// overtaken by a newer copy or a workspace switch.
+    pub async fn open_clipboard_item(
+        &self,
+        expected: Sequence,
+        read: impl Future<Output = Result<NativeRead, ReadError>>,
+        sequence: impl Fn() -> Result<Sequence, ReadError>,
+    ) -> Result<ClipboardItem, ReadError> {
+        let input = self
+            .clipboard_preview(read.await?, expected, sequence()?)
+            .await?;
+        if !DesktopWorkspace::application().is_some_and(|app| std::ptr::eq(self, app.as_ref()))
+            || sequence()? != expected
+        {
+            return Err(ReadError::Changed);
+        }
+        let one = input.single().ok_or(ReadError::Unsupported)?;
+        if let Some(text) = one.text() {
+            return Ok(ClipboardItem::Qr(text.to_owned()));
+        }
+        self.pin_selection(input)
+            .map(ClipboardItem::Pin)
+            .map_err(|_| ReadError::Unsupported)
+    }
+
+    /// Explicit preview and hotkey reads share native evidence. Both generation
+    /// samples are taken by the device, outside the clipboard borrow.
+    async fn clipboard_preview(
+        &self,
+        read: NativeRead,
+        expected: Sequence,
+        current: Sequence,
+    ) -> Result<crate::content::Selection, ReadError> {
+        if expected != current {
+            return Err(ReadError::Changed);
+        }
+        let (material, grant) = read
+            .verified(self, expected.0 as i64)
+            .map_err(|_| ReadError::Unsupported)?;
+        if !matches!(
+            material,
+            NativeSnapshot::Image { .. } | NativeSnapshot::Text { .. }
+        ) {
+            return Err(ReadError::Unsupported);
+        }
+        self.preview_verified(material, grant)
+            .await
+            .map_err(|_| ReadError::Unsupported)
+    }
+
+    pub(in crate::input) async fn preview_verified(
+        &self,
+        material: NativeSnapshot,
+        grant: RecognitionGrant,
+    ) -> Result<crate::content::Selection, crate::workspace::tasks::Error> {
+        use crate::workspace::{jobs, tasks::Error};
+        let reader = self.tasks.reader()?;
+        let selection = jobs::runtime()
+            .ok_or(Error::Retired)?
+            .spawn_blocking(move || reader.preview(material, grant))
+            .await
+            .map_err(|_| Error::Retired)??;
+        self.tasks.bind(selection)
+    }
+
     /// The caller owns authorization, the journal decision and any paste
     /// continuation. This step only settles the write and hands off protection.
     pub fn write_clipboard(
@@ -528,6 +616,78 @@ mod tests {
                 positions,
             }
         }
+    }
+
+    #[test]
+    fn windows_preview_verifies_native_evidence_and_never_archives_the_frame() {
+        use crate::{content::media::transform::Pool, platform::ReadError, workspace::jobs};
+        let path = std::env::temp_dir().join(crate::library::new_record_id());
+        {
+            let storage = Live::open(&path, false, 4096).unwrap();
+            let owner = DesktopWorkspace::isolated(storage.clone());
+            let app = DesktopWorkspace::application().unwrap();
+            let _monitor = app.clipboard(14);
+            let baseline = storage.revision();
+            let board = Board {
+                layout: Layout::Windows,
+                writes: Cell::new(0),
+                incomplete: Cell::new(false),
+            };
+            let png = Pool::new(&Default::default(), Default::default())
+                .png(20, 10, png::ColorType::Rgba, |_, row| row.fill(128))
+                .unwrap();
+            let png = Arc::new(png.png.to_vec());
+            let picture = |masks| Item::Image {
+                data: png.clone(),
+                masks,
+                preview: |_| None,
+            };
+            let archived =
+                crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.5, 0., 0.2, 0.5)])
+                    .unwrap();
+            let source = [picture(Some(archived.clone()))];
+            let positions = board.layout.positions(&source).unwrap();
+            assert!(matches!(
+                app.write_clipboard(CopyIntent::issue(board.sequence()), &board, &source),
+                Write::Published { generation: 15, .. }
+            ));
+            drop(source);
+            let load = |positions, expected, current| {
+                jobs::runtime().unwrap().block_on(app.clipboard_preview(
+                    NativeRead {
+                        material: picture(None),
+                        positions,
+                    },
+                    Sequence(expected),
+                    Sequence(current),
+                ))
+            };
+            assert!(matches!(
+                load(positions.clone(), 15, 16),
+                Err(ReadError::Changed)
+            ));
+            assert!(load(vec![], 15, 15).is_err());
+            let mut wrong = positions.clone();
+            wrong[1].format = Format::BitmapV5;
+            assert!(load(wrong, 15, 15).is_err());
+            let selected = load(positions.clone(), 15, 15).unwrap();
+            let frame = selected.single().unwrap().session_image().unwrap();
+            assert_eq!(frame.pixels.as_ref(), png.as_slice());
+            assert_eq!(frame.markup.as_deref(), Some(archived.as_slice()));
+            let external = load(positions, 16, 16).unwrap();
+            assert!(
+                external
+                    .single()
+                    .unwrap()
+                    .session_image()
+                    .unwrap()
+                    .markup
+                    .is_none()
+            );
+            assert_eq!(storage.revision(), baseline);
+            drop(owner);
+        }
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

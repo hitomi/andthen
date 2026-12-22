@@ -2,8 +2,7 @@ use super::*;
 use crate::{
     content::Kind, content::Origin, content::Representation, content::Role, content::Selection,
     local::Library, operations::Builtin, operations::Capabilities, operations::Definition,
-    operations::Operand, operations::OperationId, operations::Product, workspace::Application,
-    workspace::jobs, workspace::tasks::State,
+    operations::OperationId, workspace::Application, workspace::jobs, workspace::tasks::State,
 };
 use andthen_storage::{archive::Snapshot, content::CommitFact, live::Live};
 use std::{
@@ -61,6 +60,155 @@ fn open(root: &Path) -> Library {
     Library::from_store(Live::open(root, true, 4096).unwrap()).unwrap()
 }
 
+#[test]
+fn interrupted_source_import_can_only_be_discarded_after_reopen_and_confirmation() {
+    interrupted_save(SourceSave::Import);
+}
+
+#[test]
+fn source_permissions_follow_selected_and_transformed_images_to_recovery() {
+    interrupted_save(SourceSave::Selected);
+    interrupted_save(SourceSave::Transformed);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SourceSave {
+    Import,
+    Selected,
+    Transformed,
+}
+
+fn interrupted_save(case: SourceSave) {
+    use crate::{content::Permission, input::incoming::Imported, workspace::tasks::Error};
+    let root = std::env::temp_dir().join(format!("andthen-interrupted-import-{}", Uuid::new_v4()));
+    let (_, mock) = Mock::setup();
+    let (key, generation) = {
+        let db = Live::open(&root, false, 4096).unwrap();
+        let app = Application::new(db.clone());
+        let source = app.authorize_import(Uuid::new_v4()).unwrap();
+        let save = OperationId::Builtin(Builtin::SaveSelected);
+        let image = picture(&app, 19);
+        let pixels = image
+            .single()
+            .unwrap()
+            .session_image()
+            .unwrap()
+            .pixels
+            .clone();
+        let protection =
+            crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.25, 0.125, 0.25, 0.25)])
+                .unwrap();
+        let incoming = if case == SourceSave::Selected {
+            app.begin_import(&source, Uuid::new_v4())
+        } else {
+            app.begin_persistent_import(&source, Uuid::new_v4())
+        }
+        .unwrap();
+        let cancel = incoming.cancellation();
+        let read = || {
+            Ok(Imported::Image {
+                pixels,
+                protection: Some(protection.into()),
+            })
+        };
+        // Leave room for one original. The failed write is either the
+        // import itself, an explicit save or a newly computed composite.
+        let occupied = root.join("Images-0002.sqlite");
+        if case != SourceSave::Transformed {
+            assert!(matches!(
+                dispatch(&app, picture(&app, 7), save),
+                State::Complete(_)
+            ));
+        }
+        fs::create_dir(&occupied).unwrap();
+        let key = if case == SourceSave::Import {
+            let Err(Error::ImportPending(key)) = incoming.read(read) else {
+                panic!("expected the second volume to be blocked")
+            };
+            key
+        } else {
+            let input = incoming.read(read).unwrap().selection(&app).unwrap();
+            assert!(input.single().unwrap().requires_grant(Permission::Save));
+            let action = if case == SourceSave::Selected {
+                save
+            } else {
+                OperationId::Native("grayscale")
+            };
+            assert!(matches!(
+                dispatch(&app, input, action),
+                State::PendingSave(_)
+            ));
+            let [key] = db.pending_publications().unwrap()[..] else {
+                panic!("expected one staged image batch")
+            };
+            key
+        };
+        fs::remove_dir(occupied).unwrap();
+        if case == SourceSave::Transformed {
+            cancel.cancel();
+        } else {
+            source.revoke_use(Permission::Save);
+        }
+        assert_eq!(db.pending_publications().unwrap(), [key]);
+        assert_eq!(
+            db.pending_batches().unwrap()[0].source_generation,
+            Some(db.generation())
+        );
+        if case != SourceSave::Import {
+            let queue = jobs::bind();
+            let ticket = app.tasks.pending()[0];
+            let retry = app.tasks.retry(ticket).unwrap().unwrap();
+            jobs::drive(queue.try_recv().unwrap()).unwrap();
+            jobs::shutdown();
+            assert!(matches!(
+                retry.snapshot().unwrap().state,
+                State::PendingSave(Error::Denied)
+            ));
+        }
+        let manager = &app.management;
+        manager.visibility(true, true);
+        run(manager.refresh(&mock, false));
+        run(manager.dispatch(&mock, "storage.recover", "", ""));
+        assert!(manager.snapshot().saves.is_empty());
+        assert_eq!(db.commit_fact(key), Ok(CommitFact::Uncommitted));
+        assert_eq!(app.tasks.pending().len(), 1);
+        (key, db.generation())
+    };
+    for attempt in 0..2 {
+        let library = open(&root);
+        let db = library.store();
+        let app = Application::new(db.clone());
+        let manager = &app.management;
+        manager.visibility(true, true);
+        run(manager.refresh(&mock, false));
+        let id = key.to_string();
+        let now = db.generation().to_string();
+        let view = manager.snapshot();
+        assert_eq!(view.saves.len(), 1);
+        assert!(view.saves[0].expired_source && view.saves[0].key == key);
+        assert!(app.tasks.pending().is_empty());
+        assert_eq!(counts(&db), [1]);
+        mock.take();
+        run(manager.dispatch(&mock, "storage.authorize", &id, &now));
+        run(manager.dispatch(&mock, "storage.discardSave", &id, &generation.to_string()));
+        assert!(mock.take().is_empty());
+        mock.approved.set(attempt == 1);
+        run(manager.dispatch(&mock, "storage.discardSave", &id, &now));
+        assert!(mock.take().iter().any(|request| matches!(request,
+            Request::Confirm { detail, destructive: true, .. } if detail.contains(&id))));
+        if attempt == 0 {
+            assert_eq!(db.commit_fact(key), Ok(CommitFact::Uncommitted));
+            assert_eq!(db.pending_publications().unwrap(), [key]);
+        } else {
+            assert_eq!(db.commit_fact(key), Ok(CommitFact::Retired));
+            assert!(manager.snapshot().saves.is_empty());
+            assert!(db.pending_publications().unwrap().is_empty());
+        }
+    }
+    assert_eq!(counts(&open(&root).store()), [1]);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Stop {
     Partial,
@@ -101,14 +249,12 @@ fn scenario(stop: Stop) {
                     ("双裁剪", "Crop pair"),
                     &[(Role::Primary, Representation::RenderedImage)],
                     &[Kind::Image, Kind::Text, Kind::Image],
-                    |items| {
-                        let [Operand::RenderedImage(image)] = items else {
-                            panic!()
-                        };
+                    |items, cx| {
+                        let image = items[0].image()?;
                         COMPUTED.fetch_add(1, Ordering::SeqCst);
                         Ok(vec![
                             image.crop(0, 0, 64, 64)?,
-                            Product::Text("cross-volume-label".into()),
+                            cx.text("cross-volume-label")?,
                             image.crop(64, 0, 64, 64)?,
                         ])
                     },

@@ -1,7 +1,7 @@
 //! A menu lease identifies one immutable, workspace-local revision.
 //! GPUI sees presentation rows and never needs to fetch a prompt or script.
 use super::*;
-use andthen_core::{ParameterKind, intelligence::CAPTURE_MENU};
+use andthen_core::ParameterKind;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -92,11 +92,26 @@ pub struct Button {
     pub choices: Vec<OptionLabel>,
 }
 
-#[derive(Deserialize, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize))]
+enum Surface {
+    #[default]
+    Text,
+    OcrText,
+    Image {
+        ocr: bool,
+    },
+    Capture,
+    Tips,
+    Scripts,
+}
+
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct Projection {
     pub lease: u64,
-    pub kind: u8,
-    pub suggestion: Option<Uuid>,
+    surface: Surface,
+    suggestion: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -130,28 +145,32 @@ impl Menu {
             .map(|&i| &self.items[i])
     }
     fn menu_for(&self, projection: Projection) -> (Vec<&MenuItem>, usize) {
-        let kind = projection.kind;
-        match kind {
-            8 => (self.items.iter().filter(|i| i.tip).take(2).collect(), 0),
-            10 => (self.items.iter().filter(|i| i.script).collect(), 0),
-            0..=CAPTURE_MENU => {
-                let text = kind & 1 != 0;
+        match projection.surface {
+            Surface::Tips => (self.items.iter().filter(|i| i.tip).take(2).collect(), 0),
+            Surface::Scripts => (self.items.iter().filter(|i| i.script).collect(), 0),
+            surface => {
+                let text = matches!(surface, Surface::Text | Surface::OcrText);
+                let ocr = matches!(
+                    surface,
+                    Surface::OcrText | Surface::Capture | Surface::Image { ocr: true }
+                );
                 let rows: Vec<_> = self.ordered().collect();
                 let candidates = rows
                     .iter()
                     .map(|item| actions::Candidate {
                         id: *item.id.as_bytes(),
                         script: item.script,
-                        enabled: item.enabled,
+                        enabled: item.definition.operation.preview_fields(
+                            text,
+                            usize::from(!text),
+                            ocr,
+                        ),
                         original: item.stock,
-                        template_allowed: item.allowed & (1 << kind) != 0,
                     })
                     .collect::<Vec<_>>();
                 let (layout, _) = actions::choices(
                     &candidates,
                     self.layout.toolbar.len(),
-                    text,
-                    false,
                     projection.suggestion,
                 );
                 let pinned = layout.toolbar.len();
@@ -165,7 +184,6 @@ impl Menu {
                     pinned,
                 )
             }
-            _ => (vec![], 0),
         }
     }
     fn chooser(&self, projection: Projection, english: bool) -> Vec<(String, String, bool)> {
@@ -258,7 +276,7 @@ impl Projection {
         let menu = crate::workspace::DesktopWorkspace::editor()?.menu()?;
         Some((
             Self {
-                kind: 8,
+                surface: Surface::Tips,
                 ..Self::default()
             },
             menu,
@@ -271,12 +289,15 @@ impl Projection {
     }
 
     pub fn capture() -> Self {
-        Self::preview_for(CAPTURE_MENU, None)
+        Self {
+            surface: Surface::Capture,
+            ..Self::text(None)
+        }
     }
 
     /// Resolve only against the menu that painted the screenshot toolbar.
     pub fn capture_template(self, index: usize, option: Option<usize>) -> Option<Selection> {
-        if self.kind != CAPTURE_MENU || self.lease != ACTIVE_MENU.get() {
+        if self.surface != Surface::Capture || self.lease != ACTIVE_MENU.get() {
             return None;
         }
         let menu = self.menu()?;
@@ -290,7 +311,6 @@ impl Projection {
         self,
         value: Option<&str>,
         input: &crate::content::Selection,
-        en: bool,
         preview: bool,
         current: impl FnOnce() -> bool,
     ) -> Option<Launch> {
@@ -298,28 +318,18 @@ impl Projection {
             return None;
         }
         use crate::{
-            ai::presenter, ai::session::LibraryInput, ai::session::Origin, operations::OperationId,
+            ai::presenter, ai::session::LibraryInput, ai::session::Origin,
             workspace::DesktopWorkspace,
         };
         let app = DesktopWorkspace::application()?;
-        let (template, arguments) = if let Some(value) = value {
+        if let Some(value) = value {
             let (script, selected) = self.selected(value)?;
-            let params = app.editor().invocation(script, &selected)?;
-            if script {
-                let revision = u64::from_str_radix(selected.revision.get(..16)?, 16).ok()?;
-                let choice = app.tasks.menu(input).into_iter().find(|choice| {
-                    choice.offer.id == OperationId::Script(selected.id)
-                        && choice.offer.revision == revision
-                })?;
-                return Some(Launch::Action(
-                    Box::new(choice),
-                    selected.overrides.unwrap_or_default(),
-                ));
-            }
-            (Some(selected.id), params.plan(false, en).ok()?)
-        } else {
-            (None, None)
-        };
+            let choice = selected.resolve(&app, script, input)?;
+            return Some(Launch::Action(
+                Box::new(choice),
+                selected.overrides.unwrap_or_default(),
+            ));
+        }
         let selection = app.tasks.bind(input.clone()).ok()?;
         let origin = if preview {
             Origin::Clipboard
@@ -330,7 +340,7 @@ impl Projection {
             .conversations
             .stage(LibraryInput::selected(selection, origin)?);
         let (tx, rx) = async_channel::bounded(1);
-        if !presenter::open_observed(ticket, template, arguments, template.is_none(), tx) {
+        if !presenter::open_observed(ticket, None, None, true, tx) {
             app.conversations.take_images(ticket);
             return None;
         }
@@ -347,11 +357,23 @@ impl Projection {
         };
         menu.chooser(projection, english)
     }
-    pub(crate) fn preview_for(kind: u8, suggestion: Option<Uuid>) -> Self {
+    pub(crate) fn text(suggestion: Option<Uuid>) -> Self {
         Self {
             lease: ACTIVE_MENU.get(),
-            kind,
+            surface: Surface::Text,
             suggestion,
+        }
+    }
+    pub(crate) fn ocr_text() -> Self {
+        Self {
+            surface: Surface::OcrText,
+            ..Self::text(None)
+        }
+    }
+    pub(crate) fn image(ocr: bool) -> Self {
+        Self {
+            surface: Surface::Image { ocr },
+            ..Self::text(None)
         }
     }
     pub(crate) fn width(self, english: bool) -> f64 {
@@ -373,7 +395,7 @@ impl Projection {
     pub(crate) fn active_scripts() -> Self {
         Self {
             lease: ACTIVE_MENU.get(),
-            kind: 10,
+            surface: Surface::Scripts,
             suggestion: None,
         }
     }
@@ -523,7 +545,7 @@ mod tests {
         let lease = install_menu(&editor);
         let text = Projection {
             lease,
-            kind: 1,
+            surface: Surface::Text,
             suggestion: None,
         };
         let buttons = text.buttons(true);
@@ -536,14 +558,20 @@ mod tests {
         assert!(menu.pick(text, 3, "0").is_none());
         assert!(menu.pick(text, 3, "0:3").is_none());
         assert!(menu.pick(text, 3, "1:1").is_none());
-        let tip = Projection { kind: 8, ..text };
+        let tip = Projection {
+            surface: Surface::Tips,
+            ..text
+        };
         assert_eq!(tip.chooser(true).len(), 2);
         assert_eq!(
             menu.pick(tip, 5, &tip.chooser(true)[0].0).unwrap().id,
             pick.id
         );
         assert!(menu.pick(tip, 5, "another revision").is_none());
-        let picture = Projection { kind: 2, ..text };
+        let picture = Projection {
+            surface: Surface::Image { ocr: false },
+            ..text
+        };
         assert!(picture.buttons(false).iter().all(|item| !item.script));
         assert!(
             !picture

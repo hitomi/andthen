@@ -46,18 +46,16 @@ fn original_json_tools_are_suggested_once_even_across_the_toolbar_boundary() {
         script: true,
         enabled: true,
         original: true,
-        template_allowed: false,
     };
     let mut items = [
         Candidate {
             script: false,
-            template_allowed: true,
             ..script(format)
         },
         script(compact),
         script(format),
     ];
-    let (result, promoted) = choices(&items, 2, true, false, Some(format));
+    let (result, promoted) = choices(&items, 2, Some(format));
     assert_eq!(promoted, 2);
     assert_eq!(
         result,
@@ -69,7 +67,7 @@ fn original_json_tools_are_suggested_once_even_across_the_toolbar_boundary() {
     items[2].original = false;
     items[1].enabled = false;
     assert_eq!(
-        choices(&items, 2, true, false, Some(format)),
+        choices(&items, 2, Some(format)),
         (
             Layout {
                 toolbar: vec![0],
@@ -78,17 +76,16 @@ fn original_json_tools_are_suggested_once_even_across_the_toolbar_boundary() {
             0
         )
     );
+    items[2].enabled = false;
     assert_eq!(
-        choices(&items, 2, false, false, Some(format)).0,
+        choices(&items, 2, Some(format)).0,
         Layout {
             toolbar: vec![0],
             other: vec![]
         }
     );
-    assert_eq!(
-        choices(&items, 2, true, true, Some(format)).0,
-        Layout::default()
-    );
+    items[0].enabled = false;
+    assert_eq!(choices(&items, 2, Some(format)).0, Layout::default());
 }
 
 #[test]

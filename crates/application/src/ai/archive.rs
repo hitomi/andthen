@@ -73,8 +73,6 @@ pub(super) struct Turn {
     #[serde(skip)]
     pub(super) recovery: Option<TurnRecovery>,
     #[serde(skip)]
-    pub(super) positions: Vec<usize>,
-    #[serde(skip)]
     pub(super) inputs: Option<andthen_core::content::Selection>,
     #[serde(default)]
     pub(super) definition: u64,
@@ -347,7 +345,6 @@ impl Journal {
                 status: row.status.label().to_owned(),
             });
             turns.push(ChatTurn {
-                positions: &row.positions,
                 request: serde_json::to_vec(&(
                     row.definition,
                     &row.id,
@@ -690,7 +687,6 @@ impl Session {
         if confirmed {
             let last = Arc::make_mut(terminal.turns.last_mut().ok_or(DAMAGED)?);
             last.inputs = None;
-            last.positions.clear();
             terminal.publish(
                 self,
                 TurnId {

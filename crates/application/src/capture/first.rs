@@ -256,87 +256,194 @@ impl FirstFrame {
         let id = self.id;
         let key = self.key;
         let reader = owner.tasks.reader().map_err(|_| STALE)?;
-        let receipt = jobs::runtime()
+        let (settled, receipt) = jobs::runtime()
             .ok_or(STALE)?
             .spawn_blocking(move || {
-                let reference = ContentRef::new(id, 1).map_err(|_| STALE)?;
-                let ident = id.to_string().to_uppercase();
-                let (baseline, changed) = match store.output_state(key, 0)? {
-                    OutputState::Pending => {
-                        if !auth.valid() {
-                            return Err(STALE);
-                        }
-                        let details = match details {
-                            Some(d) => d,
-                            None => {
-                                let frame = crate::local::decode(&pixels).map_err(|_| STALE)?;
-                                Details {
-                                    title: String::new(),
-                                    dimensions: format!(
-                                        "{} × {} px",
-                                        frame.width(),
-                                        frame.height()
-                                    ),
-                                    thumbnail: |_| None,
-                                }
+                let receipt = (|| {
+                    let reference = ContentRef::new(id, 1).map_err(|_| STALE)?;
+                    let ident = id.to_string().to_uppercase();
+                    let (baseline, changed) = match store.output_state(key, 0)? {
+                        OutputState::Pending => {
+                            if !auth.valid() {
+                                return Err(STALE);
                             }
-                        };
-                        let thumbnail = prepared_thumbnail
-                            .or_else(|| (details.thumbnail)(&pixels).map(Arc::from));
-                        let mut render = Render::import(
-                            ident.clone(),
-                            details.title,
-                            details.dimensions,
-                            &pixels,
-                            thumbnail.as_deref().unwrap_or_default(),
-                        );
-                        render.origin = if take.is_some() {
-                            Origin::Snapshot
-                        } else {
-                            Origin::Screenshot
-                        };
-                        render.details.source = source;
-                        render.thumbnail = thumbnail.as_deref();
-                        let item =
-                            render.publish_authorized(&store, Some(key), take, || auth.valid())?;
-                        (item.baseline, item.changed)
+                            let details = match details {
+                                Some(d) => d,
+                                None => {
+                                    let frame = crate::local::decode(&pixels).map_err(|_| STALE)?;
+                                    Details {
+                                        title: String::new(),
+                                        dimensions: format!(
+                                            "{} × {} px",
+                                            frame.width(),
+                                            frame.height()
+                                        ),
+                                        thumbnail: |_| None,
+                                    }
+                                }
+                            };
+                            let thumbnail = prepared_thumbnail
+                                .or_else(|| (details.thumbnail)(&pixels).map(Arc::from));
+                            let mut render = Render::import(
+                                ident.clone(),
+                                details.title,
+                                details.dimensions,
+                                &pixels,
+                                thumbnail.as_deref().unwrap_or_default(),
+                            );
+                            render.origin = if take.is_some() {
+                                Origin::Snapshot
+                            } else {
+                                Origin::Screenshot
+                            };
+                            render.details.source = source;
+                            render.thumbnail = thumbnail.as_deref();
+                            let item =
+                                render
+                                    .publish_authorized(&store, Some(key), take, || auth.valid())?;
+                            (item.baseline, item.changed)
+                        }
+                        OutputState::Available(r) if r == reference => {
+                            let digest = andthen_storage::media::Layers::new(&pixels, &pixels)?
+                                .image()
+                                .to_string();
+                            (
+                                Baseline {
+                                    version: 1,
+                                    source,
+                                    image: Some(digest.clone()),
+                                    original: Some(digest),
+                                },
+                                false,
+                            )
+                        }
+                        _ => return Err(STALE),
+                    };
+                    baseline.verify(&store, &ident, None)?;
+                    if store.output_state(key, 0)? != OutputState::Available(reference) {
+                        return Err(STALE);
                     }
-                    OutputState::Available(r) if r == reference => {
-                        let digest = andthen_storage::media::Layers::new(&pixels, &pixels)?
-                            .image()
-                            .to_string();
-                        (
-                            Baseline {
-                                version: 1,
-                                source,
-                                image: Some(digest.clone()),
-                                original: Some(digest),
-                            },
-                            false,
-                        )
-                    }
-                    _ => return Err(STALE),
-                };
-                baseline.verify(&store, &ident, None)?;
-                if store.output_state(key, 0)? != OutputState::Available(reference) {
-                    return Err(STALE);
-                }
-                let selection = reader.select(reference, None, None).map_err(|_| STALE)?;
-                Ok(FirstReceipt {
-                    baseline,
-                    selection,
-                    changed,
-                })
+                    let selection = reader.select(reference, None, None).map_err(|_| STALE)?;
+                    Ok(FirstReceipt {
+                        baseline,
+                        selection,
+                        changed,
+                    })
+                })();
+                // The first save is final even when the receipt can no longer
+                // authorize an edit. Only an unresolved fact stays pending.
+                let settled = receipt.is_ok()
+                    || matches!(
+                        store.commit_fact(key),
+                        Ok(andthen_storage::content::CommitFact::Committed
+                            | andthen_storage::content::CommitFact::Retired)
+                    );
+                (settled, receipt)
             })
             .await
-            .map_err(|_| STALE)??;
+            .map_err(|_| STALE)?;
+        if settled {
+            owner.tasks.captures.0.borrow_mut().remove(&key);
+        }
+        let receipt = receipt?;
         if receipt.changed
             && let Some(library) = crate::workspace::DesktopWorkspace::library()
         {
             library.notify_commit()
         }
         let _ = self.ready.set(receipt.clone());
-        owner.tasks.captures.0.borrow_mut().remove(&key);
         Ok(receipt)
     }
+}
+
+pub(crate) static REPAIR: crate::workspace::tasks::runtime::Actions =
+    crate::workspace::tasks::runtime::Actions {
+        label: (
+            "截图尚未保存。重试不会重复复制。",
+            "Retry saving the capture without copying it again.",
+        ),
+        retry: Some(|owner, item, _| {
+            owner
+                .captures
+                .repair(item.key, item.token, false)
+                .map(|()| None)
+        }),
+        abandon: Some(|owner, item| owner.captures.repair(item.key, item.token, true)),
+        folder: false,
+    };
+impl Captures {
+    pub(crate) fn append_pending(
+        &self,
+        owner: &crate::workspace::tasks::Tasks,
+        out: &mut Vec<crate::workspace::tasks::Pending>,
+    ) {
+        out.extend(
+            self.pending().into_iter().map(|(key, token)| {
+                crate::workspace::tasks::Pending::new(owner, key, token, &REPAIR)
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lost_first_receipt_settles_even_after_newer_revision_or_removal() {
+    use crate::workspace::DesktopWorkspace;
+    let image = |value: u8| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([value, 32, 142, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    {
+        let live = andthen_storage::live::Live::open(&root, false, 1 << 28).unwrap();
+        let _desktop = DesktopWorkspace::isolated(live.clone());
+        let app = DesktopWorkspace::application().unwrap();
+        let _queue = jobs::bind();
+        for remove in [true, false] {
+            let pixels = image(10);
+            let task = app.accept_capture(pixels.clone().into(), None).unwrap();
+            assert!(app.tasks.captures.blocks_close());
+            let id = task.id.to_string().to_uppercase();
+            let render = Render::import(
+                id.clone(),
+                "Original".into(),
+                "16 × 12 px".into(),
+                &pixels,
+                b"preview",
+            );
+            let receipt = render
+                .publish_authorized(&live, Some(task.key), None, || true)
+                .unwrap();
+            if remove {
+                live.publish_record(false, |repo| repo.remove(std::slice::from_ref(&id)))
+                    .unwrap();
+            } else {
+                let changed = image(35);
+                let mut edit = Render::import(
+                    id.clone(),
+                    "Edit".into(),
+                    "16 × 12 px".into(),
+                    &changed,
+                    b"preview",
+                );
+                edit.details.baseline = Some(receipt.baseline);
+                edit.publish(&live).unwrap();
+            }
+            let generation = live.revision();
+            for _ in 0..2 {
+                assert!(jobs::runtime().unwrap().block_on(task.ensure()).is_err());
+                assert!(!app.tasks.captures.blocks_close());
+                assert_eq!(live.revision(), generation);
+                assert_eq!(
+                    live.read(|db, _| db.current(task.id)).unwrap(),
+                    (!remove).then(|| ContentRef::new(task.id, 2).unwrap())
+                );
+            }
+        }
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

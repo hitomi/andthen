@@ -201,6 +201,9 @@ pub(crate) fn leave_library() -> bool {
     true
 }
 
+#[cfg(any(windows, test))]
+pub(crate) mod windows;
+
 #[cfg(windows)]
 fn remaining(exclude: Option<gpui::WindowId>) -> bool {
     shell::remaining(exclude) || crate::overlay::remaining(exclude)
@@ -208,14 +211,14 @@ fn remaining(exclude: Option<gpui::WindowId>) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn before_close(id: gpui::WindowId, cx: &mut gpui::App) -> bool {
-    if platform::tray::active() || DesktopWorkspace::generation().is_none() || remaining(Some(id)) {
-        return true;
+    match windows::close_window(platform::tray::active(), || remaining(Some(id))) {
+        windows::Close::Stay => true,
+        windows::Close::Denied => false,
+        windows::Close::Quit => {
+            cx.defer(|cx| cx.quit());
+            true
+        }
     }
-    if !DesktopWorkspace::should_terminate() {
-        return false;
-    }
-    cx.defer(|cx| cx.quit());
-    true
 }
 
 // Programmatic dismissal (e.g. completing a pin editor) does not call
@@ -223,18 +226,13 @@ pub(crate) fn before_close(id: gpui::WindowId, cx: &mut gpui::App) -> bool {
 #[cfg(windows)]
 pub(crate) fn watch_windows(cx: &mut gpui::App) {
     cx.on_window_closed(|cx, _| {
-        cx.defer(|cx| {
-            if !platform::tray::active()
-                && DesktopWorkspace::generation().is_some()
-                && !remaining(None)
-            {
-                if DesktopWorkspace::should_terminate() {
-                    cx.quit();
-                } else {
-                    shell::show("library", true, cx);
-                }
-            }
-        });
+        cx.defer(
+            |cx| match windows::close_window(platform::tray::active(), || remaining(None)) {
+                windows::Close::Stay => {}
+                windows::Close::Quit => cx.quit(),
+                windows::Close::Denied => shell::show("library", true, cx),
+            },
+        );
     })
     .detach();
 }

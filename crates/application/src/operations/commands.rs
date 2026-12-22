@@ -57,6 +57,14 @@ impl Tasks {
     pub fn menu(&self, selection: &Selection) -> Vec<Choice> {
         self.offers(selection, self.capabilities_for(selection))
     }
+    pub fn preflight_choice(&self, choice: &Choice, values: &HashMap<String, String>) -> Status {
+        let caps = self.capabilities_for(&choice.selection)(&choice.definition.operation);
+        match self.bind_choice(choice, &choice.selection, values, &caps) {
+            Ok(_) => Status::Ready,
+            Err(Error::Rejected(status)) => status,
+            Err(_) => Status::Forbidden(Reason::Stale),
+        }
+    }
     pub fn invoke(
         self: &Rc<Self>,
         intent: Uuid,
@@ -78,9 +86,6 @@ impl Tasks {
         }
         if !choice.applies_to(&choice.selection) {
             return Err(Error::Stale);
-        }
-        if choice.uses().is_none() {
-            return Err(Error::Rejected(choice.offer.status.clone()));
         }
         let caps = self.capabilities_for(&choice.selection)(&choice.definition.operation);
         match self.submit(intent, choice, choice.selection.clone(), values, &caps)? {
@@ -107,62 +112,47 @@ impl Tasks {
             }
         }
     }
-    pub fn resume(self: &Rc<Self>, item: Pending) -> Result<Option<Subscription>, Error> {
-        self.resume_at(item, None)
-    }
-    pub fn resume_at(
-        self: &Rc<Self>,
-        item: Pending,
-        folder: Option<crate::delivery::ExportFolder>,
-    ) -> Result<Option<Subscription>, Error> {
-        if item.needs_folder() != folder.is_some() {
-            return Err(Error::Denied);
-        }
-        match item.kind() {
-            PendingKind::Delivery(Delivery::Export) => {
-                let batch = self.retry_delivery(item, &self.capabilities())?;
-                self.export_batch(batch, folder.ok_or(Error::Denied)?)?;
-                Ok(None)
-            }
-            PendingKind::Delivery(Delivery::Pin) => {
-                let batch = self.retry_delivery(item, &self.capabilities())?;
-                self.pin_batch(batch)?;
-                Ok(None)
-            }
-            PendingKind::Delivery(Delivery::Copy) => {
-                if self.devices.get().is_none() {
-                    return Err(Error::Denied);
-                }
-                let batch = self.retry_delivery(item, &self.capabilities())?;
-                self.copy_batch(batch)?;
-                Ok(None)
-            }
-            _ => self.retry(item),
-        }
-    }
     pub(crate) fn generate(
         self: &Rc<Self>,
         mut session: Admission,
-        render: impl FnOnce(&Admission) -> Result<(Arc<[u8]>, Option<f64>), Error> + Send + 'static,
+        render: impl FnOnce(
+            &Admission,
+            &media::transform::Pool,
+        ) -> Result<(media::transform::Encoded, Option<f64>), Error>
+        + Send
+        + 'static,
     ) -> Result<(), Error> {
         let owner = self.clone();
         let rt = jobs::runtime().ok_or(Error::Retired)?;
         jobs::task(async move {
             if let Ok(done) = rt
                 .spawn_blocking(move || {
-                    let rendered = session.0.verify().and_then(|_| render(&session)).and_then(
-                        |(pixels, time)| {
-                            media::checked_seal(&pixels, None)?;
-                            Ok((pixels, time))
-                        },
-                    );
+                    let pool =
+                        media::transform::Pool::new(&session.0.content, session.0.cancel.clone());
+                    let rendered = session.0.verify().and_then(|binding| {
+                        let _handler = session.0.content.enter_handler()?;
+                        let [item] = binding.selection().items() else {
+                            return Err(Error::Invalid);
+                        };
+                        if !TEXT.contains(&item.representation())
+                            && item.representation() != Representation::Video
+                        {
+                            return Err(Error::Denied);
+                        }
+                        let _loan = session
+                            .0
+                            .content
+                            .reserve_pixels(item.text().map_or(0, str::len))?;
+                        render(&session, &pool)
+                    });
                     match rendered {
-                        Ok((pixels, time)) => {
+                        Ok((encoded, time)) => {
+                            let pixels = encoded.png;
                             session.0.frame_seconds = time;
                             session.0.evaluate(
                                 None,
                                 Some(vec![processors::Produced::Image {
-                                    input: None,
+                                    input: processors::PixelSource::New,
                                     seal: None,
                                     pixels,
                                 }]),

@@ -58,10 +58,6 @@ pub(crate) fn note_result(status: i32, w: &mut Window, cx: &mut App) {
     w.push_notification(notice, cx);
 }
 
-pub(crate) fn show_conversation(id: uuid::Uuid, _cx: &mut App) {
-    crate::platform::show_conversation(id);
-}
-
 pub(crate) fn refresh(cx: &mut App) {
     use andthen_application::workspace::DesktopWorkspace;
     if crate::shell::library_window().is_none() {
@@ -229,6 +225,9 @@ pub(super) struct Snapshot {
     strip: strip::StripSnapshot,
     input: Option<andthen_application::pages::delivery::ActiveSource>,
     hits: Vec<andthen_application::pages::delivery::ActiveSource>,
+    match_status: Option<(bool, bool)>,
+    navigation_matches: Vec<andthen_application::pages::Hit>,
+    searchable: bool,
     sheet: batch::Snapshot,
 }
 
@@ -562,6 +561,14 @@ impl Library {
         {
             self.search
                 .update(cx, |field, cx| field.set_value(next.query.clone(), w, cx));
+        }
+        if !changed
+            && let Some(rows) = next.rows.as_ref()
+            && let Some(first) = rows.first()
+            && !self.rows.iter().any(|old| old.id == first.id)
+        {
+            self.scroll = ScrollHandle::new();
+            self.preferred_column = None;
         }
         self.install_rows(next.rows.take(), cx);
         // Unrelated status, thumbnail and AI updates share the same text.
@@ -1004,7 +1011,8 @@ impl Render for Library {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(18.))
+                    // Keep pending notices clear of the selection and match controls.
+                    .top(px(58.))
                     .left(px(16.))
                     .right(px(16.))
                     .flex()

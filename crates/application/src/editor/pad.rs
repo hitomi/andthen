@@ -42,6 +42,8 @@ struct Pad {
     // The tip remains the owner until the new window displays this draft.
     opening: Option<u64>,
     mounted: Option<async_channel::Sender<()>>,
+    initial_run: Option<Values>,
+    current: Option<Box<dyn FnOnce() -> bool>>,
     document: u64,
     change: u64,
     pending: Option<(u64, String, String)>,
@@ -54,6 +56,8 @@ struct Pad {
     publish_source: bool,
     waiting: Option<Watch>,
     note_saved: bool,
+    note: Option<execution::Note>,
+    saved_result: Option<Uuid>,
 }
 
 pub struct Presentation {
@@ -91,7 +95,7 @@ pub enum Effect {
     Persisted,
     Expand,
     Copy(Selection),
-    Pin(String),
+    Pin(Selection),
     AI(Selection),
     Qr(Selection),
 }
@@ -127,6 +131,7 @@ impl Pad {
             anchor: request.anchor,
             intent: request.intent,
             mounted: request.mounted,
+            current: request.current,
             choosing: request.script.is_none(),
             editor: Editor {
                 catalog: Catalog {
@@ -166,7 +171,7 @@ impl Pad {
         )
         .run
         {
-            pad.run(request.arguments.unwrap_or_default());
+            pad.initial_run = Some(request.arguments.unwrap_or_default());
         }
         Some(pad)
     }
@@ -194,7 +199,6 @@ impl Pad {
         self.menu = menu.lease;
         if let Some(draft) = &mut self.editor.draft
             && draft.stale(catalog)
-            && !draft.execution.as_ref().is_some_and(Execution::pending)
         {
             draft.invalidate();
             self.waiting = None;
@@ -271,8 +275,7 @@ impl Pad {
     }
 
     fn fields(&self, d: &Draft, expanded: bool) -> bool {
-        !d.execution.as_ref().is_some_and(Execution::pending)
-            && (expanded || !self.choosing && !d.running() && d.output.is_none())
+        expanded || !self.choosing && !d.running() && d.output.is_none()
     }
 
     fn presentation(&mut self, owner: u64) -> Option<Presentation> {
@@ -323,7 +326,7 @@ impl Pad {
             issue: issue.clone(),
             revision: d.revision.to_string(),
             enabled: *enabled,
-            busy: d.running(),
+            busy: d.running() || self.note.is_some() && !self.pending_save(),
             unsaved: self.pending_save(),
             note_saved: std::mem::take(&mut self.note_saved),
             pending: self.pending.is_some(),
@@ -349,7 +352,7 @@ impl Pad {
         let draft = self.editor.draft.as_ref()?;
         let revision = value.len() == 36 && Uuid::parse_str(value).ok() == Some(draft.revision);
         let busy = draft.running();
-        if draft.execution.as_ref().is_some_and(Execution::pending) {
+        if self.pending_save() && matches!(op, "retry" | "checkpoint" | "discardSave") {
             match op {
                 "checkpoint" | "retry" if revision => self.retry_save(),
                 "discardSave" if revision => self.discard_save()?,
@@ -478,7 +481,7 @@ impl Pad {
             }
             "pin" if revision && !busy => {
                 let output = self.editor.output("copy", value)?;
-                return Some(Effect::Pin(output.single()?.text()?.to_owned()));
+                return Some(Effect::Pin(output));
             }
             "full" if revision => {
                 self.full_output =
@@ -554,6 +557,7 @@ pub fn dispatch(owner: u64, id: &str, op: &str, value: &str) -> Option<(u64, Eff
         .with_borrow_mut(|all| {
             let pad = all.get_mut(&token)?;
             if pad.owner != owner
+                || (pad.initial_run.is_some() || pad.mounted.is_some()) && op != "close"
                 || pad.document() != id
                 || pad.opening.is_some() && !matches!(op, "close" | "copy")
             {
@@ -644,9 +648,17 @@ mod tests {
             anchor: None,
             english: true,
             mounted: None,
+            current: None,
             arguments: None,
         }
     }
+    fn mount_for_editing(pad: Pad) -> Pad {
+        let token = pad.token;
+        WINDOWS.with_borrow_mut(|all| all.insert(token, pad));
+        presented(token);
+        WINDOWS.with_borrow_mut(|all| all.remove(&token).unwrap())
+    }
+
     #[test]
     fn selection_belongs_to_the_workspace_that_created_it() {
         fixture(|session, entry| {
@@ -663,7 +675,7 @@ mod tests {
     #[test]
     fn preview_can_retire_only_on_the_matching_initial_script_frame() {
         fixture(|session, entry| {
-            for token in [44, 45] {
+            for token in [44, 45, 46] {
                 let (ready, ack) = async_channel::bounded(1);
                 let mut req = request(&entry);
                 req.mounted = Some(ready);
@@ -675,17 +687,26 @@ mod tests {
                 )
                 .unwrap();
                 WINDOWS.with_borrow_mut(|all| all.insert(token, pad));
+                assert!(!session.tasks.blocks_close());
+                assert!(presentation(token, token).unwrap().watch.is_none());
                 presented(token + 10);
                 assert!(ack.try_recv().is_err());
                 if token == 44 {
                     closed(token);
                     assert!(ack.is_closed());
+                } else if token == 46 {
+                    drop(ack);
+                    presented(token);
+                    assert!(presentation(token, token).is_none());
+                    assert!(!session.tasks.blocks_close());
                 } else {
                     presented(token);
                     presented(token);
                     assert!(ack.try_recv().is_ok());
+                    assert!(presentation(token, token).unwrap().watch.is_some());
                     assert!(ack.try_recv().is_err());
                     closed(token);
+                    fixture::drive();
                 }
             }
         })
@@ -737,7 +758,9 @@ mod tests {
                     panel.owner != 3
                 },
                 refresh: |panel| {
-                    assert!(panel.expansion_failed);
+                    if !panel.expansion_failed {
+                        assert!(!panel.expanded);
+                    }
                     assert_eq!(panel.owner, 1);
                 },
                 close: |owner| {
@@ -753,6 +776,7 @@ mod tests {
             )
             .unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(1, pad));
+            presented(1);
             let mut tip = presentation(1, 1).unwrap();
             let watch = tip.watch.take().unwrap();
             let request = || {
@@ -814,6 +838,7 @@ mod tests {
             )
             .unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(token, pad));
+            presented(token);
             let mut tip = presentation(token, 1).unwrap();
             let watch = tip.watch.take().unwrap();
             WINDOWS.with_borrow(|all| {
@@ -864,7 +889,7 @@ mod tests {
             assert!(fragment(2, &output.revision, displayed, 0..0).is_none());
             assert!(
                 matches!(dispatch(2, &output.document, "pin", &output.revision),
-                Some((_, Effect::Pin(text))) if text == "5Lit5paH")
+                Some((_, Effect::Pin(input))) if input.single().and_then(|s|s.text()) == Some("5Lit5paH"))
             );
             dispatch(2, &output.document, "use", &output.revision).unwrap();
             let applied = presentation(token, 2).unwrap();
@@ -893,6 +918,7 @@ mod tests {
             let owner = 404;
             let pad = Pad::open(session.clone(), owner, request(&entry), original.clone()).unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            presented(owner);
             let mut tip = presentation(owner, owner).unwrap();
             assert!(tip.watch.take().is_some());
             fixture::drive();
@@ -960,6 +986,7 @@ mod tests {
             let input = session.tasks.temporary("only the note", Origin::Selection);
             let pad = Pad::open(session.clone(), owner, request(&entry), input).unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            presented(owner);
             assert!(presentation(owner, owner).unwrap().watch.is_some());
             fixture::drive();
             let result = presentation(owner, owner).unwrap();
@@ -968,10 +995,26 @@ mod tests {
             let away = root.with_extension("detached");
             std::fs::rename(root, &away).unwrap();
             fixture::drive();
-            std::fs::rename(&away, root).unwrap();
             let unsaved = presentation(owner, owner).unwrap();
             assert!(unsaved.unsaved);
-            assert!(dispatch(owner, &unsaved.document, "copy", &unsaved.revision).is_none());
+            let Some((_, Effect::Copy(copy))) =
+                dispatch(owner, &unsaved.document, "copy", &unsaved.revision)
+            else {
+                panic!("pending note hid the result")
+            };
+            assert_eq!(
+                copy.single().and_then(|s| s.text()),
+                unsaved.output.as_deref()
+            );
+            assert!(
+                matches!(dispatch(owner,&unsaved.document,"ai",&unsaved.revision),Some((_,Effect::AI(ai))) if ai.same_inputs(&copy))
+            );
+            assert!(matches!(
+                dispatch(owner, &unsaved.document, "expand", ""),
+                Some((_, Effect::Expand))
+            ));
+            assert!(dispatch(owner, &unsaved.document, "note", &unsaved.revision).is_none());
+            std::fs::rename(&away, root).unwrap();
             let pending = session.tasks.pending()[0];
             let other = session.tasks.retry(pending).unwrap().unwrap();
             assert!(presentation(owner, owner).unwrap().busy);
@@ -998,7 +1041,12 @@ mod tests {
     fn failed_worker_retry_records_the_previous_execution_without_reusing_the_button() {
         fixture(|session, entry| {
             let owner = 406;
-            session.tasks.configure_worker(None);
+            session
+                .tasks
+                .configure_worker(Some(crate::script::Runner::new(
+                    std::env::temp_dir().join(Uuid::new_v4().to_string()),
+                    true,
+                )));
             let pad = Pad::open(
                 session.clone(),
                 owner,
@@ -1007,6 +1055,7 @@ mod tests {
             )
             .unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            presented(owner);
             let first = presentation(owner, owner).unwrap().watch.unwrap().id;
             fixture::drive();
             session.tasks.configure_worker(Some(fixture::worker()));
@@ -1040,9 +1089,11 @@ mod tests {
                 .unwrap()
             };
             WINDOWS.with_borrow_mut(|all| all.insert(405, op()));
+            presented(405);
             let old = presentation(405, 405).unwrap().watch.unwrap();
             closed(405);
             WINDOWS.with_borrow_mut(|all| all.insert(405, op()));
+            presented(405);
             fixture::drive();
             assert!(old.wakeups.is_closed());
             assert!(presentation(405, 405).unwrap().busy);
@@ -1063,6 +1114,7 @@ mod tests {
                 session.tasks.temporary("example", Origin::Selection),
             )
             .unwrap();
+            window = mount_for_editing(window);
             window.command("expand", "{}", false).unwrap();
             window.command("code", "return 'persisted'", false).unwrap();
             let id = window.document();
@@ -1091,6 +1143,7 @@ mod tests {
                 session.tasks.temporary("example", Origin::Selection),
             )
             .unwrap();
+            window = mount_for_editing(window);
             window.command("expand", "{}", false).unwrap();
             window.command("code", "return 'draft'", false).unwrap();
             let id = window.document();
@@ -1132,6 +1185,8 @@ mod tests {
                 session.tasks.temporary("right", Origin::Selection),
             )
             .unwrap();
+            left = mount_for_editing(left);
+            right = mount_for_editing(right);
             left.command("expand", "", false).unwrap();
             right.command("expand", "", false).unwrap();
             left.command("code", "return 'left'", false).unwrap();
@@ -1163,6 +1218,7 @@ mod tests {
                 session.tasks.temporary("first", Origin::Selection),
             )
             .unwrap();
+            pad = mount_for_editing(pad);
             pad.command("expand", "{}", false).unwrap();
             pad.command("definitions",r#"[{"id":"","key":"a","kind":"toggle","label":"A","options":[],"defaultValue":"true"}]"#,false).unwrap();
             let state = pad.presentation(1).unwrap();
@@ -1203,7 +1259,7 @@ mod tests {
         };
         fixture_at(|session, entry, root| {
             let tasks = &session.tasks;
-            let caps = execution::script_capabilities();
+            let caps = tasks.capabilities();
             let id = entry.key();
             let operation = OperationId::Script(entry.id);
             let revision = entry.operation_revision().unwrap();

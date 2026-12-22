@@ -138,6 +138,16 @@ pub(super) fn owner(token: u64) -> Option<(AnyWindowHandle, WeakEntity<Quick>)> 
 }
 
 #[cfg(feature = "operation-probe")]
+pub(crate) fn probe_copy_window(group: bool) -> Option<(u64, AnyWindowHandle)> {
+    LIVE.with_borrow(|live| {
+        // A group opens Peek and can change the selected member in-place.
+        // Observe the surface lifetime independently of that member.
+        let view = if group { &live.palette } else { &live.toolbar }.as_ref()?;
+        Some((view.id, view.owner.as_ref()?.0))
+    })
+}
+
+#[cfg(feature = "operation-probe")]
 pub(crate) fn operation_panel(
     window: AnyWindowHandle,
     cx: &App,

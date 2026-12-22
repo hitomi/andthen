@@ -280,9 +280,7 @@ impl Ready {
         en: bool,
         write: impl FnOnce(&Output) -> crate::input::output::Write,
     ) -> Result<crate::input::output::Receipt, String> {
-        use crate::{
-            operations::Builtin, operations::Capabilities, operations::OperationId, workspace::jobs,
-        };
+        use crate::{operations::Builtin, workspace::jobs};
         let stale = || issue(STALE, en);
         let app = DesktopWorkspace::application().ok_or_else(stale)?;
         let current = || {
@@ -297,21 +295,10 @@ impl Ready {
         }
         let input = self.copy_input.as_ref().ok_or_else(stale)?;
         let history = app.tasks.history_access();
-        let caps = Capabilities {
-            clipboard_write: true,
-            ..Default::default()
-        };
-        let choice = app
-            .tasks
-            .available(input, &caps)
-            .into_iter()
-            .find(|choice| choice.offer.id == OperationId::Builtin(Builtin::Copy))
-            .ok_or_else(stale)?;
         let batch = app
             .tasks
-            .begin_delivery(Uuid::new_v4(), &choice, input.clone(), &caps)
+            .reserve_clipboard(Uuid::new_v4(), Builtin::Copy, input.clone())
             .map_err(|e| e.message(en))?;
-        app.tasks.release(batch.id());
         let transfer = jobs::runtime()
             .ok_or_else(stale)?
             .spawn_blocking(move || batch.prepare(0))

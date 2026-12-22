@@ -57,9 +57,26 @@ impl Library {
 
     /// Clipboard input. Files and screenshots use the shared importer and
     /// the editor's document transaction respectively.
-    pub(super) fn publish(&self, input: ClipboardContent) -> Result<Saved> {
-        let bytes = match input {
-            ClipboardContent::Text(text) if !text.is_empty() => {
+    #[cfg(test)]
+    fn publish(&self, input: ClipboardContent) -> Result<Saved> {
+        use crate::input::monitor::NativeSnapshot;
+        self.publish_snapshot(match input {
+            ClipboardContent::Text(text) => NativeSnapshot::plain(text),
+            ClipboardContent::Png(bytes) => NativeSnapshot::Image {
+                data: bytes.into(),
+                masks: None,
+                preview: |_| None,
+            },
+        })
+    }
+
+    pub(super) fn publish_snapshot(
+        &self,
+        input: crate::input::monitor::NativeSnapshot,
+    ) -> Result<Saved> {
+        use crate::input::monitor::NativeSnapshot;
+        let (bytes, masks) = match input {
+            NativeSnapshot::Text { text, .. } if !text.is_empty() => {
                 return Content {
                     text: &text,
                     ..Default::default()
@@ -68,12 +85,13 @@ impl Library {
                 .map(|id| Saved { id, scan: None })
                 .map_err(Into::into);
             }
-            ClipboardContent::Png(bytes) => bytes,
+            NativeSnapshot::Image { data, masks, .. } => (data, masks),
             _ => return Err(Error::Invalid),
         };
         let (dimensions, thumbnail) = preview(&decode(&bytes)?)?;
         let id = Content {
             image: Some(&bytes),
+            masks: masks.as_deref(),
             thumbnail: Some(&thumbnail),
             details: Details {
                 dimensions: Some(dimensions),

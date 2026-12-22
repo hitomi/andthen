@@ -54,6 +54,7 @@ impl ReadIntent {
 pub enum Recovery {
     RetryCopy,
     RetryPin,
+    RetryBoth,
     ExportPng,
 }
 
@@ -93,6 +94,33 @@ impl Edit {
         self.report_commit(Outcome::Edited, revision, 0, None);
     }
 
+    pub(super) fn double_click(
+        &self,
+        mode: crate::preferences::tools::DoubleClick,
+        revision: i64,
+    ) -> Option<Action> {
+        use crate::preferences::tools::DoubleClick;
+        let state = self.ledger.borrow().state.get();
+        let action = match (mode, state.save_only) {
+            (DoubleClick::Copy, false) => Action::Copy,
+            (DoubleClick::Copy, true) => Action::Save,
+            (DoubleClick::PinAndCopy, false) => Action::PinAndCopy,
+            (DoubleClick::PinAndCopy, true) | (DoubleClick::Pin, _) => Action::Pin,
+        };
+        if state.copy_unknown == Some(revision) && state.retry.is_none() {
+            return None;
+        }
+        if let Some((retry, _)) = state.retry.filter(|(_, at)| *at == revision) {
+            return match retry {
+                Retry::Copy if state.save_only => Some(Action::Save),
+                Retry::Copy => Some(Action::RetryCopy),
+                Retry::Pin => Some(Action::RetryPin),
+                Retry::Both if state.save_only => Some(Action::RetryPin),
+                Retry::Both => Some(Action::RetryBoth),
+            };
+        }
+        Some(action)
+    }
     pub(super) fn requested(&self, command: u8) -> Option<Action> {
         match command {
             CONFIRM => Some(if self.copied_text() {
@@ -156,6 +184,7 @@ impl Edit {
         match state.retry.filter(|(_, at)| *at == current) {
             Some((Retry::Copy, _)) => Some(Recovery::RetryCopy),
             Some((Retry::Pin, _)) => Some(Recovery::RetryPin),
+            Some((Retry::Both, _)) => Some(Recovery::RetryBoth),
             None => state.export_only.then_some(Recovery::ExportPng),
         }
     }
@@ -227,7 +256,13 @@ impl Ledger {
         ticket: u64,
         image: Option<PreparedPin>,
     ) -> bool {
-        let retryable = matches!(outcome, Outcome::CopyFailed | Outcome::PinFailed);
+        let retryable = matches!(
+            outcome,
+            Outcome::CopyFailed
+                | Outcome::PinFailed
+                | Outcome::BothFailed
+                | Outcome::PinFailedCopyUnknown
+        );
         let submitted = if ticket == 0 {
             if retryable {
                 return false;
@@ -241,8 +276,12 @@ impl Ledger {
                 return false;
             }
             if retryable && image.is_none()
-                || matches!(outcome, Outcome::CopyFailed) && !action.output().copy_after
-                || matches!(outcome, Outcome::PinFailed) && !action.output().pin
+                || matches!(outcome, Outcome::CopyFailed | Outcome::BothFailed)
+                    && !action.output().copy_after
+                || matches!(
+                    outcome,
+                    Outcome::PinFailed | Outcome::BothFailed | Outcome::PinFailedCopyUnknown
+                ) && !action.output().pin
             {
                 return false;
             }
@@ -280,6 +319,45 @@ mod tests {
         let prepared = PreparedPin::from_capture(&frame, uuid::Uuid::new_v4(), None).unwrap();
         let reference = Arc::downgrade(prepared.composite());
         (prepared, reference)
+    }
+
+    #[test]
+    fn double_click_preserves_copied_text_and_unknown_delivery() {
+        use crate::preferences::tools::DoubleClick::*;
+        for (mode, plain, protected) in [
+            (Copy, Action::Copy, Action::Save),
+            (PinAndCopy, Action::PinAndCopy, Action::Pin),
+            (Pin, Action::Pin, Action::Pin),
+        ] {
+            let edit = Edit::default();
+            let intent = edit.read_intent();
+            assert_eq!(edit.double_click(mode, 4), Some(plain));
+            assert_eq!(edit.requested(CONFIRM), Some(Action::Copy));
+            intent.copied();
+            assert_eq!(edit.double_click(mode, 4), Some(protected));
+            assert_eq!(edit.requested(CONFIRM), Some(Action::Save));
+            assert_eq!(Edit::default().double_click(mode, 4), Some(plain));
+        }
+        for (result, retry) in [
+            (Outcome::BothFailed, Some(Action::RetryBoth)),
+            (Outcome::CopyFailed, Some(Action::RetryCopy)),
+            (Outcome::PinFailed, Some(Action::RetryPin)),
+            (Outcome::PinFailedCopyUnknown, Some(Action::RetryPin)),
+            (Outcome::CopyUnknown, None),
+        ] {
+            let mut edit = Edit::default();
+            let plan = edit.begin(Action::PinAndCopy, 4, 4).unwrap();
+            assert!(edit.report_commit(result, 4, plan.ticket, Some(pixels().0)));
+            assert_eq!(edit.double_click(PinAndCopy, 4), retry);
+            if let Some(action) = retry {
+                assert!(action.output().verify_receipt);
+                assert!(!action.output().persist);
+                assert_eq!(edit.begin(action, 4, 4).unwrap().action, action as u8);
+            }
+            edit.changed(5);
+            assert_eq!(edit.double_click(PinAndCopy, 5), Some(Action::PinAndCopy));
+            assert_eq!(edit.recovery(4), None);
+        }
     }
 
     #[test]

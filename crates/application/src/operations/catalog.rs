@@ -9,7 +9,26 @@ mod tests;
 
 pub type Arguments = HashMap<String, script::Argument>;
 
+fn single_argument(arguments: &Arguments) -> Result<&str, Error> {
+    if arguments.len() != 1 {
+        return Err(Error::Invalid);
+    }
+    match arguments.values().next() {
+        Some(script::Argument::Text(value)) => Ok(value),
+        Some(script::Argument::Toggle(value)) => Ok(if *value { "true" } else { "false" }),
+        None => Err(Error::Invalid),
+    }
+}
+
+fn texts<'a>(items: &[Input<'a>]) -> Result<Vec<&'a str>, Error> {
+    items.iter().map(Input::text).collect()
+}
+
+type ListTransform = fn(&[&str], &str, &Context<'_>) -> Result<Vec<Product>, Error>;
+
 pub struct Context<'a> {
+    pub(crate) pool: &'a Arc<media::transform::Pool>,
+    pub(crate) generator: Option<&'a Arc<media::transform::Pool>>,
     pub(crate) cancellation: &'a Cancellation,
 }
 impl Context<'_> {
@@ -18,9 +37,9 @@ impl Context<'_> {
     }
 }
 
-pub type Processor = fn(&[Operand<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error>;
+pub type Processor = fn(&[Input<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error>;
 type Handler =
-    dyn Fn(&[Operand<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error> + Send + Sync;
+    dyn Fn(&[Input<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error> + Send + Sync;
 pub(crate) type Start = fn(&std::rc::Rc<Tasks>, Admission) -> Result<(), Error>;
 #[derive(Clone)]
 pub(crate) enum Implementation {
@@ -50,7 +69,7 @@ impl Definition {
     fn native(
         operation: Operation,
         label: (&str, &'static str),
-        handler: impl Fn(&[Operand<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error>
+        handler: impl Fn(&[Input<'_>], &Arguments, &Context<'_>) -> Result<Vec<Product>, Error>
         + Send
         + Sync
         + 'static,
@@ -60,7 +79,7 @@ impl Definition {
             || operation.purpose() != UsePurpose::Transform
             || label.0.trim().is_empty()
             || label.1.trim().is_empty()
-            || !valid_shape(operation.shape(), operation.outputs())
+            || !valid_shape(operation.shape())
             || !matches!(
                 operation.outputs(),
                 Outputs::Content(Kind::Text | Kind::Image, _) | Outputs::Ordered(_)
@@ -96,17 +115,60 @@ impl Definition {
         revision: u64,
         label: (&str, &'static str),
         outputs: Quantity,
-        handler: fn(&str) -> Result<Vec<String>, Error>,
+        handler: fn(&str, &Context<'_>) -> Result<Vec<Product>, Error>,
     ) -> Result<Self, Error> {
         let operation = Operation::text_transform(key, revision, outputs).ok_or(Error::Invalid)?;
-        Self::native(operation, label, move |items, _, _| {
-            let [Operand::Text(text)] = items else {
+        Self::native(operation, label, move |items, _, cx| {
+            let [item] = items else {
                 return Err(Error::Invalid);
             };
-            Ok(handler(text)?
-                .into_iter()
-                .map(|s| Product::Text(s.into()))
-                .collect())
+            handler(item.text()?, cx)
+        })
+    }
+
+    /// A single text input and one validated field. The directory handles
+    /// argument binding and the same material limits as other text operations.
+    pub fn parameterized_text(
+        key: &'static str,
+        revision: u64,
+        label: (&str, &'static str),
+        outputs: Quantity,
+        field: ActionParameter,
+        handler: fn(&str, &str, &Context<'_>) -> Result<Vec<Product>, Error>,
+    ) -> Result<Self, Error> {
+        let operation = Operation::text_transform(key, revision, outputs)
+            .ok_or(Error::Invalid)?
+            .with_parameters(vec![field])
+            .with_limit(media::transform::TEXT_LIMIT);
+        Self::native(operation, label, move |items, args, cx| {
+            let [item] = items else {
+                return Err(Error::Invalid);
+            };
+            handler(item.text()?, single_argument(args)?, cx)
+        })
+    }
+
+    /// Items are in the user's chosen order, including repeats.
+    pub fn parameterized_text_list(
+        key: &'static str,
+        revision: u64,
+        label: (&str, &'static str),
+        inputs: Quantity,
+        outputs: Quantity,
+        field: ActionParameter,
+        handler: ListTransform,
+    ) -> Result<Self, Error> {
+        let operation = Operation::new(
+            OperationId::Native(key),
+            revision,
+            Shape::List(inputs, TEXT),
+            Outputs::Content(Kind::Text, outputs),
+            UsePurpose::Transform,
+        )
+        .with_parameters(vec![field])
+        .with_limit(media::transform::TEXT_LIMIT);
+        Self::native(operation, label, move |items, args, cx| {
+            handler(&texts(items)?, single_argument(args)?, cx)
         })
     }
 
@@ -116,7 +178,7 @@ impl Definition {
         label: (&str, &'static str),
         inputs: &'static [(Role, Representation)],
         outputs: &'static [Kind],
-        handler: fn(&[Operand<'_>]) -> Result<Vec<Product>, Error>,
+        handler: fn(&[Input<'_>], &Context<'_>) -> Result<Vec<Product>, Error>,
     ) -> Result<Self, Error> {
         let operation = Operation::new(
             OperationId::Native(key),
@@ -125,7 +187,7 @@ impl Definition {
             Outputs::Ordered(outputs),
             UsePurpose::Transform,
         );
-        Self::native(operation, label, move |items, _, _| handler(items))
+        Self::native(operation, label, move |items, _, cx| handler(items, cx))
     }
 
     pub fn script(
@@ -179,34 +241,14 @@ impl Definition {
     }
 }
 
-fn valid_shape(shape: Shape, outputs: Outputs) -> bool {
-    let needs_image = match outputs {
-        Outputs::Content(Kind::Image, _) => true,
-        Outputs::Ordered(kinds) => kinds.contains(&Kind::Image),
-        _ => false,
-    };
-    let supported = |rep| {
-        matches!(
-            rep,
-            Representation::PlainText
-                | Representation::FilePaths
-                | Representation::RenderedImage
-                | Representation::OcrText
-        )
-    };
+fn valid_shape(shape: Shape) -> bool {
+    let supported = |rep| rep == Representation::RenderedImage || TEXT.contains(&rep);
     let ordered = |ports: &[(Role, Representation)]| {
         ports.iter().any(|(role, _)| *role == Role::Primary)
             && ports.iter().all(|(_, r)| supported(*r))
-            && (!needs_image
-                || ports
-                    .iter()
-                    .any(|(_, r)| *r == Representation::RenderedImage))
     };
     match shape {
-        Shape::List(_, reps) => {
-            reps.iter().copied().all(supported)
-                && (!needs_image || reps.contains(&Representation::RenderedImage))
-        }
+        Shape::List(_, reps) => reps.iter().copied().all(supported),
         Shape::Ordered(ports) => ordered(ports),
         Shape::Alternatives(variants) => variants.iter().all(|v| ordered(v)),
     }
@@ -226,8 +268,12 @@ pub struct Choice {
     pub(crate) definition: Arc<Definition>,
     trial: Option<Trial>,
     alternative: Option<usize>,
+    ai_model: Option<Uuid>,
 }
 impl Choice {
+    pub fn can_configure(&self) -> bool {
+        matches!(self.offer.status, Status::Ready | Status::Parameters(_))
+    }
     pub fn needs_folder(&self) -> bool {
         matches!(
             self.definition.implementation,
@@ -295,7 +341,7 @@ impl Binding {
     }
     pub(crate) fn authorized_slot(&self, index: usize) -> Result<&Selected, Error> {
         let item = self.materials.items().get(index).ok_or(Error::Invalid)?;
-        if !item.valid() {
+        if !item.allows(self.operation().purpose().permission()) {
             return Err(Error::Stale);
         }
         Ok(item)
@@ -313,32 +359,26 @@ impl Binding {
 
     pub(crate) fn compute(
         &self,
-        items: &[Operand<'_>],
+        items: &[Input<'_>],
         runner: Option<&Runner>,
-        cancel: &Cancellation,
+        context: &Context<'_>,
     ) -> Result<Vec<Product>, Error> {
         match &self.definition.implementation {
-            Implementation::Native(handler) => handler(
-                items,
-                &self.arguments,
-                &Context {
-                    cancellation: cancel,
-                },
-            ),
+            Implementation::Native(handler) => handler(items, &self.arguments, context),
             Implementation::Script(code) => {
-                let [Operand::Text(text)] = items else {
+                let [item] = items else {
                     return Err(Error::Invalid);
                 };
                 let runner = runner.ok_or(Error::Invalid)?;
                 let job = crate::script::Job {
                     code,
-                    text,
+                    text: item.text()?,
                     arguments: &self.arguments,
                 };
                 let output = runner
-                    .execute(job, cancel)
+                    .execute(job, context.cancellation)
                     .map_err(|e| Error::Script(e.message(runner.english)))?;
-                Ok(vec![Product::Text(output.into())])
+                Ok(vec![context.text(output)?])
             }
             Implementation::Save | Implementation::Interactive(_) | Implementation::Delivery(_) => {
                 Err(Error::Invalid)
@@ -482,15 +522,16 @@ impl Tasks {
         };
         directory
             .iter()
-            .map(|definition| Choice {
-                offer: definition.operation.offer(
-                    selection,
-                    &writes.effective(&capabilities(&definition.operation)),
-                ),
-                selection: selection.clone(),
-                definition: definition.clone(),
-                trial: None,
-                alternative: None,
+            .map(|definition| {
+                let caps = writes.effective(&capabilities(&definition.operation));
+                Choice {
+                    offer: definition.operation.offer(selection, &caps),
+                    selection: selection.clone(),
+                    definition: definition.clone(),
+                    trial: None,
+                    alternative: None,
+                    ai_model: caps.ai_model,
+                }
             })
             .flat_map(Choice::candidates)
             .collect()
@@ -558,6 +599,7 @@ impl Tasks {
             selection: selection.clone(),
             trial: Some(trial),
             alternative: None,
+            ai_model: None,
         })
     }
 
@@ -569,7 +611,7 @@ impl Tasks {
         caps: &Capabilities,
     ) -> Result<Binding, Error> {
         self.check_open()?;
-        if !self.content.owns(selection) || !choice.selection.same_instance(selection) {
+        if !self.content.owns(selection) || !choice.applies_to(selection) {
             return Err(Error::Stale);
         }
         let definition = &choice.definition;
@@ -587,19 +629,24 @@ impl Tasks {
             return Err(Error::Stale);
         }
         let caps = self.writes.snapshot().effective(caps);
+        if op.purpose() == UsePurpose::Ai && choice.ai_model != caps.ai_model {
+            return Err(Error::Stale);
+        }
         let plans = op
             .plans_with_arguments(selection, &caps, values)
             .map_err(Error::Rejected)?;
-        let plan = plans
-            .into_iter()
-            .nth(choice.alternative.unwrap_or_default())
-            .filter(|p| {
-                Some(p) == choice.offer.plans.first()
-                    || (op.template_body().is_some()
-                        && !values.is_empty()
-                        && choice.alternative.is_none())
-            })
-            .ok_or(Error::Stale)?;
+        let plan =
+            if op.template_body().is_some() && choice.alternative.is_none() && plans.len() == 1 {
+                // Explicit arguments can change the used fields even when the
+                // default branch had no executable plan.
+                plans.into_iter().next().ok_or(Error::Stale)?
+            } else {
+                // The display index may have moved. Compare the exact meaning.
+                plans
+                    .into_iter()
+                    .find(|plan| Some(plan) == choice.offer.plans.first())
+                    .ok_or(Error::Stale)?
+            };
         Self::project_binding(definition, selection, values, plan)
     }
 
@@ -659,13 +706,18 @@ impl Tasks {
                 }
                 Ok(source
                     .clone()
-                    .represent(slot.representation)?
+                    .restrict(slot.representation)?
                     .with_role(slot.role))
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let sources = plan
+            .uses
+            .iter()
+            .map(|slot| selection.source_position(slot.position))
+            .collect();
         Ok(Binding {
             definition: definition.clone(),
-            materials: Selection::new(projected)?,
+            materials: Selection::bound(projected, sources)?,
             plan,
             arguments,
         })

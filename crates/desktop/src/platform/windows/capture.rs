@@ -244,7 +244,7 @@ use andthen_application::{
     workspace::DesktopWorkspace,
 };
 use andthen_core::{Point, Rect};
-use gpui::{AnyWindowHandle, AsyncApp, RenderImage};
+use gpui::{AsyncApp, RenderImage};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 thread_local! {
@@ -383,13 +383,7 @@ fn refreeze() {
         launch(Mode::LayoutChanged, Deadline::LayoutChanged, &cx)
     }
 }
-pub(super) fn open(
-    screen: Screen,
-    _owner: AnyWindowHandle,
-    repeat: bool,
-    pressed: Instant,
-    cx: &AsyncApp,
-) {
+pub(super) fn open(screen: Screen, repeat: bool, pressed: Instant, cx: &AsyncApp) {
     if focus() {
         return;
     }
@@ -414,6 +408,7 @@ fn option() -> bool {
 }
 fn launch(mode: Mode, deadline: Deadline, cx: &AsyncApp) {
     let (Some(scene), Some(app)) = (scene(), DesktopWorkspace::application()) else {
+        report(label("截图尚未就绪，请重试。", "Capture is not ready. Try again.").into());
         return;
     };
     // SAFETY: sample borrowed foreground HWND for focus restoration only.
@@ -426,6 +421,13 @@ fn launch(mode: Mode, deadline: Deadline, cx: &AsyncApp) {
         option(),
         crate::pin::managed::window_ids(false),
     ) else {
+        report(
+            label(
+                "无法开始截图，请重试。",
+                "Could not start capture. Try again.",
+            )
+            .into(),
+        );
         return;
     };
     RETURN_TO.set(prev);

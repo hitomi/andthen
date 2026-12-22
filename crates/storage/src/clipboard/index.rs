@@ -1,5 +1,5 @@
 //! One query plan for paging and destructive snapshots. A menu opens a
-//! read-only snapshot for the fast first page and releases it after indexing.
+//! read-only snapshot for the fast first page and releases it on close.
 use super::*;
 use crate::{
     catalog,
@@ -8,17 +8,6 @@ use crate::{
     media::hex,
 };
 use sha2::{Digest, Sha256};
-use std::ffi::CStr;
-
-pub(super) const RECENT: &CStr =
-    c"SELECT r.id,k.used,r.rowid FROM ranking k CROSS JOIN records r ON r.id=k.item
-             WHERE k.pinned IS NULL AND r.kind='clipboard'
-             UNION ALL
-             SELECT r.id,k.used,r.rowid FROM ranking k CROSS JOIN records r ON r.id=k.item
-             WHERE k.pinned IS NOT NULL AND r.kind='clipboard'
-             ORDER BY 2 DESC,3 DESC LIMIT ?";
-pub(super) const ORDER:&CStr=c"SELECT r.id FROM records r JOIN ranking k ON k.item=r.id WHERE r.kind='clipboard' ORDER BY k.used DESC,r.rowid DESC";
-
 #[derive(PartialEq, Debug)]
 pub struct Entry {
     pub id: [u8; 16],
@@ -58,25 +47,54 @@ pub struct Order(Connection);
 // SAFETY: order owns a dedicated read-only connection. The single owner
 // moves it from the first-page thread to the worker, never shared access.
 unsafe impl Send for Order {}
+#[derive(Clone, Copy, Default)]
+pub enum Position {
+    #[default]
+    Start,
+    At([u8; 16]),
+    After([u8; 16]),
+    Before([u8; 16]),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observation {
+    pub entry: [u8; 16],
+    pub event: [u8; 16],
+}
+
 impl Order {
-    pub fn open(root: &std::path::Path, limit: i64) -> Result<(Self, Vec<[u8; 16]>)> {
+    pub fn open(root: &std::path::Path) -> Result<Self> {
         let conn = Connection::open(&root.join("AndThen.sqlite"), File::Catalog, Mode::Read)
             .map_err(|e| e.code)?;
         conn.0.run(c"BEGIN", &[])?;
-        let mut rows = vec![];
-        conn.0.query(RECENT, &[Value::Integer(limit)], |row| {
-            rows.push(id(row)?);
-            Ok(())
-        })?;
-        Ok((Order(conn), rows))
+        // BEGIN is deferred. Acquire the WAL read mark before handing this
+        // order to the UI, even for an empty or a single-page menu.
+        conn.0
+            .scalar(c"SELECT EXISTS(SELECT 1 FROM ranking)", &[])?;
+        Ok(Self(conn))
     }
-    pub fn all(self) -> Result<Vec<[u8; 16]>> {
-        let mut rows = vec![];
-        self.0.0.query(ORDER, &[], |row| {
-            rows.push(id(row)?);
-            Ok(())
-        })?;
-        Ok(rows)
+    pub fn page(&self, needle: &str, position: Position, limit: usize) -> Result<Vec<Observation>> {
+        Catalog(&self.0.0).clipboard_page(needle, "all", false, position, limit)
+    }
+    pub fn count(&self, excluded: [u8; 16]) -> Result<usize> {
+        let id = crate::content::key(uuid::Uuid::from_bytes(excluded));
+        Ok(self.0.0.scalar(
+            c"SELECT count(*) FROM records r WHERE r.kind='clipboard' AND r.id<>?
+              AND EXISTS(SELECT 1 FROM history_fields h WHERE h.entry=r.id)",
+            &[Text(&id)],
+        )? as usize)
+    }
+    pub fn at(&self, excluded: [u8; 16], offset: usize) -> Result<Observation> {
+        Catalog(&self.0.0)
+            .observations(
+                "",
+                "all",
+                false,
+                Position::Start,
+                1,
+                Some((excluded, offset)),
+            )?
+            .pop()
+            .ok_or(crate::VOLUME_STALE)
     }
 }
 
@@ -99,47 +117,97 @@ type ClipboardMatch = ([u8; 16], Option<Vec<u8>>);
 impl Catalog<'_> {
     /// Freeze the matching observation alongside the entry. The caller
     /// must not fetch the latest event a second time when it hydrates a page.
-    pub fn clipboard_hits(
+    pub fn clipboard_page(
         &self,
         needle: &str,
         category: &str,
         history: bool,
-    ) -> Result<Vec<([u8; 16], [u8; 16])>> {
+        position: Position,
+        limit: usize,
+    ) -> Result<Vec<Observation>> {
+        self.observations(needle, category, history, position, limit, None)
+    }
+    fn observations(
+        &self,
+        needle: &str,
+        category: &str,
+        history: bool,
+        position: Position,
+        limit: usize,
+        peek: Option<([u8; 16], usize)>,
+    ) -> Result<Vec<Observation>> {
+        if !matches!(category, "all" | "favorites" | "text" | "image" | "files") || limit == 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut params = vec![Text(category), Blob(needle.as_bytes())];
+        let mut sql = String::from(
+            "SELECT r.id,
+            (SELECT h.event FROM history_fields h WHERE h.entry=r.id
+              AND (?1 IN ('all','favorites') OR h.kind=?1)
+              AND (length(?2)=0 OR instr(h.fields,?2)>0 OR instr(h.provenance,?2)>0)
+              ORDER BY h.stamp DESC,h.serial DESC LIMIT 1) AS matched
+            FROM ranking k CROSS JOIN records r ON r.id=k.item
+            WHERE r.kind='clipboard' AND matched IS NOT NULL",
+        );
+        if category == "favorites" {
+            sql.push_str(" AND json_extract(CAST(r.body AS TEXT),'$.favorite')=1");
+        }
+        let columns = if history {
+            "ifnull(k.pinned,-1e300),k.used,r.rowid"
+        } else {
+            "k.used,r.rowid"
+        };
+        let backwards = matches!(position, Position::Before(_));
+        let key;
+        if let Position::At(id) | Position::After(id) | Position::Before(id) = position {
+            let op = match position {
+                Position::At(_) => "<=",
+                Position::Before(_) => ">",
+                _ => "<",
+            };
+            key = crate::content::key(uuid::Uuid::from_bytes(id));
+            sql.push_str(&format!(" AND ({columns}) {op} (SELECT {columns} FROM records r JOIN ranking k ON k.item=r.id WHERE r.id=?)"));
+            params.push(Text(&key));
+        }
+        let excluded;
+        let mut offset = 0;
+        if let Some((id, n)) = peek {
+            excluded = crate::content::key(uuid::Uuid::from_bytes(id));
+            sql.push_str(" AND r.id<>?");
+            params.push(Text(&excluded));
+            offset = n;
+        }
+        let dir = if backwards { " ASC" } else { " DESC" };
+        sql.push_str(" ORDER BY ");
+        if history {
+            sql.push_str(&format!("ifnull(k.pinned,-1e300){dir},"));
+        }
+        sql.push_str(&format!("k.used{dir},r.rowid{dir} LIMIT ? OFFSET ?"));
+        params.push(Integer(limit.try_into().map_err(|_| INVALID_ARGUMENT)?));
+        params.push(Integer(offset.try_into().map_err(|_| INVALID_ARGUMENT)?));
+        let sql = std::ffi::CString::new(sql).map_err(|_| INVALID_ARGUMENT)?;
         let mut rows = vec![];
+        self.0.query(&sql, &params, |row| {
+            let event = uuid::Uuid::try_parse_ascii(row.bytes(1)?).map_err(|_| INVALID_ARGUMENT)?;
+            rows.push(Observation {
+                entry: id(row)?,
+                event: event.into_bytes(),
+            });
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+    pub fn clipboard_count(&self, needle: &str, category: &str) -> Result<usize> {
+        let mut count = 0;
         catalog::search_with(
             self.0,
-            &selection(needle, category, "hits", history, -1),
+            &selection(needle, category, "count", false, -1),
             |row| {
-                let event =
-                    uuid::Uuid::try_parse_ascii(row.bytes(1)?).map_err(|_| INVALID_ARGUMENT)?;
-                rows.push((id(row)?, event.into_bytes()));
+                count = row.integer(0) as usize;
                 Ok(())
             },
         )?;
-        Ok(rows)
-    }
-    pub fn clipboard_order(
-        &self,
-        needle: &str,
-        category: &str,
-        history: bool,
-        limit: i64,
-    ) -> Result<Vec<[u8; 16]>> {
-        let mut rows = vec![];
-        let mut append = |row: &mut crate::sqlite::Row| {
-            rows.push(id(row)?);
-            Ok(())
-        };
-        if !history && limit >= 0 && needle.is_empty() && category == "all" {
-            self.0.query(RECENT, &[Integer(limit)], &mut append)?;
-        } else {
-            catalog::search_with(
-                self.0,
-                &selection(needle, category, "clipboard", history, limit),
-                append,
-            )?;
-        }
-        Ok(rows)
+        Ok(count)
     }
     /// Preserve queue order. A missing or reclassified row leaves a gap
     /// that the command must reject, never a smaller implicit selection.
@@ -180,17 +248,10 @@ impl Catalog<'_> {
         }
         let mut outside = 0;
         if all && (!needle.is_empty() || category != "all") {
-            catalog::search_with(
-                self.0,
-                &selection(needle, category, "count", false, -1),
-                |row| {
-                    outside = rows
-                        .len()
-                        .checked_sub(row.integer(0) as usize)
-                        .ok_or(INVALID_ARGUMENT)?;
-                    Ok(())
-                },
-            )?;
+            outside = rows
+                .len()
+                .checked_sub(self.clipboard_count(needle, category)?)
+                .ok_or(INVALID_ARGUMENT)?;
         }
         Ok((rows, outside))
     }

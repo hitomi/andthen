@@ -1,7 +1,7 @@
 use crate::{
     operations::{Capabilities, Operation, OperationId, UsePurpose, execution::Admission},
     workspace::{
-        DesktopWorkspace,
+        Application, DesktopWorkspace,
         tasks::{Error, State, Tasks},
     },
 };
@@ -23,6 +23,7 @@ pub(crate) fn capabilities(base: Capabilities) -> impl Fn(&Operation) -> Capabil
                 }
                 _ => actions.default,
             };
+            caps.ai_model = model;
             caps.max_images = actions
                 .targets
                 .iter()
@@ -36,12 +37,15 @@ pub(crate) fn capabilities(base: Capabilities) -> impl Fn(&Operation) -> Capabil
 
 impl Tasks {
     pub(crate) fn start_ai(self: &Rc<Self>, session: Admission) -> Result<(), Error> {
-        use andthen_core::actions::script::Argument;
+        use andthen_core::{
+            actions::script::Argument,
+            content::access::{Access, Purpose},
+        };
         let app = DesktopWorkspace::application()
             .filter(|app| Rc::ptr_eq(&app.tasks, self))
             .ok_or(Error::Retired)?;
         let input = self.original_input(session.id())?;
-        let accepted = match session.operation().id() {
+        let (shortcut, values) = match session.operation().id() {
             OperationId::Template(id) => {
                 let values = session
                     .binding()
@@ -55,24 +59,42 @@ impl Tasks {
                         (key.clone(), value)
                     })
                     .collect();
-                app.open_shortcut(
-                    input,
-                    "AndThen",
-                    id,
+                (
+                    Some((id, session.0.intent, session.operation().revision())),
                     Some(values),
-                    session.0.intent,
-                    session.operation().revision(),
                 )
             }
-            _ => app.open_ai(input, "AndThen", None, None, true),
+            _ => (None, None),
         };
-        // The conversation owns the turn, cancellation, archive and result.
-        if accepted {
-            self.finish(session.0.settle(State::HandedOff))?;
-            Ok(())
-        } else {
-            self.finish(session.fail(Error::Denied))?;
-            Err(Error::Denied)
-        }
+        // Until this receipt is consumed, the execution remains Running.
+        // A dropped launch returns the admission through its ordinary guard.
+        let template = shortcut.map(|(id, _, _)| id);
+        let accept = move |owner: &Application| {
+            let accepted = !session.cancelled()
+                && session.0.writes.valid()
+                && session
+                    .selection()
+                    .items()
+                    .iter()
+                    .all(|item| item.current())
+                && Access::publish(session.selection(), Purpose::Ai).is_ok()
+                && owner.tasks.lookup(session.operation().id())
+                    == Some(session.operation().revision());
+            let result = if accepted {
+                session.0.settle(State::HandedOff)
+            } else {
+                session.fail(Error::Stale)
+            };
+            matches!(owner.tasks.finish(result), Ok(State::HandedOff))
+        };
+        let opened = app.open_material(
+            input,
+            super::session::Origin::Native("AndThen".into()),
+            shortcut,
+            move |ticket| {
+                super::presenter::open_checked(ticket, template, values, template.is_none(), accept)
+            },
+        );
+        opened.then_some(()).ok_or(Error::Denied)
     }
 }

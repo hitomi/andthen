@@ -129,8 +129,15 @@ fn paging_and_selection_use_stable_keys() {
         .filter(|row| !page.cards.iter().any(|old| old.id == row.id))
         .collect();
     assert_eq!(extra.len(), 1);
-    assert_eq!(last.cards.len(), PAGE + 1);
-    assert_eq!(library.page_status(), (false, false, false));
+    assert_eq!(last.cards.len(), 1);
+    assert_eq!(library.page_status(), (false, false, true));
+    let back = read(&library, &db, Mode::Newer);
+    assert!(
+        back.cards
+            .iter()
+            .map(|r| r.key)
+            .eq(page.cards.iter().map(|r| r.key))
+    );
     db.remove(std::slice::from_ref(&extra[0].id)).unwrap();
     let restored = read(&library, &db, Mode::Refresh);
     assert_eq!(restored.cards.len(), PAGE);

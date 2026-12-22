@@ -69,13 +69,7 @@ pub fn present(token: u64) -> bool {
     let Some(panel) = window(token) else {
         return false;
     };
-    if !(host.present)(panel) {
-        return false;
-    }
-    if !panel.expanded {
-        dismiss_tips(Some(token));
-    }
-    true
+    (host.present)(panel)
 }
 
 pub fn refresh(token: u64) {
@@ -119,14 +113,51 @@ pub fn expand(token: u64, previous: u64) {
 /// GPUI displayed an expanded frame. Only this pending window may retire
 /// its source. The host may call back synchronously while closing the tip.
 pub fn presented(owner: u64) {
-    let ready = WINDOWS.with_borrow_mut(|all| {
-        all.values_mut()
-            .find(|p| p.owner == owner || p.opening == Some(owner))?
-            .mounted
-            .take()
+    // A rejected, replaced or never drawn window must not consume a script intent.
+    let current =
+        WINDOWS.with_borrow_mut(|all| all.values_mut().find(|p| p.owner == owner)?.current.take());
+    if current.is_some_and(|check| !check()) {
+        closed(owner);
+        if let Some(host) = HOST.get() {
+            (host.close)(owner);
+        }
+        return;
+    }
+    let initial = WINDOWS.with_borrow_mut(|all| {
+        let pad = all.values_mut().find(|p| p.owner == owner)?;
+        if pad.mounted.is_none() && pad.initial_run.is_none() {
+            return None;
+        }
+        let valid = pad.refresh(false).is_some()
+            && pad
+                .editor
+                .draft
+                .as_ref()
+                .is_some_and(|d| !d.stale(&pad.editor.catalog))
+            && pad
+                .input
+                .as_ref()
+                .is_some_and(|s| s.valid() && s.allows(andthen_core::content::Permission::Process));
+        if !valid
+            || pad
+                .mounted
+                .take()
+                .is_some_and(|sender| sender.try_send(()).is_err())
+        {
+            return Some((pad.token, false));
+        }
+        if let Some(args) = pad.initial_run.take() {
+            pad.run(args);
+        }
+        Some((pad.token, true))
     });
-    if let Some(sender) = ready {
-        let _ = sender.try_send(());
+    if let Some((token, accepted)) = initial {
+        if accepted {
+            refresh(token);
+        } else {
+            close(token);
+        }
+        return;
     }
     let previous = WINDOWS.with_borrow_mut(|all| {
         let pad = all.values_mut().find(|p| p.opening == Some(owner))?;

@@ -186,9 +186,25 @@ async fn exercise(cx: &gpui::AsyncApp) {
     overlay::send(left, "zoom", "2", "");
     until(cx, "one window zoomed", || scale(left) == 2.).await;
     assert_eq!(scale(right), original);
+    // Hash-map order need not match native window order. Bring the
+    // receiving editor forward before sending pointer gestures.
+    let editor = overlay::probe_window(right).unwrap();
+    cx.update(|cx| editor.update(cx, |_, w, _| w.activate_window()).unwrap());
+    until(cx, "foreground crop editor", || {
+        cx.update(|cx| editor.update(cx, |_, w, _| w.is_window_active()).unwrap())
+    })
+    .await;
     overlay::send(right, "crop", "", "");
     let cropping = || frame(right).is_some_and(|(_, crop, _)| crop);
     until(cx, "crop handles", cropping).await;
+    cx.update(|cx| {
+        editor
+            .update(cx, |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap()
+    });
     let [x, y, width, height] = viewport::snapshot(right).unwrap().output;
     let at = |f: f32| point(px(x + width * f), px(y + height * f));
     // Drag out the center half of the image through the editor's GPUI canvas.
@@ -255,14 +271,58 @@ async fn exercise(cx: &gpui::AsyncApp) {
     })
     .await;
     assert!(has_editors() && second.upgrade().is_some());
-    overlay::send(right, "close", "", "");
-    until(cx, "window and document release", || {
+    let sources = cx.update(|cx| cx.windows());
+    overlay::send(right, "process", "", "");
+    assert!(second.upgrade().is_some() && frame(right).is_some());
+    until(cx, "result first frame and editor release", || {
+        if let Some(scene) = second.upgrade()
+            && let Some(msg) = scene
+                .read()
+                .edit()
+                .and_then(|edit| edit.delivery_message(true))
+        {
+            panic!("Transfer failed {msg}");
+        }
         second.upgrade().is_none()
             && !has_editors()
             && SURFACES.with_borrow(HashMap::is_empty)
             && frame(right).is_none()
     })
     .await;
+    // The source and its native panels retire asynchronously. The focus
+    // event can follow the last source window by a display tick.
+    let target = crate::operations::result_window().unwrap();
+    assert!(!sources.contains(&target));
+    until(cx, "active GPUI result window", || {
+        cx.update(|cx| {
+            target
+                .update(cx, |_, window, _| {
+                    window.is_visible() && window.is_window_active()
+                })
+                .unwrap()
+        })
+    })
+    .await;
+    cx.update(|cx| {
+        target
+            .update(cx, |_, window, cx| {
+                assert!(window.is_visible() && window.is_window_active());
+                window.dispatch_event(
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                )
+            })
+            .unwrap();
+    });
+    until(cx, "interactive result closed by Escape", || {
+        cx.update(|cx| !cx.windows().contains(&target))
+    })
+    .await;
+    println!("Cropped editor transferred to an interactive result and closed on Escape");
 }
 
 // The synthetic desktop has an actual crop, the default toolbar and a

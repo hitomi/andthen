@@ -9,11 +9,12 @@ mod observation;
 
 mod pending;
 pub use observation::{Handoff, Persistence, Snapshot, Subscription};
-pub use pending::{Pending, PendingKind};
+pub(crate) use pending::Actions;
+pub use pending::Pending;
 
 pub(crate) enum Activity {
     Operation {
-        choice: Choice,
+        choice: Box<Choice>,
         values: HashMap<String, String>,
     },
     Delivery(delivery::Progress),
@@ -407,6 +408,7 @@ impl Tasks {
         }
         self.content.unresolved_records()
             || !self.uncertain.borrow().is_empty()
+            || self.content.imports.busy()
             || self.accepting.load(Ordering::SeqCst) != 0
             || self
                 .executions

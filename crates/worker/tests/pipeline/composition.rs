@@ -339,7 +339,7 @@ fn empty_success_empty_text_cancellation_and_invalid_output_are_distinct() {
                 1,
                 ("数量错误", "Wrong quantity"),
                 Quantity::One,
-                |_| Ok(vec!["first".into(), "second".into()]),
+                |_, cx| Ok(vec![cx.text("first")?, cx.text("second")?]),
             )
             .unwrap(),
         )
@@ -542,11 +542,11 @@ fn write_revocation_during_compute_keeps_the_payload_until_an_explicit_retry() {
                 1,
                 ("撤权", "Revoke"),
                 Quantity::ZeroOrMore,
-                |_| {
+                |_, cx| {
                     assert_eq!(CALLS.fetch_add(1, Ordering::SeqCst), 0);
                     PAUSE.wait();
                     PAUSE.wait();
-                    Ok(vec!["derived".to_string()])
+                    Ok(vec![cx.text("derived")?])
                 },
             )
             .unwrap(),
@@ -595,9 +595,9 @@ fn detached_multi_output_retry_reuses_the_payload_and_never_runs_the_transform_t
                 1,
                 ("逐字", "Characters"),
                 Quantity::ZeroOrMore,
-                |s| {
+                |s, cx| {
                     CALLS.fetch_add(1, Ordering::SeqCst);
-                    Ok(s.chars().map(|c| c.to_string()).collect())
+                    s.chars().map(|c| cx.text(c.to_string())).collect()
                 },
             )
             .unwrap(),
@@ -657,11 +657,11 @@ fn admitted_worker_keeps_the_second_fragment_when_the_parent_save_is_abandoned()
                     1,
                     ("生成两项", "Frame pair"),
                     Quantity::Exactly(2),
-                    |input| {
+                    |input, cx| {
                         CALLS.fetch_add(1, Ordering::SeqCst);
                         Ok(vec![
-                            "private-first".into(),
-                            format!("【{input}🌱】private-tail"),
+                            cx.text("private-first")?,
+                            cx.text(format!("【{input}🌱】private-tail"))?,
                         ])
                     },
                 )
@@ -678,7 +678,7 @@ fn admitted_worker_keeps_the_second_fragment_when_the_parent_save_is_abandoned()
         let [ticket] = pipeline.pending()[..] else {
             panic!("expected one pending publication")
         };
-        assert_eq!(ticket.kind(), PendingKind::Save(parent.id()));
+        assert_eq!(ticket.execution(), Some(parent.id()));
         let outputs = parent.snapshot().unwrap().ready.unwrap();
         assert_eq!(outputs.len(), 2);
         let second = outputs.select(&[1]).unwrap();
@@ -760,14 +760,13 @@ fn ordered_materials_and_heterogeneous_outputs_share_the_same_execution_and_hist
                     ("图文", "Caption"),
                     SIGNATURE,
                     &[Kind::Text, Kind::Image],
-                    |inputs| {
-                        let [Operand::Text(text), Operand::RenderedImage(image)] = inputs else {
-                            return Err(Error::Invalid);
-                        };
-                        assert_eq!(image.pixels(), &safe_pixels());
+                    |inputs, cx| {
+                        let text = inputs[0].text()?;
+                        let image = inputs[1].image()?;
+                        assert_eq!(image.unprotected_png().unwrap(), &safe_pixels());
                         assert!(image.exclusions().is_none());
                         Ok(vec![
-                            Product::Text(format!("caption {text}").into()),
+                            cx.text(format!("caption {text}"))?,
                             Product::RenderedImage(1),
                         ])
                     },
@@ -784,7 +783,37 @@ fn ordered_materials_and_heterogeneous_outputs_share_the_same_execution_and_hist
         .unwrap()
     };
     let root = Library::fresh();
-    let (text_id, image_id) = {
+    let check_lineage = |app: &Application, (label, picture, public, image, event)| {
+        app.store()
+            .unwrap()
+            .read(|db, _| {
+                // The ordinary text product uses the invocation's full material.
+                // The image product explicitly references only the second use.
+                let text_inputs = db.input_details(label)?;
+                assert_eq!(text_inputs.len(), 2);
+                assert_eq!(text_inputs[0].reference, public);
+                assert_eq!(text_inputs[1].reference, image);
+                assert_eq!(text_inputs[1].role, Role::Attachment);
+                assert!(text_inputs.iter().all(|i| i.output_position == 0));
+                let inputs = db.input_details(picture)?;
+                let [used] = inputs.as_slice() else {
+                    panic!("expected the image attachment alone")
+                };
+                assert_eq!(
+                    (used.position, used.source_position, used.output_position),
+                    (1, 1, 1)
+                );
+                assert_eq!(
+                    (used.role, used.reference, used.event, used.member),
+                    (Role::Attachment, image, event, Some(0))
+                );
+                assert_eq!(db.outputs(public)?, [label]);
+                assert_eq!(db.outputs(image)?, [label, picture]);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let ids = {
         let app = root.open(false);
         let pipeline = &app.tasks;
         register(pipeline);
@@ -833,12 +862,7 @@ fn ordered_materials_and_heterogeneous_outputs_share_the_same_execution_and_hist
                     ("无效组合", "Invalid mix"),
                     SIGNATURE,
                     &[Kind::Text, Kind::Image],
-                    |_| {
-                        Ok(vec![
-                            Product::Text("must roll back".into()),
-                            Product::RenderedImage(0),
-                        ])
-                    },
+                    |_, cx| Ok(vec![cx.text("must roll back")?, Product::RenderedImage(0)]),
                 )
                 .unwrap(),
             )
@@ -878,23 +902,19 @@ fn ordered_materials_and_heterogeneous_outputs_share_the_same_execution_and_hist
             reader.rendered(&picture).unwrap().pixels.as_ref(),
             &safe_pixels()
         );
-        app.store()
-            .unwrap()
-            .read(|db, _| {
-                let details = db.input_details(reference(&picture))?;
-                assert_eq!(details.len(), 2);
-                assert_eq!(details[1].role, Role::Attachment);
-                assert_eq!(details[1].reference, reference(&image));
-                assert_eq!(
-                    db.outputs(reference(&public))?,
-                    [reference(&label), reference(&picture)]
-                );
-                Ok(())
-            })
-            .unwrap();
-        (reference(&label), reference(&picture))
+        let ids = (
+            reference(&label),
+            reference(&picture),
+            reference(&public),
+            reference(&image),
+            image.single().unwrap().event(),
+        );
+        check_lineage(&app, ids);
+        ids
     };
     let app = root.open(true);
+    check_lineage(&app, ids);
+    let (text_id, image_id, _, _, _) = ids;
     let pipeline = &app.tasks;
     register(pipeline);
     let reader = pipeline.reader().unwrap();

@@ -40,6 +40,7 @@ struct Images {
 pub(super) struct Definition {
     pub references: HashSet<String>,
     pub requires_image: bool,
+    pub conditions: HashSet<String>,
 }
 
 pub(super) fn validate(
@@ -65,6 +66,7 @@ pub(super) fn validate(
     let mut definition = Definition {
         references: HashSet::new(),
         requires_image: false,
+        conditions: HashSet::new(),
     };
     definition.requires_image = definition.statements(&root.children)?.required;
     if definition.references.is_empty() {
@@ -195,7 +197,11 @@ impl Definition {
                 if matches!(c.op, BinOpKind::Eq | BinOpKind::Ne)
                     && matches!(&c.right, Expr::Const(s) if s.value.as_str().is_some()) =>
             {
-                self.parameter(&c.left)
+                self.parameter(&c.left)?;
+                if let Expr::GetAttr(attr) = &c.left {
+                    self.conditions.insert(attr.name.into());
+                }
+                Ok(())
             }
             _ => Err(error("invalid")),
         }

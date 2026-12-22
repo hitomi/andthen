@@ -18,6 +18,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 andthen-application = { path = "../application" }
 andthen-storage = { path = "../storage" }
 uuid = { version = "1", features = ["v4"] }

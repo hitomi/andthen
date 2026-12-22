@@ -97,6 +97,12 @@ impl Panel {
             self.hover(true);
         }
     }
+    pub fn reoriented(&self) {
+        if let Some(model) = pins::colors(&self.owner) {
+            self.model.replace(model);
+        }
+        self.picture_changed();
+    }
 
     fn hover(&self, inside: bool) {
         self.hovering.set(inside);

@@ -6,7 +6,7 @@ use super::{
     session::{LibraryInput, Origin},
 };
 use crate::{
-    content::Kind, content::Representation, content::Retention, content::Selection, editor::pad,
+    content::Kind, content::Representation, content::Selection, editor::pad,
     workspace::Application, workspace::DesktopWorkspace,
 };
 use std::collections::HashMap;
@@ -24,7 +24,8 @@ impl LibraryInput {
             input.app.clone_from(&event.app);
             input.url.clone_from(&event.url);
         }
-        for item in selection.items() {
+        for (i, item) in selection.items().iter().enumerate() {
+            let position = selection.source_position(i);
             match item.kind() {
                 Kind::Text if item.representation() == Representation::OcrText => {
                     recognized.push(item.text()?)
@@ -32,7 +33,7 @@ impl LibraryInput {
                 Kind::Text => texts.push(item.text()?),
                 Kind::Image if item.representation() == Representation::RenderedImage => {
                     let reference = item.reference();
-                    let inline = item.retention() == Retention::Session;
+                    let inline = item.reference().version().is_none();
                     let (link, id) = if inline {
                         item.session_image()?;
                         (Link::default(), None)
@@ -51,11 +52,12 @@ impl LibraryInput {
                         inline,
                         link,
                         fields: ImageFields {
+                            position: Some(position),
                             app: item.occurrence().and_then(|e| e.app.clone()),
                             url: item.occurrence().and_then(|e| e.url.clone()),
                             ocr: item.ocr().map(str::to_owned),
                         },
-                        attachment: Some(Attachment::Selected(item.clone())),
+                        attachment: Some(Attachment::Selected(Box::new(item.clone()))),
                     });
                 }
                 _ => return None,
@@ -77,15 +79,7 @@ impl LibraryInput {
         if input.rows.is_empty() {
             input.selection = Some(selection);
         } else {
-            let remaining = selection
-                .items()
-                .iter()
-                .filter(|item| item.kind() == Kind::Text)
-                .cloned()
-                .collect::<Vec<_>>();
-            if !remaining.is_empty() {
-                input.selection = Some(Selection::new(remaining).ok()?);
-            }
+            input.selection = selection.of_kind(Kind::Text).ok()?;
         }
         Some(input)
     }
@@ -110,15 +104,15 @@ impl Application {
         self.open_material(
             selection,
             Origin::Native(label.to_owned()),
-            template,
-            values,
-            preview,
             None,
+            |ticket| presenter::open(ticket, template, values, preview),
         )
     }
 
     pub fn ask_answer(&self, selection: Selection) -> bool {
-        self.open_material(selection, Origin::Answer, None, None, true, None)
+        self.open_material(selection, Origin::Answer, None, |ticket| {
+            presenter::open(ticket, None, None, true)
+        })
     }
 
     pub(crate) fn open_shortcut(
@@ -133,21 +127,17 @@ impl Application {
         self.open_material(
             selection,
             Origin::Native(label.to_owned()),
-            Some(template),
-            values,
-            false,
             Some((template, intent, revision)),
+            |ticket| presenter::open(ticket, Some(template), values, false),
         )
     }
 
-    fn open_material(
+    pub(super) fn open_material(
         &self,
         selection: Selection,
         origin: Origin,
-        template: Option<Uuid>,
-        values: Option<HashMap<String, String>>,
-        preview: bool,
         shortcut: Option<(Uuid, Uuid, u64)>,
+        open: impl FnOnce(Uuid) -> bool,
     ) -> bool {
         if !DesktopWorkspace::application().is_some_and(|app| std::ptr::eq(app.as_ref(), self)) {
             return false;
@@ -159,11 +149,6 @@ impl Application {
             return false;
         };
         input.shortcut = shortcut;
-        let ticket = self.conversations.stage(input);
-        if !presenter::open(ticket, template, values, preview) {
-            self.conversations.take_images(ticket);
-            return false;
-        }
-        true
+        open(self.conversations.stage(input))
     }
 }

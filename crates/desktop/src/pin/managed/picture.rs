@@ -50,20 +50,27 @@ extern "C" fn andthen_pin_decoder_bind(port: Port) {
     PORT.set(Some(port));
 }
 
-// The editor probe runs without the Swift color converter. Return the same
-// opaque RGBA fixture supplied to the real PNG decoder for the original mode.
+// The probe uses a flat color. Keep the dimensions of the actual decoded
+// CGImage so rotating the pin must also replace the rendered texture.
 #[cfg(all(feature = "editor-probe", target_os = "macos"))]
 pub(super) fn probe_colors() -> impl Drop {
     extern "C" fn convert(
-        _: *const c_void,
+        image: *const c_void,
         mode: u8,
         _: BytesRef,
         context: *mut c_void,
         done: extern "C" fn(*mut c_void, u32, u32, usize, BytesRef),
     ) {
         if mode == 0 {
-            let pixels = super::probe::pixels();
-            let (w, h) = pixels.dimensions();
+            use objc2_core_graphics::CGImage;
+            // SAFETY: with_image lends the decoded CGImage for this callback.
+            let image = unsafe { image.cast::<CGImage>().as_ref() };
+            let (w, h) = (CGImage::width(image), CGImage::height(image));
+            if !matches!((w, h), (512, 256) | (256, 512)) {
+                return;
+            }
+            let (w, h) = (w as u32, h as u32);
+            let pixels = super::probe::pixels(w, h);
             done(context, w, h, w as usize * 4, BytesRef::of(pixels.as_raw()));
         }
     }
@@ -131,6 +138,39 @@ impl Decoder {
     pub(super) fn export(&self, image: &pins::ImageSource) -> bool {
         os::output(self.parent, image.pixels().to_vec(), None)
     }
+    pub(super) fn turn(&self, direction: pins::Direction) {
+        if self.opening.get() || self.edit.borrow().is_some() {
+            super::Display::unfinished_annotation();
+            return;
+        }
+        let failure = || {
+            post(Event::Feedback(label(
+                "无法变换贴图方向。",
+                "Could not change the pin orientation.",
+            )))
+        };
+        let token = self.token;
+        if pins::orient(&self.owner, direction, move |success| {
+            let Some(display) = get(token) else { return };
+            let Some(decoder) = display.decoder.get() else {
+                return;
+            };
+            if success {
+                crate::recognition::pin_changed(&display.owner);
+                decoder.sampling.reoriented();
+                decoder.state.borrow_mut().ready = false;
+                decoder.render();
+            } else {
+                failure();
+            }
+            post(Event::Update(token));
+        }) {
+            self.sampling.invalidate();
+            crate::recognition::pin_changed(&self.owner);
+        } else {
+            failure();
+        }
+    }
     pub fn invoke(&self, op: &str, id: &str, value: &str, _colors: bool) -> bool {
         if matches!(op, "canSample" | "beginSample" | "checkpoint") && !self.checkpoint() {
             return false;
@@ -157,6 +197,7 @@ impl Decoder {
     }
     pub fn project(&self, part: Part, s: &mut Snapshot) {
         let state = self.state.borrow();
+        s.editing |= state.editing || self.opening.get();
         s.title = state.title.clone();
         s.effect = state.effect.clone();
         s.image = state.image;

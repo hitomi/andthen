@@ -1,6 +1,7 @@
 //! Device reads and library queries happen off the main loop. Their results
 //! are scoped to the workspace that authorized the read.
 mod file;
+pub(crate) mod imports;
 use super::*;
 
 use access::{Access, Intent, Permit, Policy};
@@ -17,10 +18,30 @@ pub struct Reader {
     pub(crate) accepting: Arc<AtomicUsize>,
     closing: Arc<AtomicBool>,
 }
+#[derive(Debug)]
+struct SourceRights {
+    event: Uuid,
+    active: Vec<Arc<AtomicBool>>,
+    uses: Vec<(Permission, Arc<AtomicBool>)>,
+}
+impl SourceRights {
+    fn active(&self) -> bool {
+        self.active.iter().all(|flag| flag.load(Ordering::Acquire))
+    }
+    fn writable(&self) -> bool {
+        self.active()
+            && self
+                .uses
+                .iter()
+                .all(|(purpose, flag)| *purpose != Permission::Save || flag.load(Ordering::Acquire))
+    }
+}
 pub struct Acquisition {
     reader: Reader,
     permit: Option<Permit>,
+    event: Uuid,
     writes: WriteSnapshot,
+    rights: Option<Arc<SourceRights>>,
     origin: Origin,
 }
 
@@ -54,27 +75,37 @@ pub(crate) fn stored(
     if event.is_none() && member.is_some() {
         return Err(Error::Invalid);
     }
-    let (revision, occurrence, current, rich, files) = live.read(|db, _| {
+    let (revision, occurrence, event, current, rich, files) = live.read(|db, _| {
         let revision = db.read_revision(reference)?;
+        let event = match event {
+            None if revision
+                .as_ref()
+                .is_some_and(|data| data.origin == Origin::Import) =>
+            {
+                db.acquisition_event(reference)?
+            }
+            _ => event,
+        };
         let occurrence = event
             .map(|id| db.member(reference, id, member.unwrap_or_default()))
             .transpose()?
             .flatten();
         let rich = event
-            .map(|id| db.rich_text(reference, id))
+            .map(|id| db.rich_text(reference, id, member.unwrap_or_default()))
             .transpose()?
             .flatten();
         let files = if revision
             .as_ref()
             .is_some_and(|data| data.kind == Kind::Files)
         {
-            db.file_refs(reference, event)?
+            db.file_refs(reference, event, event.map(|_| member.unwrap_or_default()))?
         } else {
             Vec::new()
         };
         Ok((
             revision,
             occurrence,
+            event,
             db.current(reference.id())?,
             rich,
             files,
@@ -103,15 +134,11 @@ pub(crate) fn stored(
         }
         Kind::Image => {
             let asset = |digest: String| -> Result<Asset, Error> {
-                let online = live.repository(|r| r.original_available(&digest))?;
+                let availability = live.repository(|r| r.image_status(&digest))?;
                 Ok(Asset {
                     digest,
                     bytes: None,
-                    availability: if online {
-                        Availability::Ready
-                    } else {
-                        Availability::Offline
-                    },
+                    availability,
                 })
             };
             let rendered = asset(data.rendered.ok_or(Error::Missing)?)?;
@@ -161,6 +188,30 @@ pub(crate) fn stored(
     }
 }
 impl Reader {
+    fn restrict_import(
+        &self,
+        input: Selection,
+        rights: Option<&SourceRights>,
+    ) -> Result<Selection, Error> {
+        self.check()?;
+        let Some(rights) = rights else {
+            return Ok(input);
+        };
+        let mut item = input.single().ok_or(Error::Invalid)?.clone();
+        if item.occurrence().is_none_or(|e| e.id != rights.event) || !rights.active() {
+            return Err(Error::Stale);
+        }
+        for grant in &rights.active {
+            item = self.content.issuer.restrict_source(item, grant.clone())?;
+        }
+        for (purpose, flag) in &rights.uses {
+            item = self
+                .content
+                .issuer
+                .restrict_use(item, *purpose, flag.clone())?;
+        }
+        Ok(item.into())
+    }
     pub fn temporary_video(&self, file: FileRef, origin: Origin) -> Result<Selection, Error> {
         self.check()?;
         if file.availability != Availability::Ready {
@@ -357,6 +408,8 @@ impl Reader {
         Ok(Acquisition {
             reader: self.clone(),
             permit: Some(permit),
+            rights: None,
+            event: Uuid::new_v4(),
             writes,
             origin,
         })
@@ -369,6 +422,27 @@ impl Drop for Acquisition {
     }
 }
 impl Acquisition {
+    pub(crate) fn reader(&self) -> &Reader {
+        &self.reader
+    }
+    pub(crate) fn with_source(
+        mut self,
+        event: Uuid,
+        active: Vec<Arc<AtomicBool>>,
+        uses: Vec<(Permission, Arc<AtomicBool>)>,
+    ) -> Self {
+        self.event = event;
+        self.rights = Some(Arc::new(SourceRights {
+            event,
+            active,
+            uses,
+        }));
+        self
+    }
+    fn accept_session(&self, selected: Selected) -> Result<Selection, Error> {
+        let input = self.reader.content.accept(selected.into())?;
+        self.reader.restrict_import(input, self.rights.as_deref())
+    }
     pub(crate) fn authorize_snapshot(&mut self, policy: Policy) -> Result<(), Error> {
         self.reader.check()?;
         let grant = self
@@ -386,10 +460,28 @@ impl Acquisition {
         Ok(())
     }
     pub fn image(
+        self,
+        policy: Policy,
+        pixels: Arc<[u8]>,
+        markup: Option<Arc<[u8]>>,
+    ) -> Result<Selection, Error> {
+        self.image_from(
+            policy,
+            pixels,
+            markup,
+            None,
+            None,
+            (crate::input::archive::now() * 1000.).round() as i64,
+        )
+    }
+    pub fn image_from(
         mut self,
         policy: Policy,
         pixels: Arc<[u8]>,
         markup: Option<Arc<[u8]>>,
+        app: Option<String>,
+        url: Option<String>,
+        timestamp_ms: i64,
     ) -> Result<Selection, Error> {
         self.reader.check()?;
         let grant = self
@@ -398,13 +490,27 @@ impl Acquisition {
             .ok_or(Error::Stale)?
             .grant(policy)
             .map_err(|_| Error::Denied)?;
-        if !grant.accepts(Kind::Image) || grant.retention() != Retention::Session {
+        if !grant.accepts(Kind::Image) {
             return Err(Error::Denied);
         }
-        if let Some(protection) = markup.as_deref() {
-            crate::input::archive::validate_seal(protection).map_err(|_| Error::Denied)?;
+        let seal = media::checked_seal(&pixels, markup.as_deref())?.filter(|s| !s.is_empty());
+        let mut event = Occurrence {
+            id: self.event,
+            reference: reference(),
+            app,
+            url,
+            timestamp_ms,
+        };
+        if grant.retention() == Retention::Library {
+            if !self.writes.valid() || self.origin == Origin::Clipboard {
+                return Err(Error::Denied);
+            }
+            event.reference = ContentRef::new(event.reference.id(), 1)?;
+            let plan = Ingest::image(Uuid::new_v4(), event, pixels, seal, grant);
+            return self.reader.ingest(plan, &self);
         }
-        self.reader.temporary_image(pixels, markup, self.origin)
+        let image = Revision::session_image(event.reference, self.origin, pixels, seal)?;
+        self.accept_session(image.select().with_event(event)?)
     }
 
     /// A dedicated copy supplies its verified sequence event. Both metadata
@@ -430,6 +536,9 @@ impl Acquisition {
         url: Option<String>,
         timestamp_ms: i64,
     ) -> Result<Selection, Error> {
+        if let Material::Image(bytes) = material {
+            return self.image_from(policy, bytes.into(), None, app, url, timestamp_ms);
+        }
         self.reader.check()?;
         let grant = self
             .permit
@@ -441,7 +550,7 @@ impl Acquisition {
             return Err(Error::Denied);
         }
         let event = Occurrence {
-            id: Uuid::new_v4(),
+            id: self.event,
             reference: if grant.retention() == Retention::Library {
                 ContentRef::new(Uuid::new_v4(), 1)?
             } else {
@@ -456,26 +565,7 @@ impl Acquisition {
                 return Err(Error::Denied);
             }
             let plan = Ingest::new(Uuid::new_v4(), &event, material, grant);
-            let receipt = self
-                .reader
-                .live
-                .ingest_content(&plan, || {
-                    !self.reader.active.load(Ordering::Acquire) || !self.writes.valid()
-                })
-                .map_err(|code| match code {
-                    andthen_storage::CANCELLED if !self.reader.active.load(Ordering::Acquire) => {
-                        Error::Retired
-                    }
-                    andthen_storage::CANCELLED if !self.writes.valid() => Error::Denied,
-                    _ => Error::Storage(code),
-                })?;
-            let [output] = receipt.outputs() else {
-                return Err(Error::Invalid);
-            };
-            if receipt.event() != Some(event.id) {
-                return Err(Error::Stale);
-            }
-            return self.reader.select(*output, receipt.event(), None);
+            return self.reader.ingest(plan, &self);
         }
         let input = match material {
             Material::Text(text) => {
@@ -492,7 +582,7 @@ impl Acquisition {
         }
         .select()
         .with_event(event)?;
-        self.reader.content.accept(input.into())
+        self.accept_session(input)
     }
 }
 impl Tasks {

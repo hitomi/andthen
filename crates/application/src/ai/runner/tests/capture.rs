@@ -66,12 +66,23 @@ fn open(system: Arc<Port>, picture: &Picture) -> (Runner, Uuid, Uuid) {
     let (mut runner, id, key) = launch(system, picture, (ShotAction::Ai as u8).into());
     assert!(!runner.view().tip && !runner.start(|| panic!()));
     runner.wake();
-    assert_eq!(SCANNED.take(), picture.png);
+    assert!(SCANNED.take().is_empty());
+    assert!(
+        runner
+            .view()
+            .frame
+            .templates
+            .iter()
+            .any(|t| t.id.eq_ignore_ascii_case(&Uuid::from_u128(81).to_string()))
+    );
+    assert!(SCANNED.take().is_empty());
     assert!(runner.command(
         "chat.template",
         &Uuid::from_u128(81).to_string(),
         || panic!()
     ));
+    assert_eq!(SCANNED.take(), picture.png);
+    runner.wake();
     (runner, id, key)
 }
 
@@ -164,6 +175,7 @@ fn launch(
     )
     .unwrap();
     let runner = Runner::attach(&scene.id, false, scene.tip, system).unwrap();
+    assert!(request.mount.presented(2, runner.view().frame.epoch));
     (runner, id, key)
 }
 
@@ -549,10 +561,12 @@ fn ocr_popup_sends_only_the_selected_utf8_fragment_without_saving_a_capture() {
             )
         };
         assert!(matches!(follow(&full), Delivery::Ignore));
-        assert!(matches!(follow(&target), Delivery::Dismiss));
+        let Delivery::Opening(ready) = follow(&target) else {
+            panic!("OCR handover rejected")
+        };
+        assert!(ready.try_recv().is_err());
+        assert!(recognition::frame(901).is_some());
         presenter::install(None);
-        recognition::close(901);
-        assert!(matches!(follow(&target), Delivery::Ignore));
         let request = OPEN.take().unwrap();
         let scene = directory::launch(
             2,
@@ -564,6 +578,10 @@ fn ocr_popup_sends_only_the_selected_utf8_fragment_without_saving_a_capture() {
         )
         .unwrap();
         let mut runner = Runner::attach(&scene.id, false, scene.tip, system.clone()).unwrap();
+        assert!(request.mount.presented(2, runner.view().frame.epoch));
+        assert!(ready.try_recv().is_ok());
+        recognition::close(901);
+        assert!(matches!(follow(&target), Delivery::Ignore));
         assert!(!runner.captures());
         let reference = {
             let batch = runner.session.batch.borrow();

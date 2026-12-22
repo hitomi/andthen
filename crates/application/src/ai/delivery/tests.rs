@@ -229,10 +229,19 @@ pub(in crate::ai) fn serve_twice(listener: TcpListener) -> std::thread::JoinHand
     serve(listener, 2, false)
 }
 
-pub(in crate::ai) fn serve(
+pub(crate) fn serve(
     listener: TcpListener,
     count: usize,
     interrupt: bool,
+) -> std::thread::JoinHandle<Vec<Value>> {
+    serve_with(listener, count, interrupt, |_| "你好".into())
+}
+
+pub(in crate::ai) fn serve_with(
+    listener: TcpListener,
+    count: usize,
+    interrupt: bool,
+    reply: fn(&Value) -> String,
 ) -> std::thread::JoinHandle<Vec<Value>> {
     std::thread::spawn(move || {
         let mut bodies = vec![];
@@ -256,11 +265,14 @@ pub(in crate::ai) fn serve(
             let mut bytes = vec![0u8; length.unwrap()];
             reader.read_exact(&mut bytes).unwrap();
             bodies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
-            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"！\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let text = reply(bodies.last().unwrap());
+            let first = json!({"choices":[{"delta":{"content": text}}]});
+            let last = json!({"choices":[{"delta":{"content":"！"}, "finish_reason":"stop"}]});
+            let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
             let body = if interrupt && i == 0 {
                 body.split_once("\n\n").unwrap().0
             } else {
-                body
+                &body
             };
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
         }
@@ -343,6 +355,121 @@ fn cancellation_and_invalid_sources_never_access_a_credential() {
 }
 
 #[test]
+fn revoked_image_stops_before_the_next_read_write_or_send() {
+    use crate::{
+        ai::session::{LibraryInput, Origin},
+        content::Permission,
+        input::incoming::{Imported, SourceGrant},
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Revoke {
+        BeforeLoad,
+        DuringConversion(Option<Permission>),
+        DuringCredential,
+    }
+    struct Device {
+        io: Arc<Adapter>,
+        grant: SourceGrant,
+        when: Revoke,
+        conversions: AtomicUsize,
+    }
+    impl System for Device {
+        fn inline(&self, _: usize) -> Option<Vec<u8>> {
+            panic!("the selected image owns its pixels")
+        }
+        fn convert(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            assert!(bytes.starts_with(b"\x89PNG"));
+            self.conversions.fetch_add(1, Ordering::SeqCst);
+            if let Revoke::DuringConversion(purpose) = self.when {
+                match purpose {
+                    Some(purpose) => self.grant.revoke_use(purpose),
+                    None => self.grant.revoke(),
+                }
+            }
+            Ok(None)
+        }
+        fn key(&self, service: Uuid, endpoint: &str) -> Result<String, String> {
+            if self.when == Revoke::DuringCredential {
+                self.grant.revoke_use(Permission::Model);
+            }
+            self.io.key(service, endpoint)
+        }
+        fn wake(&self) {
+            self.io.wake()
+        }
+        fn time_label(&self, created: f64) -> String {
+            self.io.time_label(created)
+        }
+    }
+
+    for when in [
+        Revoke::BeforeLoad,
+        Revoke::DuringConversion(None),
+        Revoke::DuringConversion(Some(Permission::Save)),
+        Revoke::DuringConversion(Some(Permission::Model)),
+        Revoke::DuringCredential,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut f = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
+        let app = DesktopWorkspace::application().unwrap();
+        let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(32, 16)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let pixels = png.into_inner();
+        let digest = andthen_storage::pins::digest(&pixels);
+        let received = app
+            .begin_import(&grant, Uuid::new_v4())
+            .unwrap()
+            .read(|| {
+                Ok(Imported::Image {
+                    pixels: pixels.into(),
+                    protection: None,
+                })
+            })
+            .unwrap();
+        let input_image = received.selection(&app).unwrap();
+        f.chat.batch.replace(Some(
+            LibraryInput::selected(input_image, Origin::Library).unwrap(),
+        ));
+        let mut request = input();
+        request.template["body"] = "{{image}} {{input}}".into();
+        let plan = f
+            .chat
+            .admit(&f.book, request, false, || panic!())
+            .unwrap()
+            .unwrap();
+        if when == Revoke::BeforeLoad {
+            grant.revoke();
+        }
+        let device = Arc::new(Device {
+            io: f.io.clone(),
+            grant,
+            when,
+            conversions: AtomicUsize::new(0),
+        });
+        let id = plan.id();
+        assert!(f.chat.submit(plan, device.clone(), 0., &mut f.ui));
+        f.drain(id);
+        let registered = when == Revoke::DuringCredential;
+        assert_eq!(
+            device.conversions.load(Ordering::SeqCst),
+            usize::from(when != Revoke::BeforeLoad)
+        );
+        assert_eq!(f.io.store.image(&digest).unwrap().is_some(), registered);
+        assert_eq!(f.io.transcript().is_some(), registered);
+        assert_eq!(f.io.lookups.load(Ordering::SeqCst), usize::from(registered));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 fn changed_settings_during_a_credential_read_prevent_transmission() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -363,6 +490,63 @@ fn changed_settings_during_a_credential_read_prevent_transmission() {
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn an_upload_sorted_before_a_stored_attachment_uses_the_edited_positions() {
+    use crate::ai::session::{Action, Command, LibraryInput, Origin};
+    let fixture = Fixture::new("http://127.0.0.1:1/v1");
+    let (link, _, _) = image_source(&fixture.io.store, None);
+    let reference = crate::content::ContentRef::new(
+        link.record.unwrap().parse().unwrap(),
+        link.version.unwrap() as u64,
+    )
+    .unwrap();
+    let reader = DesktopWorkspace::application()
+        .unwrap()
+        .tasks
+        .reader()
+        .unwrap();
+    let source = reader.select(reference, None, None).unwrap();
+    let source = crate::content::Selection::bound(source.items().to_vec(), vec![5]).unwrap();
+    let mut draft = LibraryInput::selected(source, Origin::Library).unwrap();
+    draft.append(vec!["local".into()]);
+    let usage = andthen_core::intelligence::template_usage(
+        "{{image}}",
+        &[],
+        false,
+        2,
+        false,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let resolve = |draft: &LibraryInput| {
+        let mut input = Input::default();
+        draft.apply(&mut input);
+        input.uploads.push(Arc::from(b"GIF8-B".as_slice()));
+        input.used_selection(&usage, &reader).unwrap().unwrap()
+    };
+    let original = resolve(&draft);
+    assert_eq!(
+        [original.source_position(0), original.source_position(1)],
+        [5, 6]
+    );
+    draft.edit(&mut Command {
+        action: Action::Swap,
+        index: 1,
+        other: 0,
+        ..Default::default()
+    });
+    let ordered = resolve(&draft);
+    assert_eq!(
+        [ordered.source_position(0), ordered.source_position(1)],
+        [0, 1]
+    );
+    assert_eq!(ordered.items()[1].reference(), reference);
+    assert_eq!(
+        ordered.items()[0].session_image().unwrap().pixels.as_ref(),
+        b"GIF8-B"
     );
 }
 

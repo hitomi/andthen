@@ -1009,7 +1009,7 @@ mod positional_read {
             assert_eq!(store.revision(), revision);
             assert!(
                 store
-                    .read(|db, _| db.clipboard_order("", "all", false, -1))
+                    .read(|db, _| db.clipboard_page("", "all", false, Default::default(), 1))
                     .unwrap()
                     .is_empty()
             );

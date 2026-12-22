@@ -52,13 +52,19 @@ impl Repository {
             if members.is_empty(){return Err(VOLUME_STALE)}
             let data:serde_json::Value=serde_json::from_slice(event.body).map_err(|_|VOLUME_STALE)?;
             if data["id"]!=event.id || !matches!(data["action"].as_str(), Some("paste"|"copy")){return Err(VOLUME_STALE)}
+            let previous = if data["action"] == "copy" {
+                let latest = catalog.history_latest(owner)?.ok_or(VOLUME_STALE)?;
+                catalog.history_event(latest)?.first().copied()
+            } else {
+                None
+            };
             event.append(db,id)?;
             db.run(c"INSERT INTO usage_members(usage,source,item,version,member)
                 SELECT ?1,id,item,version,member FROM occurrences WHERE id=?2",
                 &[Text(event.id),Text(&source)])?;
             if data["action"]=="copy" {
                 let [member]=members.as_slice() else{return Err(VOLUME_STALE)};
-                if let Some(bytes)=event.payload && catalog.rich_text(*member,event.source)?.as_deref()!=Some(bytes){
+                if let Some(bytes)=event.payload && catalog.rich_text(*member,event.source,0)?.as_deref()!=Some(bytes){
                     return Err(VOLUME_STALE)
                 }
                 let app=data["app"].as_str().ok_or(VOLUME_STALE)?;
@@ -69,7 +75,7 @@ impl Repository {
                        Blob(andthen_core::search::normalize(app).as_bytes()),Text(&source)])?;
                 db.run(c"INSERT INTO copy_details SELECT ?,dimensions,caption,summary,thumbnail FROM copy_details WHERE event=?",
                       &[Text(event.id),Text(&source)])?;
-                self.project_history(owner)?;
+                self.project_history(owner, previous)?;
             }
             Ok(())
         })

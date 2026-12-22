@@ -657,12 +657,15 @@ mod tests {
             category: "text",
             ..Default::default()
         };
-        let (menu, rows) = andthen_storage::clipboard::index::Order::open(db.root(), 1).unwrap();
-        assert_eq!(key(rows[0]), second);
+        let menu = andthen_storage::clipboard::index::Order::open(db.root()).unwrap();
+        let rows = menu.page("", Default::default(), 1).unwrap();
+        assert_eq!(key(rows[0].entry), second);
         let initial = req(4).run().unwrap();
         assert_eq!(
             initial.ids,
-            db.read(|db, _| db.clipboard_order("中文 a", "text", false, -1))
+            db.read(|db, _| db
+                .clipboard_page("中文 a", "text", false, Default::default(), 5)
+                .map(|rows| rows.into_iter().map(|o| o.entry).collect::<Vec<_>>()))
                 .unwrap()
         );
         assert_eq!(initial.ids.len(), 1);
@@ -671,9 +674,9 @@ mod tests {
         add("中文 Ａ", 100.);
         assert_eq!(erase(initial.ticket).err(), Some(CONFLICT));
         add("中文 Ａ", 102.);
-        let frozen = menu.all().unwrap();
-        assert_eq!(key(frozen[0]), second);
-        assert_eq!(key(frozen[1]), first);
+        let frozen = menu.page("", Default::default(), 2).unwrap();
+        assert_eq!(key(frozen[0].entry), second);
+        assert_eq!(key(frozen[1].entry), first);
         let all = Query {
             all: true,
             ..req(4)
@@ -694,10 +697,7 @@ mod tests {
     #[test]
     fn only_live_detail_and_frozen_queue_can_update_history() {
         use crate::input::archive::load::{ClipboardFrame, display};
-        use andthen_core::input::clipboard::{
-            control::Entry as Choice,
-            history::{LOADED, OPEN, QueueRequest},
-        };
+        use andthen_core::input::clipboard::{control::Entry as Choice, history::QueueRequest};
 
         let (_root, db) = setup();
         let lease = CatalogSession::new(db.clone());
@@ -722,8 +722,7 @@ mod tests {
         let rows = [add("one"), add("two"), add("three")];
         let ids = rows.map(|r| r.id);
         let mut book = History::default();
-        book.navigate(OPEN, 2, Some(ids[0]), &ids, None, false);
-        book.navigate(LOADED, 2, Some(ids[0]), &ids, None, false);
+        book.show(true, ids);
         let show = |book: &mut History, i: usize| {
             let (_, frame) = display(session, &[rows[i]], true).unwrap().pop().unwrap();
             let token = frame.bind_preview(book);
@@ -802,14 +801,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        book.navigate(
-            andthen_core::input::clipboard::history::RESET,
-            2,
-            None,
-            &[],
-            None,
-            false,
-        );
+        book.show(true, []);
         assert_eq!(run(&book, 11, last, single).err(), Some(CONFLICT));
         for token in [first, second, current, last] {
             ClipboardFrame::retire(token);

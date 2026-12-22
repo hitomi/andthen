@@ -84,6 +84,14 @@ pub enum Retention {
     Library,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permission {
+    Process,
+    Save,
+    Model,
+    Clipboard,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Representation {
@@ -167,6 +175,7 @@ pub struct Revision {
     instance: u64,
     reference: ContentRef,
     origin: Origin,
+    retention: Retention,
     material: Material,
     writable_note: bool,
     event: Option<Arc<Occurrence>>,
@@ -190,6 +199,11 @@ impl Revision {
         Self {
             reference,
             origin,
+            retention: if reference.version().is_some() {
+                retention
+            } else {
+                Retention::Session
+            },
             material,
             instance: identity::next(),
             writable_note: false,
@@ -346,6 +360,7 @@ impl Revision {
             Material::Files(_) => Representation::Files,
         };
         Selected {
+            retention: self.retention,
             revision: Arc::new(self),
             representation,
             range: None,
@@ -373,6 +388,7 @@ pub struct Occurrence {
 #[derive(Clone)]
 pub struct Selected {
     revision: Arc<Revision>,
+    retention: Retention,
     representation: Representation,
     range: Option<Range<usize>>,
     occurrence: Option<Arc<Occurrence>>,
@@ -391,11 +407,17 @@ impl Selected {
         self.revision.origin
     }
     pub fn retention(&self) -> Retention {
-        if self.reference().version().is_some() {
-            Retention::Library
+        if self.allows(Permission::Save) {
+            self.retention
         } else {
             Retention::Session
         }
+    }
+    /// Narrow ordinary publication without losing the exact version needed
+    /// to recheck a live material. Explicit Save and AI have separate grants.
+    pub fn session_only(mut self) -> Self {
+        self.retention = Retention::Session;
+        self
     }
     pub fn role(&self) -> Role {
         self.role_restriction.unwrap_or(Role::Primary)
@@ -415,6 +437,17 @@ impl Selected {
     }
     pub fn occurrence(&self) -> Option<&Occurrence> {
         self.occurrence.as_deref()
+    }
+    pub fn matches_occurrence(&self, actual: &Occurrence) -> bool {
+        self.occurrence().is_some_and(|event| {
+            if self.representation == Representation::OcrText && self.range.is_some() {
+                event.reference == actual.reference
+                    && event.id == actual.id
+                    && event.timestamp_ms == actual.timestamp_ms
+            } else {
+                event == actual
+            }
+        })
     }
     pub fn event(&self) -> Option<Uuid> {
         self.occurrence().map(|event| event.id)
@@ -469,7 +502,7 @@ impl Selected {
     }
     pub fn files(&self) -> Option<&[FileRef]> {
         match (&self.revision.material, self.representation) {
-            (Material::Files(files), Representation::Files) => Some(files),
+            (Material::Files(files), Representation::Files | Representation::Video) => Some(files),
             (Material::Video(file), Representation::Video) => Some(std::slice::from_ref(file)),
             _ => None,
         }
@@ -491,7 +524,7 @@ impl Selected {
             Material::Text { plain, .. } => plain.as_ref(),
             Material::Files(_) => self.paths.as_deref()?,
             Material::Image { .. } if self.representation == Representation::OcrText => {
-                self.ocr()?
+                return self.ocr();
             }
             _ => return None,
         };
@@ -545,7 +578,7 @@ impl Selected {
             )
             | (Material::Video(_), Video)
             | (Material::Files(_), Files) => true,
-            (Material::Files(_), FilePaths) => self.restriction == Some(FilePaths),
+            (Material::Files(_), FilePaths | Video) => self.restriction == Some(representation),
             (Material::Image { .. }, OcrText) => self.ocr.is_some(),
             _ => false,
         }
@@ -576,6 +609,13 @@ impl Selected {
             | (Material::Video(_), Video)
             | (Material::Files(_), Files) => self.paths = None,
             (Material::Image { .. }, OcrText) if self.ocr.is_some() => self.paths = None,
+            // A file list is not implicitly movie material. Only an explicit
+            // projection of one regular file can be handed to a video reader.
+            (Material::Files(files), Video) if matches!(files.as_ref(), [file] if file.revision.is_some()) =>
+            {
+                self.restriction = Some(Video);
+                self.paths = None;
+            }
             (Material::Files(files), FilePaths) => {
                 self.restriction = Some(FilePaths);
                 let paths = files
@@ -597,6 +637,14 @@ impl Selected {
         }
         let offset = self.range.as_ref().map_or(0, |r| r.start);
         self.range = Some(offset + range.start..offset + range.end);
+        if self.representation == Representation::OcrText {
+            self = self.session_only();
+            if let Some(event) = &mut self.occurrence {
+                let event = Arc::make_mut(event);
+                event.app = None;
+                event.url = None;
+            }
+        }
         if self.representation == Representation::RichText {
             if self.restriction.is_some() {
                 return Err(Error::Representation);
@@ -608,7 +656,11 @@ impl Selected {
 }
 
 #[derive(Clone)]
-pub struct Selection(Arc<[Selected]>, u64);
+pub struct Selection {
+    items: Arc<[Selected]>,
+    instance: u64,
+    source_positions: Option<Arc<[usize]>>,
+}
 impl Selection {
     pub fn one(revision: Revision) -> Self {
         revision.select().into()
@@ -623,31 +675,87 @@ impl Selection {
         {
             return Err(Error::Identity);
         }
-        Ok(Self(items.into(), identity::next()))
+        Ok(Self {
+            items: items.into(),
+            instance: identity::next(),
+            source_positions: None,
+        })
+    }
+    /// A binding records each use in order, even when several uses refer
+    /// to the same original choice or a branch skips an earlier position.
+    pub fn bound(items: Vec<Selected>, source_positions: Vec<usize>) -> Result<Self, Error> {
+        if source_positions.len() != items.len() {
+            return Err(Error::Range);
+        }
+        let mut origins = std::collections::HashMap::new();
+        for (&position, item) in source_positions.iter().zip(&items) {
+            let first = origins.entry(position).or_insert(item);
+            if first.revision.instance != item.revision.instance
+                || first.member != item.member
+                || first.occurrence() != item.occurrence()
+                || first.ocr_revision() != item.ocr_revision()
+                || first.range != item.range
+                || first.retention != item.retention
+            {
+                return Err(Error::Identity);
+            }
+        }
+        let mut selection = Self::new(items)?;
+        selection.source_positions = Some(source_positions.into());
+        Ok(selection)
+    }
+    /// Filtering one material type out of an existing selection must not
+    /// renumber it, even when an earlier position contributed several uses.
+    pub fn of_kind(&self, kind: Kind) -> Result<Option<Self>, Error> {
+        let (positions, items): (Vec<_>, Vec<_>) = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.kind() == kind)
+            .map(|(i, item)| (self.source_position(i), item.clone()))
+            .unzip();
+        if items.is_empty() {
+            Ok(None)
+        } else {
+            Self::bound(items, positions).map(Some)
+        }
+    }
+    pub fn source_position(&self, index: usize) -> usize {
+        self.source_positions.as_ref().map_or(index, |p| p[index])
     }
     pub fn valid(&self) -> bool {
-        self.0.iter().all(Selected::valid)
+        self.items.iter().all(Selected::valid)
+    }
+    pub fn allows(&self, purpose: Permission) -> bool {
+        self.items.iter().all(|item| item.allows(purpose))
     }
     pub fn same_instance(&self, other: &Self) -> bool {
-        self.1 == other.1
+        self.instance == other.instance
     }
     pub fn same_inputs(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(other.0.iter()).all(|(a, b)| {
-                a.reference() == b.reference()
-                    && a.issuer() == b.issuer()
-                    && a.revision.instance == b.revision.instance
-                    && a.member == b.member
-                    && a.restriction == b.restriction
-                    && a.role_restriction == b.role_restriction
-                    && a.occurrence() == b.occurrence()
-                    && a.range == b.range
-                    && a.representation == b.representation
-                    && a.ocr_revision() == b.ocr_revision()
-            })
+        self.items.len() == other.items.len()
+            && self
+                .items
+                .iter()
+                .zip(other.items.iter())
+                .enumerate()
+                .all(|(index, (a, b))| {
+                    self.source_position(index) == other.source_position(index)
+                        && a.reference() == b.reference()
+                        && a.retention() == b.retention()
+                        && a.issuer() == b.issuer()
+                        && a.revision.instance == b.revision.instance
+                        && a.member == b.member
+                        && a.restriction == b.restriction
+                        && a.role_restriction == b.role_restriction
+                        && a.occurrence() == b.occurrence()
+                        && a.range == b.range
+                        && a.representation == b.representation
+                        && a.ocr_revision() == b.ocr_revision()
+                })
     }
     pub fn items(&self) -> &[Selected] {
-        &self.0
+        &self.items
     }
     pub fn single(&self) -> Option<&Selected> {
         match self.items() {
@@ -669,7 +777,11 @@ impl Selection {
 }
 impl From<Selected> for Selection {
     fn from(item: Selected) -> Self {
-        Self(Arc::from([item]), identity::next())
+        Self {
+            items: Arc::from([item]),
+            instance: identity::next(),
+            source_positions: None,
+        }
     }
 }
 
@@ -680,7 +792,7 @@ impl From<Selected> for Selection {
 pub struct Results(Arc<[Selected]>);
 impl From<Selection> for Results {
     fn from(value: Selection) -> Self {
-        Self(value.0)
+        Self(value.items)
     }
 }
 impl Results {
@@ -823,6 +935,41 @@ mod tests {
                 .unwrap()
                 .next()
                 .is_err()
+        );
+    }
+    #[test]
+    fn video_projection_requires_a_single_regular_file_and_an_explicit_choice() {
+        let file = FileRef {
+            path: "movie.mp4".into(),
+            identity: (1, 4),
+            revision: Some(FileRevision {
+                length: 8,
+                modified: (2, 3),
+            }),
+            availability: Availability::Ready,
+        };
+        let select = |files| {
+            Revision::files(reference(1), Origin::Import, Retention::Library, files)
+                .unwrap()
+                .select()
+        };
+        let single = select(vec![file.clone()]);
+        assert!(!single.supports(Representation::Video));
+        let video = single.represent(Representation::Video).unwrap();
+        assert_eq!(video.files().unwrap(), std::slice::from_ref(&file));
+        assert!(!video.supports(Representation::FilePaths));
+        assert!(
+            select(vec![file.clone(), file.clone()])
+                .represent(Representation::Video)
+                .is_err()
+        );
+        assert!(
+            select(vec![FileRef {
+                revision: None,
+                ..file
+            }])
+            .represent(Representation::Video)
+            .is_err()
         );
     }
     #[test]

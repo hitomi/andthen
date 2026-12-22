@@ -93,25 +93,12 @@ impl Prepared {
 }
 impl Packet {
     async fn reserve(&mut self, operation: crate::operations::Builtin) -> Result<Transfer, i32> {
-        use crate::{operations::Capabilities, operations::OperationId};
         let app = DesktopWorkspace::application().ok_or(STALE)?;
         let source = self.source.clone();
-        let caps = Capabilities {
-            paste_target: true,
-            clipboard_write: true,
-            ..Default::default()
-        };
-        let choice = app
-            .tasks
-            .available(&source, &caps)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(operation))
-            .ok_or(STALE)?;
         let batch = app
             .tasks
-            .begin_delivery(self.delivery_id, &choice, source, &caps)
+            .reserve_clipboard(self.delivery_id, operation, source)
             .map_err(|_| STALE)?;
-        app.tasks.release(batch.id());
         if DesktopWorkspace::history_paused() {
             batch.no_trace();
         }

@@ -160,7 +160,7 @@ impl Live {
 impl Catalog<'_> {
     /// Only an explicit grant may replace a lost proof. A different file or
     /// instance cannot adopt the old work, even with a byte-for-byte copy.
-    pub(crate) fn reauthorize(&self, id: Uuid, plan: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn reauthorize(&self, id: Uuid, plan: Option<(&[u8], Option<Uuid>)>) -> Result<()> {
         if id.is_nil() {
             return Err(INVALID_ARGUMENT);
         }
@@ -181,7 +181,7 @@ impl Catalog<'_> {
               &[p],|row|{
             let purpose=string(row,0)?;
             let fingerprint=row.bytes(1)?;
-            if let Some(hash)=plan && (purpose!="publication"||hash!=fingerprint){return Err(VOLUME_STALE)}
+            if let Some((hash,_))=plan && (purpose!="publication"||hash!=fingerprint){return Err(VOLUME_STALE)}
             eligible=match purpose.as_str(){
                 "turn"=>db.scalar(c"SELECT EXISTS(SELECT 1 FROM chat_turns WHERE final_key=? AND finished IS NULL AND digest=?)",&[p,Blob(fingerprint)])?==1,
                 "image"=>{
@@ -193,8 +193,9 @@ impl Catalog<'_> {
                     })?;
                     matches
                 }
-                "history"|"publication"=>{
+                "history"|"publication"|"acquisition"=>{
                     if db.scalar(c"SELECT EXISTS(SELECT 1 FROM publish_jobs WHERE publication=?)",&[p])?==1 {
+                        if self.source_generation(&publication)? != plan.and_then(|(_,owner)|owner){return Err(VOLUME_STALE)}
                         self.verify_manifest(&publication)?;
                         true
                     }else{plan.is_some()}

@@ -38,7 +38,7 @@ pub fn sampling(
         let Some(pin) = r.managed.rows.get(&id) else {
             return Change::default();
         };
-        if pin.image.is_none() {
+        if pin.image.is_none() || (pin.turning.is_some() && requested != Sampling::Stop) {
             return Change::default();
         }
         match requested {

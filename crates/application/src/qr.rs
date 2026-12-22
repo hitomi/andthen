@@ -1,14 +1,16 @@
 use crate::{
-    content::{Selection, media::Request},
+    content::{
+        Selection,
+        media::{
+            Request,
+            transform::{Encoded, Pool},
+        },
+    },
     delivery::Receipt,
-    operations::{Builtin, Capabilities, Delivery, OperationId},
+    operations::{Builtin, Delivery, OperationId},
     workspace::tasks::{Error, State, Tasks},
 };
-use image::{
-    ExtendedColorType, GrayImage, ImageEncoder,
-    buffer::ConvertBuffer,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
-};
+use image::{GrayImage, buffer::ConvertBuffer};
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 use std::rc::Rc;
 
@@ -18,15 +20,22 @@ pub const SIZES: [usize; 4] = [256, 512, 1024, 2048];
 /// Both surfaces use the original module grid. Scaling the exported PNG into
 /// the window can lose complete modules, particularly for a version 40 code.
 pub struct Artwork {
-    png: Vec<u8>,
+    png: std::sync::Arc<[u8]>,
     code: QrCode,
 }
 
 impl Artwork {
     pub fn encode(text: &str, side: usize) -> Option<Self> {
+        let pool = Pool::new(&Default::default(), Default::default());
+        let (artwork, _) = Self::encode_with(&pool, text, side).ok()?;
+        Some(artwork)
+    }
+
+    fn encode_with(pool: &Pool, text: &str, side: usize) -> Result<(Self, Encoded), Error> {
         if !SIZES.contains(&side) || text.len() > BYTE_LIMIT || text.trim().is_empty() {
-            return None;
+            return Err(Error::Invalid);
         }
+        pool.check()?;
         // Force byte mode. No normalization, URL rewriting or numeric interpretation.
         let code = QrCode::encode_segments_advanced(
             &[QrSegment::make_bytes(text.as_bytes())],
@@ -36,17 +45,24 @@ impl Artwork {
             None,
             false,
         )
-        .ok()?;
-        let plane = raster(&code, side);
-        let mut png = Vec::new();
-        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Up)
-            .write_image(&plane, side as u32, side as u32, ExtendedColorType::L8)
-            .ok()?;
-        Some(Self { png, code })
+        .map_err(|_| Error::Invalid)?;
+        let rendered = pool.png(
+            side as u32,
+            side as u32,
+            png::ColorType::Grayscale,
+            |y, dst| row(&code, side, y as usize, dst),
+        )?;
+        Ok((
+            Self {
+                png: rendered.png.clone(),
+                code,
+            },
+            rendered,
+        ))
     }
 
     pub fn into_png(self) -> std::sync::Arc<[u8]> {
-        self.png.into()
+        self.png
     }
 
     pub fn cells(&self) -> usize {
@@ -83,7 +99,7 @@ impl Generated {
             .filter(|image| {
                 tasks.owns(&self.image)
                     && image.markup.is_none()
-                    && image.pixels.as_ref() == self.artwork.png
+                    && image.pixels.as_ref() == self.artwork.png.as_ref()
             })
             .map(|image| image.pixels.clone())
             .ok_or(Error::Stale)
@@ -203,12 +219,7 @@ impl Generation {
         if !SIZES.contains(&side) {
             return Err(Error::Invalid);
         }
-        let admission = Request::start(
-            tasks.clone(),
-            Builtin::GenerateQr,
-            &input,
-            &Capabilities::default(),
-        )?;
+        let admission = Request::start(tasks.clone(), Builtin::GenerateQr, &input)?;
         Ok(Self {
             tasks,
             admission,
@@ -224,7 +235,10 @@ impl Generation {
         } = self;
         let input = admission.selection().clone();
         let reader = tasks.reader().ok();
+        let content = tasks.content.clone();
+        let pool = admission.pool();
         let work = move || {
+            let _handler = content.enter_handler().ok()?;
             let source = input.single()?;
             if source.retention() == crate::content::Retention::Library {
                 let reader = reader.as_ref()?;
@@ -240,35 +254,43 @@ impl Generation {
                     return None;
                 }
             }
-            Artwork::encode(source.text()?, side)
+            let text = source.text()?;
+            let _loan = content.reserve_pixels(text.len()).ok()?;
+            Artwork::encode_with(&pool, text, side).ok()
         };
         let rendered = match crate::workspace::jobs::runtime() {
             Some(runtime) => runtime.spawn_blocking(work).await.ok().flatten(),
             None => None,
         };
-        let artwork = rendered?;
-        let image = admission.preview(artwork.png.as_slice().into()).ok()?;
+        let (artwork, encoded) = rendered?;
+        let image = admission.preview(encoded).ok()?;
         Some(Generated { artwork, image })
     }
 }
 
-fn raster(code: &QrCode, side: usize) -> GrayImage {
+fn row(code: &QrCode, side: usize, y: usize, dst: &mut [u8]) {
     let modules = code.size() as usize;
     let scale = side / (modules + 8);
     debug_assert!(scale > 0);
     let margin = (side - modules * scale) / 2;
-    let mut plane = GrayImage::from_pixel(side as u32, side as u32, image::Luma([255]));
-    let pixels: &mut [u8] = plane.as_mut();
-    for y in 0..modules {
-        let first = (margin + y * scale) * side;
-        for x in 0..modules {
-            if code.get_module(x as i32, y as i32) {
-                let start = first + margin + x * scale;
-                pixels[start..start + scale].fill(0);
-            }
+    dst.fill(255);
+    if !(margin..margin + modules * scale).contains(&y) {
+        return;
+    }
+    let y = (y - margin) / scale;
+    for x in 0..modules {
+        if code.get_module(x as i32, y as i32) {
+            let start = margin + x * scale;
+            dst[start..start + scale].fill(0);
         }
-        for row in 1..scale {
-            pixels.copy_within(first..first + side, first + row * side);
+    }
+}
+
+fn raster(code: &QrCode, side: usize) -> GrayImage {
+    let mut plane = GrayImage::new(side as u32, side as u32);
+    if side > 0 {
+        for (y, dst) in plane.as_mut().chunks_exact_mut(side).enumerate() {
+            row(code, side, y, dst);
         }
     }
     plane
@@ -279,15 +301,15 @@ impl Tasks {
         self: &Rc<Self>,
         session: crate::operations::execution::Admission,
     ) -> Result<(), Error> {
-        self.generate(session, |job| {
+        self.generate(session, |job, pool| {
             let text = job
                 .selection()
                 .single()
                 .and_then(crate::content::Selected::text)
                 .ok_or(Error::Invalid)?;
             let size = job.parameter("size")?.parse().map_err(|_| Error::Invalid)?;
-            let qr = crate::qr::Artwork::encode(text, size).ok_or(Error::Invalid)?;
-            Ok((qr.into_png(), None))
+            let (_, encoded) = Artwork::encode_with(pool, text, size)?;
+            Ok((encoded, None))
         })
     }
 }
@@ -310,7 +332,7 @@ mod tests {
             let prefs = app
                 .preferences
                 .get_or_init(|| std::rc::Rc::new(Profile::open(&root.join("Settings"))));
-            let image = Artwork::encode("测试🌱", 512).unwrap().png;
+            let image = Artwork::encode("测试🌱", 512).unwrap().png.to_vec();
             let copy = |generation| {
                 app.copy_library(Output::generated(image.clone()), |item| {
                     assert_eq!(item.composite, image);

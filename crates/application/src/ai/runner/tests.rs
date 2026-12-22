@@ -1,4 +1,6 @@
 mod capture;
+mod handoff;
+mod video;
 
 use super::*;
 use crate::{ai::directory, editor::Entry};
@@ -42,45 +44,48 @@ impl System for Port {
     }
 }
 
+fn configured_store(root: &std::path::Path, address: String) -> Arc<Live> {
+    let store = Live::open(root, false, 1 << 20).unwrap();
+    let mut templates = andthen_core::actions::library::builtin_prompts()
+        .into_iter()
+        .map(Entry::from)
+        .collect::<Vec<_>>();
+    for (id, name, body) in [
+        (81, "OCR only", "{{ocr}}"),
+        (82, "Dual", "{{image}} {{ocr}}"),
+        (83, "Image source", "{{image}} {{app}} {{url}}"),
+        (84, "OCR fallback", "{{ ocr or image }}"),
+        (
+            85,
+            "OCR condition",
+            "{% if ocr %}{{ ocr }}{% else %}{{ image }}{% endif %}",
+        ),
+    ] {
+        templates.push(Entry::from(andthen_core::actions::library::Prompt {
+            id: Uuid::from_u128(id),
+            name,
+            body: body.into(),
+            pinned: false,
+            parameters: None,
+        }));
+    }
+    let model = Uuid::new_v4();
+    let settings = json!({
+        "services":[{"id":Uuid::new_v4(),"name":"模拟","address":address,
+            "models":[{"id":model,"name":"test","contextCharacters":4096,"maxImages":4,"directAnswers":"all"},
+                      {"id":Uuid::new_v4(),"name":"second","contextCharacters":4096,"maxImages":4,"directAnswers":"all"}]}],
+        "language":"简体中文","templates":templates,"defaultModelID":model,
+    });
+    store
+        .write(|db| db.set_preference("ai", "settings", &serde_json::to_vec(&settings).unwrap()))
+        .unwrap();
+    store
+}
+
 fn fixture(address: String, run: impl FnOnce(&mut Runner, mpsc::Receiver<()>, Arc<Port>)) {
     let root = std::env::temp_dir().join(format!("andthen-runner-{}", Uuid::new_v4()));
     {
-        let store = Live::open(&root, false, 1 << 20).unwrap();
-        let mut templates = andthen_core::actions::library::builtin_prompts()
-            .into_iter()
-            .map(Entry::from)
-            .collect::<Vec<_>>();
-        for (id, name, body) in [
-            (81, "OCR only", "{{ocr}}"),
-            (82, "Dual", "{{image}} {{ocr}}"),
-            (83, "Image source", "{{image}} {{app}} {{url}}"),
-            (84, "OCR fallback", "{{ ocr or image }}"),
-            (
-                85,
-                "OCR condition",
-                "{% if ocr %}{{ ocr }}{% else %}{{ image }}{% endif %}",
-            ),
-        ] {
-            templates.push(Entry::from(andthen_core::actions::library::Prompt {
-                id: Uuid::from_u128(id),
-                name,
-                body: body.into(),
-                pinned: false,
-                parameters: None,
-            }));
-        }
-        let model = Uuid::new_v4();
-        let settings = json!({
-            "services":[{"id":Uuid::new_v4(),"name":"模拟","address":address,
-                "models":[{"id":model,"name":"test","contextCharacters":4096,"maxImages":4,"directAnswers":"all"},
-                          {"id":Uuid::new_v4(),"name":"second","contextCharacters":4096,"maxImages":4,"directAnswers":"all"}]}],
-            "language":"简体中文","templates":templates,"defaultModelID":model,
-        });
-        store
-            .write(|db| {
-                db.set_preference("ai", "settings", &serde_json::to_vec(&settings).unwrap())
-            })
-            .unwrap();
+        let store = configured_store(&root, address);
         let _desktop = DesktopWorkspace::isolated(store);
         let ticket = directory::stage_pin("中文与🌿").unwrap();
         let scene = directory::open_text(1, &ticket, false).unwrap();
@@ -412,6 +417,11 @@ fn capture_retries_publication_before_any_credential_or_transcript() {
         let host = Rc::new(document::mock::Platform::default());
         let mut runner = host.open(true, system.clone());
         assert!(!runner.view().frame.can_attach);
+        assert!(runner.command(
+            "chat.template",
+            &Uuid::from_u128(81).to_string(),
+            || panic!()
+        ));
         host.reply(false, true, "本地识别");
         runner.wake();
         assert_eq!(
@@ -425,6 +435,7 @@ fn capture_retries_publication_before_any_credential_or_transcript() {
                 .as_deref(),
             Some("本地识别")
         );
+        assert!(runner.command("chat.template", crate::ai::archive::FREE, || panic!()));
         assert!(runner.command("chat.send", "说明", || panic!()));
         assert!(runner.view().busy);
         host.reply(true, false, "空间不足");
@@ -450,6 +461,11 @@ fn replacing_an_inline_image_discards_late_recognition_without_touching_other_se
         let host = Rc::new(document::mock::Platform::default());
         let mut runner = host.open(false, system);
         assert!(runner.view().frame.can_attach);
+        assert!(runner.command(
+            "chat.template",
+            &Uuid::from_u128(81).to_string(),
+            || panic!()
+        ));
         assert!(runner.command("chat.images", r#"{"key":"0","text":"remove"}"#, || panic!()));
         assert_eq!(Rc::strong_count(&host), 1);
         host.reply(false, true, "stale");
@@ -482,6 +498,11 @@ fn pin_shares_only_the_composite_and_removing_it_cancels_inflight_ocr() {
         assert!(Arc::ptr_eq(&composite, &runner.uploads[0]));
         assert!(!runner.captures());
         assert_eq!(STOPPED.get(), 0);
+        assert!(runner.command(
+            "chat.template",
+            &Uuid::from_u128(81).to_string(),
+            || panic!()
+        ));
         assert!(runner.command("chat.images", r#"{"key":"0","text":"remove"}"#, || panic!()));
         runner.wake();
         assert!(runner.uploads.is_empty());
@@ -891,6 +912,51 @@ fn editing_attachments_freezes_only_the_final_order_before_registration() {
 }
 
 #[test]
+fn capture_ocr_grant_expires_while_recognizing_or_after_preview() {
+    fixture("http://127.0.0.1:1/v1".into(), |_, _, system| {
+        let app = DesktopWorkspace::application().unwrap();
+        for before_reply in [true, false] {
+            let host = Rc::new(document::mock::Platform::default());
+            let mut runner = host.open(true, system.clone());
+            assert!(runner.command(
+                "chat.template",
+                &Uuid::from_u128(81).to_string(),
+                || panic!()
+            ));
+            let revoke = || {
+                app.tasks.set_recognition_allowed(false).unwrap();
+                app.tasks.set_recognition_allowed(true).unwrap();
+            };
+            if before_reply {
+                revoke();
+            }
+            host.reply(false, true, "selected text");
+            runner.wake();
+            assert_eq!(
+                runner
+                    .session
+                    .batch
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .ocr
+                    .is_some(),
+                !before_reply
+            );
+            if !before_reply {
+                revoke();
+            }
+            assert!(runner.command("chat.send", "", || panic!()));
+            assert!(!runner.view().busy);
+            assert!(runner.view().frame.turns.is_empty());
+            assert_eq!(system.calls.load(Ordering::SeqCst), 0);
+            assert!(runner.close());
+            directory::abandon(2);
+        }
+    });
+}
+
+#[test]
 fn ocr_only_capture_saves_once_and_rechecks_permission_before_registration() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -898,13 +964,13 @@ fn ocr_only_capture_saves_once_and_rechecks_permission_before_registration() {
     fixture(address, |_, inbox, system| {
         let host = Rc::new(document::mock::Platform::default());
         let mut runner = host.open(true, system.clone());
-        host.reply(false, true, "allowed OCR");
-        runner.wake();
         assert!(runner.command(
             "chat.template",
             &Uuid::from_u128(81).to_string(),
             || panic!()
         ));
+        host.reply(false, true, "allowed OCR");
+        runner.wake();
         assert!(runner.command("chat.send", "", || panic!()));
         host.reply(true, false, "not saved");
         runner.wake();
@@ -1008,6 +1074,13 @@ fn protected_template_validates_both_slots_then_keeps_the_admitted_ocr() {
                 assert_eq!(details.len(), 2);
                 assert_eq!(details[0].representation, Representation::RenderedImage);
                 assert_eq!(details[1].representation, Representation::OcrText);
+                assert_eq!(
+                    details
+                        .iter()
+                        .map(|e| (e.position, e.source_position))
+                        .collect::<Vec<_>>(),
+                    [(0, 0), (1, 0)]
+                );
                 assert!(details.iter().all(|edge| edge.reference == reference));
                 Ok(())
             })

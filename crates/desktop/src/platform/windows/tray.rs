@@ -151,9 +151,11 @@ unsafe extern "system" fn proc(
     }
     if msg as usize == restart && RECEIVER.get() == hwnd {
         ACTIVE.set(register(hwnd));
-        if !active() {
-            workspace::tray_command("library");
-        }
+        crate::lifecycle::windows::tray_registered(
+            active(),
+            || workspace::tray_command("library"),
+            workspace::feedback,
+        );
         return 0;
     }
     // SAFETY: delegate all other messages to the system static window.

@@ -1,7 +1,8 @@
 //! The page owns action payloads as well as cards. The reader uses its own
 //! date formatter and media probe. No SQL pointer escapes a row.
-use super::{Decision, Id, Query, Row, Source};
+use super::{Decision, Id, Query, Read, Row, Source};
 use andthen_core::browse::query::Stamp;
+use andthen_storage::content::{Boundary, Chapter, HitPage, Query as Search, Scope};
 use andthen_storage::documents::{BrowseRecord, Catalog};
 use andthen_storage::media::overview::{Availability, VolumeProbe};
 use serde::Deserialize;
@@ -11,19 +12,33 @@ use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 pub(super) type Matches = HashMap<Id, Vec<andthen_storage::content::Hit>>;
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Frame {
     pub(super) matches: Arc<Matches>,
     pub(super) positions: HashMap<Id, usize>,
-    pub(super) candidates: Arc<Vec<Id>>,
-    pub(super) start: usize,
-    pub(super) end: usize,
+    pub(super) more: bool,
+    pub(super) newer: bool,
+    pub(super) expanded: Vec<Expanded>,
+    pub(super) volumes: HashMap<Id, bool>,
     pub cards: Vec<Arc<Card>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Expanded {
+    pub key: Id,
+    pub offset: usize,
+    pub more: bool,
+    pub hits: Vec<andthen_storage::content::Hit>,
 }
 
 impl Frame {
     pub fn hits(&self, id: &Id) -> &[andthen_storage::content::Hit] {
-        self.matches.get(id).map(Vec::as_slice).unwrap_or_default()
+        self.expanded
+            .iter()
+            .find(|e| e.key == *id)
+            .map(|e| e.hits.as_slice())
+            .or_else(|| self.matches.get(id).map(Vec::as_slice))
+            .unwrap_or_default()
     }
     pub fn contains(&self, id: &Uuid) -> bool {
         self.positions.contains_key(id.as_bytes())
@@ -204,6 +219,16 @@ pub(crate) enum Adapter {
 }
 
 impl Adapter {
+    pub(super) fn current_volumes(&self, frame: &Frame) -> bool {
+        frame.volumes.iter().all(|(key, online)| {
+            let mut probe = None;
+            let id = Uuid::from_bytes(*key).to_string().to_ascii_uppercase();
+            self.lease(true, |db, reserved| {
+                probe = Some(db.volume_probe(&id, reserved.contains(key))?);
+                Ok(())
+            }) && probe.is_some_and(|p| (p.inspect().1 == Availability::Online) == *online)
+        })
+    }
     fn uses_native_volumes(&self) -> bool {
         match self {
             Self::Live { .. } => true,
@@ -265,76 +290,76 @@ impl Adapter {
         })
         .then_some(copies)
     }
-    pub(super) fn search(
-        &self,
-        query: Query,
-        raw: &str,
-        conversations: bool,
-        retained: bool,
-    ) -> Option<(Vec<Id>, Matches)> {
-        use andthen_storage::content::{Query as Search, Scope};
-        let needle = andthen_core::search::normalize(raw);
-        let mut matches = Matches::new();
+
+    fn search<'a>(&'a self, read: &'a Read) -> Option<(Search<'a>, Chapter<'a>)> {
+        let Self::Live { source, .. } = self;
+        let query = read.query;
         let kind = filter_kind(query.expected)?;
-        let mut keys = vec![];
-        self.catalog(|db| {
-            if !needle.is_empty() {
-                let Self::Live { source, .. } = self;
-                let search = Search {
-                    text: raw,
-                    scope: if retained {
-                        Scope::Retained
-                    } else {
-                        Scope::Current
-                    },
-                    app: query.source.then_some(source.as_str()),
-                    from: query.by_date.then_some(query.lower + REFERENCE_EPOCH),
-                    until: query.by_date.then_some(query.upper + REFERENCE_EPOCH),
-                    ..Default::default()
-                };
-                let chapter = andthen_storage::content::Chapter {
-                    category: kind,
-                    recent: conversations && matches!(kind, "conversation" | "clipboard"),
-                    images: query.images_only || query.online != 0,
-                };
-                db.chapter_hits(
-                    &search,
-                    chapter,
-                    || {
-                        if self.cancelled() {
-                            Err(INTERRUPTED)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                    |hit| {
-                        let id = *hit.owner.as_bytes();
-                        let hits = matches.entry(id).or_default();
-                        if hits.is_empty() {
-                            keys.push(id)
-                        }
-                        hits.push(hit);
-                        Ok(())
-                    },
-                )?;
+        let verify = !andthen_core::search::normalize(&read.needle).is_empty();
+        let search = Search {
+            text: &read.needle,
+            scope: if read.retained {
+                Scope::Retained
             } else {
-                db.matching_ids(
-                    "",
-                    (!kind.is_empty()).then_some(kind),
-                    !conversations,
-                    query.images_only || query.online != 0,
-                    |key| {
-                        if self.cancelled() {
-                            return Err(INTERRUPTED);
-                        }
-                        keys.push(parse(key)?);
-                        Ok(())
-                    },
-                )?;
+                Scope::Current
+            },
+            app: (verify && query.source).then_some(source.as_str()),
+            from: (verify && query.by_date).then_some(query.lower + REFERENCE_EPOCH),
+            until: (verify && query.by_date).then_some(query.upper + REFERENCE_EPOCH),
+            ..Default::default()
+        };
+        Some((
+            search,
+            Chapter {
+                category: kind,
+                recent: read.conversations && matches!(kind, "conversation" | "clipboard"),
+                images: query.images_only || query.online != 0,
+            },
+        ))
+    }
+    fn check(&self) -> Result<()> {
+        if self.cancelled() {
+            Err(INTERRUPTED)
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn page(
+        &self,
+        read: &Read,
+        edge: Boundary,
+        limit: usize,
+    ) -> Option<(Vec<Id>, Matches)> {
+        let (search, chapter) = self.search(read)?;
+        let mut keys = vec![];
+        let mut hits = Matches::new();
+        self.catalog(|db| {
+            for group in db.chapter_page(&search, chapter, edge, limit, || self.check())? {
+                let key = group.owner.into_bytes();
+                keys.push(key);
+                if let Some(first) = group.first {
+                    hits.insert(key, vec![first]);
+                }
             }
             Ok(())
         })
-        .then_some((keys, matches))
+        .then_some((keys, hits))
+    }
+    pub(super) fn group(&self, read: &Read, key: Id, offset: usize) -> Option<HitPage> {
+        let (search, chapter) = self.search(read)?;
+        let mut page = None;
+        self.catalog(|db| {
+            page = Some(db.group_hits(
+                &search,
+                chapter,
+                Uuid::from_bytes(key),
+                offset,
+                super::HITS,
+                || self.check(),
+            )?);
+            Ok(())
+        });
+        page
     }
     fn contains(&self, value: &str, tag: bool) -> bool {
         match self {
@@ -591,6 +616,28 @@ impl Pending {
 }
 
 impl Card {
+    pub(super) fn metadata_bytes(&self) -> usize {
+        let p = &self.payload;
+        std::mem::size_of::<Self>()
+            + self.id.capacity()
+            + self.kind.capacity()
+            + self.subtitle.capacity()
+            + self.day.capacity()
+            + self.time.capacity()
+            + if let Title::Text(s) = &self.title {
+                s.capacity()
+            } else {
+                0
+            }
+            + p.body.capacity()
+            + p.missing.capacity() * 8
+            + p.image.as_ref().map_or(0, String::capacity)
+            + [&p.markup, &p.metadata, &p.copy]
+                .into_iter()
+                .map(|v| v.as_ref().map_or(0, Vec::capacity))
+                .sum::<usize>()
+    }
+
     pub(crate) fn dates(&self) -> (f64, f64) {
         (self.payload.created, self.payload.used)
     }
@@ -624,7 +671,7 @@ impl Card {
 }
 
 pub(super) struct PageSource<'a> {
-    port: Adapter,
+    port: &'a Adapter,
     keys: &'a [Id],
     matches: Option<&'a Matches>,
     query: Query,
@@ -637,7 +684,7 @@ pub(super) struct PageSource<'a> {
 }
 impl<'a> PageSource<'a> {
     pub(super) fn new(
-        port: Adapter,
+        port: &'a Adapter,
         keys: &'a [Id],
         matches: Option<&'a Matches>,
         query: Query,
@@ -657,16 +704,13 @@ impl<'a> PageSource<'a> {
             after: vec![],
         }
     }
-    pub(super) fn finish(self, prior: Option<&Frame>) -> Vec<Arc<Card>> {
-        let kept = prior
-            .into_iter()
-            .flat_map(|frame| frame.cards.iter().cloned());
-        self.before
-            .into_iter()
-            .rev()
-            .chain(kept)
-            .chain(self.after)
-            .collect()
+    pub(super) fn finish(self, observed: &mut HashMap<Id, bool>) -> Vec<Arc<Card>> {
+        for (key, volume) in self.volumes {
+            if let PageVolume::Checked(v) = volume {
+                observed.insert(key, v.online);
+            }
+        }
+        self.before.into_iter().rev().chain(self.after).collect()
     }
 }
 
@@ -686,7 +730,7 @@ impl Source for PageSource<'_> {
                     .to_ascii_uppercase()
             })
             .collect();
-        let port = &self.port;
+        let port = self.port;
         port.catalog(|db| {
             db.browse(&keys, images, |slot, record| {
                 if port.cancelled() {
@@ -713,11 +757,11 @@ impl Source for PageSource<'_> {
         };
         match need {
             Decision::Details => {
-                record.details(row, &self.port, self.query, &self.status);
+                record.details(row, self.port, self.query, &self.status);
                 true
             }
             Decision::Matching | Decision::Latest => record.timeline(
-                &self.port,
+                self.port,
                 self.query,
                 row,
                 self.matches
@@ -725,7 +769,7 @@ impl Source for PageSource<'_> {
                     .and_then(|hits| hits.first())
                     .and_then(|hit| hit.event()),
             ),
-            Decision::Volumes => record.availability(&self.port, &mut self.volumes, row),
+            Decision::Volumes => record.availability(self.port, &mut self.volumes, row),
             _ => false,
         }
     }
@@ -734,7 +778,7 @@ impl Source for PageSource<'_> {
             let Some(mut record) = self.batch[slot].take() else {
                 return false;
             };
-            if !record.localize(&self.port, self.conversations) {
+            if !record.localize(self.port, self.conversations) {
                 return false;
             }
             let target = if prepend {

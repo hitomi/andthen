@@ -17,7 +17,8 @@ pub use andthen_core::operation::*;
 use andthen_storage::live::Live;
 pub use catalog::{Arguments, Binding, Choice, Context, Definition, Processor, Trial};
 pub use commands::Devices;
-pub use processors::{ImageOperand, Operand, Product};
+pub use media::{Orientation, Transform};
+pub use processors::{ImageOperand, Input, Operand, Product};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,

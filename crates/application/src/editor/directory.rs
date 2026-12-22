@@ -113,7 +113,7 @@ impl Change {
 
 pub(super) struct Directory {
     pub(super) store: Arc<Live>,
-    tasks: Rc<Tasks>,
+    pub(super) tasks: Rc<Tasks>,
     scripts: Vec<Entry>,
     pub(super) script_generation: u64,
     toolbar: Vec<String>,

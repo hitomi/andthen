@@ -17,9 +17,9 @@ struct Pending {
 
 pub(crate) struct Document {
     pixels: Option<Arc<[u8]>>,
+    recognition: Option<andthen_core::content::RecognitionGrant>,
     scan: Scan,
     cancel: Option<vision::Cancel>,
-    pub(in crate::ai) recognize_on_open: bool,
     ocr: Option<Reply>,
     pending: Option<Pending>,
     saving: Option<Reply>,
@@ -80,16 +80,27 @@ impl Document {
 impl Runner {
     pub(super) fn load_document(&mut self) {
         self.document = self.session.document.take();
-        if let Some(doc) = self.document.as_mut() {
-            if let Some(bytes) = doc.pixels.take() {
-                if doc.recognize_on_open {
-                    doc.recognize(&bytes, &self.system);
-                }
-                self.uploads.push(bytes);
+        if let Some(doc) = self.document.as_mut()
+            && let Some(pixels) = doc.pixels.take()
+        {
+            self.uploads.push(pixels);
+            if let Some(input) = self.session.batch.borrow_mut().as_mut() {
+                input.recognition.clone_from(&doc.recognition);
             }
-            if doc.ocr.is_none() && doc.prompt.is_none() {
-                self.document.take();
-            }
+        }
+    }
+
+    /// Choosing a template can request OCR. Opening a composer or painting
+    /// its menu alone never initiates a scan.
+    pub(super) fn prepare_recognition(&mut self) {
+        if let (Some(doc), [pixels]) = (self.document.as_mut(), self.uploads.as_slice())
+            && doc.recognition.as_ref().is_some_and(|grant| grant.valid())
+            && self
+                .session
+                .capture_requirements(&self.book)
+                .is_some_and(|r| r.recognize)
+        {
+            doc.recognize(pixels, &self.system);
         }
     }
 
@@ -106,6 +117,10 @@ impl Runner {
             self.state.changed();
             return;
         };
+        if !doc.recognition.as_ref().is_some_and(|grant| grant.valid()) {
+            self.state.changed();
+            return;
+        }
         self.state.error.clear();
         doc.pending = Some(Pending {
             requested,
@@ -143,6 +158,11 @@ impl Runner {
         if let Some(text) = doc.ocr.as_ref().and_then(|reply| reply.take()) {
             doc.cancel.take();
             doc.ocr = None;
+            let text = if doc.recognition.as_ref().is_some_and(|grant| grant.valid()) {
+                text
+            } else {
+                Err(String::new())
+            };
             if let Some(pending) = doc.pending.take() {
                 if !self.current_request(pending.requested) {
                     self.state.changed();
@@ -178,7 +198,7 @@ impl Runner {
                 self.state.refresh = true;
             }
         }
-        if doc.prompt.is_none() && doc.ocr.is_none() {
+        if saved.is_some() && doc.prompt.is_none() && doc.ocr.is_none() {
             self.document.take();
         }
         match saved {
@@ -187,6 +207,10 @@ impl Runner {
             None => {}
         }
     }
+}
+
+fn current_grant() -> Option<andthen_core::content::RecognitionGrant> {
+    DesktopWorkspace::application().map(|app| app.tasks.recognition_grant())
 }
 
 pub(crate) fn capture(
@@ -198,9 +222,10 @@ pub(crate) fn capture(
     prompt: Prompt,
     template: Option<crate::editor::menu::Selection>,
 ) -> bool {
-    let mut image = Document::from_composite(pixels, markup, reader, false);
+    let mut image = Document::from_composite(pixels, markup, reader, current_grant());
+    let accept = prompt.accept();
     image.prompt = Some(Box::new(move |done| prompt.submit(done)));
-    open_document(image, name, english, template)
+    open_document(image, name, english, template, accept)
 }
 
 /// The pin's immutable composite is shared directly with the composer.
@@ -215,10 +240,11 @@ pub(crate) fn pin(
         return false;
     }
     open_document(
-        Document::from_composite(pixels, markup, reader, false),
+        Document::from_composite(pixels, markup, reader, current_grant()),
         None,
         english,
         None,
+        || true,
     )
 }
 
@@ -227,13 +253,13 @@ impl Document {
         pixels: Arc<[u8]>,
         markup: Option<Arc<[u8]>>,
         reader: impl Fn(Vec<u8>, Option<Arc<[u8]>>, vision::Completion) -> vision::Cancel + 'static,
-        recognize: bool,
+        recognition: Option<andthen_core::content::RecognitionGrant>,
     ) -> Self {
         Self {
             scan: Box::new(move |pixels, done| reader(pixels, markup.clone(), done)),
             cancel: None,
             pixels: Some(pixels),
-            recognize_on_open: recognize,
+            recognition,
             ocr: None,
             pending: None,
             saving: None,
@@ -243,10 +269,11 @@ impl Document {
 }
 
 fn open_document(
-    mut image: Document,
+    image: Document,
     name: Option<String>,
     english: bool,
     template: Option<crate::editor::menu::Selection>,
+    accept: impl FnOnce() -> bool + 'static,
 ) -> bool {
     use crate::{
         ai::{
@@ -258,8 +285,6 @@ fn open_document(
     let Some(app) = DesktopWorkspace::application() else {
         return false;
     };
-    crate::editor::pad::dismiss_tips();
-    presenter::dismiss();
     if !DesktopWorkspace::application().is_some_and(|current| Rc::ptr_eq(&app, &current)) {
         return false;
     }
@@ -272,7 +297,6 @@ fn open_document(
         };
         (Some(selected.id), arguments)
     } else {
-        image.recognize_on_open = app.editor().supports_ocr();
         (None, None)
     };
     let origin = match (image.prompt.is_some(), english) {
@@ -288,7 +312,7 @@ fn open_document(
     };
     input.append(vec![image.title(english)]);
     let ticket = app.conversations.stage_document(input, Some(image));
-    if presenter::open(ticket, template, arguments, false) {
+    if presenter::open_checked(ticket, template, arguments, false, move |_| accept()) {
         return true;
     }
     app.conversations.take_images(ticket);
@@ -341,7 +365,7 @@ pub(super) mod mock {
                     // A cancelled native request may still deliver a late reply.
                     Box::new(move || drop(reader))
                 },
-                true,
+                current_grant(),
             );
             if capture {
                 let publisher = self.clone();
@@ -367,8 +391,12 @@ pub(super) mod mock {
         read: vision::Reader,
         system: Arc<dyn System>,
     ) -> Runner {
-        let doc =
-            Document::from_composite(bytes, Some(Arc::from(b"excluded".as_slice())), read, true);
+        let doc = Document::from_composite(
+            bytes,
+            Some(Arc::from(b"excluded".as_slice())),
+            read,
+            current_grant(),
+        );
         attach(doc, system)
     }
 }

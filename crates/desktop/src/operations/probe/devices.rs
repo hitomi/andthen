@@ -204,16 +204,23 @@ impl Board {
     }
 
     pub(super) async fn copy(&self, cx: &AsyncApp, material: NativeSnapshot) -> AnyWindowHandle {
+        let group = matches!(material, NativeSnapshot::Group(_));
+        let previous = crate::quick::active::probe_copy_window(group).map(|(id, _)| id);
         let before = self.received.get();
         let saves = SAVES.get();
         BUTTONS.with_borrow_mut(|buttons| buttons.retain(|(_, key), _| key != "process-quick"));
         self.sample.replace(material);
         assert!(bubbles::shortcut("special", None));
         let handle = wait(cx, "dedicated-copy toolbar", || {
-            BUTTONS.with_borrow(|b| {
-                b.iter()
-                    .find(|((_, k), _)| k == "process-quick")
-                    .map(|(_, (window, _))| *window)
+            // A retiring window may redraw between the shortcut and the new read.
+            let (id, window) = crate::quick::active::probe_copy_window(group)?;
+            if previous == Some(id) || self.received.get() == before {
+                return None;
+            }
+            BUTTONS.with_borrow(|buttons| {
+                buttons
+                    .contains_key(&(window.window_id(), "process-quick".into()))
+                    .then_some(window)
             })
         })
         .await;

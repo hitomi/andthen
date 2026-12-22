@@ -22,6 +22,9 @@ pub(crate) const TABLES: &[&CStr] = &[
         FOREIGN KEY(item,version) REFERENCES revisions(item,version) ON DELETE CASCADE
     ) WITHOUT ROWID",
     c"CREATE INDEX source_identity ON occurrences(id,member)",
+    c"CREATE TRIGGER member_changed AFTER UPDATE ON occurrences
+        BEGIN UPDATE ranking SET change=change+1 WHERE item IN
+          (SELECT item FROM events WHERE id IN (OLD.id,NEW.id)); END",
     c"CREATE TABLE usage_members(
         usage TEXT REFERENCES events(id) ON DELETE CASCADE,
         source TEXT NOT NULL, item TEXT NOT NULL, version INTEGER NOT NULL, member INTEGER NOT NULL,
@@ -53,8 +56,11 @@ pub(crate) const TABLES: &[&CStr] = &[
     ) WITHOUT ROWID",
     c"CREATE INDEX committed_item ON committed_versions(item,version,occurrence)",
     c"CREATE TABLE commit_dependencies(
-        publication TEXT REFERENCES commits(publication), position INTEGER, item TEXT NOT NULL, version INTEGER NOT NULL,
+        publication TEXT REFERENCES commits(publication), position INTEGER CHECK(position>=0), item TEXT NOT NULL, version INTEGER NOT NULL,
         occurrence TEXT, role TEXT NOT NULL, representation TEXT NOT NULL, start INTEGER, end INTEGER, member INTEGER,
+        source_position INTEGER NOT NULL CHECK(source_position>=0), ocr_revision BLOB,
+        CHECK((representation='ocr_text')=(ocr_revision IS NOT NULL)),
+        CHECK(ocr_revision IS NULL OR length(ocr_revision)=32),
         PRIMARY KEY(publication,position), FOREIGN KEY(item,version) REFERENCES revisions(item,version) ON DELETE CASCADE,
         CHECK((occurrence IS NULL)=(member IS NULL)),
         FOREIGN KEY(item,version,occurrence,member) REFERENCES occurrences(item,version,id,member) ON DELETE CASCADE
@@ -62,11 +68,18 @@ pub(crate) const TABLES: &[&CStr] = &[
     c"CREATE INDEX dependent_item ON commit_dependencies(item,version,occurrence)",
     c"CREATE TABLE publish_jobs(
         publication TEXT PRIMARY KEY REFERENCES commits(publication), execution TEXT NOT NULL UNIQUE,
-        operation TEXT NOT NULL, definition TEXT NOT NULL, stamp REAL NOT NULL, manifest BLOB, thumbnail BLOB, frame_seconds REAL CHECK(frame_seconds>=0)
+        operation TEXT NOT NULL, definition TEXT NOT NULL, stamp REAL NOT NULL, manifest BLOB, thumbnail BLOB,
+        frame_seconds REAL CHECK(frame_seconds>=0), source_generation TEXT
+    ) WITHOUT ROWID",
+    c"CREATE TABLE staged_acquisitions(
+        publication TEXT PRIMARY KEY REFERENCES publish_jobs(publication) ON DELETE CASCADE,
+        event TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, stamp_ms INTEGER NOT NULL,
+        app TEXT, url TEXT
     ) WITHOUT ROWID",
     c"CREATE TABLE staged_outputs(
         publication TEXT REFERENCES publish_jobs(publication) ON DELETE CASCADE, position INTEGER,
         id TEXT NOT NULL, kind TEXT NOT NULL, body BLOB NOT NULL, seal BLOB,
+        input_position INTEGER CHECK(input_position>=0),
         PRIMARY KEY(publication,position)
     ) WITHOUT ROWID",
     c"CREATE TRIGGER delete_result AFTER DELETE ON committed_versions BEGIN
@@ -89,6 +102,9 @@ pub(crate) const TABLES: &[&CStr] = &[
         item TEXT, version INTEGER, occurrence TEXT, member INTEGER, role TEXT NOT NULL,
         representation TEXT NOT NULL, start INTEGER, end INTEGER,
         publication TEXT, output INTEGER,
+        source_position INTEGER NOT NULL CHECK(source_position>=0), ocr_revision BLOB,
+        CHECK((representation='ocr_text')=(ocr_revision IS NOT NULL)),
+        CHECK(ocr_revision IS NULL OR length(ocr_revision)=32),
         CHECK((item IS NOT NULL AND version IS NOT NULL) OR (publication IS NOT NULL AND output IS NOT NULL)),
         PRIMARY KEY(intent,position,ordinal),
         FOREIGN KEY(intent,position) REFERENCES deliveries ON DELETE CASCADE,
@@ -126,7 +142,11 @@ pub(crate) const TABLES: &[&CStr] = &[
         execution TEXT REFERENCES executions(id) ON DELETE CASCADE,
         position INTEGER CHECK(position >= 0), item TEXT NOT NULL, version INTEGER NOT NULL,
         occurrence TEXT, role TEXT NOT NULL, representation TEXT NOT NULL,
-        start INTEGER, end INTEGER, member INTEGER, PRIMARY KEY(execution,position),
+        start INTEGER, end INTEGER, member INTEGER,
+        source_position INTEGER NOT NULL CHECK(source_position>=0), ocr_revision BLOB,
+        CHECK((representation='ocr_text')=(ocr_revision IS NOT NULL)),
+        CHECK(ocr_revision IS NULL OR length(ocr_revision)=32),
+        PRIMARY KEY(execution,position),
         CHECK((start IS NULL AND end IS NULL) OR (start IS NOT NULL AND end IS NOT NULL AND start >= 0 AND start < end)),
         FOREIGN KEY(item,version) REFERENCES revisions(item,version) ON DELETE CASCADE,
         CHECK((occurrence IS NULL)=(member IS NULL)),
@@ -136,9 +156,17 @@ pub(crate) const TABLES: &[&CStr] = &[
     c"CREATE TABLE outputs(
         execution TEXT REFERENCES executions(id) ON DELETE CASCADE,
         position INTEGER CHECK(position >= 0), item TEXT NOT NULL, version INTEGER NOT NULL,
+        input_position INTEGER CHECK(input_position>=0),
         PRIMARY KEY(execution,position), UNIQUE(item,version),
         FOREIGN KEY(item,version) REFERENCES revisions(item,version) ON DELETE CASCADE
     ) WITHOUT ROWID",
+    c"CREATE INDEX output_uses ON outputs(execution,input_position)",
+    // A result uses either the whole execution or one exact use. If a
+    // single use is removed the result must never acquire another parent.
+    c"CREATE VIEW result_inputs AS
+        SELECT o.item AS output_item,o.version AS output_version,o.position AS output_position,i.*
+        FROM outputs o JOIN inputs i ON o.execution=i.execution
+        AND (o.input_position IS NULL OR o.input_position=i.position)",
     c"CREATE TABLE chat_turns(
         id TEXT PRIMARY KEY REFERENCES executions(id),
         conversation TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -189,6 +217,9 @@ pub(crate) const TABLES: &[&CStr] = &[
         UPDATE ranking SET change=change+1 WHERE item=OLD.item;
     END",
     c"CREATE TRIGGER retire_inputs AFTER DELETE ON outputs
-       WHEN NOT EXISTS(SELECT 1 FROM outputs WHERE execution=OLD.execution)
-       BEGIN DELETE FROM inputs WHERE execution=OLD.execution; END",
+       WHEN NOT EXISTS(SELECT 1 FROM outputs WHERE execution=OLD.execution AND input_position IS NULL)
+       BEGIN
+         DELETE FROM inputs WHERE execution=OLD.execution
+            AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.execution=OLD.execution AND o.input_position=inputs.position);
+       END",
 ];

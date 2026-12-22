@@ -1,6 +1,5 @@
 //! Clipboard navigation, key arbitration, and owner-change policies.
 //! Platform adapters supply focus, native event translation and payload IO.
-use crate::browse::PageRange;
 pub mod clipboard;
 pub mod placement;
 pub mod shortcuts;
@@ -142,23 +141,6 @@ pub fn andthen_input_release(
         Release::Wait
     } else {
         Release::Paste
-    }
-}
-
-// Keep the previously materialized range while the focus stays inside it.
-// Restore old selections without reading all the payloads before them.
-fn history_page(total: usize, size: usize, first: usize, end: usize, focus: usize) -> PageRange {
-    let focus = if focus < total { focus } else { 0 };
-    let (start, loaded) = if (first..end).contains(&focus) {
-        (first, end)
-    } else if focus < size {
-        (0, 0)
-    } else {
-        (focus - size / 2, 0)
-    };
-    PageRange {
-        start,
-        end: total.min(start.saturating_add(size).max(loaded)),
     }
 }
 
@@ -357,8 +339,6 @@ mod tests {
         assert!(!andthen_input_step(6, 1, -3, false, true).moved);
         assert!(!andthen_input_step(0, 0, 1, true, false).moved);
         assert_eq!(andthen_input_step(3, 0, i64::MIN, true, false).index, 1);
-        let page = history_page(900, 60, 0, 60, 890);
-        assert_eq!((page.start, page.end), (860, 900));
     }
 
     #[test]

@@ -61,6 +61,8 @@ struct Snapshot {
     revision: u64,
     insertion: u64,
     folded: bool,
+    turning: bool,
+    reoriented: bool,
     editing: bool,
     composing: bool,
     can_convert: bool,

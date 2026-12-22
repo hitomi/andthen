@@ -607,10 +607,7 @@ fn export_is_a_single_masked_write_and_cancellation_retains_the_selection() {
 
 #[test]
 fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
-    use crate::{
-        capture::delivery::window::Window, capture::scene::Review, content::ContentRef,
-        workspace::tasks::PendingKind,
-    };
+    use crate::{capture::delivery::window::Window, capture::scene::Review, content::ContentRef};
     for order in ["early", "late", "conflict", "removed"] {
         let root = std::env::temp_dir().join(new_record_id());
         {
@@ -663,7 +660,7 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
             let edit = scene.read().edit().unwrap().clone();
             let id = edit.publication.id;
             let pending = app.tasks.pending()[0];
-            assert_eq!(pending.kind(), PendingKind::Capture);
+            assert!(pending.handled_by(&crate::capture::first::REPAIR));
             let run = || jobs::drive(queue.try_recv().unwrap()).unwrap();
             let probe = Rc::new(Probe::default());
             let mut job = Commit::begin(&scene, CONFIRM, 8, probe.mount(), CopyIntent::fixture);
@@ -767,4 +764,242 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn reopen_transformed_copy(owner: &str, source: Uuid, queue: &async_channel::Receiver<jobs::Job>) {
+    use crate::{images::vision, pins::registry::managed as pins};
+    use andthen_core::content::ContentRef;
+    let drain = || {
+        while let Ok(job) = queue.try_recv() {
+            jobs::drive(job).unwrap();
+        }
+    };
+    for direction in [pins::Direction::Right, pins::Direction::Vertical] {
+        assert!(pins::orient(owner, direction, |done| assert!(done)));
+        drain();
+    }
+    let picture = pins::original(owner).unwrap();
+    let subject = Rc::new(RefCell::new(None));
+    let target = subject.clone();
+    assert!(picture.save_copy(
+        |pixels, base, seal| {
+            assert_eq!(pixels, base);
+            assert_eq!(seal, Some(mask_bytes()));
+            Some(RasterInfo {
+                size: Point::new(27., 22.),
+                labels: vec![],
+                thumbnail: vec![],
+            })
+        },
+        move |id, version, digest, seal| {
+            assert_ne!(id, source);
+            target.replace(Some(Arc::new(vision::Subject::new(
+                id, version, digest, seal,
+            ))));
+        },
+        || {}
+    ));
+    drain();
+    assert!(pins::remove(owner));
+    let copy = subject.take().unwrap();
+    let reader = DesktopWorkspace::application()
+        .unwrap()
+        .tasks
+        .reader()
+        .unwrap();
+    for (id, pixels) in [(source, masked()), (copy.id, picture.pixels().as_ref())] {
+        let selected = reader
+            .select(ContentRef::new(id, 1).unwrap(), None, None)
+            .unwrap();
+        let rendered = reader.rendered(&selected).unwrap();
+        assert_eq!(rendered.pixels.as_ref(), pixels);
+        assert_eq!(rendered.markup.as_deref(), Some(mask_bytes()));
+    }
+    let completed = Rc::new(Cell::new(false));
+    let finished = completed.clone();
+    vision::start(
+        copy,
+        true,
+        |png, seal, done| {
+            let pixels = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(pixels.dimensions(), (27, 22));
+            assert!(pixels.pixels().all(|p| p.0 == [0, 0, 0, 255]));
+            assert_eq!(
+                crate::markup::recognition_masks(seal.as_deref(), 27, 22).unwrap(),
+                [andthen_core::Rect::new(0., 0., 27., 22.)]
+            );
+            done(Ok("".into()));
+            Box::new(|| {})
+        },
+        true,
+        Some(Box::new(move |outcome| {
+            assert!(matches!(outcome,Ok(text) if text.is_empty()));
+            finished.set(true);
+        })),
+    );
+    drain();
+    assert!(completed.get());
+}
+
+#[test]
+fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations() {
+    use crate::{
+        capture::{
+            edit::Recovery,
+            scene::freeze::{Freeze, Mode},
+        },
+        input::output::Write,
+        pins::registry::managed as pins,
+        preferences::Profile,
+    };
+    use Operation::*;
+    use andthen_core::Rect;
+    thread_local! {
+        static OPEN: Cell<Option<String>> = const { Cell::new(None) };
+        static WRITES: Cell<usize> = const { Cell::new(0) };
+        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        static ERROR: Cell<bool> = const { Cell::new(false) };
+    }
+    let root = std::env::temp_dir().join(new_record_id());
+    {
+        let live = Live::open(&root.join("library"), false, 1 << 28).unwrap();
+        let _owner = DesktopWorkspace::isolated(live.clone());
+        let app = DesktopWorkspace::application().unwrap();
+        let profile = app
+            .preferences
+            .get_or_init(|| Rc::new(Profile::open(&root.join("settings"))));
+        let queue = jobs::bind();
+        pins::attach(pins::Host {
+            screens: || {
+                let rect = Rect::new(0., 0., 1440., 900.);
+                vec![pins::Monitor::new("main".into(), rect, rect)]
+            },
+            mouse: || panic!("must use the frozen selection"),
+            english: || true,
+            open: |key| {
+                assert!(OPEN.replace(Some(key.into())).is_none());
+                true
+            },
+            checkpoint: |_| true,
+            refresh: |_| {},
+        });
+        assert!(pins::restore_workspace());
+        for (mode, copied, fail_copy, fail_pin) in [
+            ("pinAndCopy", false, false, false),
+            ("pinAndCopy", false, true, true),
+            ("pinAndCopy", false, false, true),
+            ("pinAndCopy", false, true, false),
+            ("pinAndCopy", true, false, false),
+            ("pin", false, false, false),
+            ("copy", false, false, false),
+            ("copy", true, false, false),
+        ] {
+            WRITES.set(0);
+            ATTEMPTS.set(0);
+            ERROR.set(fail_copy);
+            profile.panel_edit("capture.doubleClick", "", mode, true);
+            assert_eq!(profile.capture().double_click.tag(), mode);
+            let scene = Lease::default();
+            Freeze::begin(scene.clone(), Mode::Select, None, false, vec![]).unwrap();
+            let selection = Rect::new(120., 100., 22., 27.);
+            scene
+                .change()
+                .select_region(selection, selection.origin(), false);
+            let edit = Edit::default();
+            if copied {
+                edit.read_intent().copied();
+            }
+            let view: Rc<dyn crate::capture::edit::ReceiptView> = Rc::new(Viewer);
+            edit.observe(&view);
+            scene.change().edit = Some(edit.clone());
+            let probe = Rc::new(Probe::default());
+            let issue = |retry: bool| {
+                let job = Commit::begin(&scene, Destination::DoubleClick, 5, probe.mount(), || {
+                    ATTEMPTS.set(ATTEMPTS.get() + 1);
+                    CopyIntent::fixture()
+                })
+                .unwrap();
+                assert_eq!(job.reuses_frame(), retry);
+                let mut ports = services();
+                ports.copy = |_, _, items| {
+                    let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] = items
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(data.as_slice(), masked());
+                    assert_eq!(masks.as_deref(), Some(mask_bytes()));
+                    WRITES.set(WRITES.get() + 1);
+                    if ERROR.replace(false) {
+                        Write::Failed
+                    } else {
+                        Write::Published {
+                            generation: 43,
+                            application: None,
+                        }
+                    }
+                };
+                if retry {
+                    ports.measure = |_, _, _| panic!("duplicate save");
+                }
+                let payload = (!retry).then(sample);
+                rendered(job, 5, true, "Saved".into(), payload.as_ref(), ports);
+                while let Ok(work) = queue.try_recv() {
+                    jobs::drive(work).unwrap();
+                }
+            };
+            issue(false);
+            let saved=edit.publication.revision.borrow().clone().unwrap_or_else(||panic!("save failed in {mode}, copied={copied}, fail_copy={fail_copy}, fail_pin={fail_pin}, notice={:?}",edit.delivery_message(true)));
+            assert_eq!(saved.identity.version, 1);
+            assert_eq!(saved.markup.as_deref(), Some(mask_bytes()));
+            let pin = OPEN.take();
+            assert_eq!(pin.is_some(), mode != "copy");
+            if let Some(id) = &pin {
+                assert!(pins::awaiting_frame(id));
+                assert_eq!(pins::view(id).unwrap().frame, selection);
+                assert_eq!(probe.releases.get(), 0);
+                if fail_pin {
+                    pins::failed(id)
+                } else {
+                    pins::mounted(id);
+                }
+            }
+            let recovery = match (fail_copy, fail_pin) {
+                (true, true) => Some(Recovery::RetryBoth),
+                (true, false) => Some(Recovery::RetryCopy),
+                (false, true) => Some(Recovery::RetryPin),
+                _ => None,
+            };
+            assert_eq!(edit.recovery(5), recovery);
+            if recovery.is_some() {
+                issue(true);
+                let retry = OPEN.take();
+                assert_eq!(retry.is_some(), fail_pin);
+                if let Some(id) = retry {
+                    assert_eq!(pins::view(&id).unwrap().frame, selection);
+                    pins::mounted(&id);
+                    assert!(pins::remove(&id));
+                }
+            }
+            if mode == "pinAndCopy" && !copied && !fail_copy && !fail_pin {
+                reopen_transformed_copy(pin.as_deref().unwrap(), edit.publication.id, &queue);
+            } else if !fail_pin && let Some(id) = pin {
+                assert!(pins::remove(&id));
+            }
+            assert_eq!(
+                WRITES.get(),
+                usize::from(!copied && mode != "pin") + usize::from(fail_copy)
+            );
+            assert_eq!(ATTEMPTS.get(), WRITES.get());
+            assert!(Arc::ptr_eq(
+                &saved,
+                edit.publication.revision.borrow().as_ref().unwrap()
+            ));
+            let log = events();
+            assert_eq!(log.iter().filter(|v| **v == Save as i32).count(), 1);
+            assert!(matches!(log.last(),Some(v) if *v==Close as i32 || *v==PinClose as i32));
+        }
+        assert!(pins::checkpoint_workspace());
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

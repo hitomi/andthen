@@ -1,148 +1,101 @@
+//! Owners publish immutable actions. The workspace validates the scope and
+//! current ticket, then calls the owner without keeping a registry borrow.
 use super::*;
-use delivery::{Key, Phase};
+use crate::delivery::ExportFolder;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PendingKind {
-    Save(ExecutionId),
-    Delivery(Delivery),
-    Receipt,
-    Unknown,
-    History,
-    Capture,
-    PinRecovery,
+type Abandon = fn(&Tasks, Pending) -> Result<(), Error>;
+type Retry = fn(&Rc<Tasks>, Pending, Option<ExportFolder>) -> Result<Option<Subscription>, Error>;
+pub(crate) struct Actions {
+    pub label: (&'static str, &'static str),
+    pub retry: Option<Retry>,
+    pub abandon: Option<Abandon>,
+    pub folder: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Identity {
-    Save(ExecutionId, u64),
-    Delivery(Key, Uuid, Representation),
-    History(Uuid, Uuid),
-    Capture(Uuid, Uuid),
-    PinRecovery(Uuid, Uuid),
-}
-
-/// An action is valid only for this exact revision of an unresolved item.
-/// No user content, paths or process identities are exposed in the list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Pending {
     scope: Uuid,
-    identity: Identity,
-    kind: PendingKind,
+    pub(crate) key: Uuid,
+    pub(crate) token: Uuid,
+    pub(crate) slot: Option<u32>,
+    actions: &'static Actions,
 }
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Pending")
+            .field(&self.key)
+            .field(&self.slot)
+            .finish()
+    }
+}
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        (self.scope, self.key, self.token, self.slot)
+            == (other.scope, other.key, other.token, other.slot)
+            && self.handled_by(other.actions)
+    }
+}
+impl Eq for Pending {}
 impl Pending {
-    pub fn execution(self) -> Option<ExecutionId> {
-        if let Identity::Save(id, _) = self.identity {
-            Some(id)
-        } else {
-            None
+    pub(crate) fn new(owner: &Tasks, key: Uuid, token: Uuid, actions: &'static Actions) -> Self {
+        Self {
+            scope: owner.scope,
+            key,
+            token,
+            slot: None,
+            actions,
         }
     }
-    pub fn kind(self) -> PendingKind {
-        self.kind
+    pub(crate) fn handled_by(&self, actions: &'static Actions) -> bool {
+        std::ptr::eq(self.actions, actions)
+    }
+    pub fn execution(self) -> Option<ExecutionId> {
+        self.handled_by(&SAVE).then_some(ExecutionId(self.key))
     }
     pub fn needs_folder(self) -> bool {
-        self.kind == PendingKind::Delivery(Delivery::Export)
+        self.actions.folder
     }
     pub fn can_retry(self) -> bool {
-        matches!(
-            self.kind,
-            PendingKind::Save(_)
-                | PendingKind::Receipt
-                | PendingKind::History
-                | PendingKind::Capture
-                | PendingKind::Delivery(Delivery::Copy | Delivery::Pin | Delivery::Export)
-                | PendingKind::PinRecovery
-        )
+        self.actions.retry.is_some()
     }
     pub fn can_abandon(self) -> bool {
-        self.kind != PendingKind::PinRecovery
+        self.actions.abandon.is_some()
     }
     pub fn label(self, english: bool) -> String {
-        let (zh, en) = match self.kind {
-            PendingKind::Save(_) => (
-                "保存失败，结果仍在此工作区",
-                "Save failed. The result is still in this workspace.",
-            ),
-            PendingKind::Capture => (
-                "截图尚未保存。重试不会重复复制。",
-                "Retry saving the capture without copying it again.",
-            ),
-            PendingKind::History => (
-                "已复制，历史登记失败。重试仅补记这次复制。",
-                "Copied. Retry adds this event to history without copying again.",
-            ),
-            PendingKind::PinRecovery => (
-                "贴窗恢复记录未写入。重试只更新恢复记录。",
-                "Retry writing the pin recovery record without opening another window.",
-            ),
-            PendingKind::Receipt => (
-                "交付回执未保存。重试只补记回执，放弃后重开将显示结果未知。",
-                "Retry saves only the receipt. Discarding it leaves the outcome unknown on reopen.",
-            ),
-            PendingKind::Unknown => (
-                "交付结果未知，请核对目标。不会重新发送",
-                "Outcome unknown. Check the destination. Nothing will be resent.",
-            ),
-            PendingKind::Delivery(Delivery::Copy) if self.can_retry() => (
-                "复制失败，可重试复制",
-                "Copy failed. You can retry copying.",
-            ),
-            PendingKind::Delivery(Delivery::Copy) => (
-                "复制失败，请回到原内容重新确认",
-                "Copy failed. Return to the source to confirm.",
-            ),
-            PendingKind::Delivery(Delivery::Paste) => (
-                "粘贴失败，请重新确认输入位置",
-                "Paste failed. Confirm the insertion point again.",
-            ),
-            PendingKind::Delivery(Delivery::Export) => (
-                "导出失败，重新选择文件夹后仅重试此项",
-                "Export failed. Choose a folder to retry just this item.",
-            ),
-            PendingKind::Delivery(Delivery::Pin) => (
-                "贴出失败，请重新确认目标窗口",
-                "Pin failed. Confirm the target window again.",
-            ),
-        };
-        let label = if english { en } else { zh };
-        match self.identity {
-            Identity::PinRecovery(id, _) | Identity::Capture(id, _) | Identity::History(id, _) => {
-                format!("{} · {}", label, &id.simple().to_string()[..8])
-            }
-            Identity::Save(id, _) => format!("{} · {}", label, &id.0.simple().to_string()[..8]),
-            Identity::Delivery(key, ..) => format!(
-                "{} · {} #{}",
-                label,
-                &key.intent.simple().to_string()[..8],
-                u64::from(key.index) + 1
-            ),
+        let (zh, en) = self.actions.label;
+        let mut label = format!(
+            "{} · {}",
+            if english { en } else { zh },
+            &self.key.simple().to_string()[..8]
+        );
+        if let Some(slot) = self.slot {
+            label.push_str(&format!(" #{}", u64::from(slot) + 1));
         }
+        label
     }
-    pub(crate) fn delivery(self, tasks: &Tasks) -> Result<(Key, Uuid), Error> {
-        tasks.drain();
-        match self.identity {
-            Identity::Delivery(key, token, _) if tasks.scope == self.scope => Ok((key, token)),
-            _ => Err(Error::Stale),
+    pub(crate) fn check(self, owner: &Tasks) -> Result<(), Error> {
+        owner.check_open()?;
+        if owner.scope != self.scope {
+            return Err(Error::Retired);
         }
-    }
-    fn save(self, tasks: &Tasks) -> Result<ExecutionId, Error> {
-        tasks.check_open()?;
-        tasks.drain();
-        let Identity::Save(id, sequence) = self.identity else {
-            return Err(Error::Invalid);
-        };
-        if tasks.scope != self.scope
-            || !tasks
-                .executions
-                .borrow()
-                .get(&id)
-                .is_some_and(|e| e.sequence == sequence && matches!(e.state, State::PendingSave(_)))
-        {
+        if !owner.pending().contains(&self) {
             return Err(Error::Stale);
         }
-        Ok(id)
+        Ok(())
     }
 }
+static SAVE: Actions = Actions {
+    label: (
+        "保存失败，结果仍在此工作区",
+        "Save failed. The result is still in this workspace.",
+    ),
+    retry: Some(|owner, item, _| {
+        let id = item.execution().ok_or(Error::Stale)?;
+        owner.queue(owner.retry_save(id)?, None).map(Some)
+    }),
+    abandon: Some(Tasks::discard_save),
+    folder: false,
+};
 impl Tasks {
     pub fn pending(&self) -> Vec<Pending> {
         self.drain();
@@ -150,131 +103,43 @@ impl Tasks {
             .executions
             .borrow()
             .iter()
-            .filter_map(|(&id, entry)| {
-                matches!(entry.state, State::PendingSave(_)).then_some(Pending {
-                    scope: self.scope,
-                    identity: Identity::Save(id, entry.sequence),
-                    kind: PendingKind::Save(id),
-                })
+            .filter(|(_, entry)| matches!(entry.state, State::PendingSave(_)))
+            .map(|(&id, entry)| {
+                Pending::new(self, id.0, Uuid::from_u128(entry.sequence.into()), &SAVE)
             })
             .collect::<Vec<_>>();
-        list.extend(self.deliveries.borrow().pending().filter_map(
-            |(key, token, phase, op, rep)| {
-                Some(Pending {
-                    scope: self.scope,
-                    identity: Identity::Delivery(key, token, rep),
-                    kind: match phase {
-                        Phase::Active => return None,
-                        Phase::Unknown => PendingKind::Unknown,
-                        Phase::Retry => PendingKind::Delivery(op),
-                        Phase::Record(_) => PendingKind::Receipt,
-                    },
-                })
-            },
-        ));
-        list.extend(
-            self.history
-                .pending()
-                .into_iter()
-                .map(|(key, token)| Pending {
-                    scope: self.scope,
-                    identity: Identity::History(key, token),
-                    kind: PendingKind::History,
-                }),
-        );
-        list.extend(
-            self.captures
-                .pending()
-                .into_iter()
-                .map(|(id, token)| Pending {
-                    scope: self.scope,
-                    identity: Identity::Capture(id, token),
-                    kind: PendingKind::Capture,
-                }),
-        );
-        list.extend(
-            crate::pins::registry::managed::pending_copies(self)
-                .into_iter()
-                .map(|(id, version)| Pending {
-                    scope: self.scope,
-                    identity: Identity::PinRecovery(id, version),
-                    kind: PendingKind::PinRecovery,
-                }),
-        );
-        list.sort_by_key(|pending| match pending.identity {
-            Identity::PinRecovery(key, _) => (key, 0),
-            Identity::Capture(key, _) => (key, 0),
-            Identity::History(key, _) => (key, 0),
-            Identity::Save(id, _) => (id.0, 0),
-            Identity::Delivery(key, ..) => (key.intent, key.index),
-        });
+        self.deliveries.borrow().append_pending(self, &mut list);
+        self.history.append_pending(self, &mut list);
+        self.captures.append_pending(self, &mut list);
+        self.content.imports.append_pending(self, &mut list);
+        crate::pins::registry::managed::append_pending(self, &mut list);
+        list.sort_by_key(|item| (item.key, item.slot));
         list
     }
-    fn repair_history(&self, item: Pending, discard: bool) -> Result<(), Error> {
-        self.check_open()?;
-        let Identity::History(key, token) = item.identity else {
-            return Err(Error::Invalid);
-        };
-        let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
-        if item.scope != self.scope || !std::ptr::eq(self, Rc::as_ptr(&app.tasks)) {
-            return Err(Error::Stale);
+    pub fn retry(self: &Rc<Self>, item: Pending) -> Result<Option<Subscription>, Error> {
+        self.resume_at(item, None)
+    }
+    pub fn resume_at(
+        self: &Rc<Self>,
+        item: Pending,
+        folder: Option<ExportFolder>,
+    ) -> Result<Option<Subscription>, Error> {
+        item.check(self)?;
+        if item.needs_folder() != folder.is_some() {
+            return Err(Error::Denied);
         }
-        self.history.repair(
-            &app.clipboard(0),
-            self.live.get().ok_or(Error::Retired)?.clone(),
-            key,
-            token,
-            discard,
-        )?;
+        let result = (item.actions.retry.ok_or(Error::Denied)?)(self, item, folder)?;
+        self.refresh();
+        Ok(result)
+    }
+    pub fn abandon(&self, item: Pending) -> Result<(), Error> {
+        item.check(self)?;
+        (item.actions.abandon.ok_or(Error::Denied)?)(self, item)?;
         self.refresh();
         Ok(())
     }
-    pub fn retry(self: &Rc<Self>, item: Pending) -> Result<Option<Subscription>, Error> {
-        match item.kind {
-            PendingKind::PinRecovery => {
-                self.check_open()?;
-                let Identity::PinRecovery(id, version) = item.identity else {
-                    return Err(Error::Invalid);
-                };
-                if self.scope != item.scope {
-                    return Err(Error::Stale);
-                }
-                crate::pins::registry::managed::retry_copy(self, id, version)?;
-                self.refresh();
-                Ok(None)
-            }
-            PendingKind::Save(_) => self
-                .queue(self.retry_save(item.save(self)?)?, None)
-                .map(Some),
-            PendingKind::Receipt => self.repair(item, false).map(|()| None),
-            PendingKind::Capture => self.repair_capture(item, false).map(|()| None),
-            PendingKind::History => self.repair_history(item, false).map(|()| None),
-            _ => Err(Error::Denied),
-        }
-    }
-    fn repair_capture(&self, item: Pending, discard: bool) -> Result<(), Error> {
-        let Identity::Capture(key, token) = item.identity else {
-            return Err(Error::Invalid);
-        };
-        if item.scope != self.scope {
-            return Err(Error::Retired);
-        }
-        self.captures.repair(key, token, discard)
-    }
-    pub fn abandon(&self, item: Pending) -> Result<(), Error> {
-        if item.kind == PendingKind::Capture {
-            return self.repair_capture(item, true);
-        }
-        if !item.can_abandon() {
-            return Err(Error::Denied);
-        }
-        if matches!(item.kind, PendingKind::History) {
-            return self.repair_history(item, true);
-        }
-        if !matches!(item.kind, PendingKind::Save(_)) {
-            return self.repair(item, true);
-        }
-        let id = item.save(self)?;
+    fn discard_save(&self, item: Pending) -> Result<(), Error> {
+        let id = item.execution().ok_or(Error::Invalid)?;
         let mut table = self.executions.borrow_mut();
         let entry = table.get_mut(&id).ok_or(Error::Missing)?;
         let save = entry.publication.current().ok_or(Error::Stale)?;

@@ -11,12 +11,18 @@ use crate::{
     overlay,
     platform::pin_panel::{self as os, Panel},
 };
-use andthen_application::{pins::registry::managed as pins, workspace::DesktopWorkspace};
+use andthen_application::{
+    pins::registry::managed as pins, preferences::PinWheel, workspace::DesktopWorkspace,
+};
 use andthen_core::{
     Point, Rect,
-    graphics::layout::{Fold, andthen_pin_close, andthen_pin_inspector, andthen_pin_toolbar},
+    graphics::layout::{
+        Fold, andthen_pin_close, andthen_pin_inspector, andthen_pin_toolbar, pin_context_menu,
+    },
     pins::{
-        interaction::{Gesture, GestureAction, Pointer, andthen_pin_drag, andthen_pin_gesture},
+        interaction::{
+            Gesture, GestureAction, Pointer, andthen_pin_drag, andthen_pin_gesture, zoom_frame,
+        },
         session::{Activity, andthen_pin_access, andthen_pin_resized},
     },
 };
@@ -39,6 +45,8 @@ enum Event {
     FirstMovieFrame(u64, Instant),
     Media(u64, player::Time, String),
     Command(u64, String, String, String),
+    ContextMenu(u64, Point),
+    Scroll(u64, PinWheel, Point, f64),
     Dismiss(u64),
     Tick,
     Finish(u64, Instant),
@@ -102,6 +110,12 @@ pub(super) fn finish_fold(token: u64, started: Instant) {
     post(Event::Finish(token, started));
 }
 
+#[derive(Clone, Copy)]
+enum MenuAnchor {
+    Toolbar,
+    Pointer { click: Point, area: Rect },
+}
+
 struct Display {
     owner: String,
     player: std::cell::OnceCell<player::Player>,
@@ -110,7 +124,7 @@ struct Display {
     main: u64,
     panels: RefCell<HashMap<u64, (Part, Option<Panel>)>>,
     tools: Cell<bool>,
-    menu: Cell<bool>,
+    menu: Cell<Option<MenuAnchor>>,
 
     held: Cell<bool>,
     editing: Cell<bool>,
@@ -148,7 +162,7 @@ fn open(owner: &str) -> bool {
         main: token,
         panels: Default::default(),
         tools: Cell::new(false),
-        menu: Cell::new(false),
+        menu: Cell::new(None),
         held: Cell::new(false),
         editing: Cell::new(false),
         last_tick: Default::default(),
@@ -259,7 +273,7 @@ pub(crate) fn install(cx: &mut App) {
                         } else if prior.seconds != state.seconds {
                             for (&id, (role, _)) in d.panels.borrow().iter() {
                                 if (*role == Part::Tools && d.tools.get())
-                                    || (*role == Part::Menu && d.menu.get())
+                                    || (*role == Part::Menu && d.menu.get().is_some())
                                 {
                                     overlay::refresh(id);
                                 }
@@ -274,6 +288,7 @@ pub(crate) fn install(cx: &mut App) {
                     }
                     for d in displays() {
                         d.gesture.take();
+                        d.menu.set(None);
                         d.transition.set(None);
                         pins::reposition(&d.owner, &screens);
                         d.draw();
@@ -294,6 +309,30 @@ pub(crate) fn install(cx: &mut App) {
                 Event::Update(token) => {
                     if let Some(d) = get(token) {
                         d.draw();
+                    }
+                }
+                Event::ContextMenu(token, click) => {
+                    if overlay::pin_open(token)
+                        && let Some(d) = get(token)
+                        && d.transition.get().is_none()
+                        && pins::view(&d.owner).is_some_and(|v| !v.hidden)
+                        && let Some(screen) = pins::Monitor::best(
+                            Rect::new(click.x - 0.5, click.y - 0.5, 1., 1.),
+                            &os::screens(),
+                        )
+                    {
+                        d.open_menu(MenuAnchor::Pointer {
+                            click,
+                            area: screen.area(),
+                        });
+                        d.draw();
+                    }
+                }
+                Event::Scroll(token, mode, anchor, steps) => {
+                    if overlay::pin_open(token)
+                        && let Some(d) = get(token)
+                    {
+                        d.scroll(mode, anchor, steps);
                     }
                 }
                 Event::Command(token, op, id, value) => {
@@ -323,7 +362,7 @@ pub(crate) fn install(cx: &mut App) {
                 }
                 Event::Dismiss(token) => {
                     if let Some(d) = get(token) {
-                        d.menu.set(false);
+                        d.menu.set(None);
                         d.tools.set(false);
                         d.draw();
                     }
@@ -398,6 +437,27 @@ pub(crate) fn install(cx: &mut App) {
 
 pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
     post(Event::Command(token, op.into(), id.into(), value.into()));
+}
+
+pub(crate) fn is_body(token: u64) -> bool {
+    get(token).is_some_and(|d| d.main == token)
+}
+
+pub(super) fn context_menu(token: u64, anchor: Point) {
+    // Convert the event before queuing it. The system cursor may have
+    // moved by the time the menu opens, especially on a travelling pin.
+    if let Some(panel) = get(token).and_then(|d| d.panel()) {
+        let r = panel.frame();
+        let click = Point::new(r.x + anchor.x * r.width, r.top() - anchor.y * r.height);
+        post(Event::ContextMenu(token, click));
+    }
+}
+
+pub(super) fn scroll(token: u64, anchor: Point, steps: f64) -> bool {
+    let mode = DesktopWorkspace::application()
+        .and_then(|app| app.preferences.get().map(|p| p.pin_wheel()))
+        .unwrap_or_default();
+    mode != PinWheel::Disabled && post(Event::Scroll(token, mode, anchor, steps))
 }
 
 pub(crate) fn motion_changed() {
@@ -526,7 +586,7 @@ pub(crate) fn outside_all(target: isize) {
 }
 pub(crate) fn outside(token: u64, target: isize) -> bool {
     let Some(d) = get(token) else { return false };
-    if (d.tools.get() || d.menu.get())
+    if (d.tools.get() || d.menu.get().is_some())
         && !d.panels.borrow().values().any(|(_, panel)| {
             panel
                 .as_ref()
@@ -600,6 +660,8 @@ pub(super) fn snapshot(token: u64) -> Option<Snapshot> {
         editing: p.editing,
         composing: p.composing,
         folded: p.folded,
+        turning: p.turning,
+        reoriented: p.reoriented,
         can_convert: true,
         pause_key: key,
         pass: p.pass,
@@ -696,12 +758,77 @@ impl Display {
                 .is_some_and(|c| c.state.borrow().sampling),
             editing: self.decoder.get().is_some_and(|c| c.state.borrow().editing),
             composing: p.composing,
-            options: self.menu.get(),
+            options: self.menu.get().is_some(),
             held,
-            moving: self.gesture.borrow().is_some(),
+            moving: self
+                .gesture
+                .borrow()
+                .as_ref()
+                .is_some_and(Gesture::is_dragging),
             ..Default::default()
         }
     }
+    fn place(body: &Panel, frame: Rect, image: bool) {
+        // Retina selections may have half-point origins and dimensions.
+        if image {
+            body.precise(frame);
+        } else {
+            body.place(frame);
+        }
+    }
+
+    fn open_menu(&self, anchor: MenuAnchor) {
+        self.menu.set(Some(anchor));
+        if let Some(c) = self.decoder.get() {
+            c.invoke("profiles", "", "", false);
+        }
+    }
+
+    fn scroll(self: &Rc<Self>, mode: PinWheel, anchor: Point, steps: f64) {
+        let Some(v) = pins::view(&self.owner) else {
+            return;
+        };
+        let activity = self.activity(&v);
+        if self.transition.get().is_some()
+            || self.gesture.borrow().is_some()
+            || activity.writing
+            || activity.composing
+            || activity.sampling
+            || activity.options
+            || !andthen_pin_access(activity).controls
+        {
+            return;
+        }
+        match mode {
+            PinWheel::Zoom => {
+                let Some(area) = self.panel().and_then(|p| p.area()) else {
+                    return;
+                };
+                let frame = zoom_frame(
+                    v.frame,
+                    anchor,
+                    1.1_f64.powf(steps),
+                    area,
+                    v.video,
+                    v.image.is_some(),
+                );
+                if frame == v.frame {
+                    return;
+                }
+                pins::position(&self.owner, frame, true);
+            }
+            PinWheel::Opacity => {
+                let opacity = (v.opacity + steps * 0.05).clamp(0.15, 1.);
+                if opacity == v.opacity {
+                    return;
+                }
+                pins::command(&self.owner, "opacity", &opacity.to_string());
+            }
+            PinWheel::Disabled => return,
+        }
+        self.draw();
+    }
+
     fn draw(self: &Rc<Self>) {
         let Some(p) = pins::view(&self.owner) else {
             return;
@@ -727,11 +854,10 @@ impl Display {
         if p.image.is_some() {
             body.align_image_level(frame);
         }
-        if p.image.is_some() {
-            // A selection edge can be on a half point on a Retina display.
-            body.precise(frame);
-        } else {
-            body.place(frame);
+        // The drag preview owns the native frame until release. Hover and
+        // media updates must not restore the pre-drag position in between.
+        if !activity.moving {
+            Self::place(&body, frame, p.image.is_some());
         }
         if self.decoder.get().is_some() {
             self.sampling(pins::Sampling::Visibility);
@@ -784,18 +910,18 @@ impl Display {
             26.,
         );
         let close = andthen_pin_close(area, Point::new(26., 26.), r, tools, activity.sampling);
-        let menu = andthen_pin_inspector(
-            area,
-            Point::new(
-                290.,
-                if p.image.is_some() {
-                    if p.folded { 413. } else { 475. }
-                } else {
-                    363.
-                },
-            ),
-            r,
+        let menu_size = Point::new(
+            290.,
+            if p.image.is_some() {
+                if p.folded { 413. } else { 520. }
+            } else {
+                363.
+            },
         );
+        let menu = match self.menu.get() {
+            Some(MenuAnchor::Pointer { click, area }) => pin_context_menu(area, menu_size, click),
+            _ => andthen_pin_inspector(area, menu_size, r),
+        };
         self.accessory(Part::Tools, tools, visible);
         self.accessory(Part::Close, close, visible && close.width > 0.);
         if let Some(codec) = self.decoder.get() {
@@ -819,13 +945,17 @@ impl Display {
                 self.lens()
             }
         }
-        self.accessory(Part::Menu, menu, self.menu.get() && !p.hidden && !folding);
+        self.accessory(
+            Part::Menu,
+            menu,
+            self.menu.get().is_some() && !p.hidden && !folding,
+        );
         if self.generation.replace(p.pending) != p.pending
             && let Some(g) = p.pending
         {
             schedule(Event::Save(self.main, g), 400);
         }
-        if access.needs_clock || activity.moving {
+        if access.needs_clock || self.gesture.borrow().is_some() {
             if self.last_tick.get().is_none() {
                 self.last_tick.set(Some(Instant::now()));
             }
@@ -868,12 +998,30 @@ impl Display {
             return;
         };
         let decoder = self.decoder.get();
+        let direction = match op {
+            "rotateLeft" => Some(pins::Direction::Left),
+            "rotateRight" => Some(pins::Direction::Right),
+            "flipHorizontal" => Some(pins::Direction::Horizontal),
+            "flipVertical" => Some(pins::Direction::Vertical),
+            "resetDirection" => Some(pins::Direction::Reset),
+            _ => None,
+        };
+        if let (Some(codec), Some(direction)) = (decoder, direction) {
+            if v.turning || v.folded {
+                return;
+            }
+            self.menu.set(None);
+            self.sampling(pins::Sampling::Stop);
+            codec.turn(direction);
+            self.draw();
+            return;
+        }
         match op {
             "duplicate" | "save" | "ai" | "ocr" | "qr" | "copy" | "export" if v.image.is_some() => {
                 let Some(device) = decoder else {
                     return;
                 };
-                self.menu.set(false);
+                self.menu.set(None);
                 // Flush active edits before borrowing any bytes. A composition or an
                 // unfinished stroke must not fall back to a previous unmasked frame.
                 if !device.invoke("checkpoint", "", "", false) {
@@ -924,7 +1072,7 @@ impl Display {
                     );
                     pins::position(&self.owner, r, true)
                 }
-                self.menu.set(false);
+                self.menu.set(None);
             }
             "play" | "loop" | "mute" | "seek" | "retry" => {
                 if let Some(player) = self.player.get() {
@@ -950,17 +1098,14 @@ impl Display {
                 }
                 self.tools.set(true);
             }
-            "context" | "options" => {
-                self.menu.set(!self.menu.get());
-                if self.menu.get()
-                    && let Some(c) = decoder
-                {
-                    c.invoke("profiles", "", "", false);
+            "options" => {
+                if self.menu.take().is_none() {
+                    self.open_menu(MenuAnchor::Toolbar);
                 }
             }
-            "escape" if self.menu.get() => self.menu.set(false),
+            "escape" if self.menu.get().is_some() => self.menu.set(None),
             "drag" => {
-                if self.sampling(pins::Sampling::Follow) {
+                if self.gesture.borrow().is_some() || self.sampling(pins::Sampling::Follow) {
                     return;
                 }
                 let fold = DesktopWorkspace::application()
@@ -980,7 +1125,7 @@ impl Display {
                 match g.action {
                     GestureAction::Track => {
                         self.gesture.replace(Some(g));
-                        self.menu.set(false);
+                        self.menu.set(None);
                     }
                     GestureAction::Fold => return self.perform("fold", "", ""),
                     _ => return,
@@ -990,7 +1135,7 @@ impl Display {
                 if self.transition.get().is_some() || !pins::command(&self.owner, op, id) {
                     return;
                 }
-                self.menu.set(false);
+                self.menu.set(None);
                 self.tools.set(false);
                 if let Some(after) = pins::view(&self.owner) {
                     let (r, i) = if after.folded {
@@ -1021,11 +1166,11 @@ impl Display {
                     return;
                 }
                 if matches!(op, "convert" | "toggleEdit" | "hide" | "pass") {
-                    self.menu.set(false)
+                    self.menu.set(None)
                 }
             }
             "startSampling" | "stopSampling" | "sample" if decoder.is_some() => {
-                self.menu.set(false);
+                self.menu.set(None);
                 if op == "sample" {
                     if v.hidden {
                         pins::command(&self.owner, "hide", "");
@@ -1052,7 +1197,7 @@ impl Display {
                     self.draw();
                 }
                 if op != "effect" {
-                    self.menu.set(false);
+                    self.menu.set(None);
                 }
                 if let Some(c) = decoder {
                     c.invoke(op, id, value, false);
@@ -1068,6 +1213,57 @@ impl Display {
         }
         self.draw()
     }
+    fn track_drag(self: &Rc<Self>, p: &pins::View, body: &Panel, point: Point, pressed: bool) {
+        let Some(mut gesture) = self.gesture.take() else {
+            return;
+        };
+        let drag = andthen_pin_drag(
+            &mut gesture,
+            Pointer {
+                point,
+                frame: p.frame,
+                revision: 0,
+            },
+            pressed,
+        );
+        let mut r = p.frame;
+        let resize = matches!(drag.action, GestureAction::Resize);
+        match drag.action {
+            GestureAction::Move => {
+                r.x = drag.value.x;
+                r.y = drag.value.y;
+            }
+            GestureAction::Resize => {
+                let size = andthen_pin_resized(
+                    drag.value,
+                    p.image.unwrap_or(Point::new(p.frame.width, p.frame.height)),
+                    p.video,
+                    p.image.is_some(),
+                );
+                r.y = r.top() - size.y;
+                r.width = size.x;
+                r.height = size.y;
+            }
+            GestureAction::Fold => return self.perform("fold", "", ""),
+            _ => {}
+        }
+        if pressed {
+            let dragging = gesture.is_dragging();
+            self.gesture.replace(Some(gesture));
+            if drag.begin {
+                self.draw();
+            }
+            if dragging {
+                Self::place(body, r, p.image.is_some());
+            }
+        } else {
+            if r != p.frame {
+                pins::position(&self.owner, r, resize)
+            }
+            self.draw();
+        }
+    }
+
     fn tick(self: &Rc<Self>, screens: &[pins::Monitor], now: Instant) {
         let Some(last) = self.last_tick.replace(Some(now)) else {
             return;
@@ -1077,48 +1273,8 @@ impl Display {
             return;
         };
         let Some(body) = self.panel() else { return };
-        if let Some(mut gesture) = self.gesture.take() {
-            let pressed = os::pressed();
-            let drag = andthen_pin_drag(
-                &mut gesture,
-                Pointer {
-                    point: os::mouse(),
-                    frame: p.frame,
-                    revision: 0,
-                },
-                pressed,
-            );
-            let mut r = p.frame;
-            let resize = matches!(drag.action, GestureAction::Resize);
-            match drag.action {
-                GestureAction::Move => {
-                    r.x = drag.value.x;
-                    r.y = drag.value.y;
-                }
-                GestureAction::Resize => {
-                    let size = andthen_pin_resized(
-                        drag.value,
-                        p.image.unwrap_or(Point::new(p.frame.width, p.frame.height)),
-                        p.video,
-                        p.image.is_some(),
-                    );
-                    r.y = r.top() - size.y;
-                    r.width = size.x;
-                    r.height = size.y;
-                }
-                GestureAction::Fold => return self.perform("fold", "", ""),
-                _ => {}
-            }
-            if pressed {
-                self.gesture.replace(Some(gesture));
-                body.place(r);
-            } else {
-                if r != p.frame {
-                    pins::position(&self.owner, r, resize)
-                }
-                self.draw();
-            }
-            return;
+        if self.gesture.borrow().is_some() {
+            return self.track_drag(&p, &body, os::mouse(), os::pressed());
         }
         let held = self.held.get();
         let activity = self.activity(&p);
@@ -1135,7 +1291,7 @@ impl Display {
                 p.speed,
             )
         {
-            body.place(frame);
+            Self::place(&body, frame, p.image.is_some());
         }
     }
 }

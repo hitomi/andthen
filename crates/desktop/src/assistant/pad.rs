@@ -29,7 +29,7 @@ impl Snapshot {
         self.busy = state.busy;
         self.unsaved = state.unsaved;
         self.note_saved = state.note_saved;
-        self.expandable = !state.unsaved;
+        self.expandable = true;
         self.saved = state.saved;
         self.dirty = state.dirty;
         self.pending = state.pending;
@@ -48,7 +48,7 @@ impl Snapshot {
             && state.fields.is_empty();
         if let Some(output) = state.output {
             self.output = state.revision.clone();
-            self.actionable = !state.busy && !state.unsaved && !output.is_empty();
+            self.actionable = !state.busy && !output.is_empty();
             self.answer = output;
         }
         self.script_state = Some(state.revision);

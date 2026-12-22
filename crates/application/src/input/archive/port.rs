@@ -539,10 +539,10 @@ mod tests {
         drop(_workspace);
         assert_eq!(db.revision(), 2);
         let owners = db
-            .read(|c, _| c.clipboard_order("", "all", false, -1))
+            .read(|c, _| c.clipboard_page("", "all", false, Default::default(), 2))
             .unwrap();
         assert_eq!(owners.len(), 1);
-        let id = canonical(owners[0]);
+        let id = canonical(owners[0].entry);
         let mut actual = vec![];
         db.read(|catalog, _| {
             catalog.usage_page(&id, None, 10, |key, _| {

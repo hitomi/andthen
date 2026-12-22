@@ -11,7 +11,10 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use andthen_application::inspector::Event;
+use andthen_application::{
+    input::output::Write, inspector::Event, pages::delivery::ActiveSource,
+    workspace::DesktopWorkspace,
+};
 use std::sync::Arc;
 
 fn timestamp(unix: f64) -> String {
@@ -77,7 +80,7 @@ impl InspectorSnapshot {
         self.tags = info.tags;
         self.comment = info.comment;
         self.ocr = info.ocr.into();
-        self.input = andthen_application::pages::delivery::ActiveSource::freeze();
+        self.input = ActiveSource::freeze();
     }
 }
 
@@ -99,7 +102,7 @@ pub(super) struct InspectorSnapshot {
     recognition: String,
     failure: String,
     ocr: SharedString,
-    input: Option<andthen_application::pages::delivery::ActiveSource>,
+    input: Option<ActiveSource>,
     revision: String,
     selected: String,
     manual: bool,
@@ -247,7 +250,7 @@ impl Inspector {
             self.comment
                 .update(cx, |f, cx| f.set_value(d.comment.clone(), w, cx));
         }
-        if changed || d.ocr != self.data.ocr {
+        if changed || d.selected != self.data.selected || d.ocr != self.data.ocr {
             self.ocr
                 .update(cx, |f, cx| f.set_value(d.ocr.clone(), w, cx));
         }
@@ -396,7 +399,116 @@ impl Inspector {
             .border_color(cx.theme().border)
     }
 
-    fn recognition(&self, cx: &App) -> Div {
+    fn use_ocr(
+        &self,
+        op: &'static str,
+        require_range: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(source), Some(owner), Some(app)) = (
+            self.data.input.clone(),
+            super::routes::Binding::active(),
+            DesktopWorkspace::application(),
+        ) else {
+            return;
+        };
+        let field = self.ocr.clone();
+        let state = field.read(cx);
+        let ranges = state.selections();
+        let stale = label(
+            "无法定位所选识别文字，请重新选择。",
+            "Select the recognized text again.",
+        );
+        let [(range, _)] = ranges.as_slice() else {
+            return crate::feedback::show(stale.into(), cx);
+        };
+        if require_range && (range.is_empty() || !state.is_copyable()) {
+            return;
+        }
+        let displayed = self.data.ocr.clone();
+        if state.is_composing() || state.value().as_str() != displayed.as_str() {
+            return crate::feedback::show(stale.into(), cx);
+        }
+        let read = source.ocr_job(
+            displayed.as_str().into(),
+            (!range.is_empty()).then(|| range.clone()),
+        );
+        let Ok(read) = read else {
+            return crate::feedback::show(stale.into(), cx);
+        };
+        let intent = (op == "inspector.copy").then(crate::platform::copy_intent);
+        let window = w.window_handle();
+        cx.spawn(async move |_, cx| {
+            let result = cx.background_executor().spawn(async move { read() }).await;
+            let unchanged = |cx: &App| {
+                let state = field.read(cx);
+                state.selections() == ranges
+                    && state.value().as_str() == displayed.as_str()
+                    && !state.is_composing()
+            };
+            if !owner.current() {
+                return;
+            }
+            let Ok(input) = result else {
+                return super::routes::notice(stale, false, cx);
+            };
+            let grant = input
+                .single()
+                .and_then(|item| item.recognition_grant())
+                .cloned();
+            let current = move || {
+                owner.current() && source.is_current() && grant.as_ref().is_some_and(|g| g.valid())
+            };
+            if !current() || !cx.update(|cx| unchanged(cx)) {
+                return super::routes::notice(stale, false, cx);
+            }
+            if let Some(intent) = intent {
+                let receipt = app
+                    .copy_selected_text(&input, |text| {
+                        window
+                            .update(cx, |_, w, cx| {
+                                if current() && unchanged(cx) {
+                                    crate::platform::publish_output_checked(w, text, intent)
+                                } else {
+                                    Write::Failed
+                                }
+                            })
+                            .unwrap_or(Write::Failed)
+                    })
+                    .await;
+                let _ = window.update(cx, |_, w, cx| {
+                    crate::platform::show_copy(Some(receipt), w, cx)
+                });
+                return;
+            }
+            if op == "inspector.ai" {
+                if let Err(message) =
+                    andthen_application::pages::delivery::ask_ocr(input, current, crate::english())
+                        .await
+                    && owner.current()
+                {
+                    super::routes::notice(message, false, cx);
+                }
+                return;
+            }
+            cx.update(|cx| {
+                let opened = match op {
+                    "inspector.qr" => crate::qr::open_selection(input, cx),
+                    "inspector.process" => {
+                        return crate::operations::open_selection(input, current, || {}, cx);
+                    }
+                    _ => false,
+                };
+                if !opened {
+                    crate::feedback::show(crate::feedback::window_error().into(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn recognition(&self, cx: &Context<Self>) -> Div {
         let d = &self.data;
         let state = d.recognition.as_str();
         let busy = matches!(state, "queued" | "recognizing");
@@ -414,21 +526,11 @@ impl Inspector {
         };
         let use_result = |op: &'static str, icon, title: &'static str| {
             let input = d.input.clone();
-            tool(op, icon, title).on_click(move |_, _, cx| {
-                let Some(source) = input.clone() else { return };
-                if op == "inspector.ai" {
-                    source.ocr(crate::english());
-                } else {
-                    super::text::submit(
-                        andthen_application::pages::delivery::TextJob::ocr(
-                            &source,
-                            op == "inspector.qr",
-                        ),
-                        None,
-                        cx,
-                    );
+            tool(op, icon, title).on_click(cx.listener(move |this, _, w, cx| {
+                if input.as_ref().is_some_and(ActiveSource::is_current) {
+                    this.use_ocr(op, false, w, cx);
                 }
-            })
+            }))
         };
         Self::section(cx)
             .child(
@@ -470,7 +572,12 @@ impl Inspector {
                                 IconName::QrCode,
                                 label("生成二维码", "Make QR code"),
                             ))
-                            .child(use_result("inspector.ai", IconName::Sparkles, "AI")),
+                            .child(use_result("inspector.ai", IconName::Sparkles, "AI"))
+                            .child(use_result(
+                                "inspector.process",
+                                IconName::Ellipsis,
+                                label("继续处理", "More actions"),
+                            )),
                     )
             })
     }
@@ -576,6 +683,12 @@ impl Render for Inspector {
             .size_full()
             .occlude()
             .track_focus(&self.focus)
+            .capture_action(cx.listener(|s, _: &gpui_component::input::Copy, w, cx| {
+                if s.ocr.focus_handle(cx).is_focused(w) {
+                    cx.stop_propagation();
+                    s.use_ocr("inspector.copy", true, w, cx);
+                }
+            }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape"
                     && !s.tags.read(cx).is_composing()

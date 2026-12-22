@@ -157,13 +157,13 @@ impl Bound {
                 .detach();
                 return true;
             }
-            QuickEffect::Video(frame) => {
+            QuickEffect::Video => {
                 let source = Rc::downgrade(self);
                 let id = item.id.clone();
                 let job = self.command.video_job(crate::english());
                 cx.spawn(async move |cx| {
                     let result = async {
-                        let job = cx
+                        let (job, selection) = cx
                             .background_executor()
                             .spawn(async move { job?() })
                             .await
@@ -175,7 +175,8 @@ impl Bound {
                         if !source.upgrade()?.command.current() {
                             return None;
                         }
-                        file.pin_clipboard(&frame)?.recv().await.ok()
+                        let pin = source.upgrade()?.command.pin_video(file, selection)?;
+                        Some(pin.mounted().await.is_ok())
                     }
                     .await;
                     Self::finish_pin(source, id, result == Some(true), cx);

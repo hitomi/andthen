@@ -250,6 +250,7 @@ impl Bar {
                     (I::Pin, label("包含贴窗", "Include pins"))
                 }
             }
+            "process" => (I::ArrowRight, label("继续处理", "Continue processing")),
             "alternate" => {
                 if self.copied {
                     (I::Copy, label("复制图片并保存", "Copy image & save"))
@@ -408,7 +409,7 @@ impl Bar {
         if self.frozen && !self.no_pin_layer {
             ids.push("pins");
         }
-        ids.push("alternate");
+        ids.extend(["process", "alternate"]);
         ids
     }
 
@@ -422,6 +423,7 @@ impl Bar {
                 "ocr" => label("识别文字", "Read text"),
                 "qr" => label("识别二维码", "Scan QR code"),
                 "ai" => label("AI 模板", "AI templates"),
+                "process" => label("继续处理", "Continue processing"),
                 "record" => label("切到录屏", "Record"),
                 "editor" => label("在窗口中编辑", "Open in editor"),
                 "pins" if self.pins => label("排除贴窗", "Exclude pins"),

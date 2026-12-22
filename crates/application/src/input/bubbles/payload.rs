@@ -89,25 +89,16 @@ impl Driver {
             if after != generation {
                 return Err(2);
             }
-            let NativeRead {
-                mut material,
-                positions,
-            } = data.map_err(|e| match e {
+            let read = data.map_err(|e| match e {
                 ReadError::Unsupported => 6,
                 ReadError::Sensitive => 7,
                 ReadError::Denied => 0,
             })?;
-            let items = match &mut material {
-                Port::Group(group) => group.as_mut_slice(),
-                item => std::slice::from_mut(item),
-            };
             let app = DesktopWorkspace::application().ok_or(0)?;
             if !Rc::ptr_eq(&app.clipboard(generation), &monitor) {
                 return Err(0);
             }
-            let grant = app
-                .verify_clipboard_read(generation, &positions, items)
-                .map_err(|_| 6)?;
+            let (material, grant) = read.verified(&app, generation).map_err(|_| 6)?;
             if !self.live(ticket) {
                 return Err(0);
             }

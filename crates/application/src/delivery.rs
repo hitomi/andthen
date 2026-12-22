@@ -77,29 +77,51 @@ impl Source {
             Self::Selected(s) => Ok(s.clone()),
             Self::Released(_) => Err(Error::Stale),
             Self::Reference(data) => {
+                let mut positions = HashMap::<usize, Selected>::new();
                 let items = data
                     .materials
                     .iter()
                     .map(|material| {
-                        let input = reader.select_member(
-                            material.source,
-                            material.event,
-                            material.member,
-                            None,
-                        )?;
-                        let mut selected = input
-                            .single()
-                            .ok_or(Error::Stale)?
+                        let chosen = match positions.entry(material.source_position) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                                reader
+                                    .select_member(
+                                        material.source,
+                                        material.event,
+                                        material.member,
+                                        None,
+                                    )?
+                                    .single()
+                                    .ok_or(Error::Stale)?
+                                    .clone(),
+                            ),
+                        };
+                        if chosen.reference() != material.source
+                            || chosen.event() != material.event
+                            || chosen.member() != material.member
+                        {
+                            return Err(Error::Stale);
+                        }
+                        let mut selected = chosen
                             .clone()
                             .represent(material.representation)?
                             .with_role(material.role);
+                        if material.representation == Representation::OcrText
+                            && selected.ocr_revision() != material.ocr_revision
+                        {
+                            return Err(Error::Stale);
+                        }
                         if let Some(range) = material.range.clone() {
                             selected = selected.fragment(range)?;
                         }
                         Ok::<_, Error>(selected)
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
-                Ok(Selection::new(items)?)
+                Ok(Selection::bound(
+                    items,
+                    data.materials.iter().map(|m| m.source_position).collect(),
+                )?)
             }
         }
     }
@@ -121,6 +143,7 @@ pub(crate) enum Phase {
 }
 struct Item {
     id: ExecutionId,
+    mount: Option<Arc<mounts::PinContext>>,
     retryable: bool,
     dispatch: Option<Arc<AtomicBool>>,
     source: Source,
@@ -264,6 +287,7 @@ impl Ledger {
         // There is no legal device retry for unknown or successful effects.
         // Retain only metadata while recording or awaiting acknowledgement.
         if outcome != Outcome::Failed {
+            item.mount = None;
             item.source = Source::Released(item.source.representation());
         }
         let receipt = Receipt {
@@ -304,6 +328,7 @@ impl Ledger {
                 index: record.item_index,
             };
             self.items.entry(key).or_insert_with(|| Item {
+                mount: None,
                 retryable: true,
                 id: ExecutionId(Uuid::new_v4()),
                 dispatch: None,
@@ -422,8 +447,8 @@ impl Batch {
                 }
             }
             if let Some(asset) = selected.asset() {
-                match selected.retention() {
-                    Retention::Library
+                match selected.reference().version() {
+                    Some(_)
                         if !ticket
                             .reader
                             .live
@@ -431,7 +456,7 @@ impl Batch {
                     {
                         return Err(Error::Missing);
                     }
-                    Retention::Session if selected.session_image().is_none() => {
+                    None if selected.session_image().is_none() => {
                         return Err(Error::Missing);
                     }
                     _ => {}
@@ -444,7 +469,7 @@ impl Batch {
                 ticket.key.index,
                 ticket.attempt,
                 ticket.op,
-                material.items(),
+                &material,
             )?;
         }
         ticket.back.update.as_mut().ok_or(Error::Stale)?.journal = Some(ticket.durable);
@@ -553,17 +578,19 @@ impl Transfer {
                 ticket.attempt,
             )?;
         }
-        let outcome = if ticket.reader.check().is_err() || !self.material.valid() {
-            Outcome::Failed
-        } else {
-            insert()
-        };
+        let outcome =
+            if ticket.reader.check().is_err() || !self.material.allows(Permission::Clipboard) {
+                Outcome::Failed
+            } else {
+                insert()
+            };
         Ok(self.report(outcome))
     }
 
     fn begin_effect(&mut self) -> Result<(), Error> {
         self.ticket.reader.check()?;
-        if !self.material.valid() {
+        let permission = andthen_core::operation::UsePurpose::Deliver(self.ticket.op).permission();
+        if !self.material.allows(permission) {
             return Err(Error::Stale);
         }
         if !self.ticket.dispatch.swap(false, Ordering::AcqRel) {
@@ -652,7 +679,13 @@ impl Tasks {
         let units = if matches!(op, Delivery::Copy | Delivery::Paste) {
             vec![input.clone()]
         } else {
-            input.items().iter().cloned().map(Selection::from).collect()
+            input
+                .items()
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, item)| Selection::bound(vec![item], vec![input.source_position(i)]))
+                .collect::<Result<Vec<_>, _>>()?
         };
         let mut plans = Vec::with_capacity(units.len());
         let progress = Progress {
@@ -670,6 +703,7 @@ impl Tasks {
                 index: position + index as u32,
             };
             let mut item = Item {
+                mount: None,
                 retryable: true,
                 id,
                 dispatch: None,
@@ -855,3 +889,5 @@ impl Tasks {
         });
     }
 }
+
+mod pending;

@@ -122,7 +122,7 @@ fn two_private_pins_settle_first_frames_and_retry_recovery_without_another_mount
             .tasks
             .pending()
             .into_iter()
-            .find(|p| p.kind() == PendingKind::PinRecovery)
+            .find(|p| p.handled_by(&crate::pins::registry::managed::REPAIR))
             .unwrap();
         assert!(app.tasks.blocks_close());
         directory.reconnect();
@@ -139,17 +139,17 @@ fn two_private_pins_settle_first_frames_and_retry_recovery_without_another_mount
             .tasks
             .pending()
             .into_iter()
-            .find(|p| p.kind() == PendingKind::Delivery(Delivery::Pin))
+            .find(|p| p.retries_delivery(Delivery::Pin))
             .unwrap();
-        assert!(app.tasks.resume(retry).unwrap().is_none());
-        assert!(app.tasks.resume(retry).is_err());
+        assert!(app.tasks.retry(retry).unwrap().is_none());
+        assert!(app.tasks.retry(retry).is_err());
         pump(&queue);
         let receipts = second.snapshot().unwrap().deliveries;
         assert_eq!(receipts[0].outcome, delivery::Outcome::Confirmed);
         assert_eq!(receipts[0].attempt, 2);
         assert!(app.tasks.blocks_close());
-        app.tasks.resume(recovery).unwrap();
-        assert!(app.tasks.resume(recovery).is_err());
+        app.tasks.retry(recovery).unwrap();
+        assert!(app.tasks.retry(recovery).is_err());
         pump(&queue);
         assert!(app.tasks.pending().is_empty());
         assert!(!app.tasks.blocks_close());
@@ -221,6 +221,97 @@ fn two_private_pins_settle_first_frames_and_retry_recovery_without_another_mount
 }
 
 #[test]
+fn video_repair_writes_only_the_missing_copy_and_reopens_at_the_same_playhead() {
+    use crate::recording::media::playback::{Decode, Head, Job};
+    let directory = Sandbox::new();
+    let queue = jobs::bind();
+    let path = directory.0.join("external.mp4");
+    fs::write(&path, b"synthetic video").unwrap();
+    let head = Head {
+        seconds: 3.75,
+        muted: true,
+        looping: true,
+    };
+    let id = {
+        let db = Live::open(&directory.library(), false, 1 << 20).unwrap();
+        let _desktop = DesktopWorkspace::isolated(db.clone());
+        let app = DesktopWorkspace::application().unwrap();
+        attach();
+        let revision = db.revision();
+        let video = Job::external(path.to_str().unwrap().to_owned(), true)
+            .inspect(|_, _, _| {
+                Some(Decode {
+                    width: 320.,
+                    height: 240.,
+                    cover: vec![],
+                })
+            })
+            .unwrap()
+            .file()
+            .unwrap();
+        // Disconnect only the library just before the host confirms the
+        // first frame. The verified movie remains accessible throughout.
+        OFFLINE.set(true);
+        let runtime = jobs::runtime().unwrap();
+        let receipt = runtime.block_on(video.pin(head)).unwrap();
+        pump(&queue);
+        runtime.block_on(receipt.mounted()).unwrap();
+        let [id] = OPENED.take().try_into().unwrap();
+        let assert_mounted = || {
+            let deliveries = receipt.snapshot().unwrap().deliveries;
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].outcome, delivery::Outcome::Confirmed);
+            assert_eq!(deliveries[0].attempt, 1);
+            assert_eq!(pins::movie(&id).unwrap().head().seconds, head.seconds);
+        };
+        assert_mounted();
+        assert!(app.tasks.blocks_close());
+        let pending = app.tasks.pending();
+        assert_eq!(pending.len(), 1);
+        let repair = pending[0];
+        assert!(repair.handled_by(&pins::REPAIR));
+        directory.reconnect();
+        let copies = || db.read(|db, _| db.pin_snapshot()).unwrap().instances;
+        assert!(copies().is_empty());
+        assert!(app.tasks.retry(repair).unwrap().is_none());
+        assert!(app.tasks.retry(repair).is_err());
+        pump(&queue);
+        assert_mounted();
+        assert!(OPENED.take().is_empty());
+        assert!(app.tasks.pending().is_empty());
+        assert!(!app.tasks.blocks_close());
+        assert_eq!(db.revision(), revision);
+        let saved = copies();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].key, id.as_bytes());
+        // Do not checkpoint again. The retry itself must have persisted it.
+        pins::failed(&id);
+        id
+    };
+    let db = Live::open(&directory.library(), true, 1 << 20).unwrap();
+    let _desktop = DesktopWorkspace::isolated(db.clone());
+    attach();
+    assert_eq!(OPENED.take(), std::slice::from_ref(&id));
+    let movie = pins::movie(&id).unwrap();
+    assert_eq!(movie.path(), path.to_str().unwrap());
+    assert_eq!(movie.head().seconds, head.seconds);
+    assert!(movie.head().muted && movie.head().looping);
+    assert_eq!(
+        restored(&id).single().unwrap().files().unwrap()[0].path,
+        path
+    );
+    assert!(pins::remove(&id));
+    pump(&queue);
+    assert!(
+        db.read(|db, _| db.pin_snapshot())
+            .unwrap()
+            .instances
+            .is_empty()
+    );
+    assert_eq!(fs::read(path).unwrap(), b"synthetic video");
+}
+
+#[test]
 fn delete_waits_for_each_recovery_copy_then_each_pin_uses_only_its_frozen_text() {
     use crate::removal::{Receipt, Reply, Scope, Step};
     let directory = Sandbox::new();
@@ -284,9 +375,9 @@ fn delete_waits_for_each_recovery_copy_then_each_pin_uses_only_its_frozen_text()
             .tasks
             .pending()
             .into_iter()
-            .find(|p| p.kind() == PendingKind::Receipt)
+            .find(|p| p.is_receipt())
             .unwrap();
-        app.tasks.resume(accounting).unwrap();
+        app.tasks.retry(accounting).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while second.snapshot().unwrap().deliveries[0].pending_record {
             assert!(std::time::Instant::now() < deadline);
@@ -296,9 +387,9 @@ fn delete_waits_for_each_recovery_copy_then_each_pin_uses_only_its_frozen_text()
             .tasks
             .pending()
             .into_iter()
-            .find(|p| p.kind() == PendingKind::PinRecovery)
+            .find(|p| p.handled_by(&crate::pins::registry::managed::REPAIR))
             .unwrap();
-        app.tasks.resume(recovery).unwrap();
+        app.tasks.retry(recovery).unwrap();
         pump(&queue);
         assert_eq!(remove(), Receipt::Committed);
         assert!(!source.valid());
@@ -345,7 +436,12 @@ fn pin_conversion_retries_the_same_note_and_restores_its_edit_binding() {
         let _desktop = DesktopWorkspace::isolated(db.clone());
         let app = DesktopWorkspace::application().unwrap();
         attach();
-        assert!(pins::pin("a private pin"));
+        assert!(pins::pin_text_observed(
+            "a private pin".into(),
+            None,
+            None,
+            Box::new(pins::report_mount)
+        ));
         let pin = OPENED.take().pop().unwrap();
         assert!(pins::checkpoint_workspace());
         // Drain the initial pin recovery receipt before isolating the two
@@ -385,3 +481,5 @@ fn pin_conversion_retries_the_same_note_and_restores_its_edit_binding() {
     assert!(pins::remove(&pin));
     pump(&queue);
 }
+
+mod shortcuts;

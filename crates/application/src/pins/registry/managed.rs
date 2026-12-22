@@ -1,10 +1,14 @@
 //! Window identity, durable state, and gesture transitions are shared across
 //! media types. The desktop renderer resolves a live instance on demand.
 mod content;
+#[cfg(test)]
+pub(crate) use content::REPAIR;
 pub use content::SelectionRequest;
-pub(crate) use content::{Payload, available, pending_copies, retry_copy, unresolved_copies};
+pub(crate) use content::{Payload, append_pending, available, unresolved_copies};
 mod inspector;
 pub use inspector::{Change, Sampling, sampling};
+mod orientation;
+pub use orientation::{Direction, orient};
 mod picture;
 mod publication;
 use super::{Action, Key, Member, Registry, close, manager::Row, open};
@@ -25,11 +29,13 @@ use andthen_core::{
     pins::session::{Activity, andthen_pin_access},
 };
 pub(in crate::pins) use picture::Picture;
+#[cfg(test)]
+pub(in crate::pins) use picture::fixture_image;
 pub use picture::{
-    ImageSession, ImageSource, colors, effect, image, image_with_markup, original, set_effect,
-    set_grayscale, store_colors, thumbnail,
+    ImageSession, ImageSource, colors, effect, original, set_effect, set_grayscale, store_colors,
+    thumbnail,
 };
-pub(crate) use picture::{PreparedPin, from_clipboard, from_library};
+pub(crate) use picture::{PreparedPin, from_library};
 pub use publication::RasterInfo;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -163,6 +169,8 @@ struct Sheet {
     text: Option<String>,
     video: Option<Movie>,
     sampling: plist::Dictionary,
+    #[serde(default)]
+    direction: orientation::Position,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -347,6 +355,7 @@ struct Instance {
     picture: Option<Picture>,
     picture_editor: std::rc::Weak<ImageSession>,
     picture_dirty: bool,
+    turning: Option<Uuid>,
     sample: bool,
     progress_dirty: bool,
     sheet: Sheet,
@@ -425,6 +434,7 @@ fn insert(
                 image,
                 picture_editor: Default::default(),
                 picture_dirty: created && picture.is_some(),
+                turning: None,
                 picture,
                 sample,
                 progress_dirty: false,
@@ -451,7 +461,7 @@ fn insert(
     false
 }
 
-fn report_mount(shown: bool) {
+pub(crate) fn report_mount(shown: bool) {
     if shown {
         return;
     }
@@ -463,19 +473,10 @@ fn report_mount(shown: bool) {
     crate::workspace::jobs::task(async move { Err(message.to_owned()) });
 }
 
-pub fn pin_result(text: &str) {
-    if !pin(text) {
-        report_mount(false);
-    }
-}
-
-pub fn pin(text: &str) -> bool {
-    pin_text_observed(text.into(), None, None, Box::new(report_mount))
-}
-
 /// The return value confirms queueing. A first-frame receipt is delivered
 /// only for an accepted window, after GPUI draws or abandons its content.
-pub fn pin_text_observed(
+#[cfg(test)]
+pub(crate) fn pin_text_observed(
     text: Arc<str>,
     source: Option<Uuid>,
     anchor: Option<Rect>,
@@ -592,6 +593,7 @@ fn open_content(
             None
         },
         sampling: picture::defaults(),
+        direction: Default::default(),
     };
     insert(&app, sheet, content, &screens, Some(on_mount))
 }
@@ -624,6 +626,9 @@ pub(in crate::pins) fn restore(journal: &Journal, bytes: &[u8], picture: Option<
     .count()
         != 1
     {
+        return false;
+    }
+    if !sheet.direction.valid() {
         return false;
     }
     let text = sheet.text.take().unwrap_or_default();
@@ -841,6 +846,8 @@ pub struct View {
     pub pending: Option<u64>,
     pub video: bool,
     pub image: Option<Point>,
+    pub turning: bool,
+    pub reoriented: bool,
 }
 
 pub fn view(owner: &str) -> Option<View> {
@@ -856,6 +863,8 @@ pub fn view(owner: &str) -> Option<View> {
         frame: p.frame,
         video: p.sheet.video.is_some(),
         image: p.image,
+        turning: p.turning.is_some(),
+        reoriented: p.sheet.direction != orientation::Position::default(),
         opacity: p.sheet.opacity,
         font: p.sheet.font_size,
         pass: p.sheet.pass,
@@ -1186,12 +1195,7 @@ pub fn detach(note: Uuid) {
 }
 
 /// All video pins enter through a verified recording playback ticket.
-pub(crate) fn pin_verified_movie(
-    video: Movie,
-    source: Option<Uuid>,
-    size: Point,
-    done: MountReceipt,
-) -> bool {
+fn pin_verified_movie(video: Movie, source: Option<Uuid>, size: Point, done: MountReceipt) -> bool {
     if !std::path::Path::new(&video.path).is_absolute()
         || video.path.as_bytes().contains(&0)
         || !video.seconds.is_finite()

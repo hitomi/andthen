@@ -22,7 +22,7 @@ pub struct Catalog {
     pub trial: bool,
 }
 
-pub(super) const TRIAL: &str = "AndThen-Content-5-Trial-";
+pub(super) const TRIAL: &str = "AndThen-Content-6-Trial-";
 
 fn trial_path(parent: &Path, resume: Option<&Path>) -> Option<PathBuf> {
     if !parent.is_absolute() {
@@ -63,11 +63,11 @@ fn trial_path(parent: &Path, resume: Option<&Path>) -> Option<PathBuf> {
 
 impl Folders {
     pub fn settings(&self) -> PathBuf {
-        self.support.join("AndThen Content 5 Settings")
+        self.support.join("AndThen Content 6 Settings")
     }
 
     fn default_library(&self) -> PathBuf {
-        self.support.join("AndThen Content 5")
+        self.support.join("AndThen Content 6")
     }
 
     pub(super) fn open(

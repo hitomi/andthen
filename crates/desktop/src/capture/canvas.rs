@@ -191,6 +191,31 @@ fn display(scene: &Lease, op: Operation) {
         host::present(scene, op)
     }
 }
+pub(crate) struct Render {
+    commit: andthen_application::capture::delivery::Commit,
+    doc: Rc<EditorSession>,
+    plan: andthen_application::markup::portable::Snapshot,
+}
+impl Render {
+    pub(crate) fn start(self, cx: &mut gpui::App) {
+        let Self { commit, doc, plan } = self;
+        let base = doc.base.clone();
+        cx.spawn(async move |cx| {
+            let picture = cx
+                .background_executor()
+                .spawn(async move { plan.export((*base).clone(), paint::stamp) })
+                .await;
+            if let Some(scene) = doc.scene.upgrade()
+                && scene.editor().is_some_and(|live| Rc::ptr_eq(&live, &doc))
+            {
+                let now = scene.read().revision() as i64;
+                let rendered = picture.as_ref().map(|p| p.rendered());
+                super::deliver(commit, now, rendered.as_ref());
+            }
+        })
+        .detach();
+    }
+}
 impl EditorPort for Canvas {
     fn changed(&self, attach: bool) {
         self.sync(attach)
@@ -219,18 +244,12 @@ impl EditorPort for Canvas {
         else {
             return false;
         };
-        if let (Some(cx), Some(plan)) = (platform::async_app(), plan) {
-            let base = doc.base.clone();
-            cx.spawn(async move |cx| {
-                let picture = cx
-                    .background_executor()
-                    .spawn(async move { plan.export((*base).clone(), paint::stamp) })
-                    .await;
-                let now = scene.read().revision() as i64;
-                let rendered = picture.as_ref().map(|p| p.rendered());
-                super::deliver(commit, now, rendered.as_ref());
-            })
-            .detach()
+        if let Some(plan) = plan {
+            crate::overlay::defer_markup(host::Action::Render(Box::new(Render {
+                commit,
+                doc,
+                plan,
+            })));
         } else {
             let revision = scene.read().revision() as i64;
             super::deliver(commit, revision, None)

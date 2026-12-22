@@ -6,7 +6,9 @@ use crate::workspace::Application;
 use crate::{content::Retention, content::Selection};
 use async_channel::Receiver;
 pub(in crate::input) use board::Proof;
-pub use board::{ClipboardDevice, Format, Layout, NativeRead, NativeWrite, Position};
+pub use board::{
+    ClipboardDevice, ClipboardItem, Format, Layout, NativeRead, NativeWrite, Position,
+};
 
 /// The native writer identifies *its own* generation, even when it could
 /// clear but not publish. A later external owner must not be suppressed.
@@ -90,19 +92,13 @@ impl Application {
 
     fn text_copy_batch(&self, input: &Selection) -> Option<crate::delivery::Batch> {
         input.single()?.text()?;
-        let caps = crate::operations::Capabilities {
-            clipboard_write: true,
-            ..Default::default()
-        };
-        let choice = self.tasks.available(input, &caps).into_iter().find(|c| {
-            c.offer.id == crate::operations::OperationId::Builtin(crate::operations::Builtin::Copy)
-        })?;
-        let batch = self
-            .tasks
-            .begin_delivery(uuid::Uuid::new_v4(), &choice, input.clone(), &caps)
-            .ok()?;
-        self.tasks.release(batch.id());
-        Some(batch)
+        self.tasks
+            .reserve_clipboard(
+                uuid::Uuid::new_v4(),
+                crate::operations::Builtin::Copy,
+                input.clone(),
+            )
+            .ok()
     }
 
     fn write_selection(

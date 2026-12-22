@@ -47,6 +47,7 @@ pub(super) struct Source<'a> {
     pub(super) app: Option<&'a str>,
     pub(super) url: Option<&'a str>,
     pub(super) ocr: Option<&'a str>,
+    pub(super) can_recognize: bool,
     pub(super) image_label: &'a str,
 }
 
@@ -146,12 +147,12 @@ impl Catalog {
             self.templates
                 .iter()
                 .filter(|t| {
-                    if t.id == chat.template_id
-                        && let Some(usage) = &usage
-                    {
-                        return usage.allowed(has_text, images, ocr);
-                    }
-                    template_allowed(&t.body, &t.parameters, has_text, images, ocr)
+                    let available = if source.can_recognize {
+                        Some(true)
+                    } else {
+                        ocr
+                    };
+                    template_allowed(&t.body, &t.parameters, has_text, images, available)
                 })
                 .map(|item| Choice {
                     id: item.id.clone(),
@@ -297,6 +298,7 @@ mod tests {
             app: None,
             url: None,
             ocr: Some("OCR"),
+            can_recognize: false,
             image_label: "",
         };
         let mut edits = Edits::default();
@@ -336,6 +338,7 @@ mod tests {
                 app: None,
                 url: None,
                 ocr: Some("OCR"),
+                can_recognize: false,
                 image_label: "[photo]",
             };
             let mut edits = Edits::default();
@@ -370,6 +373,7 @@ mod tests {
             app: None,
             url: None,
             ocr: None,
+            can_recognize: false,
             image_label: "",
         };
         catalog().apply(&mut chat, source, Edits::default());
@@ -395,6 +399,7 @@ mod tests {
             app: None,
             url: None,
             ocr: Some("text"),
+            can_recognize: false,
             image_label: "[2 images]",
         };
         catalog().apply(&mut chat, source, Edits::default());

@@ -89,10 +89,39 @@ fn parse_day(s: &str) -> Option<DateBits> {
 }
 
 impl Library {
+    pub fn navigation_matches(&self) -> Vec<andthen_storage::content::Hit> {
+        let Some(card) = self.active_card() else {
+            return vec![];
+        };
+        let Some(frame) = self.frame() else {
+            return vec![];
+        };
+        frame
+            .hits(&card.key)
+            .iter()
+            .filter(|hit| hit.reference().is_none() && hit.turn.is_some())
+            .cloned()
+            .collect()
+    }
+    pub fn choose_navigation(&self, hit: &andthen_storage::content::Hit) -> bool {
+        if !self.navigation_matches().contains(hit) {
+            return false;
+        }
+        self.navigation_hit.replace(Some(hit.clone()));
+        true
+    }
     fn current_navigation(&self, id: Uuid) -> Option<andthen_storage::content::Hit> {
         let frame = self.frame()?;
         if self.active_card()?.key != *id.as_bytes() {
             return None;
+        }
+        if let Some(hit) = self
+            .navigation_hit
+            .borrow()
+            .as_ref()
+            .filter(|hit| hit.owner == id && frame.hits(id.as_bytes()).contains(hit))
+        {
+            return Some(hit.clone());
         }
         frame
             .hits(id.as_bytes())
@@ -282,12 +311,18 @@ impl Library {
             return None;
         }
         let Pending {
+            store,
             revision,
             filter,
             page,
             ..
         } = std::mem::take(&mut *ready);
         drop(ready);
+        let page = page.filter(|_| {
+            store
+                .upgrade()
+                .is_some_and(|live| live.accepts_revision(revision))
+        });
         let mut request = Finished::new(generation, self.driver.preview.get());
         request.old_first = self
             .frame()
@@ -321,6 +356,7 @@ impl Library {
             && let (Some(page), Some(filter)) = (page, filter)
         {
             self.visible.replace(Some(Visible {
+                store,
                 revision,
                 frame: page.frame,
                 filter,

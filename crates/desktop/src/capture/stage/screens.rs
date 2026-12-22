@@ -524,6 +524,15 @@ pub(super) fn dispatch(
         update.native.repaint = false;
         return update.native;
     }
+    if !editor && update.native.action == pointer::Action::Confirm {
+        if canvas.as_ref().is_some_and(|art| !art.edit_state().1) {
+            scene.submit(andthen_application::capture::delivery::Destination::DoubleClick);
+        }
+        return Native {
+            consume: true,
+            ..Native::default()
+        };
+    }
     if !editor && update.native.action == pointer::Action::Live {
         if canvas.is_none() {
             crate::platform::capture_window(scene);

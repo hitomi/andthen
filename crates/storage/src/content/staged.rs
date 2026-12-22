@@ -2,7 +2,7 @@
 //! work, stage just the approved result bytes and the durable input edges.
 use super::*;
 use crate::{CANCELLED, live::Live, media::hex};
-use andthen_core::content::{FileRef, access::Purpose};
+use andthen_core::content::{FileRef, Permission, access::Purpose};
 use sha2::{Digest, Sha256};
 
 pub(super) fn file_bytes(files: &[FileRef]) -> Result<Vec<u8>> {
@@ -35,6 +35,8 @@ pub struct PendingPublication {
     pub history: bool,
     pub count: i64,
     pub needs_grant: bool,
+    /// Only the original live writer can still possess this source grant.
+    pub source_generation: Option<Uuid>,
 }
 
 impl Live {
@@ -52,8 +54,10 @@ impl Live {
         if plan.grant.purpose() == Purpose::Ai {
             return Err(INVALID_ARGUMENT);
         }
-        self.stage_publication(plan, &plan.fingerprint()?, retry, allowed)
-            .map(|_| ())
+        self.stage_publication(plan, &plan.fingerprint()?, retry, || {
+            allowed() && plan.grant.inputs().allows(Permission::Save)
+        })
+        .map(|_| ())
     }
     pub(super) fn stage_publication(
         &self,
@@ -62,6 +66,7 @@ impl Live {
         retry: bool,
         allowed: impl Fn() -> bool,
     ) -> Result<Option<Receipt>> {
+        let source_generation = plan.requires_source().then(|| self.generation());
         self.write(|catalog|{
             self.check()?;
             let db=catalog.0;
@@ -71,22 +76,12 @@ impl Live {
                     return catalog.reserve(plan.key,"publication",hash,plan.outputs.len())
                 }
                 if !allowed(){return Err(CANCELLED)}
-                if retry {catalog.reauthorize(plan.key,Some(hash))?}
+                if retry {catalog.reauthorize(plan.key,Some((hash, source_generation)))?}
                 if let Some(receipt)=catalog.reserve(plan.key,"publication",hash,plan.outputs.len())? {return Ok(Some(receipt))}
-                for (index,item) in plan.persistent_inputs(){
-                    catalog.validate_frozen_input(item)?;
-                    let r=item.reference();
-                    let range=item.range();
-                    let event=item.event().map(key);
-                    db.run(c"INSERT INTO commit_dependencies(publication,position,item,version,occurrence,role,representation,start,end,member)
-                      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(publication,position) DO NOTHING",
-                      &[Text(&publication),Integer(index as i64),Text(&key(r.id())),Integer(r.version().ok_or(INVALID_ARGUMENT)? as i64),
-                      event.as_deref().map_or(Null,Text),Text(&code(json!(item.role()))?),Text(&code(json!(item.representation()))?),
-                      range.as_ref().map_or(Null,|r|Integer(r.start as i64)),range.map_or(Null,|r|Integer(r.end as i64)),
-                      item.member().map_or(Null,|m|Integer(m as i64))])?;
-                }
-                if plan.outputs.iter().any(|o|matches!(o,Output::Rendered{..})){
-                    catalog.stage_outputs(plan,&publication)?;
+                catalog.record_inputs(plan, true)?;
+                if plan.staged(){
+                    catalog.stage_outputs(plan,&publication,source_generation)?;
+                    if source_generation.is_some() && !allowed(){return Err(CANCELLED)}
                 }
                 Ok(None)
             })
@@ -107,7 +102,8 @@ impl Live {
             let mut batches = Vec::new();
             let mut epoch = None;
             catalog.0.query(
-                c"SELECT publication,purpose='history',count,epoch
+                c"SELECT publication,purpose='history',count,epoch,
+                     source_generation IS NOT NULL,source_generation
                   FROM publish_jobs JOIN commits USING(publication)
                   WHERE instance=(SELECT value FROM properties WHERE name='instance')
                     AND state='pending' ORDER BY stamp,publication",
@@ -119,6 +115,9 @@ impl Live {
                         history: row.integer(1) != 0,
                         count: row.integer(2),
                         needs_grant: *current != Some(row.integer(3)),
+                        source_generation: (row.integer(4) != 0)
+                            .then(|| parse_uuid(row.bytes(5)?))
+                            .transpose()?,
                     });
                     Ok(())
                 },
@@ -162,7 +161,56 @@ impl Live {
         }
         Ok(issues)
     }
+
+    /// An interrupted source-bound save has no surviving source authorization.
+    /// Only a confirmed discard in a later opening of the original catalog
+    /// can release that batch. Never reclaim shared volume bytes here.
+    pub fn discard_interrupted_save(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        allowed: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.write(|catalog| {
+            self.check()?;
+            catalog.0.transaction(|| {
+                let publication = key(id);
+                if generation != self.generation()
+                    || !allowed()
+                    || catalog
+                        .source_generation(&publication)?
+                        .is_none_or(|g| g == generation)
+                    || catalog.0.scalar(
+                        c"SELECT EXISTS(SELECT 1 FROM commits WHERE publication=?
+                            AND state='pending' AND purpose IN ('acquisition','publication')
+                            AND instance=(SELECT value FROM properties WHERE name='instance'))",
+                        &[Text(&publication)],
+                    )? != 1
+                {
+                    return Err(VOLUME_STALE);
+                }
+                authority::epoch(catalog.0)?;
+                catalog.verify_manifest(&publication)?;
+                if !allowed() {
+                    return Err(CANCELLED);
+                }
+                catalog.retire(id)
+            })
+        })
+    }
+
     pub fn resume_publication(&self, id: Uuid, cancelled: impl Fn() -> bool) -> Result<Receipt> {
+        self.resume_staged(id, None, cancelled)
+    }
+
+    /// Only the original intake or publication can supply the live grant,
+    /// after matching the immutable request and its source requirement by key.
+    pub(super) fn resume_staged(
+        &self,
+        id: Uuid,
+        source_generation: Option<Uuid>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Receipt> {
         let publication = key(id);
         if let Some(receipt) = self.receipt(id)? {
             return Ok(receipt);
@@ -171,7 +219,7 @@ impl Live {
             let catalog=repo.catalog();
             if let Some(receipt)=catalog.read_receipt(id)? {return Ok(receipt);}
             let db=catalog.0;
-            let job=catalog.job(&publication)?;
+            let job=catalog.job(&publication, source_generation)?;
             let mut digests=std::collections::HashSet::new();
             for (position,kind) in job.kinds.iter().enumerate(){
                 if cancelled(){return Err(CANCELLED)}
@@ -185,13 +233,38 @@ impl Live {
                     return Err(crate::media::operations::OFFLINE)
                 }
                 authority::check(db,&publication)?;
+                if source_generation.is_some() && cancelled(){return Err(CANCELLED)}
                 repo.db.put_image(&repo.root,&row.body,repo.target,job.time)?;
             }
             db.transaction(||{
                 if cancelled(){return Err(CANCELLED)}
-                let job=catalog.job(&publication)?;
+                let job=catalog.job(&publication, source_generation)?;
                 for digest in digests{
                     if !repo.original_available(&digest)?{return Err(VOLUME_STALE)}
+                }
+                if db.scalar(c"SELECT purpose='acquisition' FROM commits WHERE publication=?",&[Text(&publication)])?!=0 {
+                    let mut source = None;
+                    db.query(c"SELECT event,origin,stamp_ms,app,app IS NOT NULL,url,url IS NOT NULL FROM staged_acquisitions WHERE publication=?",&[Text(&publication)],|row| {
+                        let origin: Origin = serde_json::from_value(Json::String(string(row,1)?)).map_err(|_|VOLUME_STALE)?;
+                        source=Some((origin, parse_uuid(row.bytes(0)?)?, row.integer(2),
+                            (row.integer(4)!=0).then(||string(row,3)).transpose()?,
+                            (row.integer(6)!=0).then(||string(row,5)).transpose()?));
+                        Ok(())
+                    })?;
+                    let (origin,event,timestamp_ms,app,url)=source.ok_or(VOLUME_STALE)?;
+                    let [kind]=job.kinds.as_slice() else {return Err(VOLUME_STALE)};
+                    let row=catalog.staged(&publication,0)?;
+                    let files;
+                    let material=match kind.as_str() {
+                        "rendered"=>ingest::Resolved::Image{digest:hex(&Sha256::digest(&row.body)),seal:row.seal.as_deref()},
+                        "text"=>ingest::Resolved::Text(std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?),
+                        "files"=>{files=decode_files(&row.body)?;ingest::Resolved::Files(&files)},
+                        _=>return Err(VOLUME_STALE),
+                    };
+                    let reference=ContentRef::new(row.id,1).map_err(|_|VOLUME_STALE)?;
+                    let receipt=catalog.commit_acquisition(id,Occurrence{id:event,reference,timestamp_ms,app,url},origin,material)?;
+                    if cancelled(){return Err(CANCELLED)}
+                    return Ok(receipt);
                 }
                 if db.scalar(c"SELECT purpose='history' FROM commits WHERE publication=?",&[Text(&publication)])?!=0{
                     let rows=job.kinds.iter().enumerate().map(|(index,kind)|{
@@ -214,7 +287,7 @@ impl Live {
                 catalog.reserve_execution(job.execution,id,&job.operation,job.definition,job.time,&job.hash)?;
                 db.run(c"UPDATE executions SET frame_seconds=(SELECT frame_seconds FROM publish_jobs WHERE publication=?)
                     WHERE id=?",&[Text(&publication),Text(&execution)])?;
-                db.run(c"INSERT INTO inputs SELECT ?,position,item,version,occurrence,role,representation,start,end,member
+                db.run(c"INSERT INTO inputs SELECT ?,position,item,version,occurrence,role,representation,start,end,member,source_position,ocr_revision
                     FROM commit_dependencies WHERE publication=?",&[Text(&execution),Text(&publication)])?;
                 let mut outputs=vec![];
                 for (position,kind) in job.kinds.iter().enumerate(){
@@ -222,20 +295,21 @@ impl Live {
                     let id=row.id;
                     let seal=row.seal.as_deref();
                     let files;
+                    let input = row.input_position.map(usize::try_from).transpose().map_err(|_|VOLUME_STALE)?;
                     let output=match kind.as_str(){
                         "text"=>Output::Text{id,text:std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?},
                         "files"=>{files=decode_files(&row.body)?; Output::Files{id,files:&files}},
                         "video"=>{files=decode_files(&row.body)?; Output::Video{id,file:files.first().ok_or(VOLUME_STALE)?}},
-                        "rendered"=>Output::Rendered{id,bytes:&row.body,seal},
+                        "rendered"=>Output::Rendered{id,input,bytes:&row.body,seal},
                         "image"=>{
                             let digest=std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?;
                             let pixels=repo.original(digest)?.ok_or(VOLUME_STALE)?;
-                            outputs.push(catalog.publish_output(&execution,position,&[],Output::Rendered{id,bytes:&pixels,seal},job.time)?);
+                            outputs.push(catalog.publish_output(&execution,position,row.input_position,&[],Output::Rendered{id,input,bytes:&pixels,seal},job.time)?);
                             continue
                         }
                         _=>return Err(VOLUME_STALE)
                     };
-                    outputs.push(catalog.publish_output(&execution,position,&[],output,job.time)?);
+                    outputs.push(catalog.publish_output(&execution,position,row.input_position,&[],output,job.time)?);
                 }
                 if cancelled(){return Err(CANCELLED)}
                 catalog.complete(id,outputs,None)
@@ -256,6 +330,7 @@ struct Staged {
     id: Uuid,
     body: Vec<u8>,
     seal: Option<Vec<u8>>,
+    input_position: Option<i64>,
 }
 impl Catalog<'_> {
     pub(super) fn stage_history(
@@ -283,7 +358,7 @@ impl Catalog<'_> {
                 }
             };
             db.run(
-                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?)",
+                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?,NULL)",
                 &[
                     Text(publication),
                     Integer(index as i64),
@@ -301,23 +376,37 @@ impl Catalog<'_> {
         )
     }
 
-    fn stage_outputs(&self, plan: &Publication<'_>, publication: &str) -> Result<()> {
+    fn stage_outputs(
+        &self,
+        plan: &Publication<'_>,
+        publication: &str,
+        source_generation: Option<Uuid>,
+    ) -> Result<()> {
         let db = self.0;
-        db.run(c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,frame_seconds) VALUES(?,?,?,?,?,?)
-              ON CONFLICT(publication) DO NOTHING",&[Text(publication),Text(&key(plan.execution)),Text(plan.operation),Text(&plan.definition.to_string()),Real(plan.time),plan.frame_seconds.map_or(Null, Real)])?;
+        let owner = source_generation.map(key);
+        db.run(c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,frame_seconds,source_generation) VALUES(?,?,?,?,?,?,?)
+              ON CONFLICT(publication) DO NOTHING",&[Text(publication),Text(&key(plan.execution)),Text(plan.operation),Text(&plan.definition.to_string()),Real(plan.time),plan.frame_seconds.map_or(Null, Real),owner.as_deref().map_or(Null, Text)])?;
         if db.changes() == 0 {
+            if self.source_generation(publication)? != source_generation {
+                return Err(VOLUME_STALE);
+            }
             return Ok(());
         }
         for (position, &output) in plan.outputs.iter().enumerate() {
             let bytes;
             let (kind, body, seal) = match output {
                 Output::Text { text, .. } => ("text", text.as_bytes(), None),
-                Output::Rendered { bytes, seal, .. } if !bytes.is_empty() => {
+                Output::Rendered {
+                    input, bytes, seal, ..
+                } if !bytes.is_empty() => {
+                    if let Some(index) = input {
+                        self.rendered_input(plan.grant.inputs().items(), index, seal, true)?;
+                    }
                     ("rendered", bytes, seal)
                 }
                 Output::Image { input, seal, .. } => {
                     bytes = self
-                        .rendered_input(plan.grant.inputs().items(), input, seal)?
+                        .rendered_input(plan.grant.inputs().items(), input, seal, false)?
                         .into_bytes();
                     ("image", bytes.as_slice(), seal)
                 }
@@ -332,7 +421,7 @@ impl Catalog<'_> {
                 _ => return Err(INVALID_ARGUMENT),
             };
             db.run(
-                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?)",
+                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?,?)",
                 &[
                     Text(publication),
                     Integer(position as i64),
@@ -340,6 +429,7 @@ impl Catalog<'_> {
                     Text(kind),
                     Blob(body),
                     seal.map_or(Null, Blob),
+                    plan.output_input(position).map_or(Null, Integer),
                 ],
             )?;
         }
@@ -349,12 +439,13 @@ impl Catalog<'_> {
             &[Blob(&manifest), Text(publication)],
         )
     }
-    fn manifest(&self, publication: &str) -> Result<Vec<u8>> {
+    pub(super) fn manifest(&self, publication: &str) -> Result<Vec<u8>> {
         let mut hash = Sha256::new();
         for (sql,count) in [
-            (c"SELECT publication,execution,operation,definition,quote(stamp),fingerprint,count,purpose,thumbnail,thumbnail IS NULL,quote(frame_seconds) FROM publish_jobs JOIN commits USING(publication) WHERE publication=?",11),
-            (c"SELECT position,item,version,occurrence,role,representation,start,end,member FROM commit_dependencies WHERE publication=? ORDER BY position",9),
-            (c"SELECT position,id,kind,body,seal,seal IS NULL FROM staged_outputs WHERE publication=? ORDER BY position",6)
+            (c"SELECT event,origin,stamp_ms,app,app IS NULL,url,url IS NULL FROM staged_acquisitions WHERE publication=?",7),
+            (c"SELECT publication,execution,operation,definition,quote(stamp),fingerprint,count,purpose,thumbnail,thumbnail IS NULL,quote(frame_seconds),source_generation,source_generation IS NULL FROM publish_jobs JOIN commits USING(publication) WHERE publication=?",13),
+            (c"SELECT position,item,version,occurrence,role,representation,start,end,member,source_position,ocr_revision FROM commit_dependencies WHERE publication=? ORDER BY position",11),
+            (c"SELECT position,id,kind,body,seal,seal IS NULL,input_position FROM staged_outputs WHERE publication=? ORDER BY position",7)
         ]{
             self.0.query(sql,&[Text(publication)],|row|{
                 for column in 0..count{
@@ -367,9 +458,24 @@ impl Catalog<'_> {
         }
         Ok(hash.finalize().to_vec())
     }
-    fn job(&self, publication: &str) -> Result<Job> {
+    fn job(&self, publication: &str, source_generation: Option<Uuid>) -> Result<Job> {
         authority::check(self.0, publication)?;
+        if self.source_generation(publication)? != source_generation {
+            return Err(VOLUME_STALE);
+        }
         self.verified_job(publication)
+    }
+    pub(super) fn source_generation(&self, publication: &str) -> Result<Option<Uuid>> {
+        let mut generation = None;
+        self.0.query(
+            c"SELECT source_generation FROM publish_jobs WHERE publication=? AND source_generation IS NOT NULL",
+            &[Text(publication)],
+            |row| {
+                generation = Some(parse_uuid(row.bytes(0)?)?);
+                Ok(())
+            },
+        )?;
+        Ok(generation)
     }
     pub(super) fn verify_manifest(&self, publication: &str) -> Result<()> {
         self.verified_job(publication).map(drop)
@@ -393,8 +499,13 @@ impl Catalog<'_> {
     }
     fn staged(&self, publication: &str, position: usize) -> Result<Staged> {
         let mut result = None;
-        self.0.query(c"SELECT id,body,seal,seal IS NULL FROM staged_outputs WHERE publication=? AND position=?", &[Text(publication),Integer(position as i64)],|r|{
-            result=Some(Staged{id:parse_uuid(r.bytes(0)?)?,body:r.bytes(1)?.to_vec(),seal:if r.integer(3)==0{Some(r.bytes(2)?.to_vec())}else{None}});
+        self.0.query(c"SELECT id,body,seal,seal IS NULL,input_position,input_position IS NOT NULL FROM staged_outputs WHERE publication=? AND position=?", &[Text(publication),Integer(position as i64)],|r|{
+            result=Some(Staged{
+                id: parse_uuid(r.bytes(0)?)?,
+                body: r.bytes(1)?.to_vec(),
+                seal: if r.integer(3)==0 {Some(r.bytes(2)?.to_vec())}else{None},
+                input_position: (r.integer(5) != 0).then(||r.integer(4)),
+            });
             Ok(())
         })?;
         result.ok_or(VOLUME_STALE)

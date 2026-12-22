@@ -9,6 +9,11 @@ mod window;
 use gpui_component::input::TextareaState;
 use tracking::Watch;
 pub(crate) use window::{open_selection, retire};
+
+#[cfg(feature = "editor-probe")]
+pub(crate) fn result_window() -> Option<AnyWindowHandle> {
+    Some(window::current()?.0)
+}
 pub(crate) type Shortcut = (
     andthen_application::editor::menu::Projection,
     Option<String>,
@@ -39,6 +44,7 @@ enum Edit {
 
 enum Page {
     Reading,
+    Reread(andthen_application::content::Committed),
     Content(Materials),
     Pending,
 }
@@ -182,7 +188,6 @@ impl Panel {
                         let (choice, args) = match projection.shortcut(
                             value.as_deref(),
                             input,
-                            crate::english(),
                             panel.transferred.is_some(),
                             || panel.source_current(),
                         ) {
@@ -206,12 +211,12 @@ impl Panel {
                             }
                             None => return panel.failed(Error::Stale, cx),
                         };
-                        match choice.uses() {
-                            None => panel.failed(Error::Denied, cx),
-                            Some(_) if args.is_empty() => {
-                                panel.choose(panel.revision, &choice, window, cx)
-                            }
-                            Some(_) => panel.submit(panel.revision, &choice, args, cx),
+                        if !choice.can_configure() {
+                            panel.failed(Error::Rejected(choice.offer.status.clone()), cx)
+                        } else if args.is_empty() {
+                            panel.choose(panel.revision, &choice, window, cx)
+                        } else {
+                            panel.submit(panel.revision, &choice, args, cx)
                         }
                     }
                 })
@@ -246,8 +251,34 @@ impl Panel {
     }
 
     fn failed(&mut self, error: Error, cx: &mut Context<Self>) {
+        if let Error::CommittedUnavailable(ref receipt) = error {
+            self.page = Page::Reread(receipt.clone());
+        }
         self.issue = Some(error.message(crate::english()));
         cx.notify();
+    }
+
+    fn reread(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Page::Reread(receipt) = &self.page else {
+            return;
+        };
+        if !self.source_current() {
+            return self.failed(Error::Stale, cx);
+        }
+        let Some(current) = self.current.take() else {
+            return;
+        };
+        let receipt = receipt.clone();
+        let read = self.tasks.reader().map(|reader| {
+            move || {
+                reader.reread(&receipt).map_err(|e| match e {
+                    Error::Retired | Error::Stale | Error::Denied => e,
+                    _ => Error::CommittedUnavailable(receipt),
+                })
+            }
+        });
+        self.changed(cx);
+        self.open(read, current, None, window, cx);
     }
 
     fn push(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -395,7 +426,7 @@ impl Panel {
             return vec![];
         };
         let mut choices = self.tasks.menu(input);
-        choices.sort_by_key(|c| !matches!(c.offer.status, Status::Ready | Status::Parameters(_)));
+        choices.sort_by_key(|c| !c.can_configure());
         choices
     }
 
@@ -416,7 +447,7 @@ impl Panel {
             self.submit(revision, choice, HashMap::new(), cx);
             return;
         }
-        let form = cx.new(|cx| arguments::Form::new(choice, window, cx));
+        let form = cx.new(|cx| arguments::Form::new(self.tasks.clone(), choice, window, cx));
         cx.subscribe_in(
             &form,
             window,
@@ -539,7 +570,7 @@ impl Panel {
                 panel.tasks.resume_at(item, Some(dir))
             });
         }
-        match self.tasks.resume(item) {
+        match self.tasks.retry(item) {
             Ok(Some(subscription)) => self.watch(subscription, cx),
             Ok(None) => (),
             Err(e) => self.failed(e, cx),

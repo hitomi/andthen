@@ -81,6 +81,13 @@ impl Snapshot {
     }
 
     pub(super) fn refresh_rows(&mut self, library: &Library) -> bool {
+        self.match_status = library.match_status();
+        self.navigation_matches = library.navigation_matches();
+        self.searchable = library.active_card().is_some_and(|card| {
+            library
+                .frame()
+                .is_some_and(|frame| !frame.hits(&card.key).is_empty())
+        });
         self.hits = andthen_application::pages::delivery::ActiveSource::matches(library);
         self.input = andthen_application::pages::delivery::ActiveSource::selected(library);
         let (rows, reconcile) = library.rows(

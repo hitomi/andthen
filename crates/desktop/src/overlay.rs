@@ -110,13 +110,25 @@ pub(crate) enum Message {
     Refresh(u64, Frame),
     Resize(u64, Size<Pixels>),
     Open {
-        token: u64,
+        queued: QueuedOpen,
         resizable: bool,
         width: f32,
         height: f32,
         frame: Frame,
     },
 }
+/// An accepted open may be discarded before the foreground loop drains
+/// it. No window-close event will arrive to release that reservation.
+pub(crate) struct QueuedOpen(Option<u64>);
+
+impl Drop for QueuedOpen {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            retired(token);
+        }
+    }
+}
+
 type Update = Box<dyn Fn(Frame, &mut Window, &mut App)>;
 type Editing = Box<dyn Fn(&Window, &App) -> Option<(Editor, String)>>;
 struct Surface {
@@ -201,7 +213,7 @@ enum Slot {
 }
 thread_local! {static WINDOWS:RefCell<HashMap<u64,Slot>>=RefCell::new(HashMap::new());}
 
-#[cfg(feature = "editor-probe")]
+#[cfg(any(feature = "editor-probe", feature = "operation-probe"))]
 pub(crate) fn probe_view<V: 'static>(token: u64, cx: &App) -> Option<Entity<V>> {
     let view = WINDOWS.with_borrow(|m| match m.get(&token)? {
         Slot::Live(_, view) => view.upgrade(),
@@ -210,7 +222,17 @@ pub(crate) fn probe_view<V: 'static>(token: u64, cx: &App) -> Option<Entity<V>> 
     view.read(cx).child.clone().downcast().ok()
 }
 
-#[cfg(feature = "editor-probe")]
+#[cfg(feature = "operation-probe")]
+pub(crate) fn probe_script(expanded: bool) -> Option<(u64, AnyWindowHandle)> {
+    let id = LOCAL.with_borrow(|entries| {
+        entries.iter().find_map(|(id, v)| {
+            (v.tool == Tool::Script && !v.closing && v.transient != expanded).then_some(*id)
+        })
+    })?;
+    Some((id, probe_window(id)?))
+}
+
+#[cfg(any(feature = "editor-probe", feature = "operation-probe"))]
 pub(crate) fn probe_window(token: u64) -> Option<AnyWindowHandle> {
     WINDOWS.with_borrow(|m| match m.get(&token)? {
         Slot::Live(handle, _) => Some(*handle),
@@ -243,6 +265,7 @@ enum Tool {
 struct Local {
     tool: Tool,
     transient: bool,
+    closing: bool,
     workspace: Weak<Application>,
 }
 
@@ -254,8 +277,50 @@ fn tool_owner(token: u64) -> Option<Tool> {
     let current = DesktopWorkspace::application()?;
     LOCAL.with_borrow(|entries| {
         let entry = entries.get(&token)?;
+        if entry.closing {
+            return None;
+        }
         Rc::ptr_eq(&current, &entry.workspace.upgrade()?).then_some(entry.tool)
     })
+}
+
+/// A native window may be active while its first content frame is still
+/// hidden. Wait for a visible paint, failing the exact request if the OS
+/// never presents it. An expired callback cannot become a later success.
+pub(crate) fn after_content(w: &Window, receipt: impl FnOnce(&mut Window, &mut App) + 'static) {
+    w.on_next_frame(move |w, cx| {
+        if w.is_visible() {
+            receipt(w, cx);
+            return;
+        }
+        let handle = w.window_handle();
+        let pending = Rc::new(RefCell::new(Some(receipt)));
+        let ready = pending.clone();
+        let visibility = w.observe_window_visibility(move |state, w, _| {
+            if !state.is_visible() {
+                return;
+            }
+            let ready = ready.clone();
+            w.refresh();
+            w.on_next_frame(move |w, _| {
+                w.on_next_frame(move |w, cx| {
+                    if let Some(receipt) = ready.take() {
+                        receipt(w, cx);
+                    }
+                });
+            });
+        });
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            drop(visibility);
+            if let Some(receipt) = pending.take() {
+                let _ = handle.update(cx, |_, w, cx| receipt(w, cx));
+            }
+        })
+        .detach();
+    });
 }
 
 /// GPUI drains next-frame callbacks before drawing. Arm this only in
@@ -266,23 +331,54 @@ pub(crate) struct FirstFrame {
 }
 
 impl FirstFrame {
-    pub(crate) fn rendered(&mut self, token: u64, w: &Window, presented: fn(u64)) {
+    pub(crate) fn rendered(
+        &mut self,
+        token: u64,
+        w: &Window,
+        presented: impl FnOnce(u64) + 'static,
+    ) {
         if self.scheduled {
             return;
         }
         self.scheduled = true;
-        w.on_next_frame(move |window, _| {
-            if owner(window.window_handle().window_id()) == Some(token)
-                && tool_owner(token).is_some()
-            {
-                presented(token);
+        let verify = move |window: &mut Window, cx: &mut App| {
+            if owner(window.window_handle().window_id()) != Some(token) {
+                return;
             }
-        });
+            let Some(tool) = tool_owner(token) else {
+                return;
+            };
+            if matches!(tool, Tool::Chat | Tool::Script | Tool::Pin) {
+                let passive = matches!(tool, Tool::Pin)
+                    || LOCAL.with_borrow(|m| m.get(&token).is_some_and(|entry| entry.transient));
+                if !window.is_visible()
+                    || (!passive && (!window.is_window_active() || window.focused(cx).is_none()))
+                {
+                    close(token);
+                    return;
+                }
+            }
+            presented(token);
+            if matches!(tool, Tool::Chat | Tool::Script) && tool_owner(token).is_some() {
+                dismiss_older_tips(token);
+            }
+        };
+        if matches!(
+            tool_owner(token),
+            Some(Tool::Chat | Tool::Script | Tool::Pin)
+        ) {
+            after_content(w, verify);
+        } else {
+            w.on_next_frame(verify);
+        }
     }
 }
 
 pub(crate) fn recording_open(token: u64) -> bool {
     tool_owner(token) == Some(Tool::Recording)
+}
+pub(crate) fn pin_open(token: u64) -> bool {
+    tool_owner(token) == Some(Tool::Pin)
 }
 fn can_close(token: u64) -> bool {
     match tool_owner(token) {
@@ -389,11 +485,31 @@ pub(crate) fn reserve() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(feature = "operation-probe")]
+pub(crate) fn discard_launch<T>(accepted: bool, launch: impl FnOnce() -> T) -> T {
+    let (tx, rx) = async_channel::unbounded();
+    if !accepted {
+        rx.close();
+    }
+    let previous = LAUNCH.replace(Some(tx));
+    let result = launch();
+    LAUNCH.set(previous);
+    if accepted {
+        drop(rx.try_recv().expect("queued window"));
+    }
+    result
+}
+
 fn enqueue(msg: Message) -> bool {
     LAUNCH.with_borrow(|sender| sender.as_ref().is_some_and(|tx| tx.try_send(msg).is_ok()))
 }
 
 pub(crate) fn close(token: u64) {
+    LOCAL.with_borrow_mut(|m| {
+        if let Some(entry) = m.get_mut(&token) {
+            entry.closing = true;
+        }
+    });
     enqueue(Message::Close(token));
 }
 pub(crate) fn outside(token: u64) {
@@ -450,9 +566,13 @@ pub(crate) fn launch(token: u64, resizable: bool, width: f32, height: f32) -> bo
 }
 
 pub(crate) fn dismiss_tips() {
+    dismiss_older_tips(u64::MAX);
+}
+
+fn dismiss_older_tips(token: u64) {
     let previous = LOCAL.with_borrow(|m| {
         m.iter()
-            .filter_map(|(&t, e)| e.transient.then_some(t))
+            .filter_map(|(&t, e)| (e.transient && t < token).then_some(t))
             .collect::<Vec<_>>()
     });
     for id in previous {
@@ -496,7 +616,7 @@ fn start(tool: Tool, token: u64, resizable: bool, width: f32, height: f32, frame
         return false;
     }
     let transient = !resizable && matches!(tool, Tool::Script | Tool::Chat | Tool::Readout);
-    if transient {
+    if transient && !matches!(tool, Tool::Chat | Tool::Script) {
         dismiss_tips();
     }
     LOCAL.with_borrow_mut(|m| {
@@ -505,21 +625,18 @@ fn start(tool: Tool, token: u64, resizable: bool, width: f32, height: f32, frame
             Local {
                 tool,
                 transient,
+                closing: false,
                 workspace: Rc::downgrade(&workspace),
             },
         )
     });
-    if enqueue(Message::Open {
-        token,
+    enqueue(Message::Open {
+        queued: QueuedOpen(Some(token)),
         resizable,
         width,
         height,
         frame,
-    }) {
-        return true;
-    }
-    LOCAL.with_borrow_mut(|m| m.remove(&token));
-    false
+    })
 }
 
 pub(super) fn install(cx: &mut App) {
@@ -633,12 +750,18 @@ fn near_pointer(
 pub(super) fn receive(msg: Message, cx: &mut App) {
     let (token, resizable, width, height, frame) = match msg {
         Message::Open {
-            token,
+            mut queued,
             resizable,
             width,
             height,
             frame,
-        } => (token, resizable, width, height, frame),
+        } => (
+            queued.0.take().expect("open token"),
+            resizable,
+            width,
+            height,
+            frame,
+        ),
         Message::Readout(action) => {
             action.apply(cx);
             return;
@@ -652,7 +775,10 @@ pub(super) fn receive(msg: Message, cx: &mut App) {
             return;
         }
         Message::Outside(id) => {
-            if LOCAL.with_borrow(|m| m.get(&id).is_some_and(|e| e.transient)) && can_close(id) {
+            if LOCAL.with_borrow(|m| m.get(&id).is_some_and(|e| e.transient))
+                && !crate::conversation::expanding(id)
+                && can_close(id)
+            {
                 receive(Message::Close(id), cx);
             }
             return;
@@ -732,7 +858,7 @@ pub(super) fn receive(msg: Message, cx: &mut App) {
     if resizable {
         cx.activate(true);
     }
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         display_id,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: resizable.then(|| {
@@ -766,6 +892,11 @@ pub(super) fn receive(msg: Message, cx: &mut App) {
         },
         ..crate::chrome::options("AndThen")
     };
+    if tool == Tool::Pin && crate::pin::managed::is_body(token) {
+        // Pins normally stay inactive. The default 30 Hz cap can defer
+        // their resize repaint just after the final animation frame.
+        options.inactive_frame_interval = None;
+    }
     let opened = cx.open_window(options, move |w, cx| {
         #[cfg(target_os = "macos")]
         w.set_native_titlebar_visibility(false);
@@ -831,11 +962,7 @@ pub(super) fn receive(msg: Message, cx: &mut App) {
         root
     });
     cx.spawn(async move |_| {
-        if opened.await.is_ok() {
-            if tool_owner(token) == Some(Tool::Chat) {
-                crate::conversation::ready(token);
-            }
-        } else if WINDOWS.with_borrow_mut(|m| m.remove(&token)).is_some() {
+        if opened.await.is_err() && WINDOWS.with_borrow_mut(|m| m.remove(&token)).is_some() {
             crate::raster::discard(token);
             retired(token);
         }

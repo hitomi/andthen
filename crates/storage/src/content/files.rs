@@ -146,28 +146,28 @@ pub(super) fn witnesses(files: &[FileRef]) -> Result<Vec<u8>> {
     serde_json::to_vec(&values).map_err(|_| INVALID_ARGUMENT)
 }
 
-pub(crate) fn bind(db: &Database, id: &str, event: &str, encoded: &[u8]) -> Result<()> {
-    db.run(
-        c"UPDATE occurrences SET witnesses=?1 WHERE item=?2 AND id=?3 AND representation='files'
-        AND (witnesses IS NULL OR witnesses=?1)",
-        &[Blob(encoded), Text(id), Text(event)],
-    )?;
-    if db.changes() != 1 {
-        return Err(VOLUME_STALE);
-    }
-    Ok(())
-}
-
 impl Catalog<'_> {
     /// Return the frozen evidence only. The caller refreshes availability
     /// outside the catalog lock before using a particular file.
-    pub fn file_refs(&self, reference: ContentRef, event: Option<Uuid>) -> Result<Vec<FileRef>> {
+    pub fn file_refs(
+        &self,
+        reference: ContentRef,
+        event: Option<Uuid>,
+        member: Option<usize>,
+    ) -> Result<Vec<FileRef>> {
+        if event.is_some() != member.is_some() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let member = member
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| INVALID_ARGUMENT)?;
         let mut files = None;
         let event = event.map(key);
         self.0.query(c"SELECT v.material,e.witnesses FROM revisions v
             JOIN occurrences e ON e.item=v.item AND e.version=v.version
-            WHERE v.item=?1 AND v.version=?2 AND e.representation='files' AND (?3 IS NULL OR e.id=?3)
-            LIMIT 2", &[Text(&key(reference.id())),Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),event.as_deref().map_or(Null,Text)],|row|{
+            WHERE v.item=?1 AND v.version=?2 AND e.representation='files' AND (?3 IS NULL OR (e.id=?3 AND e.member=?4))
+            LIMIT 2", &[Text(&key(reference.id())),Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),event.as_deref().map_or(Null,Text),member.map_or(Null,Integer)],|row|{
             if files.is_some(){return Err(VOLUME_STALE)}
             let material=parse(row.bytes(0)?)?;
             let paths=material["filePaths"].as_array().ok_or(INVALID_ARGUMENT)?;

@@ -9,6 +9,7 @@ use crate::{
     panels,
     pin_manager::{MotionDefaults, MotionSettings},
 };
+use andthen_application::preferences::PinWheel;
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable,
@@ -139,6 +140,7 @@ struct Snapshot {
     hint: bool,
     bubble: bool,
     fold: bool,
+    pin_wheel: PinWheel,
     language: String,
     list: String,
     notifications: bool,
@@ -155,6 +157,7 @@ struct Snapshot {
     global_issue: String,
     can_retry_keys: bool,
     motion: Option<MotionDefaults>,
+    double_click: andthen_application::preferences::tools::DoubleClick,
     include_pins: bool,
     standard: bool,
     checking: bool,
@@ -181,6 +184,7 @@ impl Snapshot {
                 self.hint = input.copy_hint;
                 self.bubble = input.bubble;
                 self.fold = fold;
+                self.pin_wheel = profile.pin_wheel();
                 self.notifications = notifications;
                 let (list, ids) = if self.tab == "tab.privacy" {
                     ("history", input.ignored_copies)
@@ -355,6 +359,7 @@ impl Snapshot {
                         }
                     })
                     .collect();
+                self.double_click = capture.double_click;
                 self.include_pins = capture.include_pins;
                 self.standard = capture.standard();
                 self.order = capture.tools;

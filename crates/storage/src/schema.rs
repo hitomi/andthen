@@ -16,7 +16,7 @@ const LONG_DOCUMENTS: &CStr =
     c"CREATE INDEX IF NOT EXISTS large_documents ON searchable(id) WHERE long_document=1";
 
 // A different product generation must never mount a prototype library writable.
-pub(crate) const FORMAT: &str = "AndThen-Content-5";
+pub(crate) const FORMAT: &str = "AndThen-Content-6";
 const SCHEMA: &[&CStr] = &[
     c"CREATE TABLE properties(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
     c"CREATE TABLE pending_writes(id TEXT PRIMARY KEY, intent BLOB NOT NULL) WITHOUT ROWID",
@@ -28,13 +28,16 @@ const SCHEMA: &[&CStr] = &[
         rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL,
         created REAL NOT NULL, fingerprint TEXT UNIQUE, body BLOB NOT NULL
     )",
-    c"CREATE INDEX chronological ON records(kind,created DESC)",
+    c"CREATE INDEX chronological ON records(kind,created DESC,rowid DESC)",
+    c"CREATE INDEX newest ON records(created DESC,rowid DESC) WHERE kind<>'member'",
     c"CREATE TABLE ranking(
         item TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
         used REAL NOT NULL, pinned REAL,
         change INTEGER NOT NULL DEFAULT 0 CHECK(typeof(change)='integer')
     ) WITHOUT ROWID",
     c"CREATE INDEX recently_used ON ranking(pinned DESC,used DESC)",
+    c"CREATE INDEX quick_order ON ranking(used DESC)",
+    c"CREATE INDEX history_order ON ranking(ifnull(pinned,-1e300) DESC,used DESC)",
     SEARCHABLE,
     LONG_DOCUMENTS,
     c"CREATE TABLE attachments(
@@ -57,6 +60,10 @@ const SCHEMA: &[&CStr] = &[
         BEGIN UPDATE ranking SET change=change+1 WHERE item=NEW.item; END",
     c"CREATE TRIGGER event_added AFTER INSERT ON events
         BEGIN UPDATE ranking SET change=change+1 WHERE item=NEW.item; END",
+    c"CREATE TRIGGER event_changed AFTER UPDATE ON events
+        BEGIN UPDATE ranking SET change=change+1 WHERE item IN (OLD.item,NEW.item); END",
+    c"CREATE TRIGGER event_removed AFTER DELETE ON events
+        BEGIN UPDATE ranking SET change=change+1 WHERE item=OLD.item; END",
     c"CREATE TRIGGER attachment_write AFTER INSERT ON attachments
         BEGIN UPDATE ranking SET change=change+1 WHERE item=NEW.item; END",
     c"CREATE TRIGGER attachment_remove AFTER DELETE ON attachments

@@ -46,6 +46,8 @@ pub struct ClipboardFrame {
     pub dimensions: Option<String>,
     pub thumbnail: Option<Vec<u8>>,
     pub events: Vec<Moment>,
+    pub event_total: usize,
+    pub event_offset: usize,
     pub selected: Option<usize>,
 }
 static FRAMES: LazyLock<Mutex<HashMap<u64, Arc<ClipboardFrame>>>> = LazyLock::new(Default::default);
@@ -103,7 +105,7 @@ impl ClipboardFrame {
             used: self.used,
             favorite: self.favorite,
             pinned: self.pinned,
-            events: self.events.len() as i64,
+            events: self.event_total as i64,
         }));
         token
     }
@@ -399,8 +401,11 @@ impl ClipboardFrame {
                 id: Some(digest.clone()),
                 inline: false,
                 link: input.source.clone(),
-                fields: Default::default(),
-                attachment: Some(Attachment::Selected(image.clone())),
+                fields: crate::ai::delivery::ImageFields {
+                    position: Some(0),
+                    ..Default::default()
+                },
+                attachment: Some(Attachment::Selected(Box::new(image.clone()))),
             });
         } else {
             input.selection = Some(self.selected_text(&workspace)?);
@@ -450,6 +455,8 @@ impl Output {
             source: self.source,
             dimensions: self.dimensions,
             thumbnail: self.thumbnail,
+            event_total: self.total,
+            event_offset: self.offset,
             events: self.events,
             selected: self.chosen,
         })

@@ -11,11 +11,12 @@ use crate::{
     workspace::tasks::*,
 };
 pub use andthen_core::content::{
-    Asset, Availability, ContentRef, FileRef, Kind, Occurrence, Origin, Representation, Results,
-    Retention, Revision, Role, Selected, Selection, access,
+    Asset, Availability, ContentRef, FileRef, Kind, Occurrence, Origin, Permission, Representation,
+    Results, Retention, Revision, Role, Selected, Selection, access,
 };
 pub use andthen_storage::content::Material;
 use andthen_storage::live::Live;
+pub use sources::imports::Committed;
 pub use sources::{Acquisition, Reader, SearchHit, SearchPage};
 use std::{
     collections::{HashMap, HashSet},
@@ -44,6 +45,9 @@ const DELETED: u8 = 2;
 #[derive(Clone, Default)]
 pub(crate) struct Content {
     issuer: Authority,
+    pub(crate) imports: sources::imports::Imports,
+    #[cfg(test)]
+    pub(crate) fail_notes: Arc<std::sync::atomic::AtomicBool>,
     // This counts active ordinary handlers and actual material lent to them,
     // never uncommitted results owned by the user or a pending save.
     handlers: Arc<AtomicUsize>,
@@ -145,6 +149,7 @@ impl Drop for Reservation {
 
 pub(crate) struct Lease {
     _reservation: Reservation,
+    _images: Vec<media::transform::Allocation>,
     item: Selected,
     rendered: Option<media::Rendered>,
 }
@@ -305,7 +310,7 @@ impl Content {
             .iter()
             .cloned()
             .map(|item| {
-                if item.retention() != Retention::Session {
+                if item.reference().version().is_some() {
                     return Err(Error::Denied);
                 }
                 Ok(self.issuer.issue(item, None)?)
@@ -552,13 +557,13 @@ impl Content {
         if input
             .items()
             .iter()
-            .any(|s| s.retention() == Retention::Library)
+            .any(|s| s.reference().version().is_some())
         {
             live.read(|db, _| {
                 for item in input
                     .items()
                     .iter()
-                    .filter(|s| s.retention() == Retention::Library)
+                    .filter(|s| s.reference().version().is_some())
                 {
                     if frozen {
                         db.validate_frozen_input(item)?;
@@ -606,25 +611,29 @@ impl Content {
         binding: &execution::Verified<'_>,
         index: usize,
     ) -> Result<Lease, Error> {
+        let pool = media::transform::Pool::new(self, Default::default());
+        self.borrow_for(live, binding, index, &pool)
+    }
+    pub(crate) fn borrow_for(
+        &self,
+        live: &Live,
+        binding: &execution::Verified<'_>,
+        index: usize,
+        pool: &media::transform::Pool,
+    ) -> Result<Lease, Error> {
         let item = binding.authorized_slot(index)?.clone();
         let input = Selection::from(item.clone());
         self.frozen(live, &input)?;
+        let mut images = Vec::new();
         let rendered = (item.representation() == Representation::RenderedImage)
-            .then(|| media::rendered(live, &item))
+            .then(|| media::render_with(live, &item, Some(pool), &mut images))
             .transpose()?;
         self.frozen(live, &input)?;
-        let size = rendered.as_ref().map_or_else(
-            || item.text().map_or(0, str::len),
-            |r| {
-                r.pixels
-                    .len()
-                    .saturating_add(r.markup.as_deref().map_or(0, <[u8]>::len))
-            },
-        );
         Ok(Lease {
+            _reservation: self.reserve_pixels(item.text().map_or(0, str::len))?,
+            _images: images,
             item,
             rendered,
-            _reservation: Reservation::take(&self.lent, size, 256 * 1024 * 1024)?,
         })
     }
 }

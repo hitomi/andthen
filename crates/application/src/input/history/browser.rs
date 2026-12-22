@@ -1,7 +1,7 @@
 //! One frozen menu or searchable history belongs to the current input session.
 //! The editor, timeline and paste sequence share exact record+event revisions.
 //! No projection cycle through a native collection or a serialized page.
-use super::{Action, CYCLE, Focus, HISTORY, INDEXED, Input, LOADED, OPEN, REFRESH, SETTLED, STEP};
+use super::{Action, CYCLE, Focus, HISTORY, INDEXED, Input, OPEN, REFRESH, SETTLED, STEP};
 use crate::{
     input::{ClipboardFrame, archive::load},
     workspace::CatalogSession,
@@ -10,7 +10,10 @@ use andthen_core::input::clipboard::{
     control::Entry,
     history::{self as book, History, QueueRequest},
 };
-use andthen_storage::{clipboard::index::Order, live::Live};
+use andthen_storage::{
+    clipboard::index::{Order, Position},
+    live::Live,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -21,6 +24,8 @@ type Id = [u8; 16];
 type Result<T> = std::result::Result<T, i32>;
 const MISSING: i32 = -14;
 const QUICK: i32 = 1;
+const QUICK_PAGE: usize = 12;
+const HISTORY_PAGE: usize = 60;
 
 mod actions;
 mod port;
@@ -56,7 +61,7 @@ pub struct Browser {
     owner: Uuid,
     mode: i32,
     frozen: Option<Order>,
-    expanded: Vec<Id>,
+    revision: Option<(Uuid, u64)>,
     book: History,
     focus: Focus,
     selected: Option<Id>,
@@ -82,7 +87,7 @@ impl Browser {
             owner: Uuid::new_v4(),
             mode: 0,
             frozen: None,
-            expanded: Vec::new(),
+            revision: None,
             book: History::default(),
             focus: Focus::default(),
             selected: None,
@@ -111,18 +116,8 @@ impl Browser {
         *self = Self::new(self.session);
         self.mode = if cycle { CYCLE } else { QUICK };
         let live = self.live()?;
-        let ids = if cycle {
-            live.read(|db, _| db.clipboard_order("", "all", false, 5))?
-        } else {
-            let (order, ids) = Order::open(live.root(), 13)?;
-            if ids.len() == 13 {
-                self.frozen = Some(order);
-            } else {
-                self.expanded = ids.clone();
-            }
-            ids
-        };
-        self.materialize(book::OPEN, &ids, None)?;
+        self.frozen = Some(Order::open(live.root())?);
+        self.materialize(Position::Start)?;
         self.selected = self.cards.first().map(|item| item.entry.id);
         Ok(())
     }
@@ -144,7 +139,10 @@ impl Browser {
         self.mode = HISTORY;
         self.searching = false;
         self.frozen = None;
-        self.expanded.clear();
+        self.revision = None;
+        if !preserve {
+            self.events.clear();
+        }
         if let (Some(owner), Some(id)) = (focus, event) {
             self.events.insert(owner, id);
         }
@@ -164,70 +162,150 @@ impl Browser {
         self.refresh(true)
     }
     fn reset(&mut self) {
-        self.book
-            .navigate(book::RESET, self.mode, None, &[], None, false);
+        self.book.show(self.mode == HISTORY, []);
         self.cards.clear();
         self.preview = None;
         self.previous = false;
         self.more = false;
     }
-    fn expand(&mut self) -> Result<()> {
-        if let Some(frozen) = self.frozen.take() {
-            self.expanded = frozen.all()?;
+    fn turn(&mut self, backwards: bool) -> Result<()> {
+        let position = if backwards && self.previous {
+            Position::Before(self.cards.first().ok_or(MISSING)?.entry.id)
+        } else if !backwards && self.more {
+            Position::After(self.cards.last().ok_or(MISSING)?.entry.id)
+        } else {
+            return Ok(());
+        };
+        let old = self.cards.first().map(|c| c.entry.id);
+        self.materialize(position)?;
+        if old == self.cards.first().map(|c| c.entry.id) {
+            return Ok(());
         }
-        Ok(())
+        self.selected = if backwards {
+            self.cards.last()
+        } else {
+            self.cards.first()
+        }
+        .map(|c| c.entry.id);
+        self.cache_captions();
+        self.load_preview()
     }
-    fn materialize(&mut self, operation: i32, ids: &[Id], hits: Option<&[Id]>) -> Result<()> {
-        let mut op = operation;
-        let mut empty = false;
-        loop {
-            let ids = if op == book::EXPANDED {
-                &self.expanded[..]
+    fn materialize(&mut self, mut position: Position) -> Result<()> {
+        let live = self.live()?;
+        let revision = (live.generation(), live.revision());
+        let history = self.mode == HISTORY;
+        if let Some((generation, old)) = self.revision {
+            if generation != revision.0 {
+                return Err(-603);
+            }
+            if history
+                && old != revision.1
+                && matches!(position, Position::Before(_) | Position::After(_))
+            {
+                return Err(-603);
+            }
+        }
+        let query = andthen_core::search::normalize(&self.query);
+        let size = match self.mode {
+            HISTORY => HISTORY_PAGE,
+            CYCLE => 5,
+            _ => QUICK_PAGE,
+        };
+        let backwards = matches!(position, Position::Before(_));
+        let fetch = |position, limit| {
+            if history {
+                live.read(|db, _| db.clipboard_page(&query, &self.category, true, position, limit))
             } else {
-                ids
-            };
-            let (page, range) = self
-                .book
-                .navigate(op, self.mode, self.selected, ids, hits, empty);
-            self.more = page.more;
-            self.previous = page.previous;
-            match page.action {
-                book::Action::Done => return Ok(()),
-                book::Action::Expand => {
-                    self.expand()?;
-                    op = book::EXPANDED;
+                self.frozen
+                    .as_ref()
+                    .ok_or(-603)?
+                    .page(&query, position, limit)
+                    .map_err(|_| -603)
+            }
+        };
+        let mut opposite = matches!(position, Position::Before(_) | Position::After(_));
+        let mut cards = Vec::new();
+        let more = loop {
+            let mut page = fetch(position, size - cards.len() + 1)?;
+            if let Position::At(anchor) = position {
+                if page.first().is_none_or(|o| o.entry != anchor) {
+                    position = Position::Start;
                     continue;
                 }
-                _ => {}
+                opposite = !fetch(Position::Before(anchor), 1)?.is_empty();
             }
-            let requests = range
+            let more = page.len() > size - cards.len();
+            if more {
+                page.pop();
+            }
+            let requests = page
                 .iter()
-                .map(|&id| {
-                    let chosen = self.events.get(&id).copied();
+                .map(|hit| {
+                    let event = if history
+                        && query.is_empty()
+                        && matches!(self.category.as_str(), "all" | "favorites")
+                    {
+                        self.events.get(&hit.entry).copied().unwrap_or(hit.event)
+                    } else {
+                        hit.event
+                    };
                     Entry {
-                        id,
-                        event: chosen.unwrap_or_default(),
-                        has_event: chosen.is_some(),
-                        ..Entry::default()
+                        id: hit.entry,
+                        event,
+                        has_event: true,
+                        ..Default::default()
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut records = load::display(self.session, &requests, false)?
-                .into_iter()
-                .map(Card::new)
-                .collect::<Vec<_>>();
-            empty = records.is_empty();
-            match page.action {
-                book::Action::Replace => self.cards = records,
-                book::Action::Append => self.cards.append(&mut records),
-                book::Action::Prepend => {
-                    records.append(&mut self.cards);
-                    self.cards = records;
-                }
-                _ => unreachable!(),
+            // Always hydrate the exact observation in the live catalog. A
+            // removed copy leaves a gap, even if identical text was recopied.
+            cards.extend(
+                load::display(self.session, &requests, false)?
+                    .into_iter()
+                    .map(Card::new),
+            );
+            if cards.len() == size || !more {
+                break more;
             }
-            op = book::LOADED;
+            let end = page.last().ok_or(MISSING)?.entry;
+            position = if backwards {
+                Position::Before(end)
+            } else {
+                Position::After(end)
+            };
+        };
+        if history && live.revision() != revision.1 {
+            return Err(-603);
         }
+        self.revision = Some(revision);
+        if cards.is_empty()
+            && !self.cards.is_empty()
+            && matches!(position, Position::After(_) | Position::Before(_))
+        {
+            if backwards {
+                self.previous = false;
+            } else {
+                self.more = false;
+            }
+            return Ok(());
+        }
+        if backwards {
+            cards.reverse();
+        }
+        self.previous = if backwards { more } else { opposite };
+        self.more = self.mode != CYCLE && if backwards { opposite } else { more };
+        self.preview = None;
+        self.events.clear();
+        self.plain.retain(|id| {
+            cards.iter().any(|c| c.entry.id == *id)
+                || self
+                    .book
+                    .selection()
+                    .is_some_and(|q| q.iter().any(|e| e.id == *id))
+        });
+        self.book.show(history, cards.iter().map(|c| c.entry.id));
+        self.cards = cards;
+        Ok(())
     }
     fn settle(&mut self, op: i32) -> Action {
         self.focus
@@ -243,7 +321,6 @@ impl Browser {
     fn fetch(&mut self, preserve: bool) -> Result<()> {
         self.preserve();
         let live = self.live()?;
-        let query = andthen_core::search::normalize(&self.query);
         if self.mode == HISTORY {
             if self.focus.waiting {
                 let event = self.focus.event;
@@ -255,38 +332,14 @@ impl Browser {
                     self.selected = Some(id);
                 }
             }
-            let hits = live.read(|db, _| db.clipboard_hits(&query, &self.category, true))?;
-            let ids = hits
-                .into_iter()
-                .map(|(id, event)| {
-                    if !query.is_empty() || !matches!(self.category.as_str(), "all" | "favorites") {
-                        self.events.insert(id, event);
-                    } else {
-                        self.events.entry(id).or_insert(event);
-                    }
-                    id
-                })
-                .collect::<Vec<_>>();
-            self.materialize(book::REFRESH, &ids, None)?;
             self.captions.clear();
-        } else if self.mode == QUICK {
-            self.expand()?;
-            let hits = (!query.is_empty())
-                .then(|| live.read(|db, _| db.clipboard_hits(&query, "all", false)))
-                .transpose()?
-                .map(|hits| {
-                    hits.into_iter()
-                        .map(|(id, event)| {
-                            self.events.insert(id, event);
-                            id
-                        })
-                        .collect::<Vec<_>>()
-                });
-            let ids = std::mem::take(&mut self.expanded);
-            let page = self.materialize(book::REFRESH, &ids, hits.as_deref());
-            self.expanded = ids;
-            page?;
         }
+        let position = if preserve {
+            self.selected.map(Position::At).unwrap_or_default()
+        } else {
+            Position::Start
+        };
+        self.materialize(position)?;
         self.reconcile(preserve, false)?;
         self.cache_captions();
         Ok(())
@@ -335,7 +388,7 @@ impl Browser {
             }
             self.cards.retain(|c| !removed.contains(&c.entry.id));
             if self.cards.is_empty() {
-                self.materialize(book::REFILL, &[], None)?;
+                self.materialize(Position::Start)?;
             }
         }
         Ok(true)
@@ -367,6 +420,9 @@ impl Browser {
         self.detail().map(|card| self.plan(card))
     }
     fn load_preview(&mut self) -> Result<()> {
+        self.load_timeline(0)
+    }
+    fn load_timeline(&mut self, offset: usize) -> Result<()> {
         self.preview = None;
         self.book.bind(None);
         if self.mode != HISTORY {
@@ -376,9 +432,7 @@ impl Browser {
             return Ok(());
         };
         let entry = self.plan(&self.cards[i]);
-        let (actual, frame) = load::display(self.session, &[entry], true)?
-            .pop()
-            .ok_or(MISSING)?;
+        let (actual, frame) = load::timeline(self.session, entry, offset)?;
         let token = frame.bind_preview(&mut self.book);
         self.preview = Some(Card {
             entry: actual,
@@ -387,40 +441,26 @@ impl Browser {
         Ok(())
     }
     pub fn step(&mut self, delta: i64) -> Result<()> {
-        let mut op = STEP;
-        loop {
-            let pos = self.index();
-            let decision = self.focus.advance(Input {
-                op,
-                mode: self.mode,
-                delta,
-                count: self.cards.len(),
-                index: pos.unwrap_or_default(),
-                present: pos.is_some(),
-                previous: self.previous,
-                more: self.more,
-                ..Default::default()
-            });
-            match decision.action {
-                Action::Previous | Action::Next => {
-                    self.materialize(
-                        if decision.action == Action::Next {
-                            book::NEXT
-                        } else {
-                            book::BACK
-                        },
-                        &[],
-                        None,
-                    )?;
-                    op = LOADED;
-                }
-                Action::Select => {
-                    self.issue = 0;
-                    self.selected = Some(self.cards[decision.index].entry.id);
-                    return self.load_preview();
-                }
-                _ => return Ok(()),
+        let pos = self.index();
+        let decision = self.focus.advance(Input {
+            op: STEP,
+            mode: self.mode,
+            delta,
+            count: self.cards.len(),
+            index: pos.unwrap_or_default(),
+            present: pos.is_some(),
+            previous: self.previous,
+            more: self.more,
+            ..Default::default()
+        });
+        match decision.action {
+            Action::Previous | Action::Next => self.turn(decision.action == Action::Previous),
+            Action::Select => {
+                self.issue = 0;
+                self.selected = Some(self.cards[decision.index].entry.id);
+                self.load_preview()
             }
+            _ => Ok(()),
         }
     }
 }

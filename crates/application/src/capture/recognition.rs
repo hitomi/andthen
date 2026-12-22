@@ -7,8 +7,17 @@ pub mod observations;
 pub mod search;
 mod still;
 use crate::{
-    ai::presenter, content::Selection, delivery::Outcome, editor::menu::Projection, editor::pad,
-    follow_up::Failure, input::output::Write, workspace::Application, workspace::DesktopWorkspace,
+    content::{Representation, Selection},
+    delivery::Outcome,
+    editor::menu::Projection,
+    editor::pad,
+    follow_up::Failure,
+    images::vision,
+    input::output::Write,
+    pages::delivery::ActiveSource,
+    workspace::Application,
+    workspace::DesktopWorkspace,
+    workspace::jobs,
     workspace::tasks::Error,
 };
 use andthen_core::Rect;
@@ -20,6 +29,83 @@ use std::{
     sync::Arc,
 };
 pub use still::Still;
+
+/// A library readout follows the exact event chosen when the user requested
+/// recognition. Updating the card after OCR may replace its display object.
+pub struct LibraryImage {
+    subject: Arc<vision::Subject>,
+    event: Option<uuid::Uuid>,
+    grant: andthen_core::content::RecognitionGrant,
+}
+
+impl LibraryImage {
+    pub fn selected(id: uuid::Uuid) -> Option<Self> {
+        let app = DesktopWorkspace::application()?;
+        Some(Self {
+            subject: Arc::new(vision::Subject::selected(id)?),
+            event: app.library.copy_id(app.library.active_card()?.as_ref()),
+            grant: app.tasks.recognition_grant(),
+        })
+    }
+
+    pub fn current(&self) -> bool {
+        self.grant.valid()
+            && self.subject.current()
+            && DesktopWorkspace::library().is_some_and(|library| {
+                library
+                    .active_card()
+                    .is_some_and(|card| library.copy_id(&card) == self.event)
+            })
+    }
+
+    pub fn recognize(
+        self: &Rc<Self>,
+        retry: bool,
+        read: vision::Reader,
+        english: bool,
+        complete: impl FnOnce(Result<Option<Selection>, vision::Failure>) + 'static,
+    ) {
+        // Freeze the same reader as the inspector before Vision can refresh the
+        // page. Read only after the verified result is available in the catalog.
+        let Some(load) = ActiveSource::freeze()
+            .filter(|_| self.current())
+            .and_then(|source| source.selection_job(None, None).ok())
+        else {
+            return complete(Err(vision::Failure::Changed));
+        };
+        let source = self.clone();
+        vision::start(
+            self.subject.clone(),
+            retry,
+            read,
+            english,
+            Some(Box::new(move |answer| {
+                let expected = match answer {
+                    Ok(text) if text.is_empty() => return complete(Ok(None)),
+                    Ok(text) => text,
+                    Err(error) => return complete(Err(error)),
+                };
+                let Some(runtime) = jobs::runtime() else {
+                    return complete(Err(vision::Failure::Unavailable));
+                };
+                jobs::task(async move {
+                    let selected = runtime
+                        .spawn_blocking(load)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|input| input.single().cloned())
+                        .filter(|item| source.current() && item.ocr() == Some(&*expected))
+                        .and_then(|item| item.restrict(Representation::OcrText).ok())
+                        .map(Selection::from)
+                        .ok_or(vision::Failure::Changed);
+                    complete(selected.map(Some));
+                    Ok(())
+                });
+            })),
+        );
+    }
+}
 
 pub struct Code {
     selection: Selection,
@@ -182,12 +268,22 @@ impl Readout {
         if !self.frame.busy || self.ticket != ticket {
             return false;
         }
+        let menu = match self.pending.as_slice() {
+            [code]
+                if code.selection.single().is_some_and(|item| {
+                    item.representation() == Representation::OcrText && item.ocr().is_some()
+                }) =>
+            {
+                Projection::ocr_text()
+            }
+            _ => Projection::text(None),
+        };
         self.frame = Rc::new(Frame {
             id: ticket.to_string(),
             qr: self.frame.qr,
             busy: false,
             codes: std::mem::take(&mut self.pending),
-            menu: Projection::preview_for(1, None),
+            menu,
             width: width as f32,
             height: height as f32,
             copied: Cell::new(copied),
@@ -243,10 +339,11 @@ impl Frame {
         }
         self.codes.get(index)?.fragment(displayed, range)
     }
-    fn selected_input(&self, key: &str) -> Option<Selection> {
+    pub fn selected_input(&self, key: &str) -> Option<Selection> {
         let target = self.follow_up.borrow();
         let input = target.as_ref()?;
-        (input.key == key && input.index == self.selected.get()).then(|| input.selection.clone())
+        (input.key == key && input.index == self.selected.get() && input.selection.valid())
+            .then(|| input.selection.clone())
     }
     fn code(&self, id: &str) -> Option<&Code> {
         let (stamp, index) = id.split_once('/')?;
@@ -260,46 +357,58 @@ impl Frame {
         &self,
         app: &Application,
         selection: Selection,
-        run: bool,
-        value: &str,
+        action: Option<&str>,
         anchor: Rect,
         english: bool,
-    ) -> Result<(), Failure> {
+        current: impl FnOnce() -> bool + 'static,
+    ) -> Result<async_channel::Receiver<()>, Failure> {
+        let (ready, mounted) = async_channel::bounded(1);
         let mut arguments = None;
         let mut template = None;
-        if run {
-            if self.menu.lease != Projection::preview_for(1, None).lease {
+        if let Some(value) = action {
+            if self.menu.lease != Projection::text(None).lease {
                 return Err(Failure::Stale);
             }
             let (script, choice) = self.menu.selected(value).ok_or(Failure::Stale)?;
-            arguments = app
-                .editor()
-                .invocation(script, &choice)
-                .ok_or(Failure::Stale)?
-                .plan(script, english)?;
+            choice
+                .resolve(app, script, &selection)
+                .ok_or(Failure::Stale)?;
+            arguments = choice.overrides;
             if script {
-                presenter::dismiss();
                 let request = pad::Request {
                     script: Some(choice.id),
                     revision: Some(choice.revision),
                     arguments,
                     anchor: Some([anchor.x, anchor.y, anchor.width, anchor.height]),
+                    mounted: Some(ready),
+                    current: Some(Box::new(current)),
                     ..Default::default()
                 };
                 return pad::open(request, selection)
-                    .then_some(())
+                    .then_some(mounted)
                     .ok_or(Failure::Platform);
             }
             template = Some(choice.id);
         }
-        app.open_ai(
+        let title = if self.qr {
+            if english { "QR code" } else { "二维码" }
+        } else {
+            "OCR"
+        };
+        let input = crate::ai::session::LibraryInput::selected(
             selection,
-            if self.qr { "二维码" } else { "OCR" },
+            crate::ai::session::Origin::Native(title.into()),
+        )
+        .ok_or(Failure::Stale)?;
+        let ticket = app.conversations.stage(input);
+        crate::ai::presenter::open_checked(
+            ticket,
             template,
             arguments,
-            !run,
+            action.is_none(),
+            move |_| current() && ready.try_send(()).is_ok(),
         )
-        .then_some(())
+        .then_some(mounted)
         .ok_or(Failure::Platform)
     }
 }
@@ -310,10 +419,12 @@ pub enum Delivery {
     Height(usize),
     Select,
     Copy(Outcome),
+    CopyStored(Selection),
     Open(Arc<str>),
     Saving(crate::notes::Save),
     Pinning(async_channel::Receiver<bool>),
-    Dismiss,
+    Process(Selection),
+    Opening(async_channel::Receiver<()>),
     Manage,
     Failed(Failure),
 }
@@ -378,22 +489,48 @@ pub fn perform(
         }
         _ => (),
     }
-    if matches!(op, "chooseAI" | "run" | "manage") {
+    if matches!(op, "chooseAI" | "run" | "manage" | "process") {
         let Some(selection) = frame.selected_input(id) else {
             return Ignore;
         };
         if op == "manage" {
             return Manage;
         }
+        if op == "process" {
+            return Process(selection);
+        }
+        let parent = Rc::downgrade(&frame);
+        let target = id.to_owned();
+        let current = move || {
+            parent.upgrade().is_some_and(|original| {
+                self::frame(token).is_some_and(|live| {
+                    Rc::ptr_eq(&live, &original) && live.selected_input(&target).is_some()
+                })
+            })
+        };
         return frame
-            .follow(&owner, selection, op == "run", value, anchor, english)
-            .map_or_else(Failed, |()| Dismiss);
+            .follow(
+                &owner,
+                selection,
+                (op == "run").then_some(value),
+                anchor,
+                english,
+                current,
+            )
+            .map_or_else(Failed, Opening);
     }
     let Some(code) = frame.code(id) else {
         return Ignore;
     };
     match op {
         "copy" => {
+            if code
+                .selection
+                .single()
+                .is_some_and(|item| item.reference().version().is_some())
+            {
+                return CopyStored(code.selection.clone());
+            }
             let done = owner.copy_readout(&code.selection, write).outcome();
             if done == Outcome::Confirmed && !frame.qr {
                 frame.copied.set(true);
@@ -408,17 +545,19 @@ pub fn perform(
             let (sender, receipt) = async_channel::bounded(1);
             let pending = Rc::downgrade(&frame);
             let index = frame.selected.get();
-            let accepted = crate::pins::registry::managed::pin_text_observed(
-                code.text.clone(),
-                None,
-                Some(anchor),
-                Box::new(move |mounted| {
-                    if let Some(frame) = pending.upgrade() {
-                        frame.codes[index].pinning.set(false);
-                    }
-                    let _ = sender.try_send(mounted);
-                }),
-            );
+            let accepted = owner
+                .tasks
+                .pin_at(code.selection.clone(), Some(anchor))
+                .is_ok_and(|watch| {
+                    crate::workspace::jobs::task(async move {
+                        let mounted = watch.mounted().await.is_ok();
+                        if let Some(frame) = pending.upgrade() {
+                            frame.codes[index].pinning.set(false);
+                        }
+                        let _ = sender.try_send(mounted);
+                        Ok(())
+                    })
+                });
             if accepted {
                 Pinning(receipt)
             } else {
@@ -453,6 +592,34 @@ pub fn finish_ocr(token: u64, ticket: u64, text: &str, error: &str) -> bool {
             slot.add(ticket, text, Rect::default(), false);
             slot.finish(ticket, 0, 0, false, error)
         })
+    })
+}
+
+pub fn finish_library(token: u64, ticket: u64, input: Selection) -> bool {
+    ACTIVE.with_borrow_mut(|all| {
+        let Some(slot) = all.get_mut(&token) else {
+            return false;
+        };
+        if slot.frame.qr
+            || !slot.frame.busy
+            || slot.ticket != ticket
+            || !slot
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.tasks.owns(&input))
+        {
+            return false;
+        }
+        let Some(text) = input
+            .single()
+            .filter(|item| item.representation() == Representation::OcrText)
+            .and_then(|item| item.text())
+        else {
+            return false;
+        };
+        slot.pending
+            .push(Code::new(text, input.clone(), Rect::default(), false));
+        slot.finish(ticket, 0, 0, false, "")
     })
 }
 
@@ -527,6 +694,178 @@ mod tests {
         (root, DesktopWorkspace::isolated(db))
     }
     #[test]
+    fn library_readout_keeps_the_selected_event_and_ocr_revision_through_nested_ranges() {
+        use crate::{
+            content::Retention,
+            input::archive::{Content, Details},
+            library::new_record_id,
+        };
+        use andthen_core::browse::navigation::{CopyRef, DateBits, Mode, Section};
+        use uuid::Uuid;
+        let (_root, _desktop) = workspace();
+        let app = DesktopWorkspace::application().unwrap();
+        let store = app.store().unwrap();
+        let model = Uuid::new_v4();
+        let templates = andthen_core::actions::library::builtin_prompts()
+            .into_iter()
+            .map(crate::editor::Entry::from)
+            .collect::<Vec<_>>();
+        let settings = serde_json::json!({
+            "services":[{"id":Uuid::new_v4(),"name":"Local","address":"http://127.0.0.1:8080/v1",
+                "models":[{"id":model,"name":"Text","contextCharacters":4096,"maxImages":0}]}],
+            "language":"简体中文","templates":templates,"defaultModelID":model
+        });
+        store
+            .write(|db| {
+                db.set_preference("ai", "settings", &serde_json::to_vec(&settings).unwrap())
+            })
+            .unwrap();
+        assert!(app.editor().menu().is_some());
+        Projection::refresh_local();
+        let save = |event: &str, stamp, source: &str| {
+            Content {
+                image: Some(b"pixels"),
+                thumbnail: Some(b"thumb"),
+                details: Details {
+                    dimensions: Some("10 × 10".into()),
+                    source: Some(source.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .save(&store, event.into(), stamp)
+            .unwrap()
+        };
+        let first = new_record_id();
+        let second = new_record_id();
+        let record = save(&first, 1_000_000_000., "First");
+        assert_eq!(record, save(&second, 1_000_000_001., "Second"));
+        let id: Uuid = record.parse().unwrap();
+        let library = &app.library;
+        library.local_dates(|_| Default::default(), |_, _| 20261221.);
+        library.visit(Section::Clipboard, Some(id));
+        let page = library
+            .request_page(store.clone(), Mode::Refresh, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            library
+                .accept_page(page.recv_blocking().unwrap())
+                .unwrap()
+                .accepted
+        );
+        let queue = jobs::bind();
+        let recognize = |token, read| {
+            let target = Rc::new(LibraryImage::selected(id).unwrap());
+            let ticket = begin(token, false, false, |_| {});
+            target.recognize(false, read, false, move |outcome| {
+                let Ok(Some(input)) = outcome else {
+                    panic!("missing library OCR")
+                };
+                assert!(finish_library(token, ticket, input));
+            });
+            while let Ok(job) = queue.try_recv() {
+                jobs::drive(job).unwrap();
+            }
+            let result = frame(token).unwrap();
+            assert!(!result.busy);
+            (target, result)
+        };
+        const TEXT: &str = "前甲乙　后";
+        let (second_target, fresh) = recognize(122, |pixels, _, complete| {
+            assert_eq!(pixels, b"pixels");
+            complete(Ok(TEXT.into()));
+            Box::new(|| {})
+        });
+        let second_item = fresh.codes[0].selection.single().unwrap();
+        assert_eq!(second_item.event(), Some(second.parse().unwrap()));
+        assert_eq!(
+            second_item.occurrence().unwrap().app.as_deref(),
+            Some("Second")
+        );
+        close(122);
+        library.choose_event(
+            id,
+            Some(CopyRef {
+                id,
+                event: first.parse().unwrap(),
+                date: DateBits((1_000_000_000_f64 - 978_307_200.).to_bits()),
+                app: Some("First".into()),
+                url: None,
+                format: Some("图片".into()),
+            }),
+        );
+        assert!(!second_target.current());
+        let (first_target, cached) =
+            recognize(123, |_, _, _| panic!("cached OCR must not read pixels"));
+        let inspector = ActiveSource::freeze()
+            .unwrap()
+            .selection_job(None, None)
+            .unwrap()()
+        .unwrap();
+        let original = inspector.single().unwrap();
+        let key = cached.follow_target(TEXT, Some(3..9)).unwrap();
+        let input = cached.selected_input(&key).unwrap();
+        let buttons = cached.menu.buttons(false);
+        assert!(buttons.iter().any(|item| item.script));
+        assert!(!buttons.iter().any(|item| item.title == "看图回答"));
+        let ocr = buttons
+            .iter()
+            .position(|item| item.title == "整理截图文字")
+            .unwrap();
+        let (script, choice) = cached.menu.selected(&ocr.to_string()).unwrap();
+        assert!(!script);
+        assert!(choice.resolve(&app, script, &input).is_some());
+        let independent = begin(124, false, false, |_| {});
+        assert!(finish_ocr(124, independent, TEXT, ""));
+        let separate = frame(124).unwrap();
+        assert!(
+            !separate
+                .menu
+                .buttons(false)
+                .iter()
+                .any(|item| item.title == "整理截图文字")
+        );
+        assert!(
+            choice
+                .resolve(&app, script, &separate.codes[0].selection)
+                .is_none()
+        );
+        close(124);
+        let value = input.single().unwrap().clone().fragment(3..6).unwrap();
+        assert_eq!(value.reference(), original.reference());
+        assert_eq!(value.event(), Some(first.parse().unwrap()));
+        assert_eq!(value.member(), Some(0));
+        assert_eq!(value.ocr_revision(), original.ocr_revision());
+        assert_eq!(value.ocr_revision(), second_item.ocr_revision());
+        assert_eq!(value.representation(), Representation::OcrText);
+        assert_eq!(value.range(), Some(6..9));
+        assert_eq!(value.retention(), Retention::Session);
+        assert_eq!(value.ocr(), Some("乙"));
+        assert_eq!(value.text(), Some("乙"));
+        assert!(value.occurrence().unwrap().app.is_none());
+        assert!(!value.supports(Representation::RenderedImage));
+        let draft = crate::ai::session::LibraryInput::selected(
+            value.into(),
+            crate::ai::session::Origin::Ocr,
+        )
+        .unwrap();
+        assert_eq!(draft.text.as_deref(), Some("乙"));
+        assert_eq!(draft.ocr.as_deref(), Some("乙"));
+        assert!(draft.rows.is_empty() && draft.app.is_none());
+        let Delivery::CopyStored(full) =
+            perform(123, "copy", "1/0", "", Rect::default(), false, |_| panic!())
+        else {
+            panic!("stored copy must use background preparation")
+        };
+        assert_eq!(full.single().unwrap().event(), original.event());
+        app.tasks.set_recognition_allowed(false).unwrap();
+        app.tasks.set_recognition_allowed(true).unwrap();
+        assert!(!first_target.current());
+        close(123);
+        jobs::shutdown();
+    }
+    #[test]
     fn automatic_capture_claim_is_single_use_and_shutdown_revokes_native_readers() {
         let (_root, _desktop) = workspace();
         thread_local! {static CLOSED:Cell<u32>=const{Cell::new(0)};}
@@ -586,6 +925,29 @@ mod tests {
         assert_eq!(fragment.single().unwrap().text(), Some("\0乙"));
         assert!(value.copy_fragment(1, "甲␀乙🌱", 3..9).is_none());
         assert!(value.copy_fragment(0, "甲␀丙🌱", 3..9).is_none());
+        let process = |id: &str| {
+            perform(
+                121,
+                "process",
+                id,
+                "",
+                Rect::default(),
+                true,
+                |_| unreachable!(),
+            )
+        };
+        let key = value.follow_target("甲␀乙🌱", Some(3..9)).unwrap();
+        let Delivery::Process(selected) = process(&key) else {
+            panic!("missing selection")
+        };
+        assert!(selected.same_inputs(&fragment));
+        let changed = value.follow_target("甲␀乙🌱", Some(0..0)).unwrap();
+        assert!(matches!(process(&key), Delivery::Ignore));
+        let Delivery::Process(full) = process(&changed) else {
+            panic!("missing original")
+        };
+        assert_eq!(full.single().unwrap().text(), Some("甲\0乙🌱"));
+        assert_eq!(db.revision(), initial);
         let writes = Cell::new(0);
         let command = |action: &str| {
             let id = if action == "capture" {

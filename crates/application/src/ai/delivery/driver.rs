@@ -258,6 +258,15 @@ impl Driver {
         let Some(turn) = prepared.as_ref().and_then(|p| p.journal.turns.last()) else {
             return;
         };
+        if prepared
+            .as_ref()
+            .and_then(|p| p.proof.as_ref())
+            .is_some_and(|proof| !proof.authorized())
+        {
+            self.inbox
+                .push(Packet::Secret(Err(errors::input_changed(self.en))));
+            return;
+        }
         let target = &turn.target;
         let service = target["serviceID"]
             .as_str()
@@ -273,7 +282,7 @@ impl Driver {
                 return;
             }
             if !permitted(&store, &access, id) {
-                inbox.push(Packet::Secret(Err(errors::response(8, false, en))));
+                inbox.push(Packet::Secret(Err(errors::input_changed(en))));
                 return;
             }
             let result = match service {
@@ -359,14 +368,15 @@ impl Driver {
                             &self.store,
                             &self.access,
                             Uuid::from_bytes(self.id().bytes),
-                        ) =>
+                        )
+                        || self
+                            .prepared
+                            .borrow()
+                            .as_ref()
+                            .and_then(|p| p.proof.as_ref())
+                            .is_some_and(|proof| !proof.authorized()) =>
                 {
-                    value = t(
-                        self.en,
-                        "输入或设置已变更，请重试。",
-                        "Input or settings changed. Try again.",
-                    )
-                    .into();
+                    value = errors::input_changed(self.en);
                     Kind::Stream(StreamEvent::Fail)
                 }
                 Packet::Secret(Ok(key)) => {

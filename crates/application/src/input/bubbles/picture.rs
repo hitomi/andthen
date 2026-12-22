@@ -3,11 +3,9 @@
 use super::*;
 use crate::{
     input::{history::browser, monitor::NativeSnapshot},
-    pins::registry::managed,
     workspace::jobs,
 };
 use std::sync::Arc;
-use uuid::Uuid;
 
 pub(super) enum Source {
     History(String),
@@ -34,10 +32,6 @@ fn composite(snapshot: NativeSnapshot) -> Result<Image, i32> {
     };
     Ok((Arc::from(data.as_slice()), masks.map(Arc::from)))
 }
-pub(super) fn pin(snapshot: NativeSnapshot) -> bool {
-    composite(snapshot).is_ok_and(|(pixels, masks)| managed::image_with_markup(pixels, masks))
-}
-
 pub fn history_image(op: &str, key: &str) -> bool {
     if !matches!(op, "pin" | "ocr" | "qr") {
         return false;
@@ -66,7 +60,44 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
     } else {
         None
     };
-    let pin = op == "pin";
+    if op == "pin" {
+        let Ok(read) = ClipboardFrame::selection_job(token) else {
+            driver.alert(-602);
+            return;
+        };
+        driver.state.picture.set(token);
+        let d = driver.clone();
+        if !jobs::task(async move {
+            let result = async {
+                let selection = runtime.spawn_blocking(read).await.ok()?.ok()?;
+                if !source.current(&d, token, &frame) || d.state.picture.get() != token {
+                    return None;
+                }
+                DesktopWorkspace::application()?
+                    .pin_selection(selection)
+                    .ok()?
+                    .mounted()
+                    .await
+                    .ok()
+            }
+            .await;
+            if d.state.picture.get() == token {
+                d.state.picture.set(0);
+                if source.current(&d, token, &frame) {
+                    if result.is_some() {
+                        d.close();
+                    } else {
+                        d.alert(-602);
+                    }
+                }
+            }
+            Ok(())
+        }) {
+            driver.state.picture.set(0);
+            driver.alert(-602);
+        }
+        return;
+    }
     let qr = op == "qr";
     driver.state.picture.set(token);
     let d = driver.clone();
@@ -96,8 +127,7 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
                 return Ok(());
             }
         };
-        if !pin
-            && !qr
+        if !qr
             && (DesktopWorkspace::application()
                 .is_none_or(|app| !app.tasks.recognition_grant().valid())
                 || (frame.ephemeral
@@ -110,27 +140,9 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
             d.alert(-602);
             return Ok(());
         }
-        let opened = if pin {
-            let (sender, mounted) = async_channel::bounded(1);
-            d.state.picture.set(token);
-            let done = Box::new(move |painted| {
-                let _ = sender.try_send(painted);
-            });
-            let queued = if frame.ephemeral {
-                managed::from_clipboard(bytes, masks, Some(done))
-            } else {
-                managed::from_library(Uuid::from_bytes(frame.id), bytes, None, masks, false, done)
-            };
-            let displayed = queued && mounted.recv().await == Ok(true);
-            if d.state.picture.get() != token {
-                return Ok(());
-            }
-            d.state.picture.set(0);
-            displayed
-        } else {
-            d.board
-                .recognize(bytes, masks, (!frame.ephemeral).then(|| frame.clone()), qr)
-        };
+        let opened = d
+            .board
+            .recognize(bytes, masks, (!frame.ephemeral).then(|| frame.clone()), qr);
         if source.current(&d, token, &frame) {
             if opened {
                 d.close();

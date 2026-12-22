@@ -6,7 +6,7 @@ mod errors;
 mod media;
 mod plan;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use super::{
     TurnId,
@@ -41,10 +41,11 @@ pub struct Link {
 pub(crate) enum Attachment {
     Stored(Option<Arc<[u8]>>),
     Native(usize),
-    Selected(crate::content::Selected),
+    Selected(Box<crate::content::Selected>),
 }
 #[derive(Clone, Default)]
 pub(crate) struct ImageFields {
+    pub position: Option<usize>,
     pub app: Option<String>,
     pub url: Option<String>,
     pub ocr: Option<String>,
@@ -66,7 +67,11 @@ pub struct Material {
 #[serde(default)]
 pub struct Input {
     #[serde(skip)]
+    pub(crate) uploads: Vec<Arc<[u8]>>,
+    #[serde(skip)]
     pub selection: Option<crate::content::Selection>,
+    #[serde(skip)]
+    pub(crate) recognition: Option<andthen_core::content::RecognitionGrant>,
     pub template: Value,
     pub origin: String,
     pub model: Option<Uuid>,
@@ -140,6 +145,16 @@ impl Session {
 struct Proof {
     source: Input,
     usage: andthen_core::intelligence::TemplateUsage,
+}
+
+impl Input {
+    fn authorized(&self, usage: &andthen_core::intelligence::TemplateUsage) -> bool {
+        (!usage.contains("ocr") || self.recognition.as_ref().is_none_or(|grant| grant.valid()))
+            && self.selection.as_ref().is_none_or(|selection| {
+                selection.allows(crate::content::Permission::Model)
+                    && selection.allows(crate::content::Permission::Save)
+            })
+    }
 }
 
 pub struct Admission {

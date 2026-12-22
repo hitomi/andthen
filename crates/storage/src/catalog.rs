@@ -440,37 +440,12 @@ pub(super) fn search_with(
                 " ORDER BY r.created DESC,r.rowid DESC"
             };
         }
-        (
-            "clipboard" | "clear" | "count" | "snapshot" | "hits",
-            [Text(category), Integer(history), Integer(limit)],
-        ) => {
+        ("count" | "snapshot", [Text(category), Integer(_), Integer(_)]) => {
             match *mode {
-                "clipboard" | "hits" => {
-                    sql.push_str("SELECT r.id");
-                    if *mode == "hits" {
-                        sql.push_str(
-                            ",(SELECT h.event FROM history_fields h WHERE h.entry=r.id
-                          AND (?1 IN ('all','favorites') OR h.kind=?1)
-                          AND (length(?2)=0 OR instr(h.fields,?2)>0 OR instr(h.provenance,?2)>0)
-                          ORDER BY h.stamp DESC,h.serial DESC LIMIT 1) AS matched",
-                        );
-                        params.extend([Text(category), Blob(needle.as_bytes())]);
-                    }
-                    order = if *history != 0 {
-                        RECENT
-                    } else {
-                        " ORDER BY k.used DESC,r.rowid DESC"
-                    };
-                    if *limit >= 0 {
-                        page = Some((*limit, 0))
-                    }
-                }
-                "clear" | "snapshot" => {
+                "snapshot" => {
                     sql.push_str("SELECT r.id,json_extract(CAST(r.body AS TEXT),'$.version'),k.used,
-                     json_extract(CAST(r.body AS TEXT),'$.favorite'),k.pinned,(SELECT count(*) FROM events WHERE item=r.id)");
-                    if *mode == "snapshot" {
-                        sql.push_str(", k.pinned IS NOT NULL,r.rowid,k.change");
-                    }
+                     json_extract(CAST(r.body AS TEXT),'$.favorite'),k.pinned,(SELECT count(*) FROM events WHERE item=r.id),
+                     k.pinned IS NOT NULL,r.rowid,k.change");
                     order = " ORDER BY r.rowid";
                 }
                 _ => sql.push_str("SELECT count(*)"),
@@ -482,9 +457,7 @@ pub(super) fn search_with(
                 "text" | "files" | "image" => "",
                 _ => return Err(INVALID_ARGUMENT),
             });
-            if *mode == "hits" {
-                sql.push_str(" AND matched IS NOT NULL");
-            } else if !needle.is_empty() || !matches!(*category, "all" | "favorites") {
+            {
                 sql.push_str(
                     " AND EXISTS(SELECT 1 FROM history_fields h WHERE h.entry=r.id
                    AND (?1 IN ('all','favorites') OR h.kind=?1)

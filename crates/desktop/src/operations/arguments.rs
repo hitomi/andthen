@@ -6,13 +6,14 @@ use crate::assistant::{
 };
 use andthen_core::{ActionParameter, ParameterKind};
 use gpui_component::{
-    Sizable,
+    Disableable, Sizable,
     button::{Button, ButtonVariants},
     input::InputState,
 };
 
 pub(super) struct Values(pub HashMap<String, String>);
 pub(super) struct Form {
+    tasks: Rc<Tasks>,
     pub choice: Choice,
     fields: Vec<Field>,
     inputs: HashMap<String, Entity<InputState>>,
@@ -35,18 +36,25 @@ impl ArgumentHost for Form {
 }
 
 impl Form {
-    pub(super) fn new(choice: &Choice, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        tasks: Rc<Tasks>,
+        choice: &Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let fields = choice.parameters().iter().map(field).collect::<Vec<_>>();
         let mut inputs = HashMap::new();
         let mut options = HashMap::new();
         definitions::populate(&fields, &mut inputs, &mut options, window, cx);
         for input in inputs.values() {
             crate::lifecycle::watch_library_input(input, InputState::is_composing, cx);
+            cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
         if let Some(input) = fields.iter().find_map(|f| inputs.get(&f.id)) {
             window.focus(&input.focus_handle(cx), cx);
         }
         Self {
+            tasks,
             choice: choice.clone(),
             fields,
             inputs,
@@ -79,6 +87,9 @@ fn field(parameter: &ActionParameter) -> Field {
 
 impl Render for Form {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self
+            .argument_values(cx)
+            .map(|values| self.tasks.preflight_choice(&self.choice, &values));
         let body = div();
         #[cfg(feature = "operation-probe")]
         let body = super::probe::measure(body, 2, "submit");
@@ -87,10 +98,20 @@ impl Render for Form {
             .gap_3()
             .child(self.choice.label(crate::english()).to_owned())
             .child(self.parameters(cx))
+            .when_some(
+                match &status {
+                    Some(Status::Unavailable(why) | Status::Forbidden(why)) => {
+                        Some(view::reason(*why))
+                    }
+                    _ => None,
+                },
+                |body, message| body.child(div().text_sm().child(message)),
+            )
             .child(
                 Button::new("submit-operation")
                     .primary()
                     .small()
+                    .disabled(status != Some(Status::Ready))
                     .label(label("运行", "Run"))
                     .on_click(cx.listener(|form, _, _, cx| {
                         if let Some(values) = form.argument_values(cx) {

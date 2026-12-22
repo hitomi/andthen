@@ -2,14 +2,20 @@
 //! window. Platform adapters have no access to the connection.
 use crate::{documents::Catalog, repository::Repository, schema, sqlite::Result};
 use parking_lot::ReentrantMutex;
-use std::{cell::RefCell, path::Path, sync::Arc};
+use std::{
+    cell::RefCell,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 mod maintenance;
 pub use maintenance::MoveTicket;
 struct Writer {
     repository: Repository,
     reserved: Vec<[u8; 16]>,
-    revision: u64,
 }
 // SAFETY: SQLite in multithread mode permits transferring the connection
 // between threads. Live's recursive mutex serializes every access, and the
@@ -20,6 +26,7 @@ pub struct Live(
     std::path::PathBuf,
     (u64, u64),
     uuid::Uuid,
+    AtomicU64,
 );
 
 impl Live {
@@ -32,11 +39,11 @@ impl Live {
             ReentrantMutex::new(RefCell::new(Writer {
                 repository,
                 reserved: vec![],
-                revision: 0,
             })),
             root.to_owned(),
             identity,
             uuid::Uuid::new_v4(),
+            AtomicU64::new(0),
         )))
     }
 
@@ -93,13 +100,13 @@ impl Live {
     ) -> std::result::Result<T, E> {
         self.check()?;
         let lock = self.0.lock();
-        let mut state = lock.borrow_mut();
+        let state = lock.borrow_mut();
         if writes_image && !state.reserved.is_empty() {
             return Err(crate::media::operations::RESERVED.into());
         }
         let (result, changed) = write(&state.repository)?;
         if changed {
-            state.revision = state.revision.wrapping_add(1);
+            self.4.fetch_add(1, Ordering::Release);
         }
         Ok(result)
     }
@@ -113,13 +120,13 @@ impl Live {
         let Some(lock) = self.0.try_lock() else {
             return Ok(None);
         };
-        let Ok(mut state) = lock.try_borrow_mut() else {
+        let Ok(state) = lock.try_borrow_mut() else {
             return Ok(None);
         };
         self.check()?;
         let changed = write(&state.repository)?;
         if changed {
-            state.revision = state.revision.wrapping_add(1);
+            self.4.fetch_add(1, Ordering::Release);
         }
         Ok(Some(changed))
     }
@@ -136,8 +143,14 @@ impl Live {
         Ok(())
     }
 
+    /// Publish the committed revision under the writer lease. Accepting a
+    /// result never blocks the UI or rejects it because of another reader.
+    pub fn accepts_revision(&self, expected: u64) -> bool {
+        self.4.load(Ordering::Acquire) == expected
+    }
     pub fn revision(&self) -> u64 {
-        self.0.lock().borrow().revision
+        let _guard = self.0.lock();
+        self.4.load(Ordering::Acquire)
     }
 }
 
@@ -155,13 +168,13 @@ impl Live {
     ) -> Result<T> {
         self.check()?;
         let lock = self.0.lock();
-        let mut state = lock.borrow_mut();
+        let state = lock.borrow_mut();
         if images && !state.reserved.is_empty() {
             return Err(crate::media::operations::RESERVED);
         }
         let (value, changed) = edit(state.repository.catalog())?;
         if changed {
-            state.revision = state.revision.wrapping_add(1);
+            self.4.fetch_add(1, Ordering::Release);
         }
         Ok(value)
     }

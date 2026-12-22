@@ -76,6 +76,11 @@ pub enum StorageCommand {
         generation: uuid::Uuid,
         allowed: Box<dyn Fn() -> bool + Send>,
     },
+    DiscardSave {
+        key: uuid::Uuid,
+        generation: uuid::Uuid,
+        allowed: Box<dyn Fn() -> bool + Send>,
+    },
     Capacity {
         bytes: i64,
     },

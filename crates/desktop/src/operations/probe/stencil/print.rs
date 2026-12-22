@@ -2,8 +2,7 @@
 use super::*;
 use andthen_application::{
     content::Kind, operations::Arguments, operations::Context, operations::IMAGE,
-    operations::Operand, operations::Operation, operations::Outputs, operations::Product,
-    operations::Shape,
+    operations::Input, operations::Operation, operations::Outputs, operations::Shape,
 };
 use andthen_core::{ActionParameter, ParameterKind, actions::script::Argument};
 use std::{
@@ -22,13 +21,11 @@ pub(super) fn counts() -> (usize, usize) {
 
 type Holes = HashSet<(i32, i32)>;
 
-fn plates(items: &[Operand<'_>], cx: &Context<'_>) -> Result<Vec<Holes>, Error> {
+fn plates(items: &[Input<'_>], cx: &Context<'_>) -> Result<Vec<Holes>, Error> {
     items
         .iter()
         .map(|item| {
-            let Operand::RenderedImage(plate) = item else {
-                return Err(Error::Invalid);
-            };
+            let plate = item.image()?;
             let mut holes = Holes::new();
             let mut visible = 0;
             let dims = plate.visit_pixels(cx, |x, y, pixel| {
@@ -114,7 +111,7 @@ pub(super) fn register(tasks: &Tasks) -> Result<(), Error> {
                     }
                 }
             }
-            Ok(vec![Product::Text(format!("{} mm", edges * pitch).into())])
+            Ok(vec![cx.text(format!("{} mm", edges * pitch))?])
         },
     )?;
     let ink = spec(
@@ -134,9 +131,7 @@ pub(super) fn register(tasks: &Tasks) -> Result<(), Error> {
                 let before = inked.len();
                 inked.extend(holes);
                 let cells = (inked.len() - before) as u64;
-                areas.push(Product::Text(
-                    format!("{} mm²", cells * pitch * pitch).into(),
-                ));
+                areas.push(cx.text(format!("{} mm²", cells * pitch * pitch))?);
             }
             Ok(areas)
         },

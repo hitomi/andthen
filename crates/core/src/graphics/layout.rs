@@ -105,6 +105,24 @@ pub fn andthen_pin_inspector(area: Rect, size: Point, anchor: Rect) -> Rect {
         .unwrap_or(area)
 }
 
+/// Prefer opening below and to the right. Flip each axis independently
+/// before clamping, including when neither side has enough space.
+pub fn pin_context_menu(area: Rect, size: Point, click: Point) -> Rect {
+    let width = size.x.min(area.width);
+    let height = size.y.min(area.height);
+    let x = if click.x + width <= area.right() {
+        click.x
+    } else {
+        click.x - width
+    };
+    let y = if click.y - height >= area.y {
+        click.y - height
+    } else {
+        click.y
+    };
+    Rect::new(x, y, width, height).fit(area)
+}
+
 pub fn pin_loupe(area: Rect, p: Point, obstacles: &[Rect]) -> Rect {
     let penalty = |r: Rect| {
         obstacles.iter().map(|c| overlap(r, *c)).sum::<f64>()
@@ -263,8 +281,23 @@ impl Fold {
 }
 
 #[cfg(test)]
-mod fold_tests {
+mod pin_tests {
     use super::*;
+
+    #[test]
+    fn context_menu_follows_the_click_and_flips_at_work_area_edges() {
+        let area = Rect::new(-1200., -600., 900., 1000.);
+        let size = Point::new(290., 475.);
+        for (x, left) in [(-1040.5, -1040.5), (-301., -591.)] {
+            for (y, bottom) in [(300., -175.), (-599., -599.)] {
+                let menu = pin_context_menu(area, size, Point::new(x, y));
+                assert_eq!(menu, Rect::new(left, bottom, 290., 475.));
+                assert!(area.encloses(menu));
+            }
+        }
+        let tiny = Rect::new(0., 0., 190., 320.);
+        assert_eq!(pin_context_menu(tiny, size, Point::new(98., 12.)), tiny);
+    }
 
     #[test]
     fn stationary_window_and_continuous_edges_in_both_directions() {

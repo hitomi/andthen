@@ -1,9 +1,15 @@
 //! Foreground callers retain the immutable row identity. Background checks
 //! never write. Only a still-current ticket can commit a new movie and cover.
 use super::{Arc, Lease, MovieStamp};
-use crate::workspace::tasks::Error;
 use crate::{
-    pins::registry::managed::{self, Movie},
+    content::{ContentRef, Origin},
+    workspace::{
+        DesktopWorkspace, jobs,
+        tasks::{Error, Subscription},
+    },
+};
+use crate::{
+    pins::registry::managed::Movie,
     recording::media::{Evidence, Input, Operation, Phase, Review, Step, catalog},
 };
 use andthen_core::{
@@ -162,7 +168,7 @@ fn issue(p: Phase, en: bool) -> &'static str {
     if en { english } else { zh }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Head {
     pub seconds: f64,
     pub looping: bool,
@@ -188,35 +194,58 @@ impl File {
     pub fn path(&self) -> &str {
         &self.path
     }
-    pub fn pin(&self, head: Head) -> Option<async_channel::Receiver<bool>> {
-        if self.target.as_ref().is_some_and(|t| !t.on_page()) {
-            return None;
-        }
-        self.publish(self.target.as_ref().map(|l| l.id()), head)
+    /// Recover the precise version or clipboard event behind this decoder.
+    /// External picks stay temporary and never acquire a catalog identity.
+    pub async fn pin(self, head: Head) -> std::result::Result<Subscription, Error> {
+        let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
+        let reader = app.tasks.reader()?;
+        let checked = self.clone();
+        let selection = jobs::runtime()
+            .ok_or(Error::Retired)?
+            .spawn_blocking(move || {
+                if let Some(lease) = &checked.target {
+                    if !lease.belongs(&reader.live) {
+                        return Err(Error::Stale);
+                    }
+                    let version = lease
+                        .source
+                        .version
+                        .try_into()
+                        .map_err(|_| Error::Invalid)?;
+                    let reference = ContentRef::new(lease.id(), version)?;
+                    if lease.recording() {
+                        reader.select(reference, None, None)
+                    } else {
+                        reader.history(reference, lease.event)
+                    }
+                } else {
+                    reader.temporary_video(
+                        reference(&checked.path, checked.stamp.stamp()),
+                        Origin::Import,
+                    )
+                }
+            })
+            .await
+            .map_err(|_| Error::Retired)??;
+        let source = self.target.as_ref().map(|l| l.id());
+        app.tasks.pin_reviewed(selection, self, head, source, None)
     }
-    pub fn pin_clipboard(
-        &self,
-        frame: &crate::input::ClipboardFrame,
-    ) -> Option<async_channel::Receiver<bool>> {
-        let source = frame.video_source(&self.path)?;
-        self.publish(source, Head::default())
+
+    pub(crate) fn on_page(&self) -> bool {
+        self.target.as_ref().is_none_or(|t| t.on_page())
     }
-    fn publish(
-        &self,
-        source: Option<uuid::Uuid>,
-        head: Head,
-    ) -> Option<async_channel::Receiver<bool>> {
-        let (sender, receiver) = async_channel::bounded(1);
-        managed::pin_verified_movie(
-            self.movie(head),
-            source,
-            self.size,
-            Box::new(move |ok| {
-                let _ = sender.try_send(ok);
-            }),
-        )
-        .then_some(receiver)
+
+    /// Recheck the same decoded file after the delivery ticket is prepared.
+    pub(crate) fn matches(&self, file: &FileRef) -> bool {
+        file.path == Path::new(&self.path)
+            && self.stamp.matches(file)
+            && identity(&self.path).as_ref() == Some(&self.stamp)
+            && self
+                .target
+                .as_ref()
+                .is_none_or(|_| self.verify(true).inspect(|_, _, _| None).is_ok())
     }
+
     pub(crate) fn movie(&self, head: Head) -> Movie {
         Movie {
             path: self.path.clone(),
@@ -428,7 +457,7 @@ impl Job {
                     let [member] = members.as_slice() else {
                         return Err(andthen_storage::VOLUME_STALE);
                     };
-                    db.file_refs(*member, Some(event))
+                    db.file_refs(*member, Some(event), Some(0))
                 })
                 .map_err(|_| issue(Phase::Conflict, self.en))?;
             let [file] = selected.as_slice() else {

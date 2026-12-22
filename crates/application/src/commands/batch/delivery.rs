@@ -70,17 +70,14 @@ pub(super) fn follow(
     content: crate::content::Selection,
     en: bool,
 ) -> Option<()> {
-    use crate::{ai::presenter, editor::pad};
+    use crate::editor::pad;
     let app = DesktopWorkspace::application()?;
     let (selected, arguments) = if choice == "ai" {
         (None, None)
     } else {
         let (script, selected) = menu.selected(choice)?;
-        let arguments = app
-            .editor()
-            .invocation(script, &selected)?
-            .plan(script, en)
-            .ok()?;
+        selected.resolve(&app, script, &content)?;
+        let arguments = selected.overrides;
         if script {
             let request = pad::Request {
                 script: Some(selected.id),
@@ -88,12 +85,10 @@ pub(super) fn follow(
                 arguments,
                 ..Default::default()
             };
-            presenter::dismiss();
             return pad::open(request, content).then_some(());
         }
         (Some(selected.id), arguments)
     };
-    pad::dismiss_tips();
     app.open_ai(
         content,
         if en { "Merged text" } else { "合并文本" },

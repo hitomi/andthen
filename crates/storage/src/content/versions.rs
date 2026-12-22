@@ -19,7 +19,11 @@ pub struct Revision {
 
 #[derive(Debug, PartialEq)]
 pub struct Input {
+    /// Sparse use ordinal, independent of the user selection and event.
     pub position: usize,
+    pub source_position: usize,
+    pub output_position: usize,
+    pub ocr_revision: Option<[u8; 32]>,
     pub reference: ContentRef,
     pub event: Option<Uuid>,
     pub member: Option<usize>,
@@ -71,8 +75,8 @@ pub(crate) fn record(
     if let Some(previous) = previous {
         // Editing is not a second observation. Keep the source metadata together.
         db.run(
-            c"INSERT INTO occurrences(id,item,version,stamp,representation,app,url,fields,witnesses)
-                 SELECT id,item,?,stamp,representation,app,url,fields,witnesses
+            c"INSERT INTO occurrences(id,item,version,stamp,representation,app,url,fields,witnesses,member,format)
+                 SELECT id,item,?,stamp,representation,app,url,fields,witnesses,member,format
                  FROM occurrences WHERE item=? AND version=?",
             &[Integer(version), Text(id), Integer(previous)],
         )?;
@@ -87,7 +91,7 @@ pub(crate) fn record(
             },
         )?;
         let event = key(Uuid::new_v4());
-        add_source(db, &event, id, stamp, data, false)?;
+        add_source(db, &event, id, stamp, data, Source::default())?;
     }
     Ok(())
 }
@@ -231,22 +235,31 @@ pub(crate) fn rebuild_sources(db: &Database) -> Result<()> {
         },
     )?;
     db.query(
-        c"SELECT id,app,url,item,version FROM occurrences",
+        c"SELECT id,app,url,item,version,member FROM occurrences",
         &[],
         |row| {
             let id = string(row, 0)?;
             let fields = source_fields(Some(&string(row, 1)?), Some(&string(row, 2)?));
             db.run(
-                c"UPDATE occurrences SET fields=? WHERE id=? AND item=? AND version=?",
+                c"UPDATE occurrences SET fields=? WHERE id=? AND item=? AND version=? AND member=?",
                 &[
                     Blob(&fields),
                     Text(&id),
                     Text(&string(row, 3)?),
                     Integer(row.integer(4)),
+                    Integer(row.integer(5)),
                 ],
             )
         },
     )
+}
+
+#[derive(Default)]
+pub(super) struct Source<'a> {
+    pub member: usize,
+    pub rich: bool,
+    pub format: Option<&'a [u8]>,
+    pub witnesses: Option<Vec<u8>>,
 }
 
 pub(super) fn add_source(
@@ -255,15 +268,17 @@ pub(super) fn add_source(
     id: &str,
     stamp: f64,
     data: &Json,
-    rich: bool,
+    source: Source<'_>,
 ) -> Result<()> {
     let app = data["app"].as_str().or_else(|| data["source"].as_str());
     let url = data["url"].as_str();
     let fields = source_fields(app, url);
-    db.run(c"INSERT INTO occurrences(id,item,version,stamp,representation,app,url,fields)
+    db.run(c"INSERT INTO occurrences(id,item,version,stamp,representation,app,url,fields,member,format,witnesses)
         SELECT ?,item,version,?,CASE kind WHEN 'image' THEN 'rendered_image'
-        WHEN 'files' THEN 'files' WHEN 'video' THEN 'video' ELSE ? END,?,?,? FROM content WHERE item=?",
-        &[Text(event),Real(stamp),Text(if rich {"rich_text"} else {"plain_text"}),app.map_or(Null,Text),url.map_or(Null,Text),Blob(&fields),Text(id)])
+        WHEN 'files' THEN 'files' WHEN 'video' THEN 'video' ELSE ? END,?,?,?,?,?,? FROM content WHERE item=?",
+        &[Text(event),Real(stamp),Text(if source.rich {"rich_text"} else {"plain_text"}),app.map_or(Null,Text),url.map_or(Null,Text),Blob(&fields),
+          Integer(source.member.try_into().map_err(|_| INVALID_ARGUMENT)?),source.format.map_or(Null,Blob),
+          source.witnesses.as_deref().map_or(Null,Blob), Text(id)])
 }
 
 pub(crate) fn release(db: &Database, id: &str, version: Option<i64>) -> Result<()> {
@@ -316,28 +331,105 @@ impl Catalog<'_> {
                     files:material["filePaths"].as_array().map_or(Ok(Vec::new()),|files|files.iter().map(|v|v.as_str().map(str::to_owned).ok_or(INVALID_ARGUMENT)).collect())?,
                 });Ok(())
             })?;
+        // Clipboard recognition is stored on the displayed timeline. Its
+        // member records deliberately have no copy of that mutable field.
+        if let Some(image) = value.as_mut()
+            && image.current
+            && image.origin == Origin::Clipboard
+            && image.kind == Kind::Image
+        {
+            let mut owner = None;
+            self.0.query(
+                c"SELECT a.item FROM occurrences o JOIN events a ON a.id=o.id
+                    WHERE o.item=? AND o.version=? AND o.member=0 LIMIT 1",
+                &[
+                    Text(&key(reference.id())),
+                    Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),
+                ],
+                |row| {
+                    owner = Some(parse_uuid(row.bytes(0)?)?);
+                    Ok(())
+                },
+            )?;
+            image.ocr = match owner {
+                Some(entry) => self
+                    .history_ocr(entry)?
+                    .filter(|(member, _)| *member == reference)
+                    .map(|(_, text)| text),
+                None => None,
+            };
+        }
         Ok(value)
     }
+
+    /// Only the exact single member of the displayed copy can lend its
+    /// recognition to other occurrences. Equal pixels do not identify it.
+    pub(super) fn history_ocr(&self, entry: Uuid) -> Result<Option<(ContentRef, String)>> {
+        let Some(latest) = self.history_latest(entry)? else {
+            return Ok(None);
+        };
+        let mut result = None;
+        self.0.query(
+            c"SELECT o.item,o.version,json_extract(CAST(r.body AS TEXT),'$.ocr')
+              FROM records r JOIN occurrences o ON o.id=?2
+              JOIN revisions v ON v.item=o.item AND v.version=o.version
+              LEFT JOIN attachments mask ON mask.item=r.id AND mask.slot=1
+              WHERE r.id=?1 AND r.kind='clipboard' AND o.member=0
+                AND NOT EXISTS(SELECT 1 FROM occurrences WHERE id=?2 AND member<>0)
+                AND v.markup IS mask.bytes
+                AND json_extract(CAST(r.body AS TEXT),'$.imageID') =
+                    json_extract(CAST(v.material AS TEXT),'$.imageID')",
+            &[Text(&key(entry)), Text(&key(latest))],
+            |row| {
+                if !row.bytes(2)?.is_empty() {
+                    result = Some((reference(row)?, string(row, 2)?));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(result)
+    }
+    /// Only an explicit import receipt can restore an event for a card
+    /// opened without a search hit. Clipboard observations are never inferred.
+    pub fn acquisition_event(&self, reference: ContentRef) -> Result<Option<Uuid>> {
+        let mut event = None;
+        self.0.query(
+            c"SELECT v.occurrence FROM committed_versions v
+              JOIN commits c ON c.publication=v.publication
+              JOIN content m ON m.item=v.item
+              WHERE v.item=? AND v.version=? AND v.member=0 AND v.position=0
+                  AND c.purpose='acquisition' AND c.state='committed' AND c.count=1
+                  AND m.origin='import' LIMIT 2",
+            &[
+                Text(&key(reference.id())),
+                Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),
+            ],
+            |row| {
+                if event.is_some() {
+                    return Err(VOLUME_STALE);
+                }
+                event = Some(parse_uuid(row.bytes(0)?)?);
+                Ok(())
+            },
+        )?;
+        Ok(event)
+    }
+
     pub fn member(
         &self,
         reference: ContentRef,
         event: Uuid,
         position: usize,
     ) -> Result<Option<Occurrence>> {
-        if self.0.scalar(c"SELECT EXISTS(SELECT 1 FROM occurrences WHERE item=? AND version=? AND id=? AND member=?)",
-            &[Text(&key(reference.id())),Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),Text(&key(event)),Integer(position.try_into().map_err(|_|INVALID_ARGUMENT)?)])?==0{return Ok(None)}
-        self.occurrence(reference, event)
-    }
-
-    pub fn occurrence(&self, reference: ContentRef, event: Uuid) -> Result<Option<Occurrence>> {
         let mut value = None;
         self.0.query(
             c"SELECT stamp,app,url,app IS NOT NULL,url IS NOT NULL FROM occurrences
-          WHERE item=? AND version=? AND id=?",
+          WHERE item=? AND version=? AND id=? AND member=?",
             &[
                 Text(&key(reference.id())),
                 Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),
                 Text(&key(event)),
+                Integer(position.try_into().map_err(|_| INVALID_ARGUMENT)?),
             ],
             |row| {
                 value = Some(Occurrence {
@@ -360,16 +452,22 @@ impl Catalog<'_> {
         )?;
         Ok(value)
     }
-    pub fn rich_text(&self, reference: ContentRef, event: Uuid) -> Result<Option<Vec<u8>>> {
+    pub fn rich_text(
+        &self,
+        reference: ContentRef,
+        event: Uuid,
+        position: usize,
+    ) -> Result<Option<Vec<u8>>> {
         let mut result = None;
         self.0.query(
             c"SELECT coalesce(o.format,f.bytes) FROM occurrences o JOIN events e ON e.id=o.id
               LEFT JOIN formats f ON f.hash=e.format_hash
-              WHERE o.item=? AND o.version=? AND o.id=? AND o.representation='rich_text'",
+              WHERE o.item=? AND o.version=? AND o.id=? AND o.member=? AND o.representation='rich_text'",
             &[
                 Text(&key(reference.id())),
                 Integer(reference.version().ok_or(INVALID_ARGUMENT)? as i64),
                 Text(&key(event)),
+                Integer(position.try_into().map_err(|_|INVALID_ARGUMENT)?),
             ],
             |row| {
                 result = Some(row.bytes(0)?.to_vec());
@@ -380,13 +478,13 @@ impl Catalog<'_> {
     }
     pub fn input_details(&self, output: ContentRef) -> Result<Vec<Input>> {
         let mut result = Vec::new();
-        self.0.query(c"SELECT i.item,i.version,i.position,i.occurrence,i.role,i.representation,i.start,i.end,i.start IS NOT NULL,i.member
-              FROM outputs o JOIN inputs i ON i.execution=o.execution
-              WHERE o.item=? AND o.version=? ORDER BY i.position",
+        self.0.query(c"SELECT i.item,i.version,i.position,i.occurrence,i.role,i.representation,i.start,i.end,i.start IS NOT NULL,i.member,i.source_position,i.ocr_revision,i.output_position
+              FROM result_inputs i WHERE i.output_item=? AND i.output_version=? ORDER BY i.position",
               &[Text(&key(output.id())),Integer(output.version().ok_or(INVALID_ARGUMENT)? as i64)],|row|{
             let event=row.bytes(3)?;
             let event=if event.is_empty(){None}else{Some(parse_uuid(event)?)};
             result.push(Input{position:row.integer(2) as usize,reference:reference(row)?,event,member:event.map(|_|row.integer(9) as usize),
+             source_position:row.integer(10) as usize,ocr_revision:read_ocr_revision(row,11)?,output_position:row.integer(12) as usize,
              role:serde_json::from_value(json!(string(row,4)?)).map_err(|_|INVALID_ARGUMENT)?,
              representation:serde_json::from_value(json!(string(row,5)?)).map_err(|_|INVALID_ARGUMENT)?,
              range:(row.integer(8)!=0).then(||row.integer(6) as usize..row.integer(7) as usize)});
@@ -404,9 +502,9 @@ impl Catalog<'_> {
     pub fn outputs(&self, input: ContentRef) -> Result<Vec<ContentRef>> {
         let mut rows = Vec::new();
         self.0.query(
-            c"SELECT o.item,o.version FROM inputs i JOIN outputs o ON o.execution=i.execution
+            c"SELECT i.output_item,i.output_version FROM result_inputs i
             JOIN executions e ON e.id=i.execution WHERE i.item=? AND i.version=?
-            ORDER BY e.created,e.id,i.position,o.position",
+            ORDER BY e.created,e.id,i.position,i.output_position",
             &[
                 Text(&key(input.id())),
                 Integer(input.version().ok_or(INVALID_ARGUMENT)? as i64),

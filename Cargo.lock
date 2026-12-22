@@ -127,6 +127,7 @@ dependencies = [
  "image",
  "libc",
  "plist",
+ "png",
  "qrcodegen",
  "reqwest",
  "rqrr",
@@ -213,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "andthen-application",
  "andthen-storage",
+ "image",
  "libc",
  "rquickjs",
  "serde",

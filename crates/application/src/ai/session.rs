@@ -31,6 +31,8 @@ pub(crate) struct LibraryInput {
     pub app: Option<String>,
     pub url: Option<String>,
     pub ocr: Option<String>,
+    /// Only a live, sealed capture or pin has a reader for this revision.
+    pub recognition: Option<andthen_core::content::RecognitionGrant>,
     pub origin: Origin,
     pub temporary: bool,
     pub source: Link,
@@ -39,6 +41,10 @@ pub(crate) struct LibraryInput {
 }
 
 impl LibraryInput {
+    pub(super) fn can_recognize(&self) -> bool {
+        self.recognition.as_ref().is_some_and(|grant| grant.valid())
+    }
+
     pub(super) fn apply(&self, input: &mut super::delivery::Input) {
         input.selection.clone_from(&self.selection);
         input.images.clone_from(&self.rows);
@@ -54,6 +60,7 @@ impl LibraryInput {
         .to_owned();
         input.source.clone_from(&self.source);
         input.ocr.clone_from(&self.ocr);
+        input.recognition.clone_from(&self.recognition);
         if self.text.is_some() || input.text.is_none() {
             input.text.clone_from(&self.text);
             input.app.clone_from(&self.app);
@@ -83,6 +90,7 @@ impl LibraryInput {
     }
 
     pub(super) fn changed_images(&mut self) {
+        self.recognition = None;
         let single = match self.rows.as_slice() {
             [row] => Some(row),
             _ => None,
@@ -132,6 +140,16 @@ impl LibraryInput {
                     *other -= 1;
                 }
             }
+        }
+        // The edited draft is now the user's new ordered selection.
+        let offset = self.selection.as_ref().map_or(0, |s| s.items().len());
+        if let Some(selection) = self.selection.as_ref()
+            && let Ok(rebound) = crate::content::Selection::new(selection.items().to_vec())
+        {
+            self.selection = Some(rebound);
+        }
+        for (slot, row) in self.rows.iter_mut().enumerate() {
+            row.fields.position = Some(offset + slot);
         }
         self.changed_images();
         command.index = self.rows.len();

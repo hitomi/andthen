@@ -1,4 +1,7 @@
 use super::*;
+fn preview(body: &str) -> crate::operation::Operation {
+    crate::operation::Operation::template(uuid::Uuid::from_u128(1), 1, body, vec![], None)
+}
 
 fn values(entries: &[(&str, &str)]) -> Values {
     entries
@@ -28,7 +31,9 @@ fn fallback_tracks_exact_output_fields_and_retains_image_position() {
     assert!(usage.allowed(true, 2, None));
     assert!(template_tip(body, &[]));
     assert_eq!(template_image_field(body, &[]), Some(false));
-    assert_eq!(template_menu(body, &[]) & 0b1110, 0b1110);
+    for (text, images) in [(true, 0), (false, 1), (true, 1)] {
+        assert!(preview(body).preview_fields(text, images, false));
+    }
     let text = "  {{ image }}{% if text %}<&>\0  ";
     let output = expand(body, &[], values(&[("text", text)]), Values::new(), 2).unwrap();
     assert_eq!(output.before, format!("翻译 {text}！\n"));
@@ -51,7 +56,7 @@ fn ocr_and_defaults_are_text_only_and_never_reparsed() {
     assert!(!template_allowed(body, &[], false, 1, None));
     assert!(template_allowed(body, &[], false, 1, Some(true)));
     assert!(!template_allowed(body, &[], false, 2, Some(true)));
-    assert_eq!(template_menu(body, &[]) & 0b0100, 0);
+    assert!(!preview(body).preview_fields(false, 1, false));
     assert_eq!(
         expand(body, &[], values(&[("ocr", " ")]), Values::new(), 1).unwrap_err(),
         ("missing", "ocr".into())
@@ -64,7 +69,7 @@ fn ocr_and_defaults_are_text_only_and_never_reparsed() {
     assert_eq!(output.before, "示例 \"{{image}}\"");
     assert!(!output.images);
     assert!(!template_references(default, "image"));
-    assert_ne!(template_menu(default, &[]) & 0b0100, 0);
+    assert!(preview(default).preview_fields(false, 1, false));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Check before reading live input and again before accepting its result.
 //! Retention applies only to this output in the active library, never its inputs.
-use super::{Origin, Retention};
+use super::{Origin, Permission, Retention};
 use crate::input::shortcuts::andthen_input_allowed;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -181,6 +181,17 @@ impl Access {
     pub fn publish(inputs: &super::Selection, purpose: Purpose) -> Result<Grant, Denied> {
         if !inputs.valid() {
             return Err(Denied::Stale);
+        }
+        let permission = match purpose {
+            Purpose::Acquisition => return Err(Denied::Unsupported),
+            Purpose::SaveNote | Purpose::SaveSelected => Permission::Save,
+            Purpose::Ai => Permission::Model,
+            Purpose::Derived | Purpose::Trial => Permission::Process,
+        };
+        if !inputs.allows(permission)
+            || (purpose == Purpose::Ai && !inputs.allows(Permission::Save))
+        {
+            return Err(Denied::Unauthorized);
         }
         let retention = match purpose {
             Purpose::SaveSelected

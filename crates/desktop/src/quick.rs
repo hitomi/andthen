@@ -171,6 +171,8 @@ struct Preview {
     can_disable: bool,
     qr: bool,
     events: Vec<Event>,
+    event_total: usize,
+    event_offset: usize,
     files: Vec<File>,
     pinned: usize,
     actions: Vec<Choice>,

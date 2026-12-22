@@ -4,20 +4,16 @@ use super::{Card, Frame, Id};
 use std::sync::Arc;
 
 impl Frame {
-    pub(super) fn new(
-        cards: Vec<Arc<Card>>,
-        candidates: Arc<Vec<Id>>,
-        start: usize,
-        end: usize,
-    ) -> Self {
+    pub(super) fn new(cards: Vec<Arc<Card>>, more: bool, newer: bool) -> Self {
         let positions = cards.iter().enumerate().map(|(i, c)| (c.key, i)).collect();
         Self {
             cards,
             positions,
             matches: Default::default(),
-            candidates,
-            start,
-            end,
+            more,
+            newer,
+            expanded: vec![],
+            volumes: Default::default(),
         }
     }
 
@@ -34,7 +30,7 @@ impl Frame {
             if (backwards && pos == 0) || (!backwards && pos + 1 == count) {
                 // Off-page candidates can be filtered or unavailable. The
                 // reader, not this preview, decides when actual wrap occurs.
-                if self.start > 0 || self.end < self.candidates.len() {
+                if self.newer || self.more {
                     return Step::Seek;
                 }
                 pos = if backwards { count - 1 } else { 0 };
@@ -91,12 +87,12 @@ mod tests {
                 })
             })
             .collect();
-        let frame = Frame::new(cards, ids, 0, 3);
+        let frame = Frame::new(cards, false, false);
         assert_eq!(frame.step(&[1; 16], false), Step::Show([3; 16]));
         assert_eq!(frame.step(&[1; 16], true), Step::Show([3; 16]));
         assert_eq!(frame.step(&[2; 16], false), Step::Unchanged);
         assert_eq!(frame.step(&[4; 16], false), Step::Unchanged);
-        let frame = Frame::new(frame.cards[..2].to_vec(), frame.candidates.clone(), 0, 2);
+        let frame = Frame::new(frame.cards[..2].to_vec(), true, false);
         assert_eq!(frame.step(&[1; 16], false), Step::Seek);
         assert_eq!(frame.step(&[1; 16], true), Step::Seek);
     }

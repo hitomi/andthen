@@ -3,6 +3,7 @@
 use super::*;
 use andthen_core::input::clipboard::control::{Peek, andthen_peek, andthen_peek_accepts};
 use andthen_storage::clipboard::index::Order;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub(super) struct Book {
@@ -10,7 +11,9 @@ pub(super) struct Book {
     origin: u64,
     members: Vec<(u64, monitor::NativeSnapshot)>,
     historical: u64,
-    ids: Vec<[u8; 16]>,
+    frozen: Option<Arc<Mutex<Order>>>,
+    count: usize,
+    excluded: [u8; 16],
     ready: bool,
     error: i32,
     rich: bool,
@@ -57,7 +60,7 @@ pub fn peek_view() -> Option<View> {
     Some(View {
         frame,
         index: b.cursor.index,
-        count: b.ids.len() + b.origins(),
+        count: b.count + b.origins(),
         ready: b.ready,
         error: b.error,
         original: if let Some((_, item)) = b.members.get(b.cursor.index) {
@@ -120,7 +123,9 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
         origin: 0,
         members: Vec::new(),
         historical: 0,
-        ids: Vec::new(),
+        frozen: None,
+        count: 0,
+        excluded: [0; 16],
         ready: false,
         error: 0,
     };
@@ -150,7 +155,7 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
             owner.fail_peek(ticket, -2);
             return Ok(());
         };
-        let order = runtime.spawn_blocking(move || Order::open(live.root(), 33));
+        let order = runtime.spawn_blocking(move || Order::open(live.root()));
         let thumbnail = if image {
             let (tx, rx) = async_channel::bounded(1);
             payload::thumbnail(&material, tx);
@@ -187,24 +192,11 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
             }
             publish();
         }
-        let Ok(Ok((order, ids))) = order.await else {
+        let Ok(Ok(order)) = order.await else {
             owner.fail_peek(ticket, -2);
             return Ok(());
         };
-        if !owner.live(ticket) {
-            return Ok(());
-        }
-        let more = ids.len() == 33;
-        owner.peek_ids(ids, excluded, !more);
-        if more {
-            let Ok(Ok(ids)) = runtime.spawn_blocking(move || order.all()).await else {
-                owner.fail_peek(ticket, -2);
-                return Ok(());
-            };
-            if owner.live(ticket) {
-                owner.peek_ids(ids, excluded, true);
-            }
-        }
+        owner.install_order(ticket, order, excluded).await;
         Ok(())
     });
     if !scheduled {
@@ -295,21 +287,11 @@ pub(super) fn group(
         owner.state.peek.replace(Some(book));
         publish();
         let order = runtime
-            .spawn_blocking(move || {
-                Order::open(live.root(), 33).and_then(|(order, ids)| {
-                    if ids.len() == 33 {
-                        order.all()
-                    } else {
-                        Ok(ids)
-                    }
-                })
-            })
+            .spawn_blocking(move || Order::open(live.root()))
             .await;
-        if owner.live(ticket) {
-            match order {
-                Ok(Ok(ids)) => owner.peek_ids(ids, [0; 16], true),
-                _ => owner.fail_peek(ticket, -2),
-            }
+        match order {
+            Ok(Ok(order)) => owner.install_order(ticket, order, [0; 16]).await,
+            _ => owner.fail_peek(ticket, -2),
         }
         Ok(())
     });
@@ -329,11 +311,24 @@ impl Driver {
         }
         publish();
     }
-    fn peek_ids(&self, mut ids: Vec<[u8; 16]>, excluded: [u8; 16], ready: bool) {
-        ids.retain(|id| *id != excluded);
+    async fn install_order(self: &Rc<Self>, ticket: u64, order: Order, excluded: [u8; 16]) {
+        let Some(runtime) = crate::workspace::jobs::runtime() else {
+            return self.fail_peek(ticket, -2);
+        };
+        let Ok(Ok((order, count))) = runtime
+            .spawn_blocking(move || order.count(excluded).map(|count| (order, count)))
+            .await
+        else {
+            return self.fail_peek(ticket, -2);
+        };
+        if !self.live(ticket) {
+            return;
+        }
         if let Some(book) = self.state.peek.borrow_mut().as_mut() {
-            book.ids = ids;
-            book.ready = ready;
+            book.count = count;
+            book.excluded = excluded;
+            book.frozen = Some(Arc::new(Mutex::new(order)));
+            book.ready = true;
         }
         publish();
     }
@@ -353,7 +348,7 @@ pub(super) fn move_by(delta: i64) {
         else {
             return;
         };
-        let next = andthen_peek(book.cursor, book.ids.len() + book.origins(), delta, false);
+        let next = andthen_peek(book.cursor, book.count + book.origins(), delta, false);
         if next.generation == book.cursor.generation {
             return;
         }
@@ -369,12 +364,12 @@ pub(super) fn move_by(delta: i64) {
             next,
             next.index
                 .checked_sub(book.origins())
-                .and_then(|i| book.ids.get(i).copied()),
+                .and_then(|i| book.frozen.clone().map(|order| (order, book.excluded, i))),
             origin.session,
         )
     };
     publish();
-    let Some(id) = key else {
+    let Some((order, excluded, index)) = key else {
         return;
     };
     let Some(runtime) = crate::workspace::jobs::runtime() else {
@@ -383,7 +378,10 @@ pub(super) fn move_by(delta: i64) {
     };
     crate::workspace::jobs::task(async move {
         let result = runtime
-            .spawn_blocking(move || crate::input::archive::load::peek(session, id))
+            .spawn_blocking(move || {
+                let observation = order.lock().map_err(|_| -2)?.at(excluded, index)?;
+                crate::input::archive::load::peek(session, observation)
+            })
             .await
             .unwrap_or(Err(-2));
         if !d.live(ticket) {
@@ -398,7 +396,7 @@ pub(super) fn move_by(delta: i64) {
                 book.cursor,
                 cursor.generation,
                 cursor.index,
-                book.ids.get(cursor.index - book.origins()) == Some(&id),
+                book.frozen.is_some() && cursor.index.checked_sub(book.origins()) == Some(index),
             ) {
                 return Ok(());
             }

@@ -303,6 +303,42 @@ mod tests {
     }
 
     #[test]
+    fn content_five_cannot_be_opened_or_restored_by_the_new_writer() {
+        let directory = Directory::new();
+        let path = directory.0.join("AndThen.sqlite");
+        let db = Connection::open(&path, File::Catalog, Mode::Create).unwrap();
+        db.0.run(
+            c"CREATE TABLE properties(name TEXT PRIMARY KEY,value TEXT)",
+            &[],
+        )
+        .unwrap();
+        db.0.run(
+            c"INSERT INTO properties VALUES('format','AndThen-Content-5')",
+            &[],
+        )
+        .unwrap();
+        let snapshot = || {
+            ["", "-wal", "-shm"]
+                .map(|suffix| std::fs::read(crate::media::files::sidecar(&path, suffix)).ok())
+        };
+        let reject = || {
+            let before = snapshot();
+            assert!(matches!(
+                crate::live::Live::open(&directory.0, true, 4096),
+                Err(crate::INCOMPATIBLE)
+            ));
+            assert!(matches!(
+                crate::archive::Snapshot::inspect(&path),
+                Err(crate::INCOMPATIBLE)
+            ));
+            assert_eq!(snapshot(), before);
+        };
+        reject();
+        drop(db);
+        reject();
+    }
+
+    #[test]
     fn foreign_format_in_a_live_wal_never_touches_source_or_sidecars() {
         let directory = Directory::new();
         let path = directory.0.join("candidate#%.sqlite");

@@ -571,6 +571,7 @@ fn finish(token: u64, report: &Rc<Report>, dismiss: bool) {
                 let destination = match report.recovery {
                     Some(Recovery::RetryCopy) => Action::RetryCopy,
                     Some(Recovery::RetryPin) => Action::RetryPin,
+                    Some(Recovery::RetryBoth) => Action::RetryBoth,
                     Some(Recovery::ExportPng) => Action::ExportOnly,
                     None => return,
                 };
@@ -606,6 +607,7 @@ impl Render for Notice {
             let (en, zh) = match recovery {
                 Recovery::RetryCopy => ("Retry Copy", "重试复制"),
                 Recovery::RetryPin => ("Retry Pin", "重试贴图"),
+                Recovery::RetryBoth => ("Retry Both", "重试复制和贴图"),
                 Recovery::ExportPng => ("Export PNG Only", "仅导出 PNG"),
             };
             let action = r.clone();

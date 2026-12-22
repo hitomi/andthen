@@ -219,6 +219,7 @@ impl Window {
             revision: RefCell::new(self.revision.borrow().clone()),
             input: RefCell::new(self.input.borrow().clone()),
             copy_intent: Cell::default(),
+            initial: RefCell::default(),
             pending: RefCell::default(),
         });
         if self.outcome.get() == Operation::WindowCopiedError
@@ -244,7 +245,6 @@ mod tests {
 
     #[test]
     fn live_shot_requires_a_journal_before_copy_and_settles_unknown_without_resending() {
-        use crate::workspace::tasks::PendingKind;
         let root = std::env::temp_dir().join(crate::library::new_record_id());
         let away = root.with_extension("away");
         {
@@ -275,7 +275,7 @@ mod tests {
             );
             assert!(store.read(|db, _| db.current(shot.id)).unwrap().is_some());
             let refused = app.tasks.pending()[0];
-            assert!(matches!(refused.kind(), PendingKind::Delivery(_)));
+            assert!(refused.delivery(&app.tasks).is_ok());
             app.tasks.abandon(refused).unwrap();
             let review = Rc::new(Review::default());
             let count = Rc::new(Cell::new(0));
@@ -302,13 +302,13 @@ mod tests {
             assert!(reason.contains("unknown"));
             let pending = app.tasks.pending();
             assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].kind(), PendingKind::Unknown);
+            assert!(pending[0].is_unknown());
             assert!(!pending[0].can_retry());
             let recorded = store.read(|db, _| db.pending_deliveries()).unwrap();
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0].outcome, Outcome::Unknown);
             assert_eq!(recorded[0].materials[0].source.id(), shot.id);
-            assert!(app.tasks.resume(pending[0]).is_err());
+            assert!(app.tasks.retry(pending[0]).is_err());
             assert_eq!(count.get(), 1);
         }
         std::fs::remove_dir_all(root).unwrap();

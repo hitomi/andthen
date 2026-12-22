@@ -124,6 +124,21 @@ impl Conversations {
         self.windows.borrow().contains_key(&key)
     }
 
+    pub fn matches_frame(&self, key: u64, ticket: Uuid, epoch: u64) -> bool {
+        let id = TurnId {
+            bytes: ticket.into_bytes(),
+        };
+        epoch != 0
+            && self.windows.borrow().get(&key) == Some(&id)
+            && self.get(id).is_some_and(|session| {
+                session
+                    .editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|editor| editor.epoch == epoch)
+            })
+    }
+
     pub(super) fn settings_changed(&self) {
         let sessions = self.runners.borrow().values().cloned().collect::<Vec<_>>();
         for session in sessions {
@@ -223,6 +238,22 @@ impl Conversations {
             self.revision.set(self.revision.get().wrapping_add(1));
         }
         true
+    }
+
+    /// An editor that failed to transfer still owns its session, but
+    /// should no longer appear in the library's list of open drafts.
+    pub fn withdraw(&self, key: u64) {
+        let Some(id) = self.windows.borrow().get(&key).copied() else {
+            return;
+        };
+        if let Some(s) = self.get(id)
+            && s.labels.take().is_some()
+        {
+            self.summaries
+                .borrow_mut()
+                .retain(|v| v.as_bytes() != &id.bytes);
+            self.revision.set(self.revision.get().wrapping_add(1));
+        }
     }
 
     pub fn update_draft(&self, key: u64) -> bool {

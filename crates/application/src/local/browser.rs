@@ -53,9 +53,13 @@ impl Session {
             .visit_library(section, Uuid::parse_str(id).ok());
     }
 
-    async fn insert(&mut self, input: ClipboardContent, port: &impl Surface) -> Option<String> {
-        let image = matches!(input, ClipboardContent::Png(_));
-        match self.run(move |db| db.publish(input)).await {
+    async fn insert(
+        &mut self,
+        input: crate::input::monitor::NativeSnapshot,
+        port: &impl Surface,
+    ) -> Option<String> {
+        let image = matches!(input, crate::input::monitor::NativeSnapshot::Image { .. });
+        match self.run(move |db| db.publish_snapshot(input)).await {
             Ok(publication::Saved { id, scan }) => {
                 if let Some(scan) = scan {
                     port.index(scan);
@@ -74,16 +78,20 @@ impl Session {
     }
     pub async fn clipboard(
         &mut self,
-        input: std::result::Result<ClipboardContent, ReadError>,
+        input: std::result::Result<crate::input::output::NativeRead, ReadError>,
         expected: std::result::Result<Sequence, ReadError>,
         current: std::result::Result<Sequence, ReadError>,
         port: &impl Surface,
     ) -> std::result::Result<(), ReadError> {
         let item = input?;
-        if expected? != current? {
+        let generation = expected?;
+        if generation != current? {
             return Err(ReadError::Changed);
         }
         if port.active() {
+            let (item, _) = item
+                .verified(self.application(), generation.0 as i64)
+                .map_err(|_| ReadError::Unsupported)?;
             self.insert(item, port).await;
         }
         Ok(())

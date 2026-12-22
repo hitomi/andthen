@@ -11,7 +11,7 @@ impl Tasks {
             .get()
             .and_then(|devices| devices.video)
             .ok_or(Error::Denied)?;
-        self.generate(session, move |job| {
+        self.generate(session, move |job, pool| {
             let seconds = job
                 .parameter("seconds")?
                 .parse::<f64>()
@@ -29,7 +29,7 @@ impl Tasks {
             };
             let (pixels, actual) =
                 crate::recording::media::playback::extract_frame(file, seconds, read)?;
-            Ok((pixels, Some(actual)))
+            Ok((pool.video_frame(pixels)?, Some(actual)))
         })
     }
 }

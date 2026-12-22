@@ -52,6 +52,14 @@ pub(crate) fn command(owner: u64, op: &str, id: &str, value: &str) {
         }
         // Both gestures use their originating GPUI window in the action handler.
         Effect::Qr(_) | Effect::Copy(_) => {}
-        Effect::Pin(text) => andthen_application::pins::registry::managed::pin_result(&text),
+        Effect::Pin(input) => {
+            if let Some(app) = andthen_application::workspace::DesktopWorkspace::application()
+                && let Err(e) = app.pin_from_view(input, crate::english())
+            {
+                andthen_application::workspace::jobs::task(async move {
+                    Err(e.message(crate::english()))
+                });
+            }
+        }
     }
 }

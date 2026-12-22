@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn foreign_files_block_automatic_library_creation() {
         let system = Fake::default();
-        let selected = system.root.join("AndThen Content 5");
+        let selected = system.root.join("AndThen Content 6");
         std::fs::create_dir(&selected).unwrap();
         std::fs::write(selected.join(".foreign"), b"x").unwrap();
         let mut app = Runtime::default();
@@ -310,8 +310,8 @@ mod tests {
     #[test]
     fn new_workspace_is_isolated_from_prior_library_and_selection() {
         let system = Fake::default();
-        let old = system.root.join("AndThen Content");
-        let profile = system.root.join("AndThen Content Settings");
+        let old = system.root.join("AndThen Content 5");
+        let profile = system.root.join("AndThen Content 5 Settings");
         std::fs::create_dir(&old).unwrap();
         std::fs::create_dir(&profile).unwrap();
         let sentinel = old.join("AndThen.sqlite");
@@ -320,10 +320,10 @@ mod tests {
         let mut app = Runtime::default();
         app.start(Entry::parse(&[]), &system);
         app.choose(Choice::Decline, &system);
-        let selected = system.root.join("AndThen Content 5");
+        let selected = system.root.join("AndThen Content 6");
         assert!(selected.join("AndThen.sqlite").is_file());
         assert_eq!(
-            crate::local::profile::choice(&system.root.join("AndThen Content 5 Settings")).unwrap(),
+            crate::local::profile::choice(&system.root.join("AndThen Content 6 Settings")).unwrap(),
             Some(selected)
         );
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");

@@ -19,7 +19,13 @@ pub use catalog::{Card, Frame, Title};
 pub use navigation::Library;
 use std::sync::Arc;
 #[cfg(test)]
+mod a7_regression;
+#[cfg(test)]
 mod tests;
+use andthen_storage::content::Boundary;
+pub use andthen_storage::content::Hit;
+use uuid::Uuid;
+const HITS: usize = 20;
 
 const BATCH: usize = 100;
 type Id = [u8; 16];
@@ -202,7 +208,6 @@ struct Read {
     query: Query,
     anchors: Vec<Id>,
     target: Option<Id>,
-    custom: Option<Vec<Id>>,
     needle: String,
     retained: bool,
     status: String,
@@ -221,70 +226,140 @@ struct Page {
 }
 
 impl Read {
+    /// Each batch is bounded by the number of remaining slots plus one
+    /// lookahead. A sparse post-filter can advance the edge many times.
+    fn collect(&self, port: &Adapter, mut edge: Boundary, limit: usize) -> Option<Frame> {
+        let back = matches!(edge, Boundary::Before(_) | Boundary::Last);
+        let other = matches!(
+            edge,
+            Boundary::Before(_) | Boundary::After(_) | Boundary::At(_)
+        );
+        let mut cards = Vec::new();
+        let mut found = catalog::Matches::new();
+        let mut volumes = std::collections::HashMap::new();
+        // Reserve metadata for the positions, first hits and five expanded
+        // groups. Encoded thumbnail assets have a separate lifetime.
+        let mut budget = 8 * 1024 * 1024usize - 128 * 1024;
+        let mut capped = false;
+        let n = limit.checked_add(1)?;
+        while cards.len() < n {
+            let size = (n - cards.len()).min(BATCH);
+            let (keys, mut hits) = port.page(self, edge, size)?;
+            let Some(last) = keys.last() else { break };
+            let mut reader = Reader {
+                source: PageSource::new(
+                    port,
+                    &keys,
+                    (!self.needle.is_empty()).then_some(&hits),
+                    self.query,
+                    self.status.clone(),
+                    self.conversations,
+                ),
+                query: self.query,
+                candidates: &keys,
+                anchors: &[],
+                visible: &[],
+                loaded: 0,
+                limit: keys.len(),
+                filtered: self.filtered,
+            };
+            reader.read(0, 0, false, keys.len(), false)?;
+            for card in reader.source.finish(&mut volumes) {
+                let Some(remaining) = budget.checked_sub(card.metadata_bytes()) else {
+                    if cards.is_empty() {
+                        return None;
+                    }
+                    capped = true;
+                    break;
+                };
+                budget = remaining;
+                if let Some(matched) = hits.remove(&card.key) {
+                    found.insert(card.key, matched);
+                }
+                cards.push(card);
+            }
+            if capped || keys.len() < size {
+                break;
+            }
+            let last = Uuid::from_bytes(*last);
+            edge = if back {
+                Boundary::Before(last)
+            } else {
+                Boundary::After(last)
+            };
+        }
+        let extra = capped || cards.len() > limit;
+        if cards.len() > limit {
+            found.remove(&cards.pop()?.key);
+        }
+        if back {
+            cards.reverse()
+        }
+        let mut frame = Frame::new(
+            cards,
+            if back { other } else { extra },
+            if back { extra } else { other },
+        );
+        frame.matches = Arc::new(found);
+        frame.volumes = volumes;
+        Some(frame)
+    }
+
     fn run(mut self, port: Adapter, previous: Option<&Frame>) -> Option<Page> {
         if self.limit == 0 || port.cancelled() {
             return None;
         }
-        let (candidates, matches) = if let Some(page) = previous {
-            (page.candidates.clone(), page.matches.clone())
-        } else if let Some(custom) = self.custom {
-            (Arc::new(custom), Default::default())
-        } else {
-            let (keys, matches) =
-                port.search(self.query, &self.needle, self.conversations, self.retained)?;
-            (Arc::new(keys), Arc::new(matches))
-        };
-        self.anchors.extend(self.target);
-        let mut visible = Vec::new();
-        let preview = if self.preview
-            && let Some(key) = self.target.as_ref()
+        let mut destination = None;
+        if self.preview
+            && let Some(key) = self.target
         {
-            if let Some(page) = previous {
-                visible.extend(page.cards.iter().map(|c| c.key));
+            let images = self.query.images_only;
+            self.query.images_only = true;
+            let id = Uuid::from_bytes(key);
+            let (edge, wrap) = if self.backwards {
+                (Boundary::Before(id), Boundary::Last)
+            } else {
+                (Boundary::After(id), Boundary::First)
+            };
+            let mut next = self.collect(&port, edge, 1)?;
+            if next.cards.is_empty() {
+                next = self.collect(&port, wrap, 1)?;
             }
-            let mut index = candidates.len();
-            for (i, id) in candidates.iter().enumerate() {
-                if i % 1024 == 0 && port.cancelled() {
-                    return None;
-                }
-                if id == key {
-                    index = i;
-                    break;
-                }
-            }
-            index
+            destination = next.cards.first().map(|c| c.key);
+            self.query.images_only = images;
+        }
+        let frame = if !self.preview
+            && let Some(previous) = previous
+        {
+            let edge = if self.newer {
+                Boundary::Before(Uuid::from_bytes(previous.cards.first()?.key))
+            } else {
+                Boundary::After(Uuid::from_bytes(previous.cards.last()?.key))
+            };
+            self.collect(&port, edge, self.limit)?
         } else {
-            candidates.len()
+            let anchor = destination
+                .or_else(|| self.anchors.first().copied())
+                .or(self.target);
+            let first = self.collect(&port, Boundary::First, self.limit)?;
+            if let Some(id) = anchor
+                && first.more
+                && !first.positions.contains_key(&id)
+            {
+                let anchored =
+                    self.collect(&port, Boundary::At(Uuid::from_bytes(id)), self.limit)?;
+                if anchored.positions.contains_key(&id) {
+                    anchored
+                } else {
+                    first
+                }
+            } else {
+                first
+            }
         };
-        let mut reader = Reader {
-            source: PageSource::new(
-                port,
-                &candidates,
-                (!self.needle.is_empty()
-                    && !andthen_core::search::normalize(&self.needle).is_empty())
-                .then_some(matches.as_ref()),
-                self.query,
-                self.status,
-                self.conversations,
-            ),
-            query: self.query,
-            candidates: &candidates,
-            anchors: &self.anchors,
-            visible: &visible,
-            loaded: previous.map_or(0, |p| p.cards.len()),
-            limit: self.limit,
-            filtered: self.filtered,
-        };
-        let (start, end) = previous.map_or((0, 0), |p| (p.start, p.end));
-        let result = reader.read(start, end, self.newer, preview, self.backwards)?;
-        let prior = if result.reset { None } else { previous };
-        let destination = candidates.get(result.preview).copied();
-        let cards = reader.source.finish(prior);
-        let mut frame = Frame::new(cards, candidates, result.start, result.end);
-        frame.matches = matches;
         Some(Page {
             destination,
-            reset: result.reset,
+            reset: true,
             frame: Arc::new(frame),
         })
     }

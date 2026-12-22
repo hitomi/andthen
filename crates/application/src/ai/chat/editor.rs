@@ -112,6 +112,7 @@ pub(super) fn apply(s: &Session, editor: &Editor, chat: &mut Chat, en: bool) {
         app: b.app.as_deref(),
         url: b.url.as_deref(),
         ocr: b.ocr.as_deref(),
+        can_recognize: b.can_recognize(),
         image_label: &label,
     };
     catalog.apply(

@@ -8,7 +8,6 @@ use crate::{
     input::output::NativeWrite, operations::Builtin, operations::Devices, operations::OperationId,
     platform::Sequence, preferences::Profile, removal::Applied, removal::Issue,
     workspace::Application, workspace::DesktopWorkspace, workspace::jobs,
-    workspace::tasks::PendingKind,
 };
 use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
 
@@ -179,10 +178,10 @@ fn pending_same_group_stales_clear_and_reconciliation_cannot_resend_or_revive() 
     let pending = app.tasks.pending();
     assert_eq!(pending.len(), 1);
     let repair = pending[0];
-    assert_eq!(repair.kind(), PendingKind::History);
+    assert!(repair.handled_by(&crate::input::archive::order::REPAIR));
     assert!(app.tasks.blocks_close());
-    assert!(app.tasks.resume(repair).unwrap().is_none());
-    assert!(app.tasks.resume(repair).is_err());
+    assert!(app.tasks.retry(repair).unwrap().is_none());
+    assert!(app.tasks.retry(repair).is_err());
     drain(&queue);
     assert_eq!(WRITES.get(), 2);
     assert!(app.tasks.pending().is_empty());
@@ -202,7 +201,7 @@ fn pending_same_group_stales_clear_and_reconciliation_cannot_resend_or_revive() 
     );
     assert!(matches!(app.confirm_removal(&sheet), Applied::Changed(_)));
     assert!(rows().is_empty());
-    assert!(app.tasks.resume(repair).is_err());
+    assert!(app.tasks.retry(repair).is_err());
     assert_eq!(WRITES.get(), 2);
     copy(&app, &input);
     drain(&queue);
@@ -260,10 +259,10 @@ fn staged_image_history_stays_pending_until_the_original_volume_returns() {
         .tasks
         .pending()
         .into_iter()
-        .find(|item| item.kind() == PendingKind::History)
+        .find(|item| item.handled_by(&crate::input::archive::order::REPAIR))
         .unwrap();
     std::fs::rename(offline, path).unwrap();
-    assert!(app.tasks.resume(repair).unwrap().is_none());
+    assert!(app.tasks.retry(repair).unwrap().is_none());
     drain(&queue);
     assert!(db.pending_publications().unwrap().is_empty());
     assert!(app.tasks.pending().is_empty());
@@ -657,11 +656,11 @@ fn direct_copy_uses_one_repairable_observation_and_never_replays_the_device_writ
     assert_eq!(delete(old).err(), Some(CONFLICT));
     let pending = app.tasks.pending();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].kind(), PendingKind::History);
+    assert!(pending[0].handled_by(&crate::input::archive::order::REPAIR));
     let before = rows();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].observations.len(), 1);
-    app.tasks.resume(pending[0]).unwrap();
+    app.tasks.retry(pending[0]).unwrap();
     drain(&queue);
     assert!(app.tasks.pending().is_empty());
     assert_eq!(rows(), before);

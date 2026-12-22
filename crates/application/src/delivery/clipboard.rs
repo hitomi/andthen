@@ -5,6 +5,39 @@ use crate::{
     workspace::{Application, DesktopWorkspace},
 };
 impl Tasks {
+    /// An explicit copy or paste owns a live writer (and, for paste, a
+    /// captured target). Apply the same representation and device rules to
+    /// history, capture, library, shortcuts and authorized incoming content.
+    fn writer_capabilities(&self, operation: Builtin, source: &Selection) -> Capabilities {
+        let mut caps = self.capabilities();
+        caps.clipboard_write = self
+            .devices
+            .get()
+            .is_none_or(|d| d.clipboard_layout.supports(source));
+        caps.paste_target = operation == Builtin::Paste;
+        caps
+    }
+
+    pub(crate) fn reserve_clipboard(
+        &self,
+        intent: Uuid,
+        operation: Builtin,
+        source: Selection,
+    ) -> Result<Batch, Error> {
+        if !matches!(operation, Builtin::Copy | Builtin::Paste) {
+            return Err(Error::Denied);
+        }
+        let caps = self.writer_capabilities(operation, &source);
+        let choice = self
+            .available(&source, &caps)
+            .into_iter()
+            .find(|c| c.offer.id == OperationId::Builtin(operation))
+            .ok_or(Error::Denied)?;
+        let batch = self.begin_delivery(intent, &choice, source, &caps)?;
+        self.release(batch.id());
+        Ok(batch)
+    }
+
     pub(crate) fn copy_batch(self: &Rc<Self>, batch: Batch) -> Result<(), Error> {
         let device = self.devices.get().ok_or(Error::Denied)?;
         let intent = (device.copy_intent)();
@@ -151,15 +184,6 @@ impl Tasks {
         {
             return Err(Error::Invalid);
         }
-        let caps = Capabilities {
-            clipboard_write: true,
-            ..Default::default()
-        };
-        let choice = self
-            .available(&source, &caps)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(Builtin::Copy))
-            .ok_or(Error::Denied)?;
         let batch = if retry {
             let pending = self
                 .pending()
@@ -169,11 +193,9 @@ impl Tasks {
                         .is_ok_and(|(key, _)| key.intent == intent)
                 })
                 .ok_or(Error::Stale)?;
-            self.retry_delivery(pending, &caps)?
+            self.retry_delivery(pending, &self.writer_capabilities(Builtin::Copy, &source))?
         } else {
-            let batch = self.begin_delivery(intent, &choice, source, &caps)?;
-            self.release(batch.id());
-            batch
+            self.reserve_clipboard(intent, Builtin::Copy, source)?
         };
         Ok(batch)
     }

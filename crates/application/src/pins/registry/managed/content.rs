@@ -29,7 +29,12 @@ impl Payload {
             verified.size(),
         ))
     }
-    pub(crate) fn mount(self, source: Option<Uuid>, done: MountReceipt) -> bool {
+    pub(crate) fn mount(
+        self,
+        source: Option<Uuid>,
+        anchor: Option<andthen_core::Rect>,
+        done: MountReceipt,
+    ) -> bool {
         let Some(app) = DesktopWorkspace::application() else {
             return false;
         };
@@ -59,7 +64,7 @@ impl Payload {
                 (Content::Image(picture, false), size)
             }
         };
-        open_content(content, source, None, false, size, done)
+        open_content(content, source, anchor, false, size, done)
     }
 }
 
@@ -81,7 +86,13 @@ impl SelectionRequest {
             .managed
             .rows
             .get(&id)
-            .filter(|p| p.mounted && !p.editing && !p.composing)
+            .filter(|p| {
+                p.mounted
+                    && p.turning.is_none()
+                    && p.picture_editor.upgrade().is_none()
+                    && !p.editing
+                    && !p.composing
+            })
             .ok_or(Error::Stale)?;
         let (revision, payload) = if let Some(pic) = &instance.picture {
             (
@@ -184,4 +195,22 @@ pub(crate) fn retry_copy(owner: &Tasks, id: Uuid, version: Uuid) -> Result<(), E
     };
     registry.managed.submit(job);
     Ok(())
+}
+
+use crate::workspace::tasks::{Pending, runtime::Actions};
+pub(crate) static REPAIR: Actions = Actions {
+    label: (
+        "贴窗恢复记录未写入。重试只更新恢复记录。",
+        "Retry writing the pin recovery record without opening another window.",
+    ),
+    retry: Some(|owner, item, _| retry_copy(owner, item.key, item.token).map(|()| None)),
+    abandon: None,
+    folder: false,
+};
+pub(crate) fn append_pending(owner: &Tasks, out: &mut Vec<Pending>) {
+    out.extend(
+        pending_copies(owner)
+            .into_iter()
+            .map(|(key, token)| Pending::new(owner, key, token, &REPAIR)),
+    );
 }

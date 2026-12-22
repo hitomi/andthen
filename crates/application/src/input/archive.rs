@@ -7,7 +7,9 @@ pub(crate) mod order;
 pub(crate) use index::pending as pending_recognition;
 pub(crate) mod load;
 mod masks;
-pub(crate) use masks::{encode as encode_seal, validate as validate_seal};
+pub(crate) use masks::{
+    encode as encode_seal, normalized_mask, validate as validate_seal, write_seal,
+};
 pub(super) mod port;
 pub(super) mod quick;
 #[cfg(test)]

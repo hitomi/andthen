@@ -1,6 +1,8 @@
 //! Conversation jobs belong to a workspace. GPUI windows are replaceable views
 //! of a job; a worker never needs an AppKit handle or a borrowed GPUI context.
 mod media;
+#[cfg(feature = "operation-probe")]
+pub(crate) mod probe;
 #[cfg(windows)]
 pub(crate) use media::decode as decode_image;
 
@@ -24,7 +26,6 @@ enum Event {
     Refresh,
     Images(u64),
     Project(u64),
-    Reveal(u64),
     Navigate(&'static str),
 }
 
@@ -53,11 +54,21 @@ impl System for Services {
             .unwrap_or_default()
     }
     fn key(&self, id: uuid::Uuid, endpoint: &str) -> Result<String, String> {
+        #[cfg(feature = "operation-probe")]
+        if let Some(key) = probe::key(id, endpoint) {
+            return Ok(key);
+        }
         platform::credential(id, endpoint)
     }
     fn wake(&self) {
         let _ = self.tx.try_send(Event::Wake(self.session));
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Editor(u64),
+    Library(u64),
 }
 
 struct Conversation {
@@ -68,7 +79,8 @@ struct Conversation {
     selecting: Cell<bool>,
     window: Cell<bool>,
     queued: Cell<bool>,
-    mounted: Cell<Option<async_channel::Sender<()>>>,
+    mount: RefCell<Option<presenter::Mount>>,
+    opening: Cell<Option<Target>>,
 }
 
 thread_local! {
@@ -102,6 +114,24 @@ fn current(token: u64) -> Option<Rc<Conversation>> {
     })
 }
 
+fn pending(target: Target) -> Option<Rc<Conversation>> {
+    let directory = DesktopWorkspace::conversations()?;
+    LIVE.with_borrow(|m| {
+        m.values()
+            .find(|s| s.opening.get() == Some(target) && directory.owns(s.key))
+            .cloned()
+    })
+}
+
+/// Only the original surface can operate a job while a new one paints.
+pub(crate) fn controls(token: u64, library: bool) -> bool {
+    current(token).is_some_and(|s| s.mount.borrow().is_none() && s.window.get() != library)
+}
+
+pub(crate) fn expanding(token: u64) -> bool {
+    current(token).is_some_and(|s| s.opening.get().is_some())
+}
+
 pub(crate) fn install(cx: &mut App) {
     presenter::install(Some(presenter::Present {
         open: present,
@@ -127,6 +157,9 @@ pub(crate) fn install(cx: &mut App) {
                             .is_some_and(|d| d.owns(key))
                     {
                         LIVE.with_borrow_mut(|m| m.remove(&key));
+                        if let Some(Target::Editor(next)) = session.opening.take() {
+                            overlay::close(next);
+                        }
                         if session.window.get() {
                             overlay::close(session.owner.get());
                         }
@@ -138,17 +171,6 @@ pub(crate) fn install(cx: &mut App) {
                 }
                 Event::Refresh => cx.update(crate::library::refresh),
                 Event::Navigate(route) => cx.update(|cx| crate::shell::show(route, true, cx)),
-                Event::Reveal(key) => cx.update(|cx| {
-                    let Some(session) = LIVE.with_borrow(|m| m.get(&key).cloned()) else {
-                        return;
-                    };
-                    if let Ok(id) = session.id.parse()
-                        && DesktopWorkspace::conversations()
-                            .is_some_and(|d| d.expose(key, crate::english()))
-                    {
-                        crate::library::show_conversation(id, cx);
-                    }
-                }),
                 Event::Project(key) => cx.update(|cx| {
                     let Some(session) = LIVE.with_borrow(|m| m.get(&key).cloned()) else {
                         return;
@@ -190,6 +212,9 @@ impl Conversation {
         if self.window.get() {
             overlay::refresh(self.owner.get());
         }
+        if let Some(Target::Editor(next)) = self.opening.get() {
+            overlay::refresh(next);
+        }
         if !self.queued.replace(true) {
             post(Event::Project(self.key));
         }
@@ -213,8 +238,9 @@ pub(crate) fn new_draft() {
         false,
         Arc::new(Services { session: token, tx }),
         false,
-    ) {
-        post(Event::Reveal(token));
+    ) && let Some(session) = current(token)
+    {
+        session.reveal();
     }
 }
 
@@ -239,6 +265,10 @@ pub(crate) fn leave(id: &str) {
     let Some(session) = current(token) else {
         return;
     };
+    if matches!(session.opening.get(), Some(Target::Library(_))) {
+        session.reject_library();
+        return;
+    }
     if !session.window.get()
         && !session.selecting.get()
         && DesktopWorkspace::conversations().is_some_and(|d| d.can_release(session.key))
@@ -279,7 +309,7 @@ fn present(request: presenter::Request) -> bool {
         return false;
     }
     if let Some(session) = current(token) {
-        session.mounted.set(request.mounted);
+        session.mount.replace(Some(request.mount));
     } else {
         closed(token);
         return false;
@@ -299,16 +329,26 @@ fn clipboard() -> Option<Clipboard> {
     })
 }
 
-/// Do not start a request on launch failure or before a user can see it.
-pub(crate) fn ready(token: u64) {
+/// Called only after GPUI has painted a specific editor or tip.
+pub(crate) fn presented(token: u64, epoch: u64) {
+    if let Some(session) = pending(Target::Editor(token)) {
+        if !session.matches(epoch) || !session.runner.borrow_mut().command("expand", "", || None) {
+            overlay::close(token);
+            return;
+        }
+        session.opening.take();
+        let previous = session.owner.replace(token);
+        session.update();
+        overlay::close(previous);
+        return;
+    }
     let Some(session) = current(token) else {
         return;
     };
-    if let Some(ready) = session.mounted.take()
-        && ready.try_send(()).is_err()
-    {
-        // The requesting preview retired before this frame was accepted.
-        // Release the staged material without starting the conversation.
+    let Some(mount) = session.mount.take() else {
+        return;
+    };
+    if !mount.presented(session.key, epoch) {
         closed(token);
         overlay::close(token);
         return;
@@ -316,6 +356,103 @@ pub(crate) fn ready(token: u64) {
     if session.runner.borrow_mut().start(clipboard) {
         session.update();
     }
+}
+
+impl Conversation {
+    fn matches(&self, epoch: u64) -> bool {
+        self.id.parse().is_ok_and(|id| {
+            DesktopWorkspace::conversations().is_some_and(|d| d.matches_frame(self.key, id, epoch))
+        })
+    }
+
+    fn prepare_library(&self) -> Option<u64> {
+        if self.opening.get().is_some() {
+            return None;
+        }
+        library_closed();
+        let request = overlay::reserve();
+        self.opening.set(Some(Target::Library(request)));
+        Some(request)
+    }
+
+    fn reveal(&self) {
+        if let Some(request) = self.prepare_library()
+            && !platform::show_conversation(request)
+        {
+            self.reject_library();
+        }
+    }
+
+    fn reject_library(&self) {
+        if !matches!(self.opening.get(), Some(Target::Library(_))) {
+            return;
+        }
+        self.opening.take();
+        if self.window.get() {
+            if let Some(directory) = DesktopWorkspace::conversations() {
+                directory.withdraw(self.key);
+            }
+            self.update();
+        } else {
+            closed(self.owner.get());
+        }
+    }
+}
+
+/// Resolve the window request on the owning event loop, after any earlier
+/// close, replacement or workspace change has been applied.
+pub(crate) fn reveal(request: u64) -> Option<uuid::Uuid> {
+    let session = pending(Target::Library(request))?;
+    if !DesktopWorkspace::conversations()?.expose(session.key, crate::english()) {
+        session.reject_library();
+        return None;
+    }
+    session.id.parse().ok()
+}
+
+pub(crate) fn library_closed() {
+    let requests = LIVE.with_borrow(|m| {
+        m.values()
+            .filter(|s| matches!(s.opening.get(), Some(Target::Library(_))))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    for s in requests {
+        s.reject_library();
+    }
+}
+
+pub(crate) fn library_request(id: &str) -> Option<u64> {
+    let session = current(library_token(id)?)?;
+    match session.opening.get()? {
+        Target::Library(request) => Some(request),
+        Target::Editor(_) => None,
+    }
+}
+
+pub(crate) fn library_presented(request: u64, epoch: u64, ready: bool) {
+    let Some(session) = pending(Target::Library(request)) else {
+        return;
+    };
+    if !ready
+        || !session.matches(epoch)
+        || !DesktopWorkspace::library().is_some_and(|library| {
+            library.section() == "conversations"
+                && library
+                    .selection()
+                    .focus
+                    .is_some_and(|id| Ok(id) == session.id.parse())
+        })
+    {
+        session.reject_library();
+        return;
+    }
+    session.opening.take();
+    if session.window.replace(false) {
+        let previous = session.owner.replace(request);
+        overlay::close(previous);
+    }
+    session.update();
 }
 
 fn attach(token: u64, id: String, tip: bool, service: Arc<Services>, window: bool) -> bool {
@@ -334,7 +471,8 @@ fn attach(token: u64, id: String, tip: bool, service: Arc<Services>, window: boo
         runner,
         window: Cell::new(window),
         queued: Cell::new(false),
-        mounted: Cell::default(),
+        mount: RefCell::default(),
+        opening: Cell::default(),
         owner: Cell::new(token),
         selecting: Cell::new(false),
     });
@@ -377,6 +515,12 @@ pub(crate) fn loaded(id: &str, result: directory::Loaded) -> andthen_application
 }
 
 pub(crate) fn view(token: u64) -> Option<View> {
+    if let Some(session) = pending(Target::Editor(token)) {
+        // Project the same job in the editor without changing the source tip.
+        let mut view = session.runner.borrow().view();
+        view.tip = false;
+        return Some(view);
+    }
     let session = current(token)?;
     let view = session.runner.borrow().view();
     Some(view)
@@ -400,10 +544,19 @@ pub(crate) fn allow_close(token: u64) -> bool {
 }
 
 pub(crate) fn closed(token: u64) {
-    let Some(session) = current(token) else {
+    if let Some(session) = pending(Target::Editor(token)) {
+        session.opening.take();
+        session.update();
+        return;
+    }
+    let Some(session) = LIVE.with_borrow(|m| m.values().find(|s| s.owner.get() == token).cloned())
+    else {
         return;
     };
     LIVE.with_borrow_mut(|m| m.remove(&session.key));
+    if let Some(Target::Editor(next)) = session.opening.take() {
+        overlay::close(next);
+    }
     session.runner.borrow_mut().close();
     session.refresh_library();
     directory::abandon(session.key);
@@ -413,6 +566,9 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
     let Some(session) = current(token) else {
         return;
     };
+    if session.mount.borrow().is_some() && op != "close" {
+        return;
+    }
     if id != session.id && !(id.is_empty() && matches!(op, "chat.new" | "close")) {
         return;
     }
@@ -438,24 +594,37 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
             let Some(v) = view(token) else {
                 return;
             };
-            if v.actionable && !value.is_empty() && value == v.output {
-                andthen_application::pins::registry::managed::pin_result(&v.answer);
+            if v.actionable
+                && !value.is_empty()
+                && value == v.output
+                && let Some(turn) = v.frame.turns.last().filter(|t| t.id == value)
+                && let Some(app) = DesktopWorkspace::application()
+                && let Some(input) = andthen_application::ai::chat::selection(
+                    v.frame.epoch,
+                    &v.frame.id,
+                    value,
+                    &turn.answer,
+                    None,
+                )
+                && let Err(error) = app.pin_from_view(input, crate::english())
+            {
+                andthen_application::workspace::jobs::task(async move {
+                    Err(error.message(crate::english()))
+                });
             }
         }
         "editor" | "expand" => {
+            if !session.window.get() || session.opening.get().is_some() {
+                return;
+            }
             if !session.runner.borrow().view().tip {
-                if session.window.replace(false) {
-                    session.owner.set(overlay::reserve());
-                    post(Event::Reveal(session.key));
-                    overlay::close(token);
-                }
+                session.reveal();
                 return;
             }
             let next = overlay::reserve();
-            if overlay::launch(next, true, 492., 540.) {
-                session.owner.set(next);
-                session.runner.borrow_mut().command("expand", "", || None);
-                overlay::close(token);
+            session.opening.set(Some(Target::Editor(next)));
+            if !overlay::launch(next, true, 492., 540.) {
+                closed(next);
             }
         }
         _ => {

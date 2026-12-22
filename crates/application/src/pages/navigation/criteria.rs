@@ -104,7 +104,6 @@ impl Criteria {
             query,
             anchors: vec![],
             target: None,
-            custom: None,
             needle: self.filter.query.trim().to_owned(),
             retained: self.filter.retained,
             status: self.filter.status.clone().unwrap_or_default(),

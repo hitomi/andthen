@@ -74,14 +74,26 @@ impl Layout {
             projection,
         })
     }
-    fn masks(&self, recognition: bool) -> Vec<Rect> {
+    fn max_regions(&self) -> Option<usize> {
         let page = self.canvas.page();
-        let mut regions: Vec<_> = page
+        let marks = page
             .marks
             .iter()
             .filter(|m| matches!(m.shape.tool, MASK | BLUR | MOSAIC))
-            .map(|m| m.stroke().bounds(&m.path))
-            .collect();
+            .count();
+        marks
+            .checked_add(page.masks.len())?
+            .checked_add(self.bounds.len().max(1))
+    }
+    fn masks(&self, recognition: bool) -> Vec<Rect> {
+        let page = self.canvas.page();
+        let mut regions = Vec::with_capacity(self.max_regions().unwrap_or(0));
+        regions.extend(
+            page.marks
+                .iter()
+                .filter(|m| matches!(m.shape.tool, MASK | BLUR | MOSAIC))
+                .map(|m| m.stroke().bounds(&m.path)),
+        );
         let start = regions.len();
         regions.extend_from_slice(&page.masks);
         let labels = regions.len();
@@ -131,11 +143,28 @@ pub fn catalog_labels(bytes: Option<&[u8]>, size: Point, original: Point) -> Opt
 
 /// Bottom-left pixel coordinates in the rendered image.
 pub fn recognition_masks(bytes: Option<&[u8]>, width: u32, height: u32) -> Option<Vec<Rect>> {
+    reserved_masks(bytes, width, height, |_| Some(())).map(|(regions, _)| regions)
+}
+pub(crate) fn reserved_masks<T>(
+    bytes: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    reserve: impl FnOnce(usize) -> Option<T>,
+) -> Option<(Vec<Rect>, T)> {
     let size = Point::new(width.into(), height.into());
     let Some(bytes) = bytes else {
-        return andthen_image_size_valid(size.x, size.y).then(Vec::new);
+        if !andthen_image_size_valid(size.x, size.y) {
+            return None;
+        }
+        return Some((Vec::new(), reserve(0)?));
     };
-    Some(Layout::read(bytes, size, None)?.masks(true))
+    let layout = Layout::read(bytes, size, None)?;
+    let ticket = reserve(
+        layout
+            .max_regions()?
+            .checked_mul(std::mem::size_of::<Rect>())?,
+    )?;
+    Some((layout.masks(true), ticket))
 }
 
 /// A clipboard copy has only normalized mask rectangles, never editable layers.
@@ -146,7 +175,11 @@ pub fn flattened(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     }
     let (w, h) = (f64::from(width), f64::from(height));
     for r in &mut regions {
-        *r = Rect::new(r.x / w, (h - r.top()) / h, r.width / w, r.height / h);
+        *r = crate::input::archive::normalized_mask(
+            Rect::new(r.x, h - r.top(), r.width, r.height),
+            w,
+            h,
+        );
     }
     crate::input::archive::encode_seal(&regions).ok()
 }

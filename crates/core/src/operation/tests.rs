@@ -259,6 +259,36 @@ fn conditional_templates_bind_only_the_selected_representation() {
         None,
     );
     assert_eq!(op.parameters().len(), 1);
+    let offer = op.offer(&picture, &only_text);
+    assert_eq!(offer.status, Parameters(vec!["mode".to_string()]));
+    assert!(offer.plans.is_empty());
+    assert_eq!(
+        op.preflight(&picture, &only_text, &HashMap::new()),
+        Forbidden(Reason::ImageLimit)
+    );
+    for limits in [
+        Capabilities {
+            automatic: true,
+            ..only_text
+        },
+        Capabilities {
+            ai: false,
+            ..only_text
+        },
+        Capabilities {
+            library: false,
+            ..only_text
+        },
+        Capabilities {
+            max_images: None,
+            ..only_text
+        },
+    ] {
+        assert!(!matches!(
+            op.offer(&picture, &limits).status,
+            Parameters(_) | Ready
+        ));
+    }
     let ocr = HashMap::from([("mode".into(), "ocr".into())]);
     assert_eq!(op.preflight(&picture, &only_text, &ocr), Ready);
     let plans = op.plans_with_arguments(&picture, &only_text, &ocr).unwrap();
@@ -733,5 +763,67 @@ fn delivery_uses_ocr_only_when_the_user_selected_that_text() {
             op.plans(&text, &caps).unwrap()[0].uses[0].representation,
             Rep::OcrText
         );
+    }
+}
+
+#[test]
+fn approved_ocr_range_is_the_only_field_considered_by_each_matcher() {
+    use crate::content::Occurrence;
+    let original = image(Origin::Import, Availability::Offline)
+        .select()
+        .with_event(Occurrence {
+            id: Uuid::from_u128(123),
+            reference: reference(2),
+            timestamp_ms: 1,
+            app: Some("hidden".into()),
+            url: Some("https://example.invalid".into()),
+        })
+        .unwrap()
+        .with_member(3)
+        .unwrap()
+        .with_ocr("前甲乙　后", Some(b"protection"))
+        .unwrap();
+    let ocr = original.clone().restrict(Rep::OcrText).unwrap();
+    let child = ocr.clone().fragment(3..9).unwrap().fragment(3..6).unwrap();
+    assert_eq!(child.event(), original.event());
+    assert_eq!(child.member(), Some(3));
+    assert!(child.matches_occurrence(original.occurrence().unwrap()));
+    assert_eq!(child.occurrence().unwrap().app, None);
+    assert_eq!(child.occurrence().unwrap().url, None);
+    assert_eq!(child.text(), Some("乙"));
+    assert_eq!(child.ocr(), Some("乙"));
+    assert!(child.asset().is_none());
+    assert_eq!(child.range(), Some(6..9));
+    assert!(child.matches_ocr(&"aa".repeat(32), Some(b"protection")));
+    assert!(!child.matches_ocr(&"aa".repeat(32), None));
+    assert!(child.clone().fragment(0..4).is_err());
+    let blank = Selection::from(ocr.fragment(9..12).unwrap());
+    let selected = Selection::from(child);
+    for body in ["{{text}}", "{{ocr}}", "{{text}} {{ocr}}"] {
+        let op = Operation::template(reference(1).id(), 1, body, vec![], None);
+        assert_eq!(op.offer(&selected, &caps()).status, Ready);
+        assert!(op.plans(&blank, &caps()).is_err());
+    }
+    for body in ["{{ocr}} {{app}}", "{{ocr}} {{url}}", "{{image}}"] {
+        let op = Operation::template(reference(1).id(), 1, body, vec![], None);
+        assert!(op.plans(&selected, &caps()).is_err());
+    }
+    for shape in [
+        Shape::List(Quantity::One, &[Rep::OcrText]),
+        Shape::Ordered(&[(Role::Primary, Rep::OcrText)]),
+        Shape::Alternatives(&[&[(Role::Primary, Rep::OcrText)]]),
+    ] {
+        let op = Operation::new(
+            OperationId::Native("read"),
+            1,
+            shape,
+            Outputs::Content(Kind::Text, Quantity::One),
+            UsePurpose::Transform,
+        );
+        assert!(
+            op.plans(&Selection::from(original.clone()), &caps())
+                .is_err()
+        );
+        assert_eq!(op.offer(&selected, &caps()).status, Ready);
     }
 }

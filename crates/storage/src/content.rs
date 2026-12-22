@@ -30,7 +30,7 @@ use andthen_core::content::{
     ContentRef, Kind, Occurrence, Origin, Representation, Retention, Role, Selection,
 };
 pub use publish::{Output, Publication};
-pub use query::{Chapter, Hit, Page, Query, Scope, Target};
+pub use query::{Boundary, Chapter, Counts, Group, Hit, HitPage, Page, Query, Scope, Target};
 use serde_json::{Value as Json, json};
 use uuid::Uuid;
 pub use versions::{Input, Revision};
@@ -38,6 +38,21 @@ pub(crate) use versions::{Snapshot, edit_note, rebuild_sources, record, release}
 
 pub(crate) fn key(id: Uuid) -> String {
     id.to_string().to_ascii_uppercase()
+}
+// A rendered use may also carry an OCR field for discovery. Record its
+// revision only when this use actually consumes that field.
+fn used_ocr_revision(item: &andthen_core::content::Selected) -> Option<[u8; 32]> {
+    if item.representation() == Representation::OcrText {
+        item.ocr_revision()
+    } else {
+        None
+    }
+}
+fn read_ocr_revision(row: &mut Row, column: i32) -> Result<Option<[u8; 32]>> {
+    match row.bytes(column)? {
+        [] => Ok(None),
+        bytes => bytes.try_into().map(Some).map_err(|_| VOLUME_STALE),
+    }
 }
 fn parse_uuid(value: &[u8]) -> Result<Uuid> {
     Uuid::try_parse_ascii(value)

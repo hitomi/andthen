@@ -1,5 +1,5 @@
 use super::*;
-use gpui_component::{menu::ShowContextMenu, native_menu::NativeMenu};
+use gpui_component::{ElementExt, menu::ShowContextMenu, native_menu::NativeMenu};
 
 #[derive(Clone, Copy, PartialEq)]
 enum CardOption {
@@ -173,7 +173,57 @@ impl Row {
     }
 }
 
+fn match_label(hit: &andthen_application::pages::Hit) -> String {
+    let field = match hit.field.as_deref() {
+        Some("title") => label("标题", "Title"),
+        Some("text") => label("正文", "Text"),
+        Some("source") => label("来源应用", "Source app"),
+        Some("url") => label("网址", "URL"),
+        Some("ocr") => label("识别文字", "OCR"),
+        Some("comment") => label("备注", "Comment"),
+        Some("filePaths") => label("文件路径", "File path"),
+        Some("tags") => label("标签", "Tag"),
+        Some("searchTerms") => label("关键词", "Keyword"),
+        Some("prompt") => label("提问", "Question"),
+        Some("answer") => label("回答", "Answer"),
+        Some("failure") => label("错误信息", "Error"),
+        Some("model") => label("模型", "Model"),
+        Some("status") => label("状态", "Status"),
+        _ => label("命中", "Match"),
+    };
+    let mut name = field.to_owned();
+    if let Some(range) = &hit.range {
+        name.push_str(&format!(" · {}–{}", range.start, range.end));
+    }
+    name
+}
+
 impl Library {
+    fn match_page(&self, backwards: bool, cx: &mut Context<Self>) {
+        use andthen_application::workspace::DesktopWorkspace;
+        let Some(library) = DesktopWorkspace::library() else {
+            return;
+        };
+        let owner = self.data.focus.clone();
+        cx.spawn(async move |this, cx| {
+            if !library.read_matches(&owner, backwards).await
+                || !DesktopWorkspace::library().is_some_and(|l| std::rc::Rc::ptr_eq(&library, &l))
+            {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.data.focus == owner {
+                    view.data.hits =
+                        andthen_application::pages::delivery::ActiveSource::matches(&library);
+                    view.data.match_status = library.match_status();
+                    view.data.navigation_matches = library.navigation_matches();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn active(&self) -> Option<&Row> {
         self.rows.iter().find(|r| r.id == self.data.focus)
     }
@@ -752,21 +802,82 @@ impl Library {
                 label("打开对话", "Open chat"),
                 id,
             ));
-        } else if item.kind != "recording" {
+        }
+        if item.kind != "draft" {
             if let Some(input) = self.data.input.clone() {
-                bar = bar.child(self.process_button(input, cx));
+                bar = bar.child(
+                    div()
+                        .child(self.process_button(input, cx))
+                        .keep_text_selection("process-note-selection"),
+                );
                 #[cfg(feature = "operation-probe")]
                 {
                     bar = crate::operations::probe::measure(bar, 0, "process");
                 }
             }
-            if !self.data.hits.is_empty() {
+            if self.data.searchable {
+                if self.data.match_status.is_some_and(|(prev, _)| prev) {
+                    bar = bar.child(
+                        Button::new("previous-matches")
+                            .small()
+                            .label(label("上页命中", "Previous matches"))
+                            .on_click(cx.listener(|view, _, _, cx| view.match_page(true, cx))),
+                    );
+                }
+                if self.data.match_status.is_none_or(|(_, more)| more) {
+                    let name = if self.data.match_status.is_none() {
+                        label("展开命中", "Show matches")
+                    } else {
+                        label("下页命中", "Next matches")
+                    };
+                    let next = Button::new("next-matches")
+                        .small()
+                        .label(name)
+                        .on_click(cx.listener(|view, _, _, cx| view.match_page(false, cx)));
+                    #[cfg(feature = "operation-probe")]
+                    let next =
+                        crate::operations::probe::measure(div().child(next), 0, "next-matches");
+                    bar = bar.child(next);
+                }
+            }
+            if !self.data.hits.is_empty() || !self.data.navigation_matches.is_empty() {
                 let mut hits = div()
                     .id("retained-matches")
                     .flex()
                     .gap_1()
                     .max_w(px(220.))
                     .overflow_x_scroll();
+                for (index, hit) in self.data.navigation_matches.iter().cloned().enumerate() {
+                    let Some(turn) = hit.turn else { continue };
+                    let title = format!(
+                        "{} · {} · {}",
+                        label("定位轮次", "Go to turn"),
+                        match_label(&hit),
+                        &turn.simple().to_string()[..8]
+                    );
+                    let target = Button::new(("navigate-hit", index))
+                        .small()
+                        .label(title)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(library) =
+                                andthen_application::workspace::DesktopWorkspace::library()
+                                && library.choose_navigation(&hit)
+                            {
+                                if library.section() == "conversations" {
+                                    view.chat.update(cx, |chat, cx| chat.reveal_match(cx));
+                                } else {
+                                    send("open", &hit.owner.to_string().to_ascii_uppercase(), "")
+                                }
+                            }
+                        }));
+                    #[cfg(feature = "operation-probe")]
+                    let target = crate::operations::probe::measure(
+                        div().child(target),
+                        0,
+                        format!("navigate-hit-{index}"),
+                    );
+                    hits = hits.child(target);
+                }
                 for (index, source) in self.data.hits.iter().cloned().enumerate() {
                     let Some(hit) = source.hit() else { continue };
                     let Some(reference) = hit.reference() else {
@@ -775,7 +886,7 @@ impl Library {
                     let Some(version) = reference.version() else {
                         continue;
                     };
-                    let mut name = format!("{} v{version}", label("命中", "Match"));
+                    let mut name = format!("{} · v{version}", match_label(hit));
                     if let Some(event) = hit.event() {
                         name.push_str(&format!(
                             " · {} #{}",
@@ -803,6 +914,8 @@ impl Library {
                 }
                 bar = bar.child(hits);
             }
+        }
+        if !matches!(item.kind.as_str(), "draft" | "conversation" | "recording") {
             if !item.files && !item.picture {
                 bar = bar.child(strip::render(
                     &self.data.strip,
@@ -1273,7 +1386,10 @@ impl Library {
         }
         if multiple
             || self.active().is_some()
-                && (gallery || (!self.data.player.visible && self.data.section != "conversations"))
+                && (gallery
+                    || self.data.input.is_some()
+                    || self.data.searchable
+                    || (!self.data.player.visible && self.data.section != "conversations"))
         {
             main = main.child(
                 div()

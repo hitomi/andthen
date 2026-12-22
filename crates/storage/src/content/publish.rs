@@ -1,7 +1,7 @@
 use super::{ingest::Resolved, *};
 use crate::{CANCELLED, live::Live};
 use andthen_core::content::{
-    FileRef, Selected,
+    FileRef, Permission, Selected,
     access::{Grant, Purpose},
 };
 use sha2::{Digest, Sha256};
@@ -31,6 +31,9 @@ pub enum Output<'a> {
     },
     Rendered {
         id: Uuid,
+        /// Exact use that supplied the transformed pixels. None designates
+        /// a whole-group result or an independent generation.
+        input: Option<usize>,
         bytes: &'a [u8],
         seal: Option<&'a [u8]>,
     },
@@ -64,6 +67,22 @@ impl Output<'_> {
     }
 }
 impl Publication<'_> {
+    pub(super) fn requires_source(&self) -> bool {
+        // Private uses have no persistent edges, but their live save grants
+        // still constrain the entire batch, including public siblings.
+        self.grant
+            .inputs()
+            .items()
+            .iter()
+            .any(|item| item.requires_grant(Permission::Save))
+    }
+
+    pub(super) fn staged(&self) -> bool {
+        self.outputs
+            .iter()
+            .any(|o| matches!(o, Output::Rendered { .. }))
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.key.is_nil()
             || self.execution.is_nil()
@@ -85,10 +104,16 @@ impl Publication<'_> {
             return Err(INVALID_ARGUMENT);
         }
         let allowed = match self.grant.purpose() {
-            Purpose::Derived => self
-                .outputs
-                .iter()
-                .all(|o| !matches!(o, Output::Note { .. })),
+            Purpose::Derived => self.outputs.iter().all(|o| match o {
+                Output::Note { .. } => false,
+                Output::Rendered {
+                    input: Some(index), ..
+                } => self.grant.inputs().items().get(*index).is_some_and(|item| {
+                    item.representation() == Representation::RenderedImage
+                        && item.reference().version().is_some()
+                }),
+                _ => true,
+            }),
             Purpose::SaveSelected => {
                 self.outputs.len() == self.grant.inputs().items().len()
                     && self
@@ -98,14 +123,17 @@ impl Publication<'_> {
                         .enumerate()
                         .all(|(index, (output, item))| match output {
                             Output::Text { text, .. } => item.text() == Some(*text),
-                            Output::Rendered { bytes, seal, .. } => {
-                                item.session_image().is_some_and(|image| {
-                                    image.pixels.as_ref() == *bytes
-                                        && image.markup.as_deref() == *seal
-                                })
+                            Output::Rendered {
+                                bytes, seal, input, ..
+                            } => {
+                                input.is_none_or(|slot| slot == index)
+                                    && item.session_image().is_some_and(|image| {
+                                        image.pixels.as_ref() == *bytes
+                                            && image.markup.as_deref() == *seal
+                                    })
                             }
                             Output::Image { input, .. } => {
-                                *input == index && item.retention() == Retention::Library
+                                *input == index && item.reference().version().is_some()
                             }
                             Output::Files { files, .. } => item.files() == Some(*files),
                             Output::Video { file, .. } => {
@@ -143,15 +171,20 @@ impl Publication<'_> {
         }
         hash.update((self.operation.len() as u64).to_le_bytes());
         hash.update(self.operation.as_bytes());
+        if self.staged() {
+            hash.update([u8::from(self.requires_source())]);
+        }
         for (position, item) in self.persistent_inputs() {
             let parts = (
                 position,
+                self.grant.inputs().source_position(position),
                 item.reference(),
                 item.event(),
                 item.member(),
                 item.role(),
                 item.representation(),
                 item.range(),
+                used_ocr_revision(item),
             );
             hash.update(serde_json::to_vec(&parts).map_err(|_| INVALID_ARGUMENT)?);
         }
@@ -166,8 +199,14 @@ impl Publication<'_> {
                     hash.update(b"note");
                     text.as_bytes()
                 }
-                Output::Rendered { bytes, seal, .. } => {
+                Output::Rendered {
+                    bytes, seal, input, ..
+                } => {
                     hash.update(b"pixels");
+                    hash.update([u8::from(input.is_some())]);
+                    if let Some(index) = input {
+                        hash.update((index as u64).to_le_bytes());
+                    }
                     hash.update(Sha256::digest(bytes));
                     hash.update([u8::from(seal.is_some())]);
                     seal.unwrap_or_default()
@@ -194,6 +233,18 @@ impl Publication<'_> {
         }
         Ok(hash.finalize().to_vec())
     }
+    /// A save copies its corresponding use. Reusing rendered pixels also
+    /// names one distinct use, while a general transformation uses the set.
+    pub(super) fn output_input(&self, position: usize) -> Option<i64> {
+        match self.outputs[position] {
+            Output::Image { input, .. }
+            | Output::Rendered {
+                input: Some(input), ..
+            } => Some(input as i64),
+            _ if self.grant.purpose() == Purpose::SaveSelected => Some(position as i64),
+            _ => None,
+        }
+    }
     pub(super) fn persistent_inputs(&self) -> impl Iterator<Item = (usize, &Selected)> {
         self.grant
             .inputs()
@@ -215,17 +266,15 @@ impl Live {
             return Err(INVALID_ARGUMENT);
         }
         let fingerprint = publication.fingerprint()?;
-        if publication
-            .outputs
-            .iter()
-            .any(|o| matches!(o, Output::Rendered { .. }))
-        {
+        let cancelled = || cancelled() || !publication.grant.inputs().allows(Permission::Save);
+        if publication.staged() {
             if let Some(receipt) =
                 self.stage_publication(publication, &fingerprint, false, || !cancelled())?
             {
                 return Ok(receipt);
             }
-            return self.resume_publication(publication.key, &cancelled);
+            let owner = publication.requires_source().then(|| self.generation());
+            return self.resume_staged(publication.key, owner, cancelled);
         }
         let images = publication
             .outputs
@@ -278,7 +327,7 @@ impl Catalog<'_> {
             && self
                 .member(reference, event.id, item.member().ok_or(VOLUME_STALE)?)?
                 .as_ref()
-                != Some(event)
+                .is_none_or(|actual| !item.matches_occurrence(actual))
         {
             return Err(VOLUME_STALE);
         }
@@ -296,33 +345,46 @@ impl Catalog<'_> {
                 };
                 if let Some(rich) = item.rich() {
                     let event = item.event().ok_or(VOLUME_STALE)?;
-                    if self.rich_text(reference, event)?.as_deref() != Some(rich) {
+                    if self
+                        .rich_text(reference, event, item.member().ok_or(VOLUME_STALE)?)?
+                        .as_deref()
+                        != Some(rich)
+                    {
                         return Err(VOLUME_STALE);
                     }
                 }
                 Some(raw) == item.text()
             }
             (Kind::Image, Representation::OcrText) => {
-                let text = if frozen {
-                    item.ocr()
-                } else {
-                    actual.ocr.as_deref()
-                }
-                .ok_or(VOLUME_STALE)?;
                 let digest = actual.rendered.as_deref().ok_or(VOLUME_STALE)?;
-                item.ocr_revision()
-                    == Some(andthen_core::content::ocr_revision(
-                        reference,
-                        digest,
-                        text,
-                        actual.markup.as_deref(),
-                    ))
+                if frozen {
+                    item.matches_ocr(digest, actual.markup.as_deref())
+                } else {
+                    let text = actual.ocr.as_deref().ok_or(VOLUME_STALE)?;
+                    let allowed = match item.range() {
+                        Some(range) => text.get(range).ok_or(VOLUME_STALE)?,
+                        None => text,
+                    };
+                    item.text() == Some(allowed)
+                        && item.ocr_revision()
+                            == Some(andthen_core::content::ocr_revision(
+                                reference,
+                                digest,
+                                text,
+                                actual.markup.as_deref(),
+                            ))
+                }
             }
             (Kind::Image, Representation::RenderedImage) => item
                 .asset()
                 .is_some_and(|a| Some(&a.digest) == actual.rendered.as_ref()),
-            (Kind::Files, Representation::Files) => {
-                let frozen = self.file_refs(reference, item.event())?;
+            (Kind::Files, Representation::Files | Representation::Video) => {
+                let frozen = self.file_refs(reference, item.event(), item.member())?;
+                if item.representation() == Representation::Video
+                    && !matches!(frozen.as_slice(), [file] if file.revision.is_some())
+                {
+                    return Err(VOLUME_STALE);
+                }
                 item.files().is_some_and(|files| {
                     files
                         .iter()
@@ -358,8 +420,6 @@ impl Catalog<'_> {
     }
 
     pub(crate) fn start_execution(&self, plan: &Publication<'_>, fingerprint: &[u8]) -> Result<()> {
-        let db = self.0;
-        let execution = key(plan.execution);
         self.reserve_execution(
             plan.execution,
             plan.key,
@@ -368,19 +428,49 @@ impl Catalog<'_> {
             plan.time,
             fingerprint,
         )?;
-        // Validate and insert every input before creating any output to rule
-        // out both self-links and links to another output of this execution.
-        for (position, item) in plan.persistent_inputs() {
-            self.validate_frozen_input(item)?;
+        self.record_inputs(plan, false)
+    }
+
+    // Use the same validation and ordered fields both before a cross-volume
+    // write and inside a single writer transaction.
+    pub(super) fn record_inputs(&self, plan: &Publication<'_>, staged: bool) -> Result<()> {
+        let (owner, sql) = if staged {
+            (key(plan.key), c"INSERT INTO commit_dependencies(publication,position,item,version,occurrence,role,representation,start,end,member,source_position,ocr_revision)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(publication,position) DO NOTHING")
+        } else {
+            (key(plan.execution), c"INSERT INTO inputs(execution,position,item,version,occurrence,role,representation,start,end,member,source_position,ocr_revision)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+        };
+        for (position, item) in plan.grant.inputs().items().iter().enumerate() {
+            if item.reference().version().is_some() {
+                self.validate_frozen_input(item)?;
+            }
+            if item.retention() != Retention::Library {
+                continue;
+            }
+            let source = plan.grant.inputs().source_position(position);
             let range = item.range();
             let event = item.event().map(key);
             let r = item.reference();
-            db.run(c"INSERT INTO inputs(execution,position,item,version,occurrence,role,representation,start,end,member)
-                VALUES(?,?,?,?,?,?,?,?,?,?)",
-                &[Text(&execution),Integer(position as i64),Text(&key(r.id())),Integer(r.version().ok_or(INVALID_ARGUMENT)? as i64),
-                event.as_deref().map_or(Null,Text),Text(&code(json!(item.role()))?),Text(&code(json!(item.representation()))?),
-                range.as_ref().map_or(Null,|r|Integer(r.start as i64)),range.map_or(Null,|r|Integer(r.end as i64)),item.member().map_or(Null,|m|Integer(m as i64))])?;
-            if db.changes() != 1 {
+            let revision = used_ocr_revision(item);
+            self.0.run(
+                sql,
+                &[
+                    Text(&owner),
+                    Integer(position as i64),
+                    Text(&key(r.id())),
+                    Integer(r.version().ok_or(INVALID_ARGUMENT)? as i64),
+                    event.as_deref().map_or(Null, Text),
+                    Text(&code(json!(item.role()))?),
+                    Text(&code(json!(item.representation()))?),
+                    range.as_ref().map_or(Null, |r| Integer(r.start as i64)),
+                    range.map_or(Null, |r| Integer(r.end as i64)),
+                    item.member().map_or(Null, |m| Integer(m as i64)),
+                    Integer(source.try_into().map_err(|_| INVALID_ARGUMENT)?),
+                    revision.as_ref().map_or(Null, |r| Blob(r)),
+                ],
+            )?;
+            if !staged && self.0.changes() != 1 {
                 return Err(VOLUME_STALE);
             }
         }
@@ -431,10 +521,11 @@ impl Catalog<'_> {
         inputs: &[Selected],
         input: usize,
         seal: Option<&[u8]>,
+        transformed: bool,
     ) -> Result<String> {
         let selected = inputs.get(input).ok_or(INVALID_ARGUMENT)?;
         if selected.representation() != Representation::RenderedImage
-            || selected.retention() != Retention::Library
+            || selected.reference().version().is_none()
         {
             return Err(INVALID_ARGUMENT);
         }
@@ -445,7 +536,7 @@ impl Catalog<'_> {
         if source.kind != Kind::Image || selected.asset().is_none_or(|a| a.digest != rendered) {
             return Err(VOLUME_STALE);
         }
-        if source.markup.is_some() != seal.is_some() {
+        if (source.markup.is_some() || !transformed) && source.markup.is_some() != seal.is_some() {
             return Err(INVALID_ARGUMENT);
         }
         Ok(rendered)
@@ -455,6 +546,7 @@ impl Catalog<'_> {
         &self,
         execution: &str,
         position: usize,
+        input_position: Option<i64>,
         inputs: &[Selected],
         output: Output<'_>,
         time: f64,
@@ -467,7 +559,7 @@ impl Catalog<'_> {
             Output::Text { text, .. } | Output::Note { text, .. } => Resolved::Text(text),
             Output::Rendered { bytes, seal, .. } => Resolved::Image {
                 digest: crate::media::hex(&Sha256::digest(bytes)),
-                seal,
+                seal: seal.filter(|bytes| !bytes.is_empty()),
             },
             Output::Files { files, .. } => {
                 for file in files {
@@ -483,7 +575,7 @@ impl Catalog<'_> {
             }
             Output::Video { file, .. } => Resolved::Video(file),
             Output::Image { input, seal, .. } => Resolved::Image {
-                digest: self.rendered_input(inputs, input, seal)?,
+                digest: self.rendered_input(inputs, input, seal, false)?,
                 seal: seal.filter(|bytes| !bytes.is_empty()),
             },
         };
@@ -495,8 +587,8 @@ impl Catalog<'_> {
             matches!(output, Output::Note { .. }),
         )?;
         db.run(
-            c"INSERT INTO outputs(execution,position,item,version) VALUES(?,?,?,1)",
-            &[Text(execution), Integer(position as i64), Text(&id)],
+            c"INSERT INTO outputs(execution,position,item,version,input_position) VALUES(?,?,?,1,?)",
+            &[Text(execution), Integer(position as i64), Text(&id),input_position.map_or(Null,Integer)],
         )?;
         if db.changes() != 1 {
             return Err(VOLUME_STALE);
@@ -531,6 +623,7 @@ impl Catalog<'_> {
             let reference = self.publish_output(
                 &execution,
                 position,
+                plan.output_input(position),
                 plan.grant.inputs().items(),
                 *output,
                 plan.time,

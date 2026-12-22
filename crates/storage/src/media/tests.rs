@@ -63,6 +63,39 @@ fn chunked_image_round_trip_dedup_and_seal_at_original_limit() {
 }
 
 #[test]
+fn image_discovery_checks_the_receipt_without_streaming_pixels() {
+    use andthen_core::content::Availability;
+
+    let (root, db) = Root::catalog();
+    let digest = db.put_image(&root.0, b"original", 100_000, 1.).unwrap();
+    let path = root.0.join("Images-0001.sqlite");
+    let away = root.0.join("archive.sqlite");
+    let status = || db.image_status(&root.0, &digest);
+    assert_eq!(
+        db.image_status(&root.0, &"00".repeat(32)),
+        Ok(Availability::Missing)
+    );
+    assert_eq!(status(), Ok(Availability::Ready));
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(status(), Ok(Availability::Offline));
+    fs::rename(&away, &path).unwrap();
+    let edit = |sql: &std::ffi::CStr| {
+        let file = Connection::open(&path, File::Volume, Mode::Write).unwrap();
+        file.0.run(sql, &[]).unwrap();
+    };
+    // A matching receipt permits discovery. Every pixel consumer still
+    // rejects this copy because the bytes have changed under the digest.
+    edit(c"UPDATE chunks SET bytes=zeroblob(8)");
+    assert_eq!(status(), Ok(Availability::Ready));
+    assert_eq!(db.original_available(&root.0, &digest), Ok(false));
+    assert_eq!(db.image(&root.0, &digest), Err(DAMAGED_IMAGE));
+    edit(c"UPDATE images SET size=0");
+    assert_eq!(status(), Ok(Availability::Unreadable));
+    edit(c"UPDATE manifest SET id='00000000-0000-0000-0000-000000000000'");
+    assert_eq!(status(), Ok(Availability::Replaced));
+}
+
+#[test]
 fn offline_then_new_copy_falls_back_to_reconnected_original() {
     let (root, db) = Root::catalog();
     let bytes = b"original";

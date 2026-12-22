@@ -87,7 +87,7 @@ fn retry(pipeline: &Rc<Tasks>, id: ExecutionId) -> Result<Subscription, Error> {
     let item = pipeline
         .pending()
         .into_iter()
-        .find(|item| item.kind() == PendingKind::Save(id))
+        .find(|item| item.execution() == Some(id))
         .ok_or(Error::Stale)?;
     pipeline.retry(item)?.ok_or(Error::Invalid)
 }
@@ -432,12 +432,7 @@ fn only_confirmed_failure_can_be_retried_and_missing_receipt_is_not_resent() {
             .prepare(0)
             .unwrap();
         drop(started.dispatch(|_, _| ((), Outcome::Sent)).unwrap());
-        assert!(
-            pipeline
-                .pending()
-                .iter()
-                .any(|item| item.kind() == PendingKind::Receipt)
-        );
+        assert!(pipeline.pending().iter().any(|item| item.is_receipt()));
         (reference(&input), interrupted)
     };
     for _ in 0..2 {

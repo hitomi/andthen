@@ -17,6 +17,7 @@ unicode-segmentation = "1"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+png = "0.18"
 qrcodegen = "=1.8.0"
 andthen-core = { path = "../core" }
 andthen-storage = { path = "../storage" }

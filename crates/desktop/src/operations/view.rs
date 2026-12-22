@@ -62,7 +62,7 @@ fn role(value: andthen_application::content::Role) -> &'static str {
     }
 }
 
-fn reason(reason: Reason) -> &'static str {
+pub(super) fn reason(reason: Reason) -> &'static str {
     use Reason::*;
     match reason {
         Disabled => label("操作未启用", "Action disabled"),
@@ -358,6 +358,7 @@ impl Panel {
                 {
                     let key = field.key.clone();
                     let options = field.options.clone();
+                    let tasks = self.tasks.clone();
                     let weak = cx.weak_entity();
                     button
                         .dropdown_caret(true)
@@ -365,18 +366,30 @@ impl Panel {
                             for value in &options {
                                 let (weak, choice, key, value) =
                                     (weak.clone(), choice.clone(), key.clone(), value.clone());
-                                menu = menu.item(PopupMenuItem::new(value.clone()).on_click(
-                                    move |_, _, cx| {
-                                        let _ = weak.update(cx, |panel, cx| {
-                                            panel.submit(
-                                                revision,
-                                                &choice,
-                                                HashMap::from([(key.clone(), value.clone())]),
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ));
+                                let status = tasks.preflight_choice(
+                                    &choice,
+                                    &HashMap::from([(key.clone(), value.clone())]),
+                                );
+                                let item = match status {
+                                    Status::Ready => PopupMenuItem::new(value.clone()),
+                                    Status::Unavailable(why) | Status::Forbidden(why) => {
+                                        PopupMenuItem::new(format!("{value} · {}", reason(why)))
+                                            .disabled(true)
+                                    }
+                                    Status::Parameters(_) => {
+                                        PopupMenuItem::new(value.clone()).disabled(true)
+                                    }
+                                };
+                                menu = menu.item(item.on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |panel, cx| {
+                                        panel.submit(
+                                            revision,
+                                            &choice,
+                                            HashMap::from([(key.clone(), value.clone())]),
+                                            cx,
+                                        );
+                                    });
+                                }));
                             }
                             menu
                         })
@@ -661,6 +674,12 @@ impl Render for Panel {
             div().child(form.clone())
         } else {
             match &self.page {
+                Page::Reread(_) => div().child(
+                    Button::new("reread-import")
+                        .small()
+                        .label(label("重新读取已保存内容", "Read saved content again"))
+                        .on_click(cx.listener(|panel, _, window, cx| panel.reread(window, cx))),
+                ),
                 Page::Reading if self.issue.is_some() => div(),
                 Page::Reading => div().child(Spinner::new()),
                 Page::Pending => self.pending(cx),
@@ -677,7 +696,7 @@ impl Render for Panel {
             d.on_children_prepainted(move |bounds, window, _| {
                 if !bounds.is_empty() {
                     let weak = weak.clone();
-                    window.on_next_frame(move |window, cx| {
+                    crate::overlay::after_content(window, move |window, cx| {
                         let _ = weak.update(cx, |panel, cx| panel.mounted(revision, window, cx));
                     });
                     window.refresh();

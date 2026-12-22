@@ -24,7 +24,7 @@ type Controls = HashMap<(WindowId, String), (AnyWindowHandle, Point<Pixels>)>;
 thread_local! {
     static BUTTONS: RefCell<Controls> = RefCell::default();
 }
-fn record(window: &Window, key: &str, rect: &Bounds<Pixels>) {
+pub(crate) fn record(window: &Window, key: &str, rect: &Bounds<Pixels>) {
     let handle = window.window_handle();
     BUTTONS.with_borrow_mut(|buttons| {
         buttons.insert((handle.window_id(), key.into()), (handle, rect.center()))
@@ -67,7 +67,7 @@ pub(crate) fn measure(body: Div, index: usize, key: impl Into<String>) -> Div {
     })
 }
 
-async fn wait<T>(cx: &AsyncApp, stage: &str, mut value: impl FnMut() -> Option<T>) -> T {
+pub(crate) async fn wait<T>(cx: &AsyncApp, stage: &str, mut value: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         if let Some(result) = value() {
@@ -117,6 +117,8 @@ async fn clicks(cx: &AsyncApp, window: AnyWindowHandle, key: &str, count: usize)
             || matches!(
                 key,
                 "process"
+                    | "next-matches"
+                    | "navigate-hit-0"
                     | "pending"
                     | "back"
                     | "cancel"
@@ -124,6 +126,8 @@ async fn clicks(cx: &AsyncApp, window: AnyWindowHandle, key: &str, count: usize)
                     | "process-quick"
                     | "strip-0"
                     | "quick-strip-0"
+                    | "choose-script"
+                    | "expand-script"
             )
         {
             break;
@@ -255,9 +259,154 @@ async fn outputs(cx: &AsyncApp, window: AnyWindowHandle, expected: &[&str]) {
     .await;
 }
 
-fn project(cx: &mut AsyncApp, failed: bool) {
+pub(crate) fn project(cx: &mut AsyncApp, failed: bool) {
     assert!(!failed, "library query failed");
     library::projection::deliver(cx, false, false, |_| {}, |_| {});
+}
+
+fn drag_reply(cx: &AsyncApp, window: AnyWindowHandle, start: Point<Pixels>, end: Point<Pixels>) {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, w, cx| {
+                w.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        pressed_button: Some(MouseButton::Left),
+                        position: end,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+                w.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: end,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+            })
+            .unwrap()
+    });
+}
+
+// Pointer distances are in points. Read back the actual highlighted source
+// range after every gesture, since fallback font metrics vary by display.
+
+pub(crate) async fn process_answer_fragment(cx: &AsyncApp) {
+    let window = cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()).unwrap());
+    let start = button_position(cx, window, "reply-start").await;
+    let range =
+        || cx.update(|cx| shell::with_library(cx, |lib, _, cx| lib.reply_range(cx)).flatten());
+    // Use actual hit testing. Font metrics vary by device and scale factor.
+    for width in (14..42).step_by(2) {
+        drag_reply(
+            cx,
+            window,
+            start,
+            point(start.x + px(width as f32), start.y),
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(18))
+            .await;
+        if range() == Some(0..3) {
+            break;
+        }
+    }
+    assert_eq!(range(), Some(0..3));
+    click(cx, window, "reply-process").await;
+    let result = scenarios::target(cx, 1).await;
+    let source = color::input(cx, result, 1).await;
+    assert_eq!(source.single().unwrap().range(), Some(0..3));
+    click(cx, result, "native.removeEmptyLines").await;
+    outputs(cx, result, &["don"]).await;
+    color::close_result(cx, result).await;
+    eprintln!("GPUI AI selected reply fragment passed");
+}
+
+/// A question-only group has no processable input. Its own controls must
+/// still expose subsequent matches and reveal the chosen turn in the chat.
+pub(crate) async fn navigate_prompts(cx: &AsyncApp, id: Uuid, prompt: &str) {
+    use andthen_application::{
+        BrowserCommand, BrowserEffect, Command, pages::delivery::ActiveSource,
+    };
+    let library = DesktopWorkspace::library().unwrap();
+    library.visit(Section::Conversations, Some(id));
+    library.reset_filter();
+    let search = BrowserCommand::parse(Command {
+        op: "search",
+        id: "conversations",
+        value: "a7",
+    })
+    .unwrap();
+    assert!(matches!(
+        search.resolve_library(library.browser_context(None), &library),
+        Some(BrowserEffect::ReloadFilter)
+    ));
+    library::projection::request(Mode::Refresh, false, cx, project);
+    let handle = wait(cx, "question-only search", || {
+        let card = library.active_card()?;
+        if library.page_status().0
+            || card.key != *id.as_bytes()
+            || library.navigation_matches().is_empty()
+        {
+            return None;
+        }
+        crate::conversation::library_frame(&card.id)?;
+        cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()))
+    })
+    .await;
+    cx.update(|cx| handle.update(cx, |_, w, _| w.activate_window()).unwrap());
+    wait(cx, "question search window active", || {
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, w, _| {
+                    (w.is_visible() && w.is_window_active()).then_some(())
+                })
+                .ok()
+                .flatten()
+        })
+    })
+    .await;
+    assert!(ActiveSource::matches(&library).is_empty());
+    for boundaries in [(false, true), (true, false)] {
+        click(cx, handle, "next-matches").await;
+        wait(cx, "question match page", || {
+            (library.match_status() == Some(boundaries)).then_some(())
+        })
+        .await;
+    }
+    let hits = library.navigation_matches();
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.field.as_deref(), Some("prompt"));
+    assert_eq!(&prompt[hit.range.clone().unwrap()], "Ａ７");
+    click(cx, handle, "navigate-hit-0").await;
+    wait(cx, "selected question drawn", || {
+        cx.update(|cx| {
+            shell::with_library(cx, |view, _, cx| view.shows_match(hit, cx))?.then_some(())
+        })
+    })
+    .await;
+    assert!(ActiveSource::matches(&library).is_empty());
+    assert_eq!(library.navigation_hit(id).as_ref(), Some(hit));
+    let owner = crate::conversation::library_token(&library.active_card().unwrap().id).unwrap();
+    crate::conversation::closed(owner);
+    cx.update(|cx| handle.update(cx, |_, w, _| w.remove_window()).unwrap());
+    eprintln!("GPUI question-only match navigation passed");
 }
 
 async fn run(
@@ -329,9 +478,9 @@ async fn run(
                 1,
                 ("加后缀", "Append suffix"),
                 Quantity::One,
-                |text| {
+                |text, cx| {
                     CALLS.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![format!("{text}!")])
+                    Ok(vec![cx.text(format!("{text}!"))?])
                 },
             )
             .unwrap(),
@@ -398,7 +547,7 @@ async fn run(
                     1,
                     ("待存期间处理", "Continue during save"),
                     Quantity::One,
-                    |text| {
+                    |text, cx| {
                         HELD.store(1, Ordering::Release);
                         let deadline = Instant::now() + Duration::from_secs(20);
                         while HELD.load(Ordering::Acquire) != 2 {
@@ -407,7 +556,7 @@ async fn run(
                             }
                             std::thread::park_timeout(Duration::from_millis(8));
                         }
-                        Ok(vec![format!("{text}?")])
+                        Ok(vec![cx.text(format!("{text}?"))?])
                     },
                 )
                 .unwrap(),
@@ -470,7 +619,7 @@ async fn run(
                 1,
                 ("无命中", "No matches"),
                 Quantity::ZeroOrMore,
-                |_| Ok(Vec::new()),
+                |_, _| Ok(Vec::new()),
             )
             .unwrap(),
         )
@@ -484,8 +633,21 @@ async fn run(
     let history = color::exercise(cx, window, &board, script).await;
     let print = stencil::exercise(cx, window, &board, script).await;
     board.stop();
+    script_handoff(cx).await;
     cx.update(|cx| window.update(cx, |_, w, _| w.remove_window()).unwrap());
     (lineage, history, print)
+}
+
+async fn after_library_close(cx: &AsyncApp) {
+    // Closing the last library changes macOS activation policy.
+    // A subsequent user gesture arrives in a new event-loop turn.
+    wait(cx, "unmounted library", || {
+        shell::library_window().is_none().then_some(())
+    })
+    .await;
+    cx.background_executor()
+        .timer(Duration::from_millis(180))
+        .await;
 }
 
 pub fn exercise_operations(worker: std::path::PathBuf) {
@@ -520,6 +682,7 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
             db.set_preference("followUps", "toolbar", &toolbar)
         })
         .unwrap();
+    let chat = crate::conversation::probe::install(&catalog.library);
     let mut session = Session::attach(catalog, profile).unwrap();
     let file = root.join("synthetic.txt");
     fs::write(&file, "first\n第二项\nlast").unwrap();
@@ -540,19 +703,30 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
                 .unwrap();
             let id = input.single().unwrap().reference().id();
             let (lineage, history, print) = run(cx, &root, id, script).await;
-            let previous = std::sync::Arc::downgrade(&session.application().store().unwrap());
+            after_library_close(cx).await;
+            chat.exercise(cx).await;
+            after_library_close(cx).await;
+            let previous = session.application().store().unwrap();
             drop(session);
-            // The library client and final window callbacks release their
-            // reader leases asynchronously. Never race the old writer.
+            // Hold the last owner until the client and all view leases retire.
+            // A weak count can reach zero before SQLite finishes closing.
             wait(cx, "previous library client shutdown", || {
-                (previous.strong_count() == 0).then_some(())
+                (std::sync::Arc::strong_count(&previous) == 1).then_some(())
             })
             .await;
             let path = root.join("library");
             cx.background_executor()
-                .spawn(async move { lineage.reopen(&path) })
+                .spawn(async move {
+                    drop(
+                        std::sync::Arc::try_unwrap(previous)
+                            .ok()
+                            .expect("last writer"),
+                    );
+                    lineage.reopen(&path)
+                })
                 .await;
             let reopened = history.reopen(cx, &root, worker, script).await;
+            after_library_close(cx).await;
             print.reopen(cx, script).await;
             drop(reopened);
             wait(cx, "workspace cleanup", || fs::remove_dir_all(&root).ok()).await;
@@ -561,4 +735,159 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
         })
         .detach();
     });
+}
+
+/// Select the only legal branch in a real choice menu. The attached model is
+/// text-only. A disabled default image must not disable the whole control.
+pub(crate) async fn choose_ocr(cx: &AsyncApp, template: Uuid) {
+    use andthen_application::content::{
+        Origin,
+        access::{Intent, Policy},
+    };
+    use andthen_application::operations::OperationId;
+    let app = DesktopWorkspace::application().unwrap();
+    let reader = app.tasks.reader().unwrap();
+    let store = app.store().unwrap();
+    let input = cx
+        .background_executor()
+        .spawn(async move {
+            let policy = Policy {
+                authorized: true,
+                same_library: true,
+                current: true,
+                ..Default::default()
+            };
+            let andthen_application::input::monitor::NativeSnapshot::Image { data, masks, .. } =
+                devices::picture()
+            else {
+                unreachable!()
+            };
+            let input = reader
+                .begin(Origin::Import, Intent::Confirm, policy)
+                .unwrap()
+                .image(
+                    policy,
+                    data.as_slice().into(),
+                    masks.clone().map(Into::into),
+                )
+                .unwrap();
+            let reference = input.single().unwrap().reference();
+            let id = reference.id().to_string().to_uppercase();
+            store
+                .publish_record(false, |repo| {
+                    let body = repo.body(&id)?.unwrap();
+                    let mut doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    doc["ocr"] = "visible-ocr-only".into();
+                    repo.write_recognition(
+                        &id,
+                        &body,
+                        masks.as_deref(),
+                        &serde_json::to_vec(&doc).unwrap(),
+                    )
+                })
+                .unwrap();
+            reader.select(reference, None, None).unwrap()
+        })
+        .await;
+    assert_eq!(input.single().unwrap().ocr(), Some("visible-ocr-only"));
+    let key = OperationId::Template(template);
+    let choice = app
+        .tasks
+        .menu(&input)
+        .into_iter()
+        .find(|c| c.offer.id == key)
+        .unwrap();
+    assert!(choice.can_configure());
+    assert_ne!(
+        app.tasks.preflight_choice(&choice, &HashMap::new()),
+        Status::Ready
+    );
+    assert_eq!(
+        app.tasks
+            .preflight_choice(&choice, &HashMap::from([("mode".into(), "ocr".into())])),
+        Status::Ready
+    );
+    let (ready, ack) = async_channel::bounded(1);
+    cx.update(|cx| {
+        super::open_selection(
+            input,
+            || true,
+            move || {
+                ready.try_send(()).unwrap();
+            },
+            cx,
+        )
+    });
+    wait(cx, "conditional image mounted", || ack.try_recv().ok()).await;
+    let handle = super::window::current().unwrap().0;
+    let focused = || cx.update(|cx| handle.update(cx, |_, w, cx| w.focused(cx)).unwrap());
+    let before = focused();
+    click(cx, handle, &key.key()).await;
+    wait(cx, "conditional dropdown open", || {
+        (focused() != before).then_some(())
+    })
+    .await;
+    for key in ["up", "enter"] {
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, win, cx| {
+                    win.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap()
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(40))
+            .await;
+    }
+}
+
+async fn script_handoff(cx: &AsyncApp) {
+    use crate::{assistant::Assistant, overlay};
+    use andthen_application::{content::Origin, editor::pad};
+    let app = DesktopWorkspace::application().unwrap();
+    let source = app.tasks.temporary("one tip", Origin::Selection);
+    let open = || app.open_script(source.clone());
+    assert!(!overlay::discard_launch(false, open));
+    assert!(!pad::has_windows());
+    assert!(overlay::discard_launch(true, open));
+    assert!(!pad::has_windows());
+    assert!(open());
+    let (tip, window) = wait(cx, "script picker", || overlay::probe_script(false)).await;
+    let frame = |owner| {
+        cx.update(|cx| {
+            let view = overlay::probe_view::<Assistant>(owner, cx)?;
+            let (id, revision, answer) = view.read(cx).probe_script();
+            Some((id.to_owned(), revision.to_owned(), answer.to_owned()))
+        })
+    };
+    assert!(frame(tip).unwrap().1.is_empty());
+    click(cx, window, "choose-script").await;
+    let result = wait(cx, "script reply", || {
+        frame(tip).filter(|v| v.2 == "[one tip]")
+    })
+    .await;
+    assert!(!result.1.is_empty());
+    overlay::discard_launch(true, || {
+        crate::script::command(tip, "expand", &result.0, "{}")
+    });
+    assert_eq!(frame(tip), Some(result.clone()));
+    click(cx, window, "expand-script").await;
+    let editor = wait(cx, "script expanded with the same result", || {
+        let (owner, _) = overlay::probe_script(true)?;
+        (overlay::probe_script(false).is_none() && frame(owner) == Some(result.clone()))
+            .then_some(owner)
+    })
+    .await;
+    assert!(pad::dispatch(tip, &result.0, "close", "").is_none());
+    assert_eq!(frame(editor), Some(result));
+    overlay::close(editor);
+    wait(cx, "script release", || (!pad::has_windows()).then_some(())).await;
+    eprintln!("GPUI script handoff passed");
 }

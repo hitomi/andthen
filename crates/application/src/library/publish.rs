@@ -87,7 +87,7 @@ impl Save {
                     budget.image(frame.pixels.len())?;
                     let seal = media::checked_seal(&frame.pixels, frame.markup.as_deref())?;
                     Produced::Image {
-                        input: Some(index),
+                        input: crate::operations::processors::PixelSource::Reuse(index),
                         pixels: frame.pixels,
                         seal,
                     }
@@ -178,7 +178,7 @@ impl Save {
                     }
                     Produced::Text(text) => Output::Text { id, text },
                     Produced::Image {
-                        input: Some(input),
+                        input: crate::operations::processors::PixelSource::Reuse(input),
                         seal,
                         ..
                     } if self
@@ -186,7 +186,7 @@ impl Save {
                         .inputs()
                         .items()
                         .get(*input)
-                        .is_some_and(|s| s.retention() == Retention::Library) =>
+                        .is_some_and(|s| s.reference().version().is_some()) =>
                     {
                         Output::Image {
                             id,
@@ -194,11 +194,24 @@ impl Save {
                             seal: seal.as_deref(),
                         }
                     }
-                    Produced::Image { pixels, seal, .. } => Output::Rendered {
-                        id,
-                        bytes: pixels,
-                        seal: seal.as_deref(),
-                    },
+                    Produced::Image {
+                        input,
+                        pixels,
+                        seal,
+                    } => {
+                        let source = match input {
+                            crate::operations::processors::PixelSource::Transform(index) => {
+                                Some(*index)
+                            }
+                            _ => None,
+                        };
+                        Output::Rendered {
+                            id,
+                            input: source,
+                            bytes: pixels,
+                            seal: seal.as_deref().or_else(|| source.map(|_| &[][..])),
+                        }
+                    }
                     Produced::Files { files, .. } => Output::Files { id, files },
                     Produced::Video { file, .. } => Output::Video { id, file },
                 })
@@ -227,7 +240,8 @@ impl Save {
         if let Some(s) = self.resolve(&run.live, &run.content)? {
             return Ok(s);
         }
-        if !run.writes.valid() {
+        let authorized = || run.writes.valid() && self.inputs().allows(Permission::Save);
+        if !authorized() {
             return Err(Error::Denied);
         }
         run.content.frozen(&run.live, self.grant.inputs())?;
@@ -242,6 +256,15 @@ impl Save {
             time: self.time,
             frame_seconds: self.frame_seconds,
         };
+        #[cfg(test)]
+        if self.grant.purpose() == Purpose::SaveNote
+            && run
+                .content
+                .fail_notes
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::Storage(-13));
+        }
         run.live
             .authorize_batch(&publication, run.attempt > 1, || run.writes.valid())?;
         let receipt = run
@@ -256,7 +279,7 @@ impl Save {
                 if let Some(s) = self.resolve(&run.live, &run.content)? {
                     return Ok(s);
                 }
-                if !run.writes.valid() {
+                if !authorized() {
                     return Err(Error::Denied);
                 }
                 Err(Error::Storage(code))

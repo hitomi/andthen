@@ -38,9 +38,7 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
         let pipeline = &app.tasks;
         let reader = pipeline.reader().unwrap();
         let pixels = qr::Artwork::encode("base", 256).unwrap().into_png();
-        let markup=br#"<plist version="1.0"><dict><key>version</key><integer>1</integer><key>marks</key><array/>
-        <key>sealedMasks</key><array><array><array><real>0.25</real><real>0.0625</real></array>
-        <array><real>0.25</real><real>0.125</real></array></array></array></dict></plist>"#;
+        let markup = MASK;
         assert!(
             reader
                 .temporary_image(
@@ -53,24 +51,7 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
         let source = reader
             .temporary_image(pixels, Some(markup[..].into()), Origin::Import)
             .unwrap();
-        pipeline
-            .register_transform(
-                Definition::ordered(
-                    "safeTop",
-                    1,
-                    ("裁剪", "Crop"),
-                    &[(Role::Primary, Representation::RenderedImage)],
-                    &[Kind::Image],
-                    |values| {
-                        let [Operand::RenderedImage(image)] = values else {
-                            return Err(Error::Invalid);
-                        };
-                        Ok(vec![image.crop(32, 0, 160, 128)?])
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        register_crop(pipeline);
         let image = finish(
             pipeline,
             invoke(pipeline, &source, OperationId::Native("safeTop")),
@@ -221,4 +202,140 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
         text(&finish(pipeline, invoke(pipeline, &output, script))),
         "worker:visible"
     );
+}
+
+const MASK: &[u8] =
+    br#"<plist version="1.0"><dict><key>version</key><integer>1</integer><key>marks</key><array/>
+        <key>sealedMasks</key><array><array><array><real>0.25</real><real>0.0625</real></array>
+        <array><real>0.25</real><real>0.125</real></array></array></array></dict></plist>"#;
+
+fn register_crop(pipeline: &Tasks) {
+    pipeline
+        .register_transform(
+            Definition::ordered(
+                "safeTop",
+                1,
+                ("裁剪", "Crop"),
+                &[(Role::Primary, Representation::RenderedImage)],
+                &[Kind::Image],
+                |values, _| {
+                    let image = values[0].image()?;
+                    Ok(vec![image.crop(32, 0, 160, 128)?])
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn screenshot_crops_to_gray_runs_worker_and_reedits_only_the_new_code() {
+    let root = Library::fresh();
+    let app = root.open(false);
+    let pipeline = &app.tasks;
+    let reader = pipeline.reader().unwrap();
+    let colored =
+        image::RgbaImage::from_fn(256, 256, |x, y| image::Rgba([x as u8, y as u8, 173, 255]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    colored.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+    let source = reader
+        .begin(Origin::Screenshot, Intent::Preview, allowed())
+        .unwrap()
+        .image(allowed(), buf.into_inner().into(), Some(MASK.into()))
+        .unwrap();
+    register_crop(pipeline);
+    let cropped = finish(
+        pipeline,
+        invoke(pipeline, &source, OperationId::Native("safeTop")),
+    );
+    let gray = finish(
+        pipeline,
+        invoke(pipeline, &cropped, OperationId::Native("grayscale")),
+    );
+    let sample = |item: &Selection| {
+        image::load_from_memory(&reader.rendered(item).unwrap().pixels)
+            .unwrap()
+            .into_rgba8()
+    };
+    assert_eq!(sample(&cropped).get_pixel(0, 0), colored.get_pixel(32, 0));
+    let frame = sample(&gray);
+    assert!(frame.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert_ne!(frame.get_pixel(0, 0), frame.get_pixel(145, 110));
+    thread_local! {static EXPECTED_GRAY:RefCell<Option<Arc<[u8]>>>=const{RefCell::new(None)};}
+    EXPECTED_GRAY.replace(Some(reader.rendered(&gray).unwrap().pixels));
+    pipeline.connect(Devices {
+        video: None,
+        clipboard_layout: andthen_application::input::output::Layout::Mac,
+        codes: None,
+        copy_intent: || panic!("unexpected clipboard"),
+        write: |_, _, _| panic!("unexpected write"),
+        recognize: |pixels, protection, done| {
+            assert_eq!(EXPECTED_GRAY.take().unwrap().as_ref(), pixels.as_slice());
+            let regions = markup::recognition_masks(protection.as_deref(), 160, 128).unwrap();
+            assert_eq!(regions.len(), 1);
+            let mask = regions[0];
+            assert_eq!(
+                (mask.x, mask.y, mask.width, mask.height),
+                (32., 80., 64., 32.)
+            );
+            let exclusions = Exclusions::new((160, 128), regions).unwrap();
+            let mut word = mask;
+            word.x = 0.25;
+            word.y = 0.2;
+            word.width = 0.05;
+            word.height = 0.05;
+            assert!(!exclusions.allows_text(word));
+            word.x = 0.8;
+            assert!(exclusions.allows_text(word));
+            done(Ok("visible".into()));
+            Box::new(|| {})
+        },
+    });
+    let command = |input: &Selection, op| {
+        let choice = pipeline
+            .menu(input)
+            .into_iter()
+            .find(|c| c.offer.id == OperationId::Builtin(op))
+            .unwrap();
+        let mut values = std::collections::HashMap::new();
+        if op == Builtin::GenerateQr {
+            values.insert("size".into(), "512".into());
+        }
+        assert_eq!(pipeline.preflight_choice(&choice, &values), Status::Ready);
+        pipeline.invoke(Uuid::new_v4(), &choice, values).unwrap()
+    };
+    let ocr = command(&gray, Builtin::RecognizeText);
+    assert!(matches!(drive(&ocr), State::Running));
+    let recognized = finish(pipeline, ocr);
+    let script = register(pipeline, "return 'worker:' + input");
+    let result = finish(pipeline, invoke(pipeline, &recognized, script));
+    assert_eq!(text(&result), "worker:visible");
+    let code = finish(pipeline, command(&result, Builtin::GenerateQr));
+    let expected = qr::Artwork::encode("worker:visible", 512)
+        .unwrap()
+        .into_png();
+    let edit = open(pipeline, &code);
+    assert_eq!(
+        edit.base(),
+        &image::load_from_memory(&expected).unwrap().into_rgba8()
+    );
+    let doc = edit.document();
+    assert!(!doc.annotated());
+    assert!(doc.snapshot(false, false).unwrap().masks().is_empty());
+    let tools = markup::PointerLayout::new(doc.clone(), Default::default());
+    tools.command("canvas", "padding", "24", 1.);
+    let edited = finish(pipeline, edit.confirm(|_, _| true).unwrap());
+    assert_eq!(sample(&edited).dimensions(), (560, 560));
+    for item in [
+        &source,
+        &cropped,
+        &gray,
+        &recognized,
+        &result,
+        &code,
+        &edited,
+    ] {
+        assert_eq!(item.retention(), Retention::Session);
+    }
+    assert_eq!(reader.search(&Query::default(), 10, 0).unwrap().total, 0);
 }

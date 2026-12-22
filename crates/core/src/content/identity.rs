@@ -2,7 +2,7 @@
 //! its own authority. A generation never revives after its last owner closes.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 pub(super) fn next() -> u64 {
     static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -50,6 +50,8 @@ pub(super) struct Proof {
     recordable: bool,
     state: Option<Arc<AtomicU8>>,
     view: Option<(Arc<AtomicU64>, u64)>,
+    sources: Vec<Arc<AtomicBool>>,
+    restrictions: Vec<(Permission, Arc<AtomicBool>)>,
 }
 
 impl Authority {
@@ -84,6 +86,43 @@ impl Authority {
         Ok(item)
     }
 
+    /// Each source and transfer supplies its own one-way liveness flag.
+    /// Sharing, rebinding and closing a view cannot drop those restrictions.
+    pub fn restrict_source(
+        &self,
+        mut item: Selected,
+        active: Arc<AtomicBool>,
+    ) -> Result<Selected, Error> {
+        if item.issuer() != Some(self.0) || !item.valid() || !active.load(Ordering::Acquire) {
+            return Err(Error::Identity);
+        }
+        item.proof
+            .as_mut()
+            .ok_or(Error::Identity)?
+            .sources
+            .push(active);
+        Ok(item)
+    }
+
+    /// A use can be revoked independently of the source lifetime. The
+    /// issuer creates a fresh flag for each grant, never resetting old ones.
+    pub fn restrict_use(
+        &self,
+        mut item: Selected,
+        purpose: Permission,
+        active: Arc<AtomicBool>,
+    ) -> Result<Selected, Error> {
+        if item.issuer() != Some(self.0) || !item.valid() {
+            return Err(Error::Identity);
+        }
+        item.proof
+            .as_mut()
+            .ok_or(Error::Identity)?
+            .restrictions
+            .push((purpose, active));
+        Ok(item)
+    }
+
     pub fn issue(
         &self,
         mut item: Selected,
@@ -99,6 +138,8 @@ impl Authority {
             publication: publication.as_ref().map(|p| (p.key, p.position)),
             state: publication.map(|p| p.state),
             view: None,
+            sources: Vec::new(),
+            restrictions: Vec::new(),
         });
         Ok(item)
     }
@@ -106,7 +147,7 @@ impl Authority {
     /// Persistent readers of the same exact version share one revocation
     /// state, independently of the publication key of any temporary alias.
     pub fn issue_version(&self, item: Selected, state: Arc<AtomicU8>) -> Result<Selected, Error> {
-        if item.retention() != Retention::Library {
+        if item.reference().version().is_none() {
             return Err(Error::Identity);
         }
         let mut item = self.issue(item, None)?;
@@ -139,6 +180,22 @@ impl Authority {
 }
 
 impl Selected {
+    /// A persisted job may not replace these live grants with library access
+    /// after restart, even if the grants were valid at staging time.
+    pub fn requires_grant(&self, purpose: Permission) -> bool {
+        self.proof.as_ref().is_some_and(|proof| {
+            !proof.sources.is_empty() || proof.restrictions.iter().any(|(kind, _)| *kind == purpose)
+        })
+    }
+    pub fn allows(&self, purpose: Permission) -> bool {
+        self.valid()
+            && self.proof.as_ref().is_none_or(|proof| {
+                proof
+                    .restrictions
+                    .iter()
+                    .all(|(kind, active)| *kind != purpose || active.load(Ordering::Acquire))
+            })
+    }
     pub fn recognition_allowed(&self) -> bool {
         self.proof
             .as_ref()
@@ -171,10 +228,16 @@ impl Selected {
             .is_some_and(|state| state.load(Ordering::Acquire) == 2)
     }
     pub fn valid(&self) -> bool {
-        self.proof
-            .as_ref()
-            .and_then(|p| p.state.as_ref())
-            .is_none_or(|state| state.load(Ordering::Acquire) == 0)
+        self.proof.as_ref().is_none_or(|proof| {
+            proof
+                .state
+                .as_ref()
+                .is_none_or(|state| state.load(Ordering::Acquire) == 0)
+                && proof
+                    .sources
+                    .iter()
+                    .all(|active| active.load(Ordering::Acquire))
+        })
     }
     pub fn publication(&self) -> Option<(Uuid, usize)> {
         let proof = self.proof.as_ref()?;
@@ -202,7 +265,21 @@ impl Selected {
         Ok(self)
     }
     pub fn ocr(&self) -> Option<&str> {
-        self.ocr.as_ref().map(|(text, _)| text.as_ref())
+        if !self.supports(Representation::OcrText) {
+            return None;
+        }
+        let (text, _) = self.ocr.as_ref()?;
+        match self.range.clone() {
+            Some(range) => text.get(range),
+            None => Some(text),
+        }
+    }
+    /// Frozen validation needs the original field to check its revision,
+    /// while consumers can only borrow the selected fragment.
+    pub fn matches_ocr(&self, digest: &str, protection: Option<&[u8]>) -> bool {
+        self.ocr.as_ref().is_some_and(|(text, revision)| {
+            *revision == ocr_revision(self.reference(), digest, text, protection)
+        })
     }
     pub fn ocr_revision(&self) -> Option<[u8; 32]> {
         self.ocr.as_ref().map(|(_, revision)| *revision)
@@ -229,4 +306,86 @@ pub fn ocr_revision(
         hash.update(value);
     }
     hash.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::access::{Access, Purpose};
+
+    #[test]
+    fn independent_grants_and_origin_positions_survive_rebinding() {
+        let issuer = Authority::default();
+        let item = issuer
+            .issue(
+                Revision::text(
+                    ContentRef::new(Uuid::from_u128(111), 1).unwrap(),
+                    Origin::Import,
+                    Retention::Library,
+                    "text",
+                )
+                .select(),
+                None,
+            )
+            .unwrap();
+        let other = Revision::text(
+            ContentRef::new(Uuid::from_u128(222), 1).unwrap(),
+            Origin::Import,
+            Retention::Library,
+            "other",
+        )
+        .select();
+        let other = issuer.issue(other, None).unwrap();
+        assert!(Selection::bound(vec![item.clone(), other], vec![0, 0]).is_err());
+        assert!(Selection::bound(vec![item.clone()], vec![]).is_err());
+        let active = Arc::new(AtomicBool::new(true));
+        let transfer = Arc::new(AtomicBool::new(true));
+        let save = Arc::new(AtomicBool::new(true));
+        let model = Arc::new(AtomicBool::new(true));
+        let board = Arc::new(AtomicBool::new(true));
+        assert!(!item.requires_grant(Permission::Save));
+        let source = issuer.restrict_source(item, active.clone()).unwrap();
+        assert!(source.requires_grant(Permission::Save));
+        let item = issuer
+            .restrict_source(source.clone(), transfer.clone())
+            .unwrap();
+        let item = issuer
+            .restrict_use(item, Permission::Save, save.clone())
+            .unwrap();
+        let item = issuer
+            .restrict_use(item, Permission::Model, model.clone())
+            .unwrap();
+        let item = issuer
+            .restrict_use(item, Permission::Clipboard, board.clone())
+            .unwrap();
+        let items = vec![item.clone(), item];
+        let uses = Selection::bound(items.clone(), vec![0, 0]).unwrap();
+        assert!(!uses.same_inputs(&Selection::new(items).unwrap()));
+        assert!(Access::publish(&uses, Purpose::Ai).is_ok());
+        board.store(false, Ordering::Release);
+        assert!(!uses.allows(Permission::Clipboard));
+        assert!(uses.allows(Permission::Model));
+        model.store(false, Ordering::Release);
+        assert!(Access::publish(&uses, Purpose::Ai).is_err());
+        assert_eq!(
+            Access::publish(&uses, Purpose::Derived)
+                .unwrap()
+                .retention(),
+            Retention::Library
+        );
+        save.store(false, Ordering::Release);
+        assert!(Access::publish(&uses, Purpose::SaveSelected).is_err());
+        assert_eq!(
+            Access::publish(&uses, Purpose::Derived)
+                .unwrap()
+                .retention(),
+            Retention::Session
+        );
+        transfer.store(false, Ordering::Release);
+        assert!(!uses.valid());
+        assert!(source.valid());
+        active.store(false, Ordering::Release);
+        assert!(!source.valid());
+        assert!(source.requires_grant(Permission::Save));
+    }
 }

@@ -219,7 +219,22 @@ impl Preferences {
     pub(super) fn capture(&self, body: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let d = &self.data;
         let name = label("截图时包含可见贴窗", "Include visible pins in screenshots");
+        use andthen_application::preferences::tools::DoubleClick;
         let mut tools = group(cx)
+            .child(row(
+                label("双击截图选区", "Double-click a screenshot selection"),
+                label("始终保存截图。已复制的识别结果或色值会保留。", "Always saves the screenshot. Copied text, codes and colors stay on the clipboard."),
+                picker("capture.doubleClick", d.double_click.tag(), &DoubleClick::ALL.map(|mode| {
+                    let title = match mode {
+                        DoubleClick::Copy => label("复制并关闭", "Copy and close"),
+                        DoubleClick::PinAndCopy => label("贴图并复制", "Pin and copy"),
+                        DoubleClick::Pin => label("仅贴图", "Pin only"),
+                    };
+                    (mode.tag(), title)
+                })),
+                cx,
+            ))
+            .child(divider(cx))
             .child(row(
                 name,
                 "",

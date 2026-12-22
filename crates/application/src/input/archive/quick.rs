@@ -31,7 +31,7 @@ pub enum QuickEffect {
     Qr(crate::content::Selection),
     Open(String),
     Reveal(String),
-    Video(std::sync::Arc<ClipboardFrame>),
+    Video,
 }
 
 impl ClipboardFrame {
@@ -118,10 +118,10 @@ impl ClipboardFrame {
     pub fn toolbar(&self, token: u64, original: bool) -> QuickCommand {
         let projection = if self.files.is_empty() {
             if self.image.is_some() {
-                Projection::preview_for(2, None)
+                Projection::image(self.ocr.as_deref().is_some_and(|s| !s.trim().is_empty()))
             } else {
                 let id = Uuid::from_bytes(self.suggestion().script);
-                Projection::preview_for(1, (!id.is_nil()).then_some(id))
+                Projection::text((!id.is_nil()).then_some(id))
             }
         } else {
             Projection::default()
@@ -140,8 +140,13 @@ impl QuickCommand {
         &self,
         en: bool,
     ) -> Result<
-        impl FnOnce() -> Result<crate::recording::media::playback::Job, crate::workspace::tasks::Error>
-        + Send
+        impl FnOnce() -> Result<
+            (
+                crate::recording::media::playback::Job,
+                crate::content::Selection,
+            ),
+            crate::workspace::tasks::Error,
+        > + Send
         + 'static,
         crate::workspace::tasks::Error,
     > {
@@ -156,8 +161,33 @@ impl QuickCommand {
             else {
                 return Err(Error::Invalid);
             };
-            crate::recording::media::playback::Job::selected(file, en)
+            let job = crate::recording::media::playback::Job::selected(file, en)?;
+            Ok((job, selection))
         })
+    }
+    pub fn pin_video(
+        &self,
+        file: crate::recording::media::playback::File,
+        selection: crate::content::Selection,
+    ) -> Option<crate::workspace::tasks::Subscription> {
+        let frame = ClipboardFrame::get(self.frame)?;
+        let source = frame.video_source(file.path())?;
+        if !self.current()
+            || (!frame.ephemeral
+                && selection.single()?.event()? != Uuid::parse_str(&frame.choice()?.id).ok()?)
+        {
+            return None;
+        }
+        DesktopWorkspace::application()?
+            .tasks
+            .pin_reviewed(
+                selection,
+                file,
+                Default::default(),
+                source,
+                Some(self.frame),
+            )
+            .ok()
     }
     pub fn current(&self) -> bool {
         ClipboardFrame::is_current(self.frame)
@@ -170,7 +200,9 @@ impl QuickCommand {
         let app = DesktopWorkspace::application()?;
         if script {
             let (ready, mounted) = async_channel::bounded(1);
+            let token = self.frame;
             let request = pad::Request {
+                current: Some(Box::new(move || ClipboardFrame::is_current(token))),
                 mounted: Some(ready),
                 ..Default::default()
             };
@@ -185,7 +217,6 @@ impl QuickCommand {
                     crate::content::Origin::Clipboard
                 };
                 let input = app.tasks.temporary(source.text_or_paths()?, origin);
-                presenter::dismiss();
                 return pad::open(request, input).then_some(QuickEffect::Opening(mounted));
             }
             if source.image.is_some() {
@@ -223,7 +254,6 @@ impl QuickCommand {
                 {
                     return Err(stale());
                 }
-                presenter::dismiss();
                 pad::open(request, input).then_some(()).ok_or_else(stale)
             })
             .then_some(QuickEffect::Opening(mounted));
@@ -237,14 +267,14 @@ impl QuickCommand {
                 ..Default::default()
             })
         };
-        pad::dismiss_tips();
         let (ready, mounted) = async_channel::bounded(1);
-        if presenter::open_observed(
+        let token = self.frame;
+        if presenter::open_checked(
             ticket,
             None,
             None,
             source.transient.as_ref().is_none_or(|t| t.peek),
-            ready,
+            move |_| ClipboardFrame::is_current(token) && ready.try_send(()).is_ok(),
         ) {
             Some(QuickEffect::Opening(mounted))
         } else {
@@ -299,7 +329,7 @@ impl QuickCommand {
                 .map_or(Stale, |path| Reveal(path.clone())),
             "pin" if frame.files.len() == 1 && frame.image.is_none() => {
                 if frame.file_paths().is_some() {
-                    Video(frame)
+                    Video
                 } else {
                     Stale
                 }
@@ -307,18 +337,39 @@ impl QuickCommand {
             "pinPaths" | "pin"
                 if frame.image.is_none() && (op == "pinPaths") != frame.files.is_empty() =>
             {
-                let Some(text) = frame.text_or_paths() else {
+                use crate::workspace::jobs;
+                let token = self.frame;
+                let Ok(read) = ClipboardFrame::selection_job(token) else {
                     return Stale;
                 };
+                let Some(runtime) = jobs::runtime() else {
+                    return Stale;
+                };
+                let anchor = frame.transient.as_ref().map(|s| s.anchor());
+                let paths = op == "pinPaths";
                 let (sender, mounted) = async_channel::bounded(1);
-                if crate::pins::registry::managed::pin_text_observed(
-                    text.into(),
-                    (!frame.ephemeral).then(|| Uuid::from_bytes(frame.id)),
-                    frame.transient.as_ref().map(|source| source.anchor()),
-                    Box::new(move |ok| {
-                        let _ = sender.try_send(ok);
-                    }),
-                ) {
+                if jobs::task(async move {
+                    let success = async {
+                        let mut input = runtime.spawn_blocking(read).await.ok()?.ok()?;
+                        if !ClipboardFrame::is_current(token) || sender.is_closed() {
+                            return None;
+                        }
+                        if paths {
+                            input = input
+                                .single()?
+                                .clone()
+                                .represent(crate::content::Representation::FilePaths)
+                                .ok()?
+                                .into();
+                        }
+                        let app = DesktopWorkspace::application()?;
+                        app.tasks.pin_at(input, anchor).ok()?.mounted().await.ok()
+                    }
+                    .await
+                    .is_some();
+                    let _ = sender.try_send(success);
+                    Ok(())
+                }) {
                     Pinning(mounted)
                 } else {
                     Stale
@@ -396,10 +447,44 @@ mod tests {
     };
     #[test]
     fn video_pin_uses_one_checked_file_and_revalidates_after_loading() {
-        let (_folder, store) = setup();
+        use crate::{
+            content::Representation, delivery::Outcome, operations::Delivery,
+            pins::registry::managed as pins, recording::media::playback::Decode, workspace::jobs,
+        };
+        use andthen_core::{Point, Rect};
+        use std::cell::Cell;
+        thread_local! {static OPENS: Cell<usize> = const { Cell::new(0) };}
+        let (folder, store) = setup();
         let catalog = CatalogSession::new(store.clone());
         let _app = DesktopWorkspace::isolated(store.clone());
-        let path = "movie.mp4";
+        let file = folder.0.join("movie.mp4");
+        std::fs::write(&file, b"clip").unwrap();
+        let path = file.to_str().unwrap();
+        let queue = jobs::bind();
+        let pump = || {
+            while let Ok(job) = queue.try_recv() {
+                jobs::drive(job).unwrap();
+            }
+        };
+        pins::attach(pins::Host {
+            screens: || {
+                let rect = Rect::new(0., 0., 1200., 900.);
+                vec![pins::Monitor::new("screen".into(), rect, rect)]
+            },
+            mouse: || Point::new(100., 200.),
+            english: || true,
+            checkpoint: |_| true,
+            refresh: |_| {},
+            open: |id| {
+                OPENS.set(OPENS.get() + 1);
+                if OPENS.get() == 1 {
+                    return false;
+                }
+                pins::mounted(id);
+                true
+            },
+        });
+        assert!(pins::restore_workspace());
         let publish = |date| {
             Content {
                 text: path,
@@ -414,7 +499,11 @@ mod tests {
         };
         let id = publish(1.);
         let key = Uuid::parse_str(&id).unwrap();
-        let frame = peek(catalog.token(), key.into_bytes()).unwrap();
+        let observation = store
+            .read(|db, _| db.clipboard_page("", "all", false, Default::default(), 1))
+            .unwrap()[0];
+        assert_eq!(observation.entry, key.into_bytes());
+        let frame = peek(catalog.token(), observation).unwrap();
         let token = frame.retain();
         let command = frame.toolbar(token, false);
         let pin = || {
@@ -422,18 +511,90 @@ mod tests {
                 panic!("video pins never touch the pasteboard")
             })
         };
-        let QuickEffect::Video(movie) = pin() else {
+        let QuickEffect::Video = pin() else {
             panic!("expected a file handoff")
         };
-        assert_eq!(movie.video_source(path), Some(Some(key)));
-        assert_eq!(movie.video_source("another.mp4"), None);
+        assert_eq!(frame.video_source(path), Some(Some(key)));
+        assert_eq!(frame.video_source("another.mp4"), None);
+        let read = || {
+            let (job, input) = std::thread::spawn(command.video_job(true).unwrap())
+                .join()
+                .unwrap()
+                .unwrap();
+            assert!(!input.single().unwrap().supports(Representation::Video));
+            let checked = job
+                .inspect(|_, _, _| {
+                    Some(Decode {
+                        width: 320.,
+                        height: 240.,
+                        cover: vec![],
+                    })
+                })
+                .unwrap()
+                .file()
+                .unwrap();
+            (checked, input)
+        };
+        let (checked, input) = read();
+        let receipt = command.pin_video(checked, input).unwrap();
+        pump();
+        assert_eq!(
+            receipt.snapshot().unwrap().deliveries[0].outcome,
+            Outcome::Failed
+        );
+        assert!(command.current());
+        let [pending] = store
+            .read(|db, _| db.pending_deliveries())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(pending.op, Delivery::Pin);
+        assert_eq!(pending.outcome, Outcome::Failed);
+        assert_eq!(pending.materials.len(), 1);
+        let material = &pending.materials[0];
+        assert_eq!(material.representation, Representation::Video);
+        assert_eq!(material.event, Some(Uuid::from_bytes(observation.event)));
+        assert_eq!(material.member, Some(0));
+        let app = DesktopWorkspace::application().unwrap();
+        let retry = app
+            .tasks
+            .pending()
+            .into_iter()
+            .find(|p| p.retries_delivery(Delivery::Pin))
+            .unwrap();
+        app.tasks.retry(retry).unwrap();
+        pump();
+        jobs::runtime()
+            .unwrap()
+            .block_on(receipt.mounted())
+            .unwrap();
+        assert_eq!(receipt.snapshot().unwrap().deliveries[0].attempt, 2);
+        assert_eq!(OPENS.get(), 2);
+        assert!(
+            store
+                .read(|db, _| db.pending_deliveries())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            app.pins.borrow().linked_count(&[key.into_bytes()].into()),
+            1
+        );
+        let owner = app.pins.borrow().manager()[0].id.clone();
+        assert_eq!(pins::movie(&owner).unwrap().path(), path);
+        assert!(pins::remove(&owner));
+        pump();
+        let (stale, input) = read();
         // Re-copying the same file only advances the timeline. Deleting the
         // row while the native decoder runs must revoke the handoff.
         assert_eq!(id, publish(2.));
-        assert_eq!(movie.video_source(path), Some(Some(key)));
+        assert_eq!(frame.video_source(path), Some(Some(key)));
         CatalogSession::remove(catalog.token(), &[id]).unwrap();
-        assert!(movie.video_source(path).is_none());
+        assert!(frame.video_source(path).is_none());
+        assert!(command.pin_video(stale, input).is_none());
+        assert_eq!(OPENS.get(), 2);
         assert!(matches!(pin(), QuickEffect::Stale));
         ClipboardFrame::retire(token);
+        jobs::shutdown();
     }
 }

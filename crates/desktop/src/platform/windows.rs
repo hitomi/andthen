@@ -449,6 +449,11 @@ fn publish(
 ) -> andthen_application::input::output::Write {
     use andthen_application::input::output::Write;
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    // Probe clicks must use their synthetic board, even if hit testing
+    // accidentally lands on a neighbouring copy button.
+    if cfg!(any(feature = "operation-probe", feature = "editor-probe")) {
+        panic!("a GPUI probe tried to write to the system clipboard");
+    }
     // SAFETY: the owner is borrowed during this GPUI callback. No other
     // process can replace the sequence between a successful open and close.
     unsafe {
@@ -469,12 +474,6 @@ fn publish(
         CloseClipboard();
         result
     }
-}
-
-async fn open_pin(png: Vec<u8>, _cx: &mut AsyncApp) -> Result<(), &'static str> {
-    andthen_application::pins::registry::managed::image(png.into())
-        .then_some(())
-        .ok_or_else(|| label("无法创建贴窗。", "Could not open pin."))
 }
 
 /// Get the same identifier for a file picked in privacy settings and an

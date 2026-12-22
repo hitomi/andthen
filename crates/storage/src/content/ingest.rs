@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Copy)]
 pub enum Material<'a> {
     Text(&'a str),
-    /// Newly acquired rendered bytes. The volume must already contain them.
+    /// Acquire rendered bytes. Storage journals new images before appending.
     Image(&'a [u8]),
     Files(&'a [FileRef]),
 }
@@ -43,7 +43,7 @@ impl Material<'_> {
 ///
 /// ```compile_fail,E0616
 /// use andthen_storage::content::{Ingest, Material};
-/// fn replace(request: &mut Ingest<'_>) {
+/// fn replace(request: &mut Ingest) {
 ///     request.material = Material::Text("other");
 /// }
 /// ```
@@ -56,41 +56,91 @@ impl Material<'_> {
 ///     let _next = Ingest::new(event.id, event, Material::Text("other"), read);
 /// }
 /// ```
-pub struct Ingest<'a> {
+pub struct Ingest {
     key: Uuid,
-    event: &'a Occurrence,
-    material: Material<'a>,
+    event: Occurrence,
+    material: Frozen,
     grant: ReadGrant,
+    requires_source: bool,
 }
-
-impl<'a> Ingest<'a> {
-    /// The caller reserves revision one. A repeated clipboard observation
-    /// can resolve to an existing item; only the receipt names its true owner.
-    pub fn new(key: Uuid, event: &'a Occurrence, material: Material<'a>, grant: ReadGrant) -> Self {
+enum Frozen {
+    Text(String),
+    Image {
+        pixels: std::sync::Arc<[u8]>,
+        seal: Option<std::sync::Arc<[u8]>>,
+    },
+    Files(Vec<FileRef>),
+}
+impl Ingest {
+    pub fn new(key: Uuid, event: &Occurrence, material: Material<'_>, grant: ReadGrant) -> Self {
+        let material = match material {
+            Material::Text(text) => Frozen::Text(text.to_owned()),
+            Material::Image(bytes) => Frozen::Image {
+                pixels: bytes.into(),
+                seal: None,
+            },
+            Material::Files(files) => Frozen::Files(files.to_vec()),
+        };
+        Self {
+            key,
+            event: event.clone(),
+            material,
+            grant,
+            requires_source: false,
+        }
+    }
+    pub fn image(
+        key: Uuid,
+        event: Occurrence,
+        pixels: std::sync::Arc<[u8]>,
+        seal: Option<std::sync::Arc<[u8]>>,
+        grant: ReadGrant,
+    ) -> Self {
         Self {
             key,
             event,
-            material,
+            material: Frozen::Image { pixels, seal },
             grant,
+            requires_source: false,
         }
     }
-
-    fn prepare(&self) -> Result<(Resolved<'a>, Vec<u8>)> {
-        let e = self.event;
+    /// This batch additionally depends on a revocable live source. Never
+    /// persist that grant or infer its validity from the library write epoch.
+    pub fn require_source(mut self) -> Self {
+        self.requires_source = true;
+        self
+    }
+    pub fn key(&self) -> Uuid {
+        self.key
+    }
+    pub fn event(&self) -> &Occurrence {
+        &self.event
+    }
+    fn material(&self) -> Material<'_> {
+        match &self.material {
+            Frozen::Text(text) => Material::Text(text),
+            Frozen::Image { pixels, .. } => Material::Image(pixels),
+            Frozen::Files(files) => Material::Files(files),
+        }
+    }
+    fn fingerprint(&self) -> Result<Vec<u8>> {
+        let e = &self.event;
         if self.key.is_nil()
             || e.id.is_nil()
             || e.reference.version() != Some(1)
             || self.grant.purpose() != Purpose::Acquisition
             || self.grant.retention() != Retention::Library
-            || !self.grant.accepts(self.material.kind())
+            || !self.grant.accepts(self.material().kind())
         {
             return Err(INVALID_ARGUMENT);
         }
         // HistoryMember owns the seal and cross-volume intent for images.
-        if self.grant.origin() == Origin::Clipboard && matches!(self.material, Material::Image(_)) {
+        if self.grant.origin() == Origin::Clipboard && matches!(self.material(), Material::Image(_))
+        {
             return Err(INVALID_ARGUMENT);
         }
         let mut hash = Sha256::new();
+        hash.update([u8::from(self.requires_source)]);
         hash.update(
             serde_json::to_vec(&(
                 self.grant.origin(),
@@ -102,11 +152,10 @@ impl<'a> Ingest<'a> {
             .map_err(|_| INVALID_ARGUMENT)?,
         );
         hash.update(e.id.as_bytes());
-        let material = match self.material {
+        match self.material() {
             Material::Text(text) => {
                 hash.update(b"text");
                 hash.update(text.as_bytes());
-                Resolved::Text(text)
             }
             Material::Image(bytes) => {
                 if bytes.is_empty() {
@@ -115,7 +164,10 @@ impl<'a> Ingest<'a> {
                 let digest = crate::media::hex(&Sha256::digest(bytes));
                 hash.update(b"image");
                 hash.update(digest.as_bytes());
-                Resolved::Image { digest, seal: None }
+                if let Frozen::Image { seal, .. } = &self.material {
+                    hash.update([u8::from(seal.is_some())]);
+                    hash.update(seal.as_deref().unwrap_or_default());
+                }
             }
             Material::Files(files) => {
                 hash.update(b"files");
@@ -125,33 +177,49 @@ impl<'a> Ingest<'a> {
                     hash.update((path.len() as u64).to_le_bytes());
                     hash.update(path.as_bytes());
                 }
-                Resolved::Files(files)
             }
         };
-        Ok((material, hash.finalize().to_vec()))
+        Ok(hash.finalize().to_vec())
     }
 }
 
 impl Live {
-    pub fn ingest_content(
-        &self,
-        plan: &Ingest<'_>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Receipt> {
-        let (material, fingerprint) = plan.prepare()?;
-        self.publish_if_changed(matches!(plan.material, Material::Image(_)), |repo| {
+    pub fn ingest_content(&self, plan: &Ingest, cancelled: impl Fn() -> bool) -> Result<Receipt> {
+        let fingerprint = plan.fingerprint()?;
+        if plan.grant.origin() != Origin::Clipboard {
+            let source_generation = plan.requires_source.then(|| self.generation());
+            let receipt = self.write(|catalog| {
+                catalog.0.transaction(|| {
+                    if let Some(receipt) =
+                        catalog.reserve(plan.key, "acquisition", &fingerprint, 1)?
+                    {
+                        return Ok(Some(receipt));
+                    }
+                    if cancelled() {
+                        return Err(CANCELLED);
+                    }
+                    catalog.stage_acquisition(plan, source_generation)?;
+                    if cancelled() {
+                        return Err(CANCELLED);
+                    }
+                    Ok(None)
+                })
+            })?;
+            return match receipt {
+                Some(receipt) => Ok(receipt),
+                None => self.resume_staged(plan.key, source_generation, cancelled),
+            };
+        }
+        self.publish_if_changed(false, |repo| {
             let db = repo.catalog();
             let receipt = db.0.transaction(|| {
-                if plan.grant.origin() != Origin::Clipboard {
-                    return db.ingest(plan, material, &fingerprint, &cancelled);
-                }
                 if let Some(receipt) = db.reserve(plan.key, "acquisition", &fingerprint, 1)? {
                     return Ok(receipt);
                 }
                 if cancelled() {
                     return Err(CANCELLED);
                 }
-                let receipt = repo.commit_observation(plan.key, plan.event, plan.material)?;
+                let receipt = repo.commit_observation(plan.key, &plan.event, plan.material())?;
                 if cancelled() {
                     return Err(CANCELLED);
                 }
@@ -164,21 +232,50 @@ impl Live {
 }
 
 impl Catalog<'_> {
-    fn ingest(
+    fn stage_acquisition(&self, plan: &Ingest, source_generation: Option<Uuid>) -> Result<()> {
+        let db = self.0;
+        let publication = key(plan.key);
+        let e = &plan.event;
+        let owner = source_generation.map(key);
+        db.run(
+            c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,source_generation)
+                 VALUES(?1,?1,'acquisition','1',?2,?3) ON CONFLICT(publication) DO NOTHING",
+            &[Text(&publication), Real(e.timestamp_ms as f64 / 1000.), owner.as_deref().map_or(Null, Text)],
+        )?;
+        if db.changes() == 0 {
+            return self.verify_manifest(&publication);
+        }
+        db.run(c"INSERT INTO staged_acquisitions(publication,event,origin,stamp_ms,app,url) VALUES(?,?,?,?,?,?)",
+            &[Text(&publication),Text(&key(e.id)),Text(&code(json!(plan.grant.origin()))?),Integer(e.timestamp_ms),
+                e.app.as_deref().map_or(Null, Text),e.url.as_deref().map_or(Null, Text)])?;
+        let encoded;
+        let (kind, body, seal) = match &plan.material {
+            Frozen::Text(text) => ("text", text.as_bytes(), None),
+            Frozen::Image { pixels, seal } => ("rendered", pixels.as_ref(), seal.as_deref()),
+            Frozen::Files(files) => {
+                encoded = staged::file_bytes(files)?;
+                ("files", encoded.as_slice(), None)
+            }
+        };
+        db.run(c"INSERT INTO staged_outputs(publication,position,id,kind,body,seal) VALUES(?,0,?,?,?,?)",
+            &[Text(&publication), Text(&key(e.reference.id())), Text(kind), Blob(body), seal.map_or(Null,Blob)])?;
+        db.run(
+            c"UPDATE publish_jobs SET manifest=? WHERE publication=?",
+            &[Blob(&self.manifest(&publication)?), Text(&publication)],
+        )
+    }
+    pub(super) fn commit_acquisition(
         &self,
-        plan: &Ingest<'_>,
+        publication: Uuid,
+        event: Occurrence,
+        origin: Origin,
         material: Resolved<'_>,
-        fingerprint: &[u8],
-        cancelled: &impl Fn() -> bool,
     ) -> Result<Receipt> {
         let db = self.0;
-        let event = plan.event;
-        if let Some(receipt) = self.reserve(plan.key, "acquisition", fingerprint, 1)? {
-            return Ok(receipt);
-        }
-        if cancelled() {
-            return Err(CANCELLED);
-        }
+        let witnesses = match &material {
+            Resolved::Files(files) => Some(files::witnesses(files)?),
+            _ => None,
+        };
         let observation = key(event.id);
         if db.scalar(
             c"SELECT EXISTS(SELECT 1 FROM occurrences WHERE id=?)",
@@ -187,7 +284,6 @@ impl Catalog<'_> {
         {
             return Err(VOLUME_STALE);
         }
-        let origin = plan.grant.origin();
         let time = event.timestamp_ms as f64 / 1000.;
         let reference = event.reference;
         self.create_content(reference, material, origin, time, false)?;
@@ -199,14 +295,18 @@ impl Catalog<'_> {
         if let Some(url) = &event.url {
             metadata["url"] = json!(url);
         }
-        versions::add_source(db, &observation, &id, time, &metadata, false)?;
-        if let Material::Files(files) = plan.material {
-            files::bind(db, &id, &observation, &files::witnesses(files)?)?;
-        }
-        if cancelled() {
-            return Err(CANCELLED);
-        }
-        self.complete(plan.key, vec![reference], Some(event.id))
+        versions::add_source(
+            db,
+            &observation,
+            &id,
+            time,
+            &metadata,
+            versions::Source {
+                witnesses,
+                ..Default::default()
+            },
+        )?;
+        self.complete(publication, vec![reference], Some(event.id))
     }
 
     /// Shared creation for acquisitions and execution results. Material and
@@ -336,8 +436,17 @@ impl Catalog<'_> {
             && let Resolved::Files(files) = material
         {
             let event = key(Uuid::new_v4());
-            versions::add_source(db, &event, &id, time, &json!({}), false)?;
-            files::bind(db, &id, &event, &files::witnesses(files)?)?;
+            versions::add_source(
+                db,
+                &event,
+                &id,
+                time,
+                &json!({}),
+                versions::Source {
+                    witnesses: Some(files::witnesses(files)?),
+                    ..Default::default()
+                },
+            )?;
         }
         let rowid = db.scalar(c"SELECT rowid FROM records WHERE id=?", &[Text(&id)])?;
         catalog::index_body(db, rowid, &body)
@@ -359,7 +468,14 @@ impl Catalog<'_> {
                 created,
                 true,
             )?;
-            versions::add_source(self.0, &key(Uuid::new_v4()), id, created, &json!({}), false)?;
+            versions::add_source(
+                self.0,
+                &key(Uuid::new_v4()),
+                id,
+                created,
+                &json!({}),
+                versions::Source::default(),
+            )?;
             self.finish_record(id, text.as_bytes())
         })
     }

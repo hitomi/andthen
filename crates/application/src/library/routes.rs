@@ -234,7 +234,7 @@ impl Application {
                         return None;
                     }
                     Some(Ai) => {
-                        crate::pages::delivery::ask(key?, false, None, english);
+                        crate::pages::delivery::ask(key?, None, english);
                         return None;
                     }
                     Some(Info) => {

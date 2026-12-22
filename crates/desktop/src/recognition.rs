@@ -549,12 +549,21 @@ impl Recognition {
             .child(button("pin", I::Pin, tr("贴成文字", "Pin as text")))
             .child(button("note", I::NotebookPen, tr("存笔记", "Save note")))
             .when_some(target, |row, key| {
-                row.child(result_strip(
+                let target = key.clone();
+                row.child(
+                    tool(
+                        "process",
+                        I::ArrowRight,
+                        tr("继续处理", "Continue processing"),
+                    )
+                    .on_click(move |_, _, _| send(t, "process", &target, "")),
+                )
+                .child(result_strip(
                     t,
                     &key,
                     &self.data.choices,
                     self.data.pinned,
-                    width - if c.link { 128. } else { 96. },
+                    width - if c.link { 160. } else { 128. },
                 ))
             })
             .child(button("copy", I::Copy, tr("复制原文", "Copy original")))

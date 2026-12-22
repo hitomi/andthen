@@ -112,11 +112,8 @@ pub(crate) fn video_surface(w: &mut Window, cx: &mut gpui::App) -> Option<gpui::
     // its window lifetime. Player owns one attachment across media changes.
     unsafe { gpui::NativeView::new(ptr, w, cx) }.ok()
 }
-pub(crate) fn show_conversation(id: uuid::Uuid) {
-    send(Request::OpenLibrary(
-        Some(LibrarySection::Conversations),
-        Some(id.into_bytes()),
-    ));
+pub(crate) fn show_conversation(request: u64) -> bool {
+    send(Request::Reveal(request))
 }
 
 pub(crate) fn apply_filter(section: &str, update: andthen_application::filters::Update<'_>) {
@@ -321,6 +318,7 @@ enum Request {
     Reopen,
     Paste(Sequence, u64),
     OpenLibrary(Option<LibrarySection>, Option<[u8; 16]>),
+    Reveal(u64),
     Navigate(String, bool),
     ChooseVideo,
     PinVideo(String),
@@ -436,6 +434,15 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
                         Some(notes::Update::Redraw) => library::project(cx),
                         None => (),
                     },
+                    Request::Reveal(request) => {
+                        let Some(id) = crate::conversation::reveal(request) else {
+                            continue;
+                        };
+                        let open = windows
+                            .open(Some(LibrarySection::Conversations), Some(id.into_bytes()));
+                        library::open(open, cx);
+                        cx.update(|cx| shell::show(open.section.name(), true, cx));
+                    }
                     Request::OpenLibrary(section, id) => {
                         if section.is_none()
                             && let Some(library) = DesktopWorkspace::library()

@@ -208,11 +208,7 @@ impl Browser {
             return Ok(Native);
         }
         match op {
-            "more" | "previous" => self.materialize(
-                if op == "more" { book::NEXT } else { book::BACK },
-                &[],
-                None,
-            )?,
+            "more" | "previous" => self.turn(op == "previous")?,
             "history" => return Ok(History),
             "pick" | "confirm" => return self.pick(id, value, op == "confirm"),
             "focus" if self.mode != CYCLE => {
@@ -265,6 +261,26 @@ impl Browser {
                 return match op {
                     "paste" if self.book.selection().is_none() => Ok(Paste),
                     "remove" if self.book.selection().is_none() => Ok(Remove),
+                    "olderEvents" | "newerEvents" => {
+                        let live = self.live()?;
+                        if self.revision != Some((live.generation(), live.revision())) {
+                            return Err(-603);
+                        }
+                        let frame = self
+                            .preview
+                            .as_ref()
+                            .and_then(|p| ClipboardFrame::get(p.token))
+                            .ok_or(MISSING)?;
+                        let offset = if op == "olderEvents" {
+                            frame.event_offset + load::EVENT_PAGE
+                        } else {
+                            frame.event_offset.saturating_sub(load::EVENT_PAGE)
+                        };
+                        if offset < frame.event_total {
+                            self.load_timeline(offset)?;
+                        }
+                        Ok(Refresh)
+                    }
                     "format" | "event" | "retryImage" => self.edit(op, value),
                     "copy" | "top" | "favorite" | "pin" | "qr" | "ocr" => Ok(Native),
                     _ => Ok(Ignore),

@@ -3,7 +3,6 @@
 mod projection;
 use super::*;
 use crate::ai::service::Book;
-use andthen_core::intelligence::{template_menu, template_usage};
 pub use projection::{Button, Launch, Projection};
 pub(crate) use projection::{language_selector, option_label, stock_title};
 use uuid::Uuid;
@@ -17,7 +16,8 @@ pub struct MenuItem {
     pub enabled: bool,
     pub stock: bool,
     pub parameters: Vec<ActionParameter>,
-    pub allowed: u8,
+    #[serde(skip)]
+    pub(super) definition: Arc<crate::operations::Definition>,
     pub tip: bool,
     #[serde(skip)]
     destination: Option<Option<String>>,
@@ -34,6 +34,38 @@ pub struct Selection {
     pub id: Uuid,
     pub revision: String,
     pub overrides: Option<Values>,
+}
+
+impl Selection {
+    /// Resolve the menu identity after acquisition. Toolbar placement never
+    /// grants use of a field or permits an invocation with stale arguments.
+    pub(crate) fn resolve(
+        &self,
+        app: &crate::workspace::Application,
+        script: bool,
+        input: &crate::content::Selection,
+    ) -> Option<crate::operations::Choice> {
+        use crate::operations::{OperationId, Status};
+        app.editor().invocation(script, self)?;
+        let id = if script {
+            OperationId::Script(self.id)
+        } else {
+            OperationId::Template(self.id)
+        };
+        let revision = u64::from_str_radix(self.revision.get(..16)?, 16).ok()?;
+        let choice = app.tasks.menu(input).into_iter().find(|choice| {
+            choice.offer.id == id && choice.offer.revision == revision && choice.applies_to(input)
+        })?;
+        if !choice.can_configure()
+            || self
+                .overrides
+                .as_ref()
+                .is_some_and(|values| app.tasks.preflight_choice(&choice, values) != Status::Ready)
+        {
+            return None;
+        }
+        Some(choice)
+    }
 }
 
 impl Entry {
@@ -57,12 +89,22 @@ impl Entry {
         Some(andthen_storage::pins::digest(&bytes))
     }
 
-    fn item(&self, language: &str, stock: &[Entry]) -> Option<MenuItem> {
+    fn item(
+        &self,
+        language: &str,
+        stock: &[Entry],
+        definitions: &[Arc<crate::operations::Definition>],
+    ) -> Option<MenuItem> {
         let parameters = self.inputs(Some(language));
-        let allowed = match &self.body {
-            Body::Script { .. } => 0,
-            Body::Prompt { body, .. } => template_menu(body, &parameters),
+        let operation = if self.script() {
+            crate::operations::OperationId::Script(self.id)
+        } else {
+            crate::operations::OperationId::Template(self.id)
         };
+        let definition = definitions
+            .iter()
+            .find(|d| d.operation.id() == operation)?
+            .clone();
         Some(MenuItem {
             id: self.id,
             name: self.name.clone(),
@@ -72,7 +114,7 @@ impl Entry {
             stock: stock.contains(self),
             tip: matches!(&self.body, Body::Prompt {body,pinned:true,..} if andthen_core::intelligence::template_tip(body, &parameters)),
             parameters,
-            allowed,
+            definition,
             destination: None,
         })
     }
@@ -108,10 +150,11 @@ impl directory::Directory {
                 },
             }))
             .collect::<Vec<_>>();
+        let definitions = self.tasks.directory.try_borrow().ok()?;
         let items = templates
             .iter()
             .chain(self.scripts())
-            .map(|entry| entry.item(language, &stock))
+            .map(|entry| entry.item(language, &stock, &definitions))
             .collect::<Option<Vec<_>>>()?;
         Some(Menu {
             items,
@@ -160,24 +203,6 @@ impl Session {
                 resolve(items.iter().find(|e| e.id == selection.id)?, language)
             })?
         }
-    }
-
-    pub(crate) fn supports_ocr(&self) -> bool {
-        self.book
-            .as_ref()
-            .and_then(|book| {
-                book.inventory(|items, language| {
-                    items.iter().any(|entry| {
-                        let Some((_, _, body, _)) = entry.prompt() else {
-                            return false;
-                        };
-                        let parameters = entry.inputs(Some(language));
-                        template_usage(body, &parameters, false, 1, true, &Values::new())
-                            .is_ok_and(|usage| usage.contains("ocr"))
-                    })
-                })
-            })
-            .unwrap_or(false)
     }
 }
 

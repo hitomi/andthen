@@ -321,11 +321,14 @@ impl Pin {
                             .child(s.title.clone()),
                     )
                     .when(!s.editing, |row| {
-                        row.child(self.button(
-                            "operations",
-                            ArrowUpRight,
-                            label("继续处理", "Open actions"),
-                        ))
+                        row.child(
+                            self.button(
+                                "operations",
+                                ArrowUpRight,
+                                label("继续处理", "Open actions"),
+                            )
+                            .disabled(s.turning),
+                        )
                     })
                     .child(self.icon("fold", cx))
                     .child(self.icon("hide", cx))
@@ -384,6 +387,41 @@ impl Pin {
             )
             .child(divider(cx));
         if s.kind == "image" {
+            let mut orientation = style::capsule(cx).w_full().justify_between();
+            for (action, icon, title) in [
+                (
+                    "rotateLeft",
+                    RotateCcwSquare,
+                    label("左转 90°", "Rotate left 90°"),
+                ),
+                (
+                    "rotateRight",
+                    RotateCwSquare,
+                    label("右转 90°", "Rotate right 90°"),
+                ),
+                (
+                    "flipHorizontal",
+                    FlipHorizontal2,
+                    label("水平翻转", "Flip horizontally"),
+                ),
+                (
+                    "flipVertical",
+                    FlipVertical2,
+                    label("垂直翻转", "Flip vertically"),
+                ),
+                (
+                    "resetDirection",
+                    Undo2,
+                    label("恢复原始方向", "Reset orientation"),
+                ),
+            ] {
+                orientation = orientation.child(self.button(action, icon, title).disabled(
+                    s.turning
+                        || !s.ready
+                        || s.editing
+                        || (action == "resetDirection" && !s.reoriented),
+                ));
+            }
             body = body
                 .child(
                     row()
@@ -392,16 +430,17 @@ impl Pin {
                         .child(self.effect()),
                 )
                 .when(!s.folded, |menu| {
-                    menu.child(self.action_line(
-                        "scale",
-                        Expand,
-                        label("恢复原尺寸", "Actual size"),
-                    ))
-                    .child(self.action_line(
-                        "duplicate",
-                        CopyPlus,
-                        label("新建实例", "Duplicate pin"),
-                    ))
+                    menu.child(orientation)
+                        .child(self.action_line(
+                            "scale",
+                            Expand,
+                            label("恢复原尺寸", "Actual size"),
+                        ))
+                        .child(self.action_line(
+                            "duplicate",
+                            CopyPlus,
+                            label("新建实例", "Duplicate pin"),
+                        ))
                 })
                 .child(self.action_line("save", Save, label("另存为新截图", "Save as new capture")))
                 .child(self.action_line("export", Download, label("导出 PNG…", "Export PNG…")));

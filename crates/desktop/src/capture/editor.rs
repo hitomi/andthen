@@ -282,7 +282,8 @@ impl Capture {
             )
             .child(key("picker"));
         if !data.pin {
-            header = header.children(["ocr", "qr", "ai", "alternate", "pin", "export"].map(key));
+            header = header
+                .children(["ocr", "qr", "ai", "process", "alternate", "pin", "export"].map(key));
         }
         #[cfg(windows)]
         if data.pin {

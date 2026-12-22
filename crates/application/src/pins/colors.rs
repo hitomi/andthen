@@ -36,6 +36,28 @@ impl Default for Saved {
         }
     }
 }
+pub(super) fn orient(
+    settings: &mut plist::Dictionary,
+    size: andthen_core::Point,
+    op: crate::content::media::Orientation,
+) -> Option<()> {
+    let mut saved: Saved = plist::from_value(&plist::Value::Dictionary(settings.clone())).ok()?;
+    let (w, h) = (size.x as i64 - 1, size.y as i64 - 1);
+    for point in &mut saved.points {
+        (point.x, point.y) = op.project(point.x.clamp(0, w), point.y.clamp(0, h), w, h);
+    }
+    if let Some([[x, y], [dx, dy]]) = saved.region {
+        let edge =
+            |x: f64, y: f64| op.project(x.clamp(0., size.x), y.clamp(0., size.y), size.x, size.y);
+        let (a, b) = edge(x, y);
+        let (c, d) = edge(x + dx, y + dy);
+        saved.region =
+            (a != c && b != d).then_some([[a.min(c), b.min(d)], [(a - c).abs(), (b - d).abs()]]);
+    }
+    settings.remove("region");
+    settings.extend(plist::to_value(&saved).ok()?.into_dictionary()?);
+    Some(())
+}
 pub struct Inspector {
     sampler: Sampler,
     pub change: Change,

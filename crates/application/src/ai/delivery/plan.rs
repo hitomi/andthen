@@ -65,27 +65,19 @@ impl Input {
 
     // Keep only the material actually expanded in the frozen request.
     // User-added images can be removed or reordered before submission.
-    fn used_selection(
+    /// Bind only material actually requested by the expanded branch. Preserve
+    /// the user's ordering independently of repeated representation uses.
+    pub(super) fn used_selection(
         &self,
         usage: &TemplateUsage,
         reader: &crate::content::Reader,
-    ) -> Option<(Option<crate::content::Selection>, Vec<usize>)> {
-        use crate::{
-            content::ContentRef, content::Kind, content::Representation, content::Selection,
-        };
+    ) -> Option<Option<crate::content::Selection>> {
+        use crate::content::{ContentRef, Kind, Representation, Selection};
         let text = usage.contains("text") && self.text.is_some();
-        // Explicit OCR selections can also supply {{ text }}. Equal text
-        // pasted alongside another image does not make that image a source.
-        let recognized_text = text
-            && self.text == self.ocr
-            && self
-                .images
-                .iter()
-                .all(|image| image.link.record != self.source.record);
-        let ocr =
-            (usage.contains("ocr") || recognized_text) && self.ocr.as_deref().is_some_and(present);
+        let ocr = usage.contains("ocr") && self.ocr.as_deref().is_some_and(present);
         let attribution = (usage.contains("app") && self.app.is_some())
             || (usage.contains("url") && self.url.is_some());
+        let pixels = usage.contains("image");
         let linked = |link: &Link| {
             let reference = ContentRef::new(
                 link.record.as_deref()?.parse().ok()?,
@@ -94,65 +86,59 @@ impl Input {
             .ok()?;
             reader.select(reference, None, None).ok()?.single().cloned()
         };
-        let mut items = Vec::new();
-        let pixels = usage.contains("image");
+        let mut uses = Vec::new();
+        let mut next = 0;
+        for image in &self.images {
+            if let Some(position) = image.fields.position {
+                next = next.max(position.checked_add(1)?);
+            }
+        }
         if let Some(selection) = &self.selection {
-            for item in selection.items() {
-                match item.representation() {
-                    Representation::OcrText if ocr && !pixels => items.push(item.clone()),
-                    Representation::RenderedImage
-                        if selection.single().is_some() && ocr && !pixels =>
-                    {
-                        items.push(item.clone().represent(Representation::OcrText).ok()?);
+            for (i, item) in selection.items().iter().enumerate() {
+                let position = selection.source_position(i);
+                next = next.max(position.checked_add(1)?);
+                let selected = match item.representation() {
+                    Representation::OcrText if text || ocr => item.clone(),
+                    Representation::RenderedImage if ocr && !pixels => {
+                        item.clone().represent(Representation::OcrText).ok()?
                     }
-                    _ if item.kind() == Kind::Text
-                        && (text || attribution)
-                        && item.representation() != Representation::OcrText =>
-                    {
-                        items.push(item.clone())
-                    }
-                    _ => {}
-                }
+                    _ if item.kind() == Kind::Text && (text || attribution) => item.clone(),
+                    _ => continue,
+                };
+                uses.push((position, selected));
             }
         }
-        if !pixels
-            && ocr
-            && usage.contains("ocr")
-            && !self.temporary
-            && let [image] = self.images.as_slice()
-            && let Some(Attachment::Selected(item)) = &image.attachment
-        {
-            let recognized = item.clone().represent(Representation::OcrText).ok()?;
-            if recognized.text() != self.ocr.as_deref() {
-                return None;
-            }
-            items.push(recognized);
-        } else if !items
-            .iter()
-            .any(|item| item.representation() == Representation::OcrText)
-            && !pixels
-            && ocr
-            && self.source.record.is_some()
-            && !self.temporary
-        {
-            let item = linked(&self.source)?
-                .represent(Representation::OcrText)
-                .ok()?;
-            if item.text() != self.ocr.as_deref() {
-                return None;
-            }
-            items.push(item);
-        }
-        let mut positions = (0..items.len()).collect::<Vec<_>>();
-        if pixels {
-            let offset = items.len();
-            for (slot, image) in self.images.iter().enumerate() {
-                let item = match &image.attachment {
-                    Some(Attachment::Selected(item)) => item.clone(),
+        if pixels || (ocr && !self.temporary && self.images.len() == 1) {
+            for image in &self.images {
+                let position = if let Some(position) = image.fields.position {
+                    position
+                } else {
+                    let free = next;
+                    next = next.checked_add(1)?;
+                    free
+                };
+                let (position, item) = match &image.attachment {
+                    Some(Attachment::Selected(item)) => (position, item.as_ref().clone()),
                     Some(Attachment::Stored(_)) if image.link.record.is_some() => {
-                        linked(&image.link)?
+                        (position, linked(&image.link)?)
                     }
-                    Some(Attachment::Native(_)) if image.inline && image.id.is_none() => continue,
+                    Some(Attachment::Native(index)) if image.inline && image.id.is_none() => {
+                        let Some(bytes) = self.uploads.get(*index) else {
+                            if self.images.len() == 1 {
+                                continue;
+                            }
+                            return None;
+                        };
+                        let revision = crate::content::Revision::session_image(
+                            ContentRef::session(Uuid::new_v4()).ok()?,
+                            crate::content::Origin::Import,
+                            bytes.clone(),
+                            None,
+                        )
+                        .ok()?;
+                        let input = reader.content.accept(Selection::one(revision)).ok()?;
+                        (position, input.single()?.clone())
+                    }
                     _ => return None,
                 };
                 if image
@@ -162,16 +148,41 @@ impl Input {
                 {
                     return None;
                 }
-                positions.push(offset + slot);
-                items.push(item);
+                if pixels {
+                    uses.push((position, item));
+                } else {
+                    uses.push((position, item.represent(Representation::OcrText).ok()?));
+                }
+            }
+        } else if ocr
+            && !self.temporary
+            && self.source.record.is_some()
+            && !uses
+                .iter()
+                .any(|(_, item)| item.representation() == Representation::OcrText)
+        {
+            uses.push((
+                next,
+                linked(&self.source)?
+                    .represent(Representation::OcrText)
+                    .ok()?,
+            ));
+        }
+        if uses.is_empty() {
+            return Some(None);
+        }
+        if ocr && !pixels {
+            let actual = uses
+                .iter()
+                .filter(|(_, item)| item.representation() == Representation::OcrText)
+                .map(|(_, item)| item.text())
+                .collect::<Option<Vec<_>>>()?;
+            if !actual.is_empty() && Some(actual.join("\n").as_str()) != self.ocr.as_deref() {
+                return None;
             }
         }
-        let selection = if items.is_empty() {
-            None
-        } else {
-            Some(Selection::new(items).ok()?)
-        };
-        Some((selection, positions))
+        let (positions, items) = uses.into_iter().unzip();
+        Some(Some(Selection::bound(items, positions).ok()?))
     }
     fn expand(
         &self,
@@ -316,9 +327,12 @@ impl Session {
         } else {
             TemplateUsage::default()
         };
+        if initial && !input.authorized(&usage) {
+            return Err(failed());
+        }
         let body = input.template["body"].as_str().ok_or_else(failed)?;
         let mut registered_definition = None;
-        let (inputs, positions) = if initial {
+        let inputs = if initial {
             let max_images = selected["maxImages"].as_u64().map(|n| n as usize);
             if usage.contains("image")
                 && let Some(limit) = max_images
@@ -331,8 +345,7 @@ impl Session {
                 ));
             }
             let reader = app.tasks.reader().map_err(|_| failed())?;
-            let (mut selection, mut positions) =
-                input.used_selection(&usage, &reader).ok_or_else(failed)?;
+            let mut selection = input.used_selection(&usage, &reader).ok_or_else(failed)?;
             // Resolve the edited draft through the same operation as the
             // menu. One image may contribute both protected pixels and OCR.
             if !free && let Some(raw) = &selection {
@@ -359,27 +372,18 @@ impl Session {
                     return Err(failed());
                 }
                 registered_definition = Some(binding.operation().revision());
-                let mut extra = 0;
-                let mut previous = None;
-                let mut slots = Vec::new();
                 for (slot, item) in binding.slots() {
                     if slot.representation == Representation::OcrText
                         && item.text() != input.ocr.as_deref()
                     {
                         return Err(failed());
                     }
-                    if previous == Some(slot.position) {
-                        extra += 1;
-                    }
-                    previous = Some(slot.position);
-                    slots.push(positions[slot.position] + extra);
                 }
-                positions = slots;
                 selection = Some(binding.selection().clone());
             }
-            (selection, positions)
+            selection
         } else {
-            (None, vec![])
+            None
         };
         let (question, excluded) = {
             let draft = self.draft.borrow();
@@ -505,6 +509,7 @@ impl Session {
         }
         if self.admission_owner(&destination.store).is_none()
             || !access.valid()
+            || (initial && !input.authorized(&usage))
             || self.draft.borrow().question != question
             || self.draft.borrow().excluded != excluded
         {
@@ -527,16 +532,20 @@ impl Session {
             target = row.target.clone();
         }
         if let Some(selection) = &inputs {
-            if !selection.valid() {
+            if !selection.allows(crate::content::Permission::Model)
+                || !selection.allows(crate::content::Permission::Save)
+            {
                 return Err(failed());
             }
             app.tasks.bind(selection.clone()).map_err(|_| failed())?;
             destination
                 .store
                 .read(|db, _| {
-                    for item in selection.items().iter().filter(|item| {
-                        item.retention() == andthen_core::content::Retention::Library
-                    }) {
+                    for item in selection
+                        .items()
+                        .iter()
+                        .filter(|item| item.reference().version().is_some())
+                    {
                         db.validate_input(item)?;
                     }
                     Ok(())
@@ -615,7 +624,6 @@ impl Session {
         let turn = Turn {
             definition,
             inputs,
-            positions,
             recovery: None,
             id: key(id),
             created: 0.,

@@ -9,9 +9,7 @@ use crate::{
     pins::registry::managed::{PreparedPin, RasterInfo},
     workspace::DesktopWorkspace,
 };
-use crate::{
-    content::Selection, content::media::Request, operations::Builtin, operations::Capabilities,
-};
+use crate::{content::Selection, content::media::Request, operations::Builtin};
 use andthen_core::graphics::output::Action;
 use andthen_storage::content::Derivation;
 use andthen_storage::live::Live;
@@ -26,6 +24,8 @@ use uuid::Uuid;
 /// A plain AI command opens a free question without a selected template.
 #[derive(Clone)]
 pub enum Destination {
+    DoubleClick,
+    Process(fn(Selection, Transfer)),
     Command(u8),
     Template(crate::editor::menu::Selection),
 }
@@ -76,7 +76,10 @@ type Presentation = Box<dyn Fn(Operation)>;
 /// A renderer never sees database errors or chooses the next action.
 pub(super) enum Notice {
     Clipboard,
+    ResultWindow,
+    Both,
     Unknown,
+    UnknownWithPinFailure,
     Pin,
     ExportOnly,
     Exported,
@@ -88,9 +91,21 @@ impl Notice {
     pub(super) fn message(&self, en: bool) -> String {
         let label = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
         match self {
+            Self::Both => label(
+                "已保存，复制和贴图均失败。",
+                "Saved, but copying and pinning failed.",
+            ),
+            Self::UnknownWithPinFailure => label(
+                "已保存，贴图失败。请核对剪贴板。",
+                "Saved. Pinning failed. Check the clipboard.",
+            ),
             Self::Unknown => label(
                 "已保存，剪贴板状态未知，请核对后再复制。",
                 "Saved. Check the clipboard before copying again.",
+            ),
+            Self::ResultWindow => label(
+                "无法打开结果窗口，选区已保留。",
+                "Couldn’t open the results window. Your selection is preserved.",
             ),
             Self::Clipboard => label("已保存，复制失败。", "Saved, but copying failed."),
             Self::Pin => label(
@@ -148,6 +163,7 @@ pub(super) struct Timeline {
     revision: RefCell<Option<Arc<Revision>>>,
     input: RefCell<Option<Selection>>,
     copy_intent: Cell<Option<Uuid>>,
+    initial: RefCell<Option<Initial>>,
     pending: RefCell<Option<(Request, Option<Derivation>)>>,
 }
 impl Default for Timeline {
@@ -160,6 +176,7 @@ impl Default for Timeline {
             revision: Default::default(),
             input: RefCell::default(),
             copy_intent: Cell::default(),
+            initial: RefCell::default(),
             pending: RefCell::default(),
         }
     }
@@ -186,6 +203,7 @@ pub(super) fn edit_timeline(output: &crate::pages::delivery::media::Output) -> T
         revision: RefCell::new(revision),
         input: RefCell::new(output.selected_image.clone()),
         copy_intent: Cell::default(),
+        initial: RefCell::default(),
         pending: RefCell::default(),
     }
 }
@@ -205,7 +223,7 @@ impl Timeline {
         }
     }
 
-    async fn prepare(&self, frame: &Frame, copies: bool) -> Result<Option<Derivation>, i32> {
+    async fn prepare(&self, frame: &Frame) -> Result<Option<Derivation>, i32> {
         if let Some(first) = &self.first
             && self.revision.borrow().is_none()
         {
@@ -237,14 +255,8 @@ impl Timeline {
                 .map_err(|_| INVALID)?
                 .map_err(|_| STALE)?
         };
-        let caps = Capabilities {
-            library: true,
-            editor: true,
-            clipboard_write: copies,
-            ..Default::default()
-        };
-        let job = Request::start(app.tasks.clone(), Builtin::EditImage, &input, &caps)
-            .map_err(|_| STALE)?;
+        let job =
+            Request::start(app.tasks.clone(), Builtin::EditImage, &input).map_err(|_| STALE)?;
         let link = job.derivation();
         self.pending.replace(Some((job, link.clone())));
         Ok(link)
@@ -261,6 +273,7 @@ impl Timeline {
             DesktopWorkspace::application()
                 .and_then(|app| app.tasks.published_render(&publication).ok())
         };
+        self.initial.take();
         self.input.replace(output);
         let mut record = publication.record;
         let revision = Arc::new(Revision {
@@ -339,6 +352,7 @@ pub type PngChooser = std::pin::Pin<Box<dyn Future<Output = Option<PngWriter>>>>
 const WRITE_ERROR: i32 = -10_001;
 use crate::input::output::CopyIntent;
 const WRITE_UNKNOWN: i32 = -10_002;
+const PRESENT_ERROR: i32 = -10_003;
 type CopyImage = fn(
     &crate::workspace::Application,
     CopyIntent,
@@ -356,6 +370,18 @@ pub struct Services {
     pub copy: CopyImage,
     pub read: vision::Reader,
     pub recognize: fn(Uuid, i64, &str, Option<&[u8]>),
+}
+
+// A first write can lose its reply after storage has committed. Keep its
+// exact key, material and workspace until publication is reconciled.
+#[derive(Clone)]
+struct Initial {
+    title: String,
+    source: Option<String>,
+    revision: i64,
+    publication: Uuid,
+    photo: PreparedPin,
+    generation: u64,
 }
 
 struct Frame {
@@ -444,13 +470,31 @@ struct Job {
     submissions: RefCell<Vec<Done>>,
     error: RefCell<String>,
     abandoned: Cell<bool>,
+    prompt_owned: Cell<bool>,
     status: Cell<i32>,
 }
 /// The AI session owns this one lease. An abandoned editor does not save;
 /// a save already issued must settle before the capture releases focus.
 pub(crate) struct Prompt(Rc<Job>);
 impl Prompt {
+    pub(crate) fn accept(&self) -> impl FnOnce() -> bool + use<> {
+        let job = Rc::downgrade(&self.0);
+        move || {
+            job.upgrade().is_some_and(|job| {
+                job.current() && job.author.permission.valid() && !job.prompt_owned.replace(true)
+            })
+        }
+    }
     pub(crate) fn submit(&self, done: Done) {
+        if !self.0.prompt_owned.get() {
+            done(Err((if self.0.english {
+                "The capture is no longer active."
+            } else {
+                "当前截图已失效。"
+            })
+            .into()));
+            return;
+        }
         self.0.submissions.borrow_mut().push(done);
         self.0.drive(Event::Submit, 0);
     }
@@ -474,7 +518,46 @@ impl Job {
             .drive(&Drive { job: self }, event, ticket, false, false)
     }
     fn current(&self) -> bool {
-        DesktopWorkspace::store().is_some_and(|live| Arc::ptr_eq(&live, &self.author.live))
+        let editor = self.editor.take();
+        // An accepted prompt owns its frozen material independently of the
+        // editor. Copy and pin still belong to the active source revision.
+        let current =
+            self.prompt_owned.get() || editor.as_ref().is_some_and(editor::Commit::active);
+        self.editor.set(editor);
+        current
+            && DesktopWorkspace::store().is_some_and(|live| Arc::ptr_eq(&live, &self.author.live))
+    }
+    // Settle a previous first save with its own immutable bytes and key
+    // before allowing a changed draft to use that result as an edit baseline.
+    async fn prepare_save(&self, frame: &Frame) -> Result<Option<Derivation>, i32> {
+        let previous = self.timeline.initial.borrow().clone();
+        if let Some(previous) =
+            previous.filter(|initial| Some(initial.publication) != self.author.publication)
+        {
+            let mut owner = (*self.author).clone();
+            owner.publication = Some(previous.publication);
+            owner.source = previous.source;
+            let first = Frame {
+                photo: previous.photo,
+                title: previous.title,
+                ports: frame.ports,
+            };
+            let publication = crate::workspace::jobs::runtime()
+                .ok_or(INVALID)?
+                .spawn_blocking(move || first.publish(&owner, None))
+                .await
+                .map_err(|_| INVALID)??;
+            if !self.current() {
+                return Err(STALE);
+            }
+            if publication.changed
+                && let Some(library) = DesktopWorkspace::library()
+            {
+                library.notify_commit();
+            }
+            self.timeline.accept(publication, frame.ports.recognize);
+        }
+        self.timeline.prepare(frame).await
     }
     fn file(self: &Rc<Self>, ticket: u64, choose: bool) -> Response {
         let Some(library) = DesktopWorkspace::library() else {
@@ -532,11 +615,11 @@ impl Job {
             let mut owner = this.author.clone();
             let frame = this.frame.clone();
             let link = if save && this.current() {
-                this.timeline.prepare(&frame, this.copy.is_some()).await
+                this.prepare_save(&frame).await
             } else {
                 Ok(None)
             };
-            if owner.baseline.is_none() && this.timeline.first.is_some() {
+            if owner.baseline.is_none() {
                 Arc::make_mut(&mut owner).baseline = this.timeline.revision.borrow().clone();
             }
             let result = if this.current() {
@@ -675,6 +758,13 @@ impl Host for Drive<'_> {
             Pin => {
                 let pending = job.clone();
                 return if job.current()
+                    && job.author.permission.valid()
+                    && job
+                        .timeline
+                        .input
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(Selection::valid)
                     && job.frame.photo.clone().present(move |mounted| {
                         if pending.current() {
                             pending
@@ -724,7 +814,7 @@ impl Host for Drive<'_> {
         }
         if matches!(
             op,
-            Success | Cancelled | Error | CopyError | PinError | ExportedError
+            Success | Cancelled | Error | CopyError | PinError | BothError | ExportedError
         ) && let Some(commit) = job.editor.take()
         {
             commit.finish(
@@ -742,14 +832,14 @@ impl Host for Drive<'_> {
 }
 
 mod editor;
-pub use editor::{Commit, rendered};
+pub use editor::{Commit, Transfer, rendered};
 pub mod window;
 
 fn launch(action: Action, author: Author, frame: Frame, mut commit: editor::Commit) {
     let job = Rc::new(Job {
         prepared: Cell::new(None),
         receipt: Cell::new(None),
-        retry_copy: matches!(action, Action::RetryCopy),
+        retry_copy: matches!(action, Action::RetryCopy | Action::RetryBoth),
         copy: commit.copy,
         timeline: commit.edit.publication.clone(),
         destination: Cell::new(None),
@@ -763,6 +853,7 @@ fn launch(action: Action, author: Author, frame: Frame, mut commit: editor::Comm
         error: Default::default(),
         status: Cell::new(0),
         abandoned: Cell::new(false),
+        prompt_owned: Cell::new(false),
     });
     job.drive(Event::Run, 0);
 }

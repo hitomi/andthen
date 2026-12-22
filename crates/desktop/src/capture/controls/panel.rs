@@ -1086,6 +1086,13 @@ fn expand(id: u64, next: Menu) {
 // queued actions from a dismissed popup are intentionally not retargeted.
 pub(crate) enum Action {
     Presented(u64),
+    Process(
+        Box<(
+            andthen_application::content::Selection,
+            andthen_application::capture::delivery::Transfer,
+        )>,
+    ),
+    Render(Box<crate::capture::canvas::Render>),
     Load(u64, Edit, Arc<[u8]>),
     Resize(u64),
     Draw(u64),
@@ -1142,6 +1149,18 @@ pub(crate) fn pointer(
 impl Action {
     pub(crate) fn apply(self, cx: &mut gpui::App) {
         match self {
+            Self::Render(render) => render.start(cx),
+            Self::Process(request) => {
+                let (selection, transfer) = *request;
+                let transfer = std::rc::Rc::new(transfer);
+                let current = transfer.clone();
+                crate::operations::open_selection(
+                    selection,
+                    move || current.current(),
+                    move || transfer.accept(),
+                    cx,
+                );
+            }
             Self::Presented(id) => {
                 let origin = SURFACES.with_borrow_mut(|m| m.get_mut(&id)?.origin.take());
                 if let Some(parent) = origin.and_then(|v| v.upgrade()) {
@@ -1758,6 +1777,16 @@ fn execute(token: u64, op: &str, field: &str, value: &str) {
             dismiss(id);
         }
         mounted_command(id, op, field, value);
+        return;
+    }
+    if op == "process" {
+        dismiss(id);
+        submit(
+            id,
+            andthen_application::capture::delivery::Destination::Process(|selection, transfer| {
+                overlay::defer_markup(Action::Process(Box::new((selection, transfer))));
+            }),
+        );
         return;
     }
     use andthen_application::capture::edit::{ALTERNATE, CONFIRM};

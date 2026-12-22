@@ -6,11 +6,7 @@ pub mod media;
 mod text;
 use super::{Card, Library, Title};
 use crate::{
-    ai::{
-        delivery::{Attachment, Link, Material as Image},
-        presenter,
-        session::LibraryInput,
-    },
+    ai::{presenter, session::LibraryInput},
     commands::source::{Check, Copy as Event, Intent},
     editor::menu::Selection,
     follow_up::Source,
@@ -77,16 +73,15 @@ impl HistoryCopy {
 /// Freeze the source synchronously at the gesture. The backend verifies the
 /// exact copy/markup and note baseline against the store off the UI thread.
 /// The main-thread presenter only receives a workspace-local staging ticket.
-pub fn ask(id: Uuid, ocr: bool, selection: Option<Selection>, english: bool) -> bool {
+pub fn ask(id: Uuid, selection: Option<Selection>, english: bool) -> bool {
     let (Some(library), Some(store)) = (DesktopWorkspace::library(), DesktopWorkspace::store())
     else {
         return false;
     };
-    let want = if ocr { Want::OcrAi } else { Want::Ai };
-    let Some(job) = Job::prepare(&library, store, id, want) else {
+    let Some(job) = Job::prepare(&library, store, id, Want::Ai) else {
         return crate::workspace::jobs::task(async move { Err(issue(STALE, english)) });
     };
-    crate::workspace::jobs::task(job.ask(selection, english, ocr))
+    crate::workspace::jobs::task(job.ask(selection, english))
 }
 
 /// Capture the same card/event identity for a pin as for copy or AI. The
@@ -108,40 +103,89 @@ pub fn pin(id: Uuid, sample: bool, preview: bool) {
     };
     crate::workspace::jobs::task(async move {
         let stale = || issue(STALE, english);
+        let app = DesktopWorkspace::application().ok_or_else(stale)?;
+        let reader = app.tasks.reader().map_err(|e| e.message(english))?;
         let runtime = crate::workspace::jobs::runtime().ok_or_else(stale)?;
-        let (job, material) = runtime
+        let (job, selection) = runtime
             .spawn_blocking(move || {
-                let material = job.pin_body();
-                (job, material)
+                let selection = job.selection(&reader);
+                (job, selection)
             })
             .await
             .map_err(|_| stale())?;
-        let material = material.map_err(|code| issue(code, english))?;
-        if !DesktopWorkspace::store().is_some_and(|live| Arc::ptr_eq(&job.store, &live))
-            || !job.is_current(&library, preview)
+        let selection = selection.map_err(|code| issue(code, english))?;
+        if !job.is_current(&app.library, preview)
+            || !app
+                .store()
+                .is_some_and(|live| Arc::ptr_eq(&live, &job.store))
         {
             return Err(stale());
         }
-        let (sender, mounted) = async_channel::bounded(1);
-        let done = Box::new(move |ok| {
-            let _ = sender.try_send(ok);
+        // Only the explicitly selected library gesture authorizes a local
+        // editable backing layer, a linked task note or a sampler.
+        let details = (job.draft_revision.is_none()
+            && (job.card.picture || job.note_version.is_some()))
+        .then_some(LibraryPin {
+            job,
+            sample,
+            preview,
         });
-        let opened = match material {
+        let receipt = app
+            .tasks
+            .pin_library(selection, details)
+            .map_err(|e| e.message(english))?;
+        receipt.mounted().await.map_err(|e| e.message(english))
+    });
+}
+
+pub(crate) struct LibraryPin {
+    job: Job,
+    sample: bool,
+    preview: bool,
+}
+
+pub(crate) struct Editable {
+    owner: LibraryPin,
+    body: PinInput,
+}
+
+impl LibraryPin {
+    pub(crate) fn authorized(self, input: &crate::content::Selection) -> Result<Editable, i32> {
+        let selected = input.single().ok_or(STALE)?;
+        let body = self.job.pin_body()?;
+        match &body {
+            PinInput::Text(text) if selected.text() == Some(text.as_ref()) => {}
+            PinInput::Pixels(composite, _, _)
+                if selected
+                    .asset()
+                    .is_some_and(|a| a.digest == andthen_storage::pins::digest(composite)) => {}
+            _ => return Err(STALE),
+        }
+        Ok(Editable { owner: self, body })
+    }
+}
+impl Editable {
+    pub(crate) fn mount(self, done: Box<dyn FnOnce(bool)>) -> bool {
+        use crate::pins::registry::managed;
+        let LibraryPin {
+            job,
+            preview,
+            sample,
+        } = self.owner;
+        let Some(library) = DesktopWorkspace::library() else {
+            return false;
+        };
+        if !job.is_current(&library, preview) {
+            return false;
+        }
+        let id = Uuid::from_bytes(job.card.key);
+        match self.body {
             PinInput::Text(text) => managed::create(text, Some(id), None, job.note_version, done),
             PinInput::Pixels(composite, base, markup) => {
                 managed::from_library(id, composite, base, markup, sample, done)
             }
-        };
-        if !opened || mounted.recv().await != Ok(true) {
-            return Err(if english {
-                "Could not open the pin."
-            } else {
-                "无法打开贴窗。"
-            }
-            .to_owned());
         }
-        Ok(())
-    });
+    }
 }
 
 enum PinInput {
@@ -180,10 +224,7 @@ impl ActiveSource {
         if !Self::supports_text(&card) {
             return None;
         }
-        Some((
-            card.id.clone(),
-            crate::editor::menu::Projection::preview_for(1, None),
-        ))
+        Some((card.id.clone(), crate::editor::menu::Projection::text(None)))
     }
     pub fn bound(id: &str) -> Option<Self> {
         let source = Self::freeze()?;
@@ -347,18 +388,93 @@ impl ActiveSource {
             }
         })
     }
-    pub fn ocr(self, en: bool) {
-        crate::workspace::jobs::task(async move {
-            let stale = || issue(STALE, en);
-            let id = self.current().ok_or_else(stale)?;
-            let library = DesktopWorkspace::library().ok_or_else(stale)?;
-            let store = DesktopWorkspace::store().ok_or_else(stale)?;
-            Job::prepare(&library, store, id, Want::OcrAi)
-                .ok_or_else(stale)?
-                .ask(None, en, true)
-                .await
-        });
+    /// Inspector offsets belong to the displayed OCR field, never to the
+    /// image or the card summary. Read the exact event like the OCR popup.
+    pub fn ocr_job(
+        &self,
+        displayed: Arc<str>,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Result<
+        impl FnOnce() -> Result<crate::content::Selection, crate::workspace::tasks::Error>
+        + Send
+        + use<>,
+        crate::workspace::tasks::Error,
+    > {
+        use crate::{content::Representation, workspace::tasks::Error};
+        let card = self.card.upgrade().ok_or(Error::Stale)?;
+        if self.hit.is_some() || !card.picture || displayed.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let grant = DesktopWorkspace::application()
+            .ok_or(Error::Retired)?
+            .tasks
+            .recognition_grant();
+        let load = self.selection_job(None, None)?;
+        Ok(move || {
+            if !grant.valid() {
+                return Err(Error::Denied);
+            }
+            let input = load()?;
+            let item = input.single().ok_or(Error::Invalid)?;
+            let asset = item.asset().ok_or(Error::Stale)?;
+            if !grant.valid()
+                || item.ocr() != Some(&*displayed)
+                || !item.matches_ocr(&asset.digest, card.payload.markup.as_deref())
+            {
+                return Err(Error::Stale);
+            }
+            let text = item.clone().restrict(Representation::OcrText)?;
+            Ok(match range {
+                Some(span) => text.fragment(span)?,
+                None => text,
+            }
+            .into())
+        })
     }
+}
+
+pub async fn ask_ocr(
+    input: crate::content::Selection,
+    current: impl FnOnce() -> bool + 'static,
+    en: bool,
+) -> Result<(), String> {
+    let stale = || issue(STALE, en);
+    let app = DesktopWorkspace::application().ok_or_else(stale)?;
+    let input = app.tasks.bind(input).map_err(|_| stale())?;
+    if !input.single().is_some_and(|item| {
+        item.representation() == crate::content::Representation::OcrText
+            && item.recognition_allowed()
+    }) {
+        return Err(stale());
+    }
+    let draft =
+        LibraryInput::selected(input.clone(), crate::ai::session::Origin::Ocr).ok_or_else(stale)?;
+    present(&app, draft, None, None, en, move |owner| {
+        current() && owner.tasks.owns(&input)
+    })
+    .await
+}
+
+async fn present(
+    app: &crate::workspace::Application,
+    input: LibraryInput,
+    template: Option<Uuid>,
+    arguments: Option<std::collections::HashMap<String, String>>,
+    en: bool,
+    current: impl FnOnce(&crate::workspace::Application) -> bool + 'static,
+) -> Result<(), String> {
+    let ticket = app.conversations.stage(input);
+    let (ready, mounted) = async_channel::bounded(1);
+    if !presenter::open_checked(
+        ticket,
+        template,
+        arguments,
+        template.is_none(),
+        move |owner| current(owner) && ready.try_send(()).is_ok(),
+    ) {
+        return Err(issue(INVALID, en));
+    }
+    mounted.recv().await.map_err(|_| issue(STALE, en))
 }
 
 #[derive(Deserialize)]
@@ -370,7 +486,6 @@ struct Material {
     #[serde(default)]
     title: String,
     source: Option<String>,
-    url: Option<String>,
     ocr: Option<String>,
     #[serde(rename = "imageID")]
     image: Option<String>,
@@ -463,8 +578,6 @@ enum Want {
     Qr,
     Ai,
     Text,
-    OcrText,
-    OcrAi,
     Preview,
 }
 
@@ -482,6 +595,7 @@ pub(super) struct Job {
     event: Option<Event>,
     note: Option<Arc<str>>,
     note_version: Option<i64>,
+    draft_revision: Option<u64>,
     want: Want,
 }
 
@@ -493,6 +607,7 @@ impl Job {
             event: None,
             note: None,
             note_version: None,
+            draft_revision: None,
             want: Want::Preview,
         }
     }
@@ -503,24 +618,10 @@ impl Job {
         if card.kind == "recording" || card.kind == "conversation" {
             return None;
         }
-        if card.kind == "note" && library.drafts().note(id).is_some() {
-            library.handle_note(id, &crate::commands::BrowserEffect::SaveNote);
-            // The native notification can re-enter the main loop. It cannot
-            // redirect the original command or publish a conflicted edit.
-            if library.drafts().note(id).is_some()
-                || !Arc::ptr_eq(&card, library.frame()?.lookup(id)?)
-            {
-                return None;
-            }
-        }
+        let draft = library.drafts().note(id);
         match want {
             Want::Edit | Want::Sample | Want::Export if !card.picture => return None,
             Want::Paths if !card.files => return None,
-            Want::OcrText | Want::OcrAi
-                if !card.picture || library.active_card()?.key != card.key =>
-            {
-                return None;
-            }
             Want::Text if card.picture || card.files => return None,
             _ => {}
         }
@@ -529,18 +630,51 @@ impl Job {
         } else {
             None
         };
-        // A flush advances the note before the replacement page arrives.
-        // Freeze its text and version together, retaining the card as a view lease.
+        // A draft is independently usable even when its persisted baseline conflicts.
         let note_version = library.note_version(&card);
-        let note = library.saved_text(&card);
+        let draft_revision = draft.as_ref().map(|n| n.revision);
+        let note = draft.map(|d| d.text).or_else(|| library.saved_text(&card));
         Some(Self {
             store,
             card,
             event,
             note,
             note_version,
+            draft_revision,
             want,
         })
+    }
+
+    fn selection(&self, reader: &crate::content::Reader) -> Result<crate::content::Selection, i32> {
+        if self.draft_revision.is_some() {
+            return self.draft_input(reader);
+        }
+        let version = self.note_version.unwrap_or(self.card.version);
+        let reference = crate::content::ContentRef::new(
+            Uuid::from_bytes(self.card.key),
+            version.try_into().map_err(|_| STALE)?,
+        )
+        .map_err(|_| STALE)?;
+        let event = self.event.as_ref().map(|e| e.id);
+        if self.card.kind == "clipboard" {
+            reader.history(reference, event)
+        } else {
+            reader.select(reference, event, None)
+        }
+        .map_err(|_| STALE)
+    }
+
+    fn draft_input(
+        &self,
+        reader: &crate::content::Reader,
+    ) -> Result<crate::content::Selection, i32> {
+        self.draft_revision.ok_or(STALE)?;
+        reader
+            .temporary(
+                self.note.clone().ok_or(STALE)?,
+                crate::content::Origin::Authored,
+            )
+            .map_err(|_| STALE)
     }
 
     fn load(&self) -> Result<Material, i32> {
@@ -548,6 +682,17 @@ impl Job {
     }
 
     fn check(&self, item: &Material, rich: bool) -> Result<Option<Vec<u8>>, i32> {
+        if self.draft_revision.is_some() {
+            return if self.note.is_some()
+                && self.card.kind == "note"
+                && self.event.is_none()
+                && !rich
+            {
+                Ok(None)
+            } else {
+                Err(INVALID)
+            };
+        }
         if self.event.as_ref().and_then(|e| e.format.as_deref()) == Some("多项") {
             return Err(INVALID);
         }
@@ -555,7 +700,7 @@ impl Job {
             record: Uuid::from_bytes(self.card.key),
             digest: item.image.as_deref(),
             markup: self.card.payload.markup.as_deref(),
-            ocr: matches!(self.want, Want::OcrText | Want::OcrAi | Want::Ai)
+            ocr: (self.want == Want::Ai)
                 .then_some(item.ocr.as_deref())
                 .flatten(),
         };
@@ -633,12 +778,7 @@ impl Job {
         Ok(())
     }
 
-    async fn ask(
-        self,
-        selection: Option<Selection>,
-        en: bool,
-        require_active: bool,
-    ) -> Result<(), String> {
+    async fn ask(self, selection: Option<Selection>, en: bool) -> Result<(), String> {
         let runtime = crate::workspace::jobs::runtime().ok_or_else(|| issue(INVALID, en))?;
         let reader = DesktopWorkspace::application()
             .ok_or_else(|| issue(STALE, en))?
@@ -647,37 +787,7 @@ impl Job {
             .map_err(|err| err.message(en))?;
         let (job, input) = runtime
             .spawn_blocking(move || {
-                let input = self.chat(en).and_then(|mut input| {
-                    let version = self.note_version.unwrap_or(self.card.version);
-                    let reference = crate::content::ContentRef::new(
-                        Uuid::from_bytes(self.card.key),
-                        version.try_into().map_err(|_| STALE)?,
-                    )
-                    .map_err(|_| STALE)?;
-                    let event = self.event.as_ref().map(|e| e.id);
-                    let selected = if self.card.kind == "clipboard" {
-                        reader.history(reference, event)
-                    } else {
-                        reader.select(reference, event, None)
-                    }
-                    .map_err(|_| STALE)?;
-                    if let Some(item) = selected.single()
-                        && item.kind() == crate::content::Kind::Text
-                        && item.text() != input.text.as_deref()
-                    {
-                        return Err(STALE);
-                    }
-                    if let [row] = input.rows.as_mut_slice() {
-                        let item = selected.single().ok_or(STALE)?;
-                        if item.asset().map(|a| &a.digest) != row.id.as_ref() {
-                            return Err(STALE);
-                        }
-                        row.attachment = Some(Attachment::Selected(item.clone()));
-                    } else {
-                        input.selection = Some(selected);
-                    }
-                    Ok(input)
-                });
+                let input = self.chat(&reader, en);
                 (self, input)
             })
             .await
@@ -688,7 +798,7 @@ impl Job {
         if !app
             .store()
             .is_some_and(|live| Arc::ptr_eq(&job.store, &live))
-            || !job.is_current(&app.library, require_active || selection.is_some())
+            || !job.is_current(&app.library, selection.is_some())
         {
             return Err(stale());
         }
@@ -714,16 +824,22 @@ impl Job {
         } else {
             (None, None)
         };
-        let ticket = app.conversations.stage(input);
-        if !presenter::open(ticket, template, arguments, template.is_none()) {
-            app.conversations.take_images(ticket);
-            return Err(issue(INVALID, en));
-        }
-        Ok(())
+        present(&app, input, template, arguments, en, move |owner| {
+            job.is_current(&owner.library, template.is_some())
+        })
+        .await
     }
 
     fn is_current(&self, library: &Library, require_active: bool) -> bool {
         let id = Uuid::from_bytes(self.card.key);
+        if let Some(revision) = self.draft_revision {
+            return library.drafts().note(id).is_some_and(|draft| {
+                draft.revision == revision && Some(draft.text.as_ref()) == self.note.as_deref()
+            }) && (!require_active
+                || library
+                    .active_card()
+                    .is_some_and(|c| c.key == self.card.key));
+        }
         let Some(frame) = library.frame() else {
             return false;
         };
@@ -743,57 +859,35 @@ impl Job {
                     .is_some_and(|item| item.key == card.key))
     }
 
-    fn chat(&self, en: bool) -> Result<LibraryInput, i32> {
+    fn chat(&self, reader: &crate::content::Reader, en: bool) -> Result<LibraryInput, i32> {
+        use crate::ai::session::Origin;
+        if self.draft_revision.is_some() {
+            return LibraryInput::selected(self.selection(reader)?, Origin::Library).ok_or(STALE);
+        }
         let item = self.load()?;
         self.check(&item, false)?;
-        // Preserve missing app/URL values for a specific clipboard event.
-        let (app, url) = match &self.event {
-            Some(event) => (event.app.clone(), event.url.clone()),
-            None => (item.source, item.url),
-        };
-        let mut input = LibraryInput {
-            app,
-            url,
-            ..Default::default()
-        };
-        if self.want == Want::OcrAi || item.image.is_some() {
-            input.source = Link {
-                record: Some(self.card.id.clone()),
-                version: Some(self.card.version.try_into().map_err(|_| INVALID)?),
+        if !item.paths.is_empty() {
+            return Err(FILES);
+        }
+        let selected = self.selection(reader)?;
+        let member = selected.single().ok_or(STALE)?;
+        if let Some(digest) = item.image.as_ref() {
+            if member.asset().map(|a| &a.digest) != Some(digest) {
+                return Err(STALE);
+            }
+        } else if member.text() != Some(self.note.as_deref().unwrap_or(&item.text)) {
+            return Err(STALE);
+        }
+        // The card validates the gesture and supplies the display title. Only
+        // the exact member supplies content, origin fields and protection.
+        let mut input = LibraryInput::selected(selected, Origin::Library).ok_or(STALE)?;
+        if let [row] = input.rows.as_mut_slice() {
+            row.title = match &self.card.title {
+                Title::Text(title) => title.clone(),
+                _ if item.title.is_empty() => if en { "Image" } else { "图片" }.to_owned(),
+                _ => item.title,
             };
-            let markup = self.image_markup(item.image.as_deref().ok_or(STALE)?)?;
-            if markup == self.card.payload.markup {
-                input.ocr = item.ocr;
-            }
-            if self.want == Want::OcrAi {
-                input.origin = crate::ai::session::Origin::Ocr;
-                input.text = Some(
-                    input
-                        .ocr
-                        .as_ref()
-                        .filter(|v| !v.is_empty())
-                        .ok_or(STALE)?
-                        .clone(),
-                );
-            } else {
-                input.rows.push(Image {
-                    title: match &self.card.title {
-                        Title::Text(title) => title.clone(),
-                        _ if item.title.is_empty() => if en { "Image" } else { "图片" }.to_owned(),
-                        _ => item.title,
-                    },
-                    id: item.image,
-                    inline: false,
-                    link: input.source.clone(),
-                    fields: Default::default(),
-                    attachment: Some(Attachment::Stored(markup.map(Arc::from))),
-                });
-            }
-        } else {
-            if !item.paths.is_empty() {
-                return Err(FILES);
-            }
-            input.text = Some(self.note.as_deref().map(str::to_owned).unwrap_or(item.text));
+            input.source = row.link.clone();
         }
         Ok(input)
     }
@@ -828,6 +922,7 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
+    mod import_chat;
     use super::*;
     use crate::{
         images::publication::Render,
@@ -1014,6 +1109,7 @@ mod tests {
             card: card(&store, &id),
             note: None,
             note_version: None,
+            draft_revision: None,
             event: Some(Event {
                 id: first.parse().unwrap(),
                 app: Some("mail".into()),
@@ -1037,7 +1133,15 @@ mod tests {
             Err(STALE)
         );
         job.want = Want::Ai;
-        let draft = job.chat(false).unwrap();
+        let draft = job
+            .chat(
+                &crate::workspace::Application::new(store.clone())
+                    .tasks
+                    .reader()
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
         assert_eq!(draft.text.as_deref(), Some("秋天"));
         assert_eq!(draft.app.as_deref(), Some("mail"));
         assert_eq!(draft.url.as_deref(), Some("local"));
@@ -1060,7 +1164,15 @@ mod tests {
             format: Some("纯文本".into()),
         });
         job.want = Want::Ai;
-        let draft = job.chat(false).unwrap();
+        let draft = job
+            .chat(
+                &crate::workspace::Application::new(store.clone())
+                    .tasks
+                    .reader()
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
         assert_eq!(draft.text.as_deref(), Some("秋天"));
         assert!(draft.app.is_none() && draft.url.is_none());
 
@@ -1070,7 +1182,91 @@ mod tests {
     }
 
     #[test]
+    fn imported_card_and_operation_panel_use_the_same_acquisition_for_ai() {
+        use crate::input::incoming::Imported;
+        let root = std::env::temp_dir().join(new_record_id());
+        {
+            let store = Live::open(&root, false, 1 << 20).unwrap();
+            let app = crate::workspace::Application::new(store.clone());
+            let reader = app.tasks.reader().unwrap();
+            let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+            for (material, source, url) in [
+                (
+                    Imported::Text("captured".into()),
+                    Some("Writer"),
+                    Some("first"),
+                ),
+                (
+                    Imported::Image {
+                        pixels: crate::qr::Artwork::encode("card", 256).unwrap().into_png(),
+                        protection: None,
+                    },
+                    Some("Camera"),
+                    Some("second"),
+                ),
+                (Imported::Text("captured".into()), Some("Writer"), None),
+                (
+                    Imported::Image {
+                        pixels: crate::qr::Artwork::encode("card", 256).unwrap().into_png(),
+                        protection: None,
+                    },
+                    None,
+                    Some("second"),
+                ),
+            ] {
+                let event = Uuid::new_v4();
+                let received = app
+                    .begin_persistent_import(&grant, event)
+                    .unwrap()
+                    .read_at(
+                        source.map(str::to_owned),
+                        url.map(str::to_owned),
+                        42,
+                        || Ok(material),
+                    )
+                    .unwrap();
+                let selection = received.selection(&app).unwrap();
+                let id = selection
+                    .single()
+                    .unwrap()
+                    .reference()
+                    .id()
+                    .to_string()
+                    .to_uppercase();
+                let mut job = Job::preview(store.clone(), card(&store, &id));
+                job.want = Want::Ai;
+                let input = job.chat(&reader, false).unwrap();
+                let panel =
+                    LibraryInput::selected(selection, crate::ai::session::Origin::Library).unwrap();
+                assert_eq!(input.app.as_deref(), source);
+                assert_eq!(input.url.as_deref(), url);
+                assert_eq!(input.app, panel.app);
+                assert_eq!(input.url, panel.url);
+                assert_eq!(input.text, panel.text);
+                if let [row] = input.rows.as_slice() {
+                    assert_eq!(row.fields.app, input.app);
+                    assert_eq!(row.fields.url, input.url);
+                    assert_eq!(row.fields.position, Some(0));
+                    assert_eq!(row.id, panel.rows[0].id);
+                } else {
+                    assert_eq!(
+                        input.selection.unwrap().single().unwrap().event(),
+                        Some(event)
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn ocr_chat_uses_only_verified_text_and_rejects_an_updated_recognition() {
+        use crate::{
+            content::{Availability, Representation, Retention},
+            input::output::{Receipt, Write},
+            workspace::tasks::Error,
+        };
+        use andthen_core::browse::navigation::{Mode, Section};
         let root = std::env::temp_dir().join(new_record_id());
         let store = Live::open(&root, false, 1 << 20).unwrap();
         let id = new_record_id();
@@ -1094,16 +1290,86 @@ mod tests {
                 })
                 .unwrap()
         };
-        set_text("原文字");
-        let mut job = Job::preview(store.clone(), card(&store, &id));
-        job.want = Want::OcrAi;
-        let input = job.chat(false).unwrap();
-        assert!(input.rows.is_empty() && input.origin == crate::ai::session::Origin::Ocr);
-        assert_eq!(input.text.as_deref(), Some("原文字"));
-        assert_eq!(input.source.record.as_ref(), Some(&id));
-        set_text("新文字");
-        assert!(matches!(job.chat(false), Err(STALE)));
-        drop(job);
+        const TEXT: &str = "前甲乙　后";
+        set_text(TEXT);
+        {
+            let _desktop = DesktopWorkspace::isolated(store.clone());
+            let app = DesktopWorkspace::application().unwrap();
+            let library = &app.library;
+            library.local_dates(|_| Default::default(), |_, _| 20261221.);
+            library.visit(Section::Images, Some(id.parse().unwrap()));
+            let page = library
+                .request_page(store.clone(), Mode::Refresh, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                library
+                    .accept_page(page.recv_blocking().unwrap())
+                    .unwrap()
+                    .accepted
+            );
+            let source = ActiveSource::freeze().unwrap();
+            let prepare = |range| source.ocr_job(TEXT.into(), range).unwrap();
+            let full = prepare(None)().unwrap();
+            let original = full.single().unwrap();
+            assert_eq!(original.text(), Some(TEXT));
+            assert_eq!(original.reference().id(), id.parse::<Uuid>().unwrap());
+            assert!(!original.supports(Representation::RenderedImage));
+            let volume = root.join("Images-0001.sqlite");
+            let away = root.join("detached.sqlite");
+            std::fs::rename(&volume, &away).unwrap();
+            let detached = source.selection_job(None, None).unwrap()().unwrap();
+            assert_eq!(
+                detached.single().unwrap().availability(),
+                Availability::Offline
+            );
+            let selected = prepare(Some(3..9))().unwrap();
+            let pair = selected.single().unwrap();
+            assert_eq!(pair.text(), Some("甲乙"));
+            assert_eq!(pair.ocr_revision(), original.ocr_revision());
+            let last = pair.clone().fragment(3..6).unwrap();
+            assert_eq!(last.range(), Some(6..9));
+            assert_eq!(last.retention(), Retention::Session);
+            assert_eq!(last.ocr(), Some("乙"));
+            let leaf = prepare(Some(6..9))().unwrap();
+            let mut writes = 0;
+            let receipt =
+                crate::workspace::jobs::runtime()
+                    .unwrap()
+                    .block_on(app.copy_selected_text(&leaf, |text| {
+                        writes += 1;
+                        assert_eq!(text, "乙");
+                        Write::Published {
+                            generation: 41,
+                            application: None,
+                        }
+                    }));
+            assert!(matches!(receipt, Receipt::Copied));
+            assert_eq!(writes, 1);
+            std::fs::rename(&away, &volume).unwrap();
+            let input =
+                LibraryInput::selected(last.into(), crate::ai::session::Origin::Ocr).unwrap();
+            assert!(input.rows.is_empty() && input.origin == crate::ai::session::Origin::Ocr);
+            assert_eq!(input.text.as_deref(), Some("乙"));
+            assert_eq!(input.ocr.as_deref(), Some("乙"));
+            assert!(input.app.is_none() && input.url.is_none());
+            assert_eq!(
+                input.selection.unwrap().single().unwrap().reference(),
+                original.reference()
+            );
+            assert_eq!(
+                prepare(Some(9..12))().unwrap().single().unwrap().ocr(),
+                Some("　")
+            );
+            assert!(prepare(Some(7..9))().is_err());
+            let expired = prepare(None);
+            app.tasks.set_recognition_allowed(false).unwrap();
+            app.tasks.set_recognition_allowed(true).unwrap();
+            assert!(matches!(expired(), Err(Error::Denied)));
+            let changed = prepare(Some(6..9));
+            set_text("新文字");
+            assert!(matches!(changed(), Err(Error::Stale)));
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1125,7 +1391,15 @@ mod tests {
         let mut job = Job::preview(store.clone(), card(&store, &id));
         assert_eq!(job.preview_bytes(true).unwrap().unwrap(), b"image");
         job.want = Want::Ai;
-        let draft = job.chat(false).unwrap();
+        let draft = job
+            .chat(
+                &crate::workspace::Application::new(store.clone())
+                    .tasks
+                    .reader()
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
         assert_eq!(draft.rows.len(), 1);
         assert_eq!(draft.rows[0].link.record.as_ref(), Some(&id));
         assert_eq!(draft.rows[0].link.version, Some(job.card.version as isize));

@@ -193,32 +193,46 @@ impl Driver {
             self.native.release(ticket);
             return;
         }
-        if !source.image && source.items.is_empty() {
-            if let Some(text) = source.text
-                && !crate::pins::registry::managed::pin(&text)
-            {
-                self.alert(3);
-            }
+        if !source.image && source.text.is_none() {
             self.native.release(ticket);
-            return;
-        }
-        if !source.image {
             self.alert(6);
             return;
         }
+        let Some((_, grant)) = self
+            .state
+            .recognition
+            .borrow()
+            .clone()
+            .filter(|v| v.0 == ticket)
+        else {
+            self.native.release(ticket);
+            self.alert(6);
+            return;
+        };
         let d = self.clone();
         if !crate::workspace::jobs::task(async move {
-            if d.live(ticket)
-                && d.protect(ticket, &mut material).await.is_some()
-                && d.live(ticket)
-                && !picture::pin(material)
-            {
+            let open = async {
+                if !d.live(ticket) {
+                    return None;
+                }
+                let app = DesktopWorkspace::application()?;
+                if source.image {
+                    d.protect(ticket, &mut material).await?;
+                }
+                let input = app.preview_verified(material, grant).await.ok()?;
+                if !d.live(ticket) || d.board.generation() != Some(source.generation) {
+                    return None;
+                }
+                app.pin_selection(input).ok()?.mounted().await.ok()
+            };
+            if open.await.is_none() && d.live(ticket) {
                 d.alert(6);
             }
             d.native.release(ticket);
             Ok(())
         }) {
             self.native.release(ticket);
+            self.alert(6);
         }
     }
 }

@@ -9,14 +9,39 @@ use std::rc::Rc;
 
 impl Application {
     pub fn save_selection(&self, selection: Selection) -> Result<Subscription, Error> {
-        let selection = self.tasks.bind(selection)?;
+        self.tasks.save_note(selection)
+    }
+    pub fn pin_selection(&self, selection: Selection) -> Result<Subscription, Error> {
+        self.tasks.pin_at(selection, None)
+    }
+    /// A persistent view stays open while the target is mounting. Observe
+    /// the final receipt even if the initiating control goes away.
+    pub fn pin_from_view(&self, selection: Selection, english: bool) -> Result<(), Error> {
+        let pin = self.pin_selection(selection)?;
+        let scope = self.tasks.scope;
+        if !jobs::task(async move {
+            let result = pin.mounted().await;
+            if !crate::workspace::DesktopWorkspace::application()
+                .is_some_and(|app| app.tasks.scope == scope)
+            {
+                return Ok(());
+            }
+            result.map_err(|err| err.message(english))
+        }) {
+            return Err(Error::Retired);
+        }
+        Ok(())
+    }
+}
+impl Tasks {
+    pub(crate) fn save_note(self: &Rc<Self>, selection: Selection) -> Result<Subscription, Error> {
+        let selection = self.bind(selection)?;
         let choice = self
-            .tasks
             .menu(&selection)
             .into_iter()
             .find(|c| c.offer.id == OperationId::Builtin(Builtin::SaveNote))
             .ok_or(Error::Missing)?;
-        self.tasks.invoke(Uuid::new_v4(), &choice, HashMap::new())
+        self.invoke(Uuid::new_v4(), &choice, HashMap::new())
     }
 }
 

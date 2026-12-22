@@ -2,7 +2,7 @@
 //! straight into the consumer's temporary buffer, never a second full buffer.
 //! The first part of a retry starts a new image. Only Verified commits it.
 use super::*;
-use andthen_core::volume::version_matches;
+use andthen_core::{content::Availability, volume::version_matches};
 
 const SQLITE_NOMEM: i32 = 7;
 
@@ -14,16 +14,16 @@ pub(super) enum Lookup {
 }
 
 impl Entry {
-    fn stream(
+    fn with_receipt(
         &self,
         db: &Database,
         digest: &str,
         reserved: bool,
-        consume: impl FnMut(&mut Row) -> Result<()>,
+        check: impl FnOnce(i64) -> Result<()>,
     ) -> Result<()> {
         // Hold one SQLite read snapshot across the header, receipt and last
         // chunk. Individual reads need neither a count(*) nor a volume hash.
-        let mut consumer = Some(consume);
+        let mut check = Some(check);
         db.query(
             c"SELECT id,revision,sealed,target,(SELECT size FROM images WHERE digest=?)
             FROM manifest WHERE singleton=1",
@@ -49,10 +49,10 @@ impl Entry {
                 if size <= 0 {
                     return Err(DAMAGED_IMAGE);
                 }
-                volume::stream(db, digest, size, consumer.take().ok_or(DAMAGED_IMAGE)?)
+                check.take().ok_or(DAMAGED_IMAGE)?(size)
             },
         )?;
-        if consumer.is_some() {
+        if check.is_some() {
             return Err(DAMAGED_IMAGE);
         }
         Ok(())
@@ -65,9 +65,24 @@ pub(super) fn find(
     reserved: &[&str],
     mut consume: impl FnMut(&mut Row) -> Result<()>,
 ) -> Result<Lookup> {
-    let mut result = Lookup::Missing;
+    Ok(check_copies(catalog, digest, reserved, |db, size| {
+        volume::stream(db, digest, size, &mut consume)
+    })?
+    .unwrap_or(Lookup::Missing))
+}
+
+// None means the catalog has no location. A location whose file is
+// temporarily offline can become available again without republishing.
+fn check_copies(
+    catalog: &Database,
+    digest: &str,
+    reserved: &[&str],
+    mut check: impl FnMut(&Database, i64) -> Result<()>,
+) -> Result<Option<Lookup>> {
+    let mut result = None;
     lifecycle::directory(catalog, "copies", &[Text(digest)], |row| {
-        if result == Lookup::Verified {
+        let result = result.get_or_insert(Lookup::Missing);
+        if *result == Lookup::Verified {
             return Ok(());
         }
         let number = row.integer(1);
@@ -82,16 +97,16 @@ pub(super) fn find(
                 return Ok(false);
             };
             let pending_seal = reserved.iter().any(|id| entry.id.eq_ignore_ascii_case(id));
-            entry.stream(&db.0, digest, pending_seal, &mut consume)?;
+            entry.with_receipt(&db.0, digest, pending_seal, |size| check(&db.0, size))?;
             Ok(true)
         };
         match read() {
-            Ok(true) => result = Lookup::Verified,
+            Ok(true) => *result = Lookup::Verified,
             Ok(false) => {}
             // A consumer cancellation / allocation failure is independent
             // of the chosen file and must not invoke the consumer again.
             Err(code @ (crate::CANCELLED | SQLITE_NOMEM)) => return Err(code),
-            Err(code) => result = Lookup::Unusable { code, number },
+            Err(code) => *result = Lookup::Unusable { code, number },
         }
         Ok(())
     })?;
@@ -113,6 +128,20 @@ impl Connection {
             Lookup::Verified
         ))
     }
+
+    pub(crate) fn image_status(&self, root: &Path, digest: &str) -> Result<Availability> {
+        files::root(&self.0, root)?;
+        Ok(match check_copies(&self.0, digest, &[], |_, _| Ok(()))? {
+            None => Availability::Missing,
+            Some(Lookup::Missing) => Availability::Offline,
+            Some(Lookup::Verified) => Availability::Ready,
+            Some(Lookup::Unusable {
+                code: VOLUME_MISMATCH | VOLUME_STALE,
+                ..
+            }) => Availability::Replaced,
+            Some(Lookup::Unusable { .. }) => Availability::Unreadable,
+        })
+    }
 }
 
 fn read_verified(db: &Database, digest: &str, reserved: &[&str]) -> Result<Option<Vec<u8>>> {
@@ -133,6 +162,34 @@ fn read_verified(db: &Database, digest: &str, reserved: &[&str]) -> Result<Optio
 }
 
 impl crate::documents::Catalog<'_> {
+    /// One candidate at a time, in the same read snapshot as the catalog.
+    /// The first block resets any abandoned candidate. Bytes may be consumed
+    /// only after the final digest check has returned success.
+    pub fn stream_original(
+        &self,
+        root: &Path,
+        digest: &str,
+        reserved: &[[u8; 16]],
+        mut accept: impl FnMut(bool, &[u8]) -> bool,
+    ) -> Result<bool> {
+        files::root(self.0, root)?;
+        let ids = reserved
+            .iter()
+            .map(|id| uuid::Uuid::from_bytes(*id).to_string())
+            .collect::<Vec<_>>();
+        let refs = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        match find(self.0, digest, &refs, |row| {
+            if accept(row.integer(0) == 0, row.bytes(1)?) {
+                Ok(())
+            } else {
+                Err(crate::CANCELLED)
+            }
+        })? {
+            Lookup::Verified => Ok(true),
+            Lookup::Missing => Ok(false),
+            Lookup::Unusable { code, .. } => Err(code),
+        }
+    }
     /// Read a verified original through the same directory and version checks
     /// while the workspace is holding the record and its volume reservations.
     pub fn original_for_paste(

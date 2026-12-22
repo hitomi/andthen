@@ -269,7 +269,11 @@ impl Scene {
                             ..sample
                         });
                         if hit.action == Action::Confirm {
-                            out.native.command = Command::Confirm as u8;
+                            if editor {
+                                out.native.command = Command::Confirm as u8;
+                            } else {
+                                out.native.action = Action::Confirm;
+                            }
                         }
                     }
                     Action::Draw | Action::EndDraw => {
@@ -460,6 +464,38 @@ mod tests {
                     .consume
             );
         }
+    }
+
+    #[test]
+    fn blank_selection_double_click_is_distinct_from_return_and_editor_confirmation() {
+        let mut scene = frozen();
+        let center = Point::new(-100., 100.);
+        scene.select_region(Rect::new(-150., 50., 100., 100.), center, false);
+        let mut canvas = Canvas::test_canvas(SELECT);
+        let press = Event {
+            phase: pointer::DOWN,
+            point: center,
+            pixels: Point::new(100., 100.),
+            clicks: 2,
+            ..Default::default()
+        };
+        let double = scene.route(press, Some((&mut canvas, &[])), false).native;
+        assert_eq!(double.action, Action::Confirm);
+        assert_ne!(double.command, Command::Confirm as u8);
+        let enter = scene
+            .route(
+                Event {
+                    phase: KEY,
+                    code: b'\r',
+                    ..press
+                },
+                Some((&mut canvas, &[])),
+                false,
+            )
+            .native;
+        assert_eq!(enter.command, Command::Confirm as u8);
+        let editor = scene.route(press, Some((&mut canvas, &[])), true).native;
+        assert_eq!(editor.command, Command::Confirm as u8);
     }
 
     #[test]

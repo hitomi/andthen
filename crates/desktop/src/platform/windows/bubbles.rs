@@ -441,10 +441,7 @@ impl Reader for Native {
         Rect::new(p.x, p.y, 0., 0.)
     }
     fn read(&self) -> Result<andthen_application::input::output::NativeRead, ReadError> {
-        if clipboard::password_field() {
-            return Err(ReadError::Sensitive);
-        }
-        clipboard::snapshot(System.sequence().map_err(|_| ReadError::Denied)?).map_err(
+        clipboard::explicit(System.sequence().map_err(|_| ReadError::Denied)?).map_err(
             |e| match e {
                 crate::platform::input::ReadError::Sensitive => ReadError::Sensitive,
                 _ => ReadError::Unsupported,

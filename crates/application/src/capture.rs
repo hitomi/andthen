@@ -42,6 +42,7 @@ pub enum Operation {
     Recover,
     Report,
     PinError,
+    BothError,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,12 @@ enum Stage {
     Idle,
     Waiting(Operation, u64),
     ChoosingAI,
+    Delivering {
+        copy: Option<u64>,
+        pin: Option<u64>,
+        copy_failed: bool,
+        pin_failed: bool,
+    },
     Complete(bool),
 }
 
@@ -103,10 +110,36 @@ impl Shot {
         }
         job
     }
-    fn issue(&self, host: &impl Host, op: Operation) {
+    fn ticket(&self) -> u64 {
         let ticket = self.generation.get().wrapping_add(1).max(1);
         self.generation.set(ticket);
+        ticket
+    }
+    fn issue(&self, host: &impl Host, op: Operation) {
+        let ticket = self.ticket();
         self.stage.set(Stage::Waiting(op, ticket));
+        self.dispatch(host, op, ticket);
+    }
+
+    // Install every outstanding ticket before either port can re-enter.
+    // Each receipt settles only its own effect, regardless of arrival order.
+    fn deliver(&self, host: &impl Host) {
+        let copy = self.output.copy_after.then(|| self.ticket());
+        let pin = self.output.pin.then(|| self.ticket());
+        self.stage.set(Stage::Delivering {
+            copy,
+            pin,
+            copy_failed: false,
+            pin_failed: false,
+        });
+        if let Some(ticket) = copy {
+            self.dispatch(host, Operation::Copy, ticket);
+        }
+        if let Some(ticket) = pin {
+            self.dispatch(host, Operation::Pin, ticket);
+        }
+    }
+    fn dispatch(&self, host: &impl Host, op: Operation, ticket: u64) {
         match host.call(op, ticket) {
             Response::Pending => {}
             Response::Ok => self.drive(host, Event::Ready, ticket, false, false),
@@ -169,6 +202,41 @@ impl Shot {
             }
             Event::Ready | Event::Failed => match stage {
                 Stage::Waiting(op, id) if id == ticket => op,
+                Stage::Delivering {
+                    mut copy,
+                    mut pin,
+                    mut copy_failed,
+                    mut pin_failed,
+                } => {
+                    if copy == Some(ticket) {
+                        copy = None;
+                        copy_failed = !success;
+                    } else if pin == Some(ticket) {
+                        pin = None;
+                        pin_failed = !success;
+                    } else {
+                        return;
+                    }
+                    if copy.is_some() || pin.is_some() {
+                        self.stage.set(Stage::Delivering {
+                            copy,
+                            pin,
+                            copy_failed,
+                            pin_failed,
+                        });
+                    } else {
+                        self.end(
+                            host,
+                            match (copy_failed, pin_failed) {
+                                (false, false) => Success,
+                                (true, false) => CopyError,
+                                (false, true) => PinError,
+                                (true, true) => BothError,
+                            },
+                        );
+                    }
+                    return;
+                }
                 _ => return,
             },
             _ => return,
@@ -224,8 +292,6 @@ impl Shot {
                 self.copied.set(success);
                 self.issue(host, Save);
             }
-            Copy => self.end(host, if success { Success } else { CopyError }),
-            Pin if !success => self.end(host, PinError),
             Save if plan.choose_ai && !success => {
                 self.stage.set(Stage::ChoosingAI);
                 host.call(SendError, 0);
@@ -250,8 +316,7 @@ impl Shot {
             CheckSource => self.issue(host, Png),
             Png if !plan.persist => self.end(host, Success),
             Png => self.issue(host, Save),
-            Verify if plan.pin => self.issue(host, Pin),
-            Verify => self.issue(host, Copy),
+            Verify => self.deliver(host),
             Save if plan.early_copy => self.end(
                 host,
                 if self.copied.get() {
@@ -261,10 +326,9 @@ impl Shot {
                 },
             ),
             Save if plan.choose_ai => self.end(host, Success),
-            Save if plan.copy_after => self.issue(host, Copy),
-            Save if plan.pin => self.issue(host, Pin),
+            Save if plan.copy_after || plan.pin => self.deliver(host),
             Save => self.issue(host, Notice),
-            Pin | Notice => self.end(host, Success),
+            Notice => self.end(host, Success),
             _ => self.end(host, Error),
         }
     }
@@ -303,6 +367,55 @@ mod tests {
         fn event(&self, job: &Shot, event: Event, ticket: u64) {
             job.drive(self, event, ticket, false, false);
         }
+    }
+
+    #[test]
+    fn pin_and_copy_wait_for_both_receipts_in_either_order() {
+        #[derive(Default)]
+        struct Async(RefCell<Vec<(Operation, u64)>>);
+        impl Host for Async {
+            fn call(&self, op: Operation, ticket: u64) -> Response {
+                self.0.borrow_mut().push((op, ticket));
+                Response::Pending
+            }
+        }
+        for copy_first in [true, false] {
+            for (copy, pin, result) in [
+                (Event::Ready, Event::Ready, Success),
+                (Event::Failed, Event::Ready, CopyError),
+                (Event::Ready, Event::Failed, PinError),
+                (Event::Failed, Event::Failed, BothError),
+            ] {
+                let shot = Shot::new(Action::PinAndCopy, false);
+                let host = Async::default();
+                let send = |event, ticket| shot.drive(&host, event, ticket, false, false);
+                send(Event::Run, 0);
+                send(Event::Run, 0);
+                assert_eq!(*host.0.borrow(), [(Save, 1)]);
+                send(Event::Ready, 1);
+                send(Event::Failed, 1);
+                assert_eq!(*host.0.borrow(), [(Save, 1), (Copy, 2), (Pin, 3)]);
+                let (first, last) = if copy_first {
+                    ((copy, 2), (pin, 3))
+                } else {
+                    ((pin, 3), (copy, 2))
+                };
+                send(first.0, first.1);
+                send(first.0, first.1);
+                assert_eq!(host.0.borrow().len(), 3);
+                send(last.0, last.1);
+                send(Event::Failed, last.1);
+                assert_eq!(
+                    *host.0.borrow(),
+                    [(Save, 1), (Copy, 2), (Pin, 3), (result, 0)]
+                );
+            }
+        }
+        let job = Shot::new(Action::PinAndCopy, false);
+        let host = Fake::default();
+        host.event(&job, Event::Run, 0);
+        host.event(&job, Event::Failed, host.ticket());
+        assert_eq!(host.actions(), [Save, Error]);
     }
 
     #[test]

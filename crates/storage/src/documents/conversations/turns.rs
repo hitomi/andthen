@@ -20,9 +20,6 @@ pub struct ChatTurn<'a> {
     pub id: Uuid,
     pub time: f64,
     pub definition: u64,
-    /// Original slots in the final request. Native attachments need no
-    /// persisted identity but still occupy a slot.
-    pub positions: &'a [usize],
     pub inputs: Option<&'a Selection>,
     pub context: Vec<Uuid>,
     pub retry_of: Option<Uuid>,
@@ -33,6 +30,31 @@ pub struct ChatTurn<'a> {
 }
 
 impl ChatTurn<'_> {
+    fn publication<'a>(
+        &self,
+        operation: &'a str,
+        definition: u64,
+    ) -> Result<Option<Publication<'a>>> {
+        let Some(inputs) = self.inputs else {
+            return Ok(None);
+        };
+        if self.retry_of.is_some() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let plan = Publication {
+            key: self.id,
+            execution: self.id,
+            operation,
+            definition,
+            frame_seconds: None,
+            grant: Access::publish(inputs, Purpose::Ai).map_err(|_| INVALID_ARGUMENT)?,
+            outputs: &[],
+            time: self.time,
+        };
+        plan.validate()?;
+        Ok(Some(plan))
+    }
+
     fn terminal(&self) -> Option<Vec<u8>> {
         self.finished.then(|| {
             let mut digest = Sha256::new();
@@ -78,9 +100,41 @@ impl Catalog<'_> {
         Ok(ids)
     }
 
+    // A caller replaying admission still has the frozen uses. History
+    // and subsequent checkpoints only have the independent request.
+    fn same_admission(&self, turn: &ChatTurn<'_>) -> Result<bool> {
+        if turn.inputs.is_none() {
+            return Ok(true);
+        }
+        let mut matches = false;
+        self.0.query(
+            c"SELECT operation,definition,receipt FROM executions WHERE id=?",
+            &[Text(&key(turn.id))],
+            |row| {
+                let operation = std::str::from_utf8(row.bytes(0)?)
+                    .map_err(|_| VOLUME_STALE)?
+                    .to_owned();
+                let definition = std::str::from_utf8(row.bytes(1)?)
+                    .map_err(|_| VOLUME_STALE)?
+                    .parse()
+                    .map_err(|_| VOLUME_STALE)?;
+                let plan = turn
+                    .publication(&operation, definition)?
+                    .ok_or(INVALID_ARGUMENT)?;
+                matches = (turn.definition == 0 || turn.definition == definition)
+                    && plan.fingerprint()? == row.bytes(2)?;
+                Ok(())
+            },
+        )?;
+        Ok(matches)
+    }
+
     /// Confirm both the registration receipt and this exact journal state.
     /// A later checkpoint cannot acknowledge a stale foreground write.
     pub fn turn_matches(&self, conversation: &str, turn: &ChatTurn<'_>) -> Result<bool> {
+        if !self.same_admission(turn)? {
+            return Ok(false);
+        }
         let mut matched = false;
         self.0.query(c"SELECT digest, finished, checkpoint, final_key FROM chat_turns WHERE conversation=? AND id=?",
            &[Text(conversation),Text(&key(turn.id))], |row| {
@@ -198,36 +252,8 @@ impl Catalog<'_> {
         } else {
             turn.definition
         };
-        if let Some(inputs) = turn.inputs {
-            let plan = Publication {
-                key: turn.id,
-                execution: turn.id,
-                operation: &operation,
-                definition,
-                frame_seconds: None,
-                grant: Access::publish(inputs, Purpose::Ai).map_err(|_| INVALID_ARGUMENT)?,
-                outputs: &[],
-                time: turn.time,
-            };
-            plan.validate()?;
-            if turn.positions.len() != inputs.items().len()
-                || !turn.positions.windows(2).all(|pair| pair[0] < pair[1])
-            {
-                return Err(INVALID_ARGUMENT);
-            }
+        if let Some(plan) = turn.publication(&operation, definition)? {
             self.start_execution(&plan, &plan.fingerprint()?)?;
-            for (old, &slot) in turn.positions.iter().enumerate().rev() {
-                if old != slot {
-                    self.0.run(
-                        c"UPDATE inputs SET position=? WHERE execution=? AND position=?",
-                        &[
-                            Integer(i64::try_from(slot).map_err(|_| INVALID_ARGUMENT)?),
-                            Text(&id),
-                            Integer(old as i64),
-                        ],
-                    )?;
-                }
-            }
         } else {
             self.reserve_execution(
                 turn.id,
@@ -239,24 +265,26 @@ impl Catalog<'_> {
             )?;
         }
         if let Some(retry) = turn.retry_of {
-            if turn.inputs.is_some() {
-                return Err(INVALID_ARGUMENT);
-            }
             // Reuse only still-authorized edges. Removing the source before
             // retry must not revive its old ID or synthesize an ancestor.
-            self.0.run(c"INSERT INTO inputs SELECT ?,position,item,version,occurrence,role,representation,start,end,member
+            self.0.run(c"INSERT INTO inputs SELECT ?,position,item,version,occurrence,role,representation,start,end,member,source_position,ocr_revision
                             FROM inputs WHERE execution=?",&[Text(&id),Text(&key(retry))])?;
         } else {
-            let start = turn.positions.last().map_or(0, |n| n.saturating_add(1));
+            let start = turn.inputs.map_or(0, |inputs| inputs.items().len());
+            let first_context = turn
+                .inputs
+                .and_then(|inputs| (0..start).map(|i| inputs.source_position(i)).max())
+                .map_or(Ok(0), |n| n.checked_add(1).ok_or(INVALID_ARGUMENT))?;
             for (index, context) in turn.context.iter().enumerate() {
                 self.0.run(
-                    c"INSERT INTO inputs(execution,position,item,version,role,representation)
-                    SELECT ?,?,t.answer,v.version,'context','plain_text' FROM chat_turns t
+                    c"INSERT INTO inputs(execution,position,source_position,item,version,role,representation)
+                    SELECT ?,?,?,t.answer,v.version,'context','plain_text' FROM chat_turns t
                     JOIN committed_versions v ON v.publication=t.final_key AND v.item=t.answer AND v.position=0
                     WHERE t.conversation=? AND t.id=? AND t.answer IS NOT NULL",
                     &[
                         Text(&id),
                         Integer((start + index) as i64),
+                        Integer(first_context.checked_add(index).and_then(|n| i64::try_from(n).ok()).ok_or(INVALID_ARGUMENT)?),
                         Text(conversation),
                         Text(&key(*context)),
                     ],
@@ -289,6 +317,7 @@ impl Catalog<'_> {
                 let turn = record.turns.get(existing).ok_or(VOLUME_STALE)?;
                 if row.bytes(0)? != key(turn.id).as_bytes()
                     || row.bytes(1)? != Sha256::digest(&turn.request).as_slice()
+                    || !self.same_admission(turn)?
                 {
                     return Err(VOLUME_STALE);
                 }
@@ -329,6 +358,7 @@ impl Catalog<'_> {
                 self.publish_output(
                     &id,
                     0,
+                    None,
                     &[],
                     Output::Text {
                         id: turn.id,

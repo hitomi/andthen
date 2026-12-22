@@ -143,6 +143,16 @@ impl Profile {
                     return Some("");
                 }
             },
+            "capture.doubleClick" => {
+                let Some(mode) = super::tools::DoubleClick::ALL
+                    .into_iter()
+                    .find(|mode| mode.tag() == value)
+                else {
+                    self.notice_change(bad().into());
+                    return Some("");
+                };
+                Command::SetDoubleClick(mode)
+            }
             "includePins" if matches!(value, "0" | "1") => Command::IncludePins {
                 enabled: value == "1",
             },
@@ -157,7 +167,8 @@ impl Profile {
                 return Some("");
             }
             "history" if value == "1" => return None,
-            "history" | "hint" | "bubble" | "fold" | "list" | "remove" | "language" => {
+            "history" | "hint" | "bubble" | "fold" | "pin.wheel" | "list" | "remove"
+            | "language" => {
                 self.dismiss();
                 let tab = if op == "remove" && id == "history" {
                     "tab.privacy"

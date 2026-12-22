@@ -152,7 +152,7 @@ try {
             @'
 AndThen for Windows - local validation only
 Unsigned. Captures, imported PNGs and items you add from the clipboard persist
-in %LOCALAPPDATA%\AndThen Content 5. Background clipboard history requires opt-in.
+in %LOCALAPPDATA%\AndThen Content 6. Background clipboard history requires opt-in.
 Run AndThen.exe for image import, clipboard, QR generation, PNG copy/save and pins.
 Ctrl+Alt+Shift+A opens the capture overlay. Drag to select an area.
 Full recording and some cross-application features remain under development.

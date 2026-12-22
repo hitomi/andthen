@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 const UNAVAILABLE: i32 = -601;
 const BAD_FORMAT: i32 = -602;
+pub(in crate::input) const EVENT_PAGE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -59,6 +60,8 @@ struct Output {
     metadata: Option<Vec<u8>>,
     markup: Option<Vec<u8>>,
     events: Vec<Moment>,
+    total: usize,
+    offset: usize,
     chosen: Option<usize>,
     rich: Option<Vec<u8>>,
     missing: bool,
@@ -104,7 +107,22 @@ fn events(
         Ok(())
     };
     if mode == Mode::Preview {
-        db.usage_page(id, None, i64::MAX as usize - 1, &mut accept)?;
+        output.total = db.history_timeline(id, output.offset, EVENT_PAGE, &mut accept)?;
+        if chosen.is_none() {
+            // Keep at most one off-page anchor. It is never projected as a
+            // row of the current timeline and never changes the page count.
+            db.copy_metadata(id, specific.as_deref(), |key, data| {
+                let event: Moment = serde_json::from_slice(data).map_err(|_| INVALID)?;
+                if event.id.as_bytes() != key || event.action != "copy" {
+                    return Err(INVALID);
+                }
+                chosen = Some(event.id.to_owned());
+                rich = event.format.as_deref() == Some("原格式");
+                output.chosen = Some(output.events.len());
+                output.events.push(event);
+                Ok(())
+            })?;
+        }
     } else {
         db.copy_metadata(id, specific.as_deref(), &mut accept)?;
     }
@@ -125,6 +143,9 @@ fn events(
 }
 
 fn load(live: &Live, mode: Mode, entries: &[Entry]) -> Result<Vec<Output>> {
+    load_at(live, mode, entries, 0)
+}
+fn load_at(live: &Live, mode: Mode, entries: &[Entry], offset: usize) -> Result<Vec<Output>> {
     let ids = entries
         .iter()
         .map(|e| Uuid::from_bytes(e.id).to_string().to_ascii_uppercase())
@@ -142,7 +163,10 @@ fn load(live: &Live, mode: Mode, entries: &[Entry]) -> Result<Vec<Output>> {
             if !matches!(mode, Mode::Cards | Mode::Peek) && entry.version != identity.version {
                 return Ok(());
             }
-            let mut output = Output::default();
+            let mut output = Output {
+                offset,
+                ..Default::default()
+            };
             if !events(&db, key, mode, entry, &mut output)? {
                 return Ok(());
             }
@@ -215,6 +239,18 @@ fn load(live: &Live, mode: Mode, entries: &[Entry]) -> Result<Vec<Output>> {
     Ok(results)
 }
 
+pub(in crate::input) fn timeline(
+    session: u64,
+    entry: Entry,
+    offset: usize,
+) -> Result<(Entry, std::sync::Arc<ClipboardFrame>)> {
+    let live = crate::workspace::CatalogSession::resolve(session).ok_or(INVALID)?;
+    let row = load_at(&live, Mode::Preview, &[entry], offset)?
+        .pop()
+        .ok_or(-14)?;
+    Ok((row.descriptor()?, row.project(session, true)))
+}
+
 pub(in crate::input) fn display(
     session: u64,
     entries: &[Entry],
@@ -240,13 +276,16 @@ pub(in crate::input) fn caption(
     Ok(row.project(session, false))
 }
 
-pub(in crate::input) fn peek(session: u64, id: [u8; 16]) -> Result<std::sync::Arc<ClipboardFrame>> {
+pub(in crate::input) fn peek(
+    session: u64,
+    observation: andthen_storage::clipboard::index::Observation,
+) -> Result<std::sync::Arc<ClipboardFrame>> {
     let live = crate::workspace::CatalogSession::resolve(session).ok_or(INVALID)?;
     let entry = Entry {
-        id,
+        id: observation.entry,
         version: 0,
-        event: [0; 16],
-        has_event: false,
+        event: observation.event,
+        has_event: true,
         plain: false,
         original: false,
     };

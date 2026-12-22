@@ -7,6 +7,15 @@ use andthen_core::{
     intelligence::{conversation::Route, request::PromptPath},
 };
 
+pub(super) fn input_changed(en: bool) -> String {
+    t(
+        en,
+        "输入或设置已变更，请重试。",
+        "Input or settings changed. Try again.",
+    )
+    .to_owned()
+}
+
 pub(super) fn admission(decision: &Decision, limit: isize, en: bool) -> String {
     use PromptPath::*;
     match decision.path {
@@ -25,7 +34,7 @@ pub(super) fn admission(decision: &Decision, limit: isize, en: bool) -> String {
             Outcome::MissingContext=>t(en,"原调用上下文不完整，无法按快照重试。请使用原文新建对话。","The original context is incomplete. Start a new conversation."),
             Outcome::TooManyImages=>return image_limit(decision.images, limit, en),
             Outcome::TooLong=>t(en,"超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。","The context is too long. Shorten the input, exclude earlier replies or start a new chat."),
-            _=>t(en,"输入或设置已变更，请重试。","Input or settings changed. Try again."),
+            _=>return input_changed(en),
         }
     }.into()
 }

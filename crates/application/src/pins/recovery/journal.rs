@@ -267,11 +267,22 @@ mod tests {
     #[test]
     fn movie_handoff_waits_for_display_and_rechecks_the_saved_file_when_reopened() {
         use crate::{
+            delivery::Outcome,
+            operations::Delivery,
             pins::registry::managed,
             recording::media::playback::{Decode, Head, Job},
-            workspace::DesktopWorkspace,
+            workspace::{DesktopWorkspace, jobs, tasks::State},
         };
-        use std::fs;
+        use std::{cell::RefCell, fs};
+        thread_local! {
+            static OPENED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+        }
+        let queue = jobs::bind();
+        let pump = || {
+            while let Ok(job) = queue.try_recv() {
+                jobs::drive(job).unwrap();
+            }
+        };
         let root = std::env::temp_dir().join(format!("pin-media-{}", Uuid::new_v4()));
         let store = Live::open(&root, false, 1 << 20).unwrap();
         let desktop = DesktopWorkspace::isolated(store.clone());
@@ -289,7 +300,27 @@ mod tests {
                 )]
             },
             mouse: || andthen_core::Point::new(300., 200.),
-            open: |_| true,
+            open: |id| {
+                if !managed::awaiting_frame(id) {
+                    managed::mounted(id);
+                    return true;
+                }
+                assert!(managed::SelectionRequest::new(id).is_err());
+                let previous = OPENED.with_borrow_mut(|v| {
+                    let first = v.first().cloned();
+                    v.push(id.to_owned());
+                    first
+                });
+                if let Some(previous) = previous {
+                    assert_ne!(id, previous);
+                    managed::mounted(&previous);
+                    assert!(managed::awaiting_frame(id));
+                    managed::mounted(id);
+                } else {
+                    managed::failed(id);
+                }
+                true
+            },
             refresh: |_| {},
         });
         assert!(managed::restore_workspace());
@@ -304,23 +335,40 @@ mod tests {
             .unwrap()
             .file()
             .unwrap();
-        let attempt = || {
-            let receipt = checked.pin(Head::default()).unwrap();
-            assert!(receipt.try_recv().is_err());
-            let id = app.pins.borrow().manager()[0].id.clone();
-            assert!(managed::awaiting_frame(&id));
-            assert!(managed::SelectionRequest::new(&id).is_err());
-            (id, receipt)
+        let head = Head {
+            seconds: 2.5,
+            muted: true,
+            looping: true,
         };
-        let (first, failed) = attempt();
-        managed::failed(&first);
-        assert_eq!(failed.try_recv(), Ok(false));
-        let (second, painted) = attempt();
-        assert_ne!(first, second);
-        managed::mounted(&first);
-        assert!(painted.try_recv().is_err());
-        managed::mounted(&second);
-        assert_eq!(painted.try_recv(), Ok(true));
+        let receipt = jobs::runtime()
+            .unwrap()
+            .block_on(checked.pin(head))
+            .unwrap();
+        assert!(matches!(receipt.snapshot().unwrap().state, State::Running));
+        pump();
+        assert_eq!(
+            receipt.snapshot().unwrap().deliveries[0].outcome,
+            Outcome::Failed
+        );
+        let retry = app
+            .tasks
+            .pending()
+            .into_iter()
+            .find(|p| p.retries_delivery(Delivery::Pin))
+            .unwrap();
+        app.tasks.retry(retry).unwrap();
+        assert!(app.tasks.retry(retry).is_err());
+        pump();
+        jobs::runtime()
+            .unwrap()
+            .block_on(receipt.mounted())
+            .unwrap();
+        let settled = receipt.snapshot().unwrap().deliveries;
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].attempt, 2);
+        assert_eq!(settled[0].outcome, Outcome::Confirmed);
+        let [_first, second] = OPENED.take().try_into().unwrap();
+        drop(receipt);
         let selection = managed::SelectionRequest::new(&second)
             .unwrap()
             .selection()
@@ -333,6 +381,8 @@ mod tests {
         let desktop = DesktopWorkspace::isolated(store);
         assert!(managed::restore_workspace());
         let movie = managed::movie(&second).unwrap();
+        assert_eq!(movie.head().seconds, head.seconds);
+        assert!(movie.head().muted && movie.head().looping);
         fs::write(&path, b"edited in place").unwrap();
         assert!(
             movie
@@ -343,6 +393,7 @@ mod tests {
         assert!(managed::remove(&second));
         assert!(managed::checkpoint_workspace());
         drop(desktop);
+        jobs::shutdown();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -376,7 +427,12 @@ mod tests {
         assert!(managed::restore_workspace());
         let text = "Generated 🎨\n- [x] 测试";
         let pending = jobs::bind();
-        managed::pin_result(text);
+        assert!(managed::pin_text_observed(
+            text.into(),
+            None,
+            None,
+            Box::new(managed::report_mount)
+        ));
         let aborted = app.pins.borrow().manager()[0].id.clone();
         assert!(managed::awaiting_frame(&aborted));
         assert!(pending.is_empty());
@@ -396,7 +452,12 @@ mod tests {
             Err("贴出失败，请重试。".to_owned())
         );
 
-        managed::pin_result(text);
+        assert!(managed::pin_text_observed(
+            text.into(),
+            None,
+            None,
+            Box::new(managed::report_mount)
+        ));
         let id = app.pins.borrow().manager()[0].id.clone();
         managed::mounted(&aborted);
         assert!(managed::awaiting_frame(&id));
@@ -480,7 +541,7 @@ mod tests {
                 image::ExtendedColorType::Rgba8,
             )
             .unwrap();
-        assert!(managed::image(png.clone().into()));
+        assert!(managed::fixture_image(png.clone().into(), None));
         let id = app.pins.borrow().manager()[0].id.clone();
         assert_eq!(managed::original(&id).unwrap().editable_layers().0, png);
         managed::mounted(&id);

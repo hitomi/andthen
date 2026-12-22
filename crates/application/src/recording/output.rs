@@ -187,7 +187,7 @@ impl Application {
         match self.preferences.get()?.recording_folder().ok()? {
             Some(folder) => Some(Location::User(folder)),
             None if self.trial.get() => Some(Location::Trial(Trial::bind(&self.store()?))),
-            None => Some(Location::Movies(movies?.join("AndThen Content 5"))),
+            None => Some(Location::Movies(movies?.join("AndThen Content 6"))),
         }
     }
 }
@@ -252,7 +252,7 @@ mod tests {
                 .check()
                 .unwrap()
                 .path()
-                .ends_with("AndThen Content 5")
+                .ends_with("AndThen Content 6")
         );
         let new = app.outputs.begin(Some(default));
         drop(take);
@@ -306,7 +306,7 @@ mod tests {
             .ok()
             .unwrap();
         assert!(app.recording_location(Some(root.clone())).is_none());
-        assert!(!root.join("AndThen Content 5").exists());
+        assert!(!root.join("AndThen Content 6").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

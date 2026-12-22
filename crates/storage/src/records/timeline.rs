@@ -47,6 +47,31 @@ impl Catalog<'_> {
         Ok(if seen > count { last } else { None })
     }
 
+    /// The history detail binds the exact total for subsequent edits. Its
+    /// page ordinal is valid only under the caller's checked live revision.
+    pub fn history_timeline(
+        &self,
+        item: &str,
+        offset: usize,
+        limit: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let limit = i64::try_from(limit)
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or(crate::sqlite::INVALID_ARGUMENT)?;
+        let offset = i64::try_from(offset).map_err(|_| crate::sqlite::INVALID_ARGUMENT)?;
+        let total = self
+            .0
+            .scalar(c"SELECT count(*) FROM events WHERE item=?", &[Text(item)])?;
+        self.0.query(c"SELECT id,body FROM events WHERE item=? ORDER BY stamp DESC,serial DESC LIMIT ? OFFSET ?",
+            &[Text(item),Integer(limit),Integer(offset)],|row|{
+                let key=row.bytes(0)?.to_vec();
+                visit(&key,row.bytes(1)?)
+            })?;
+        Ok(total as usize)
+    }
+
     /// Borrow copy payloads newest first within [start, end) Unix seconds.
     /// The callback stops at a match. The returned flag means *any* history
     /// exists, including paste-only or out-of-range events. Only a legacy

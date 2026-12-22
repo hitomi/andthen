@@ -14,7 +14,7 @@ use crate::{
     script::Cancellation,
 };
 use andthen_storage::live::Live;
-pub use runtime::{Handoff, Pending, PendingKind, Persistence, Snapshot, Subscription};
+pub use runtime::{Handoff, Pending, Persistence, Snapshot, Subscription};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
@@ -42,6 +42,8 @@ pub enum Error {
     LargeFile,
     OutputLimit(usize),
     UnreadableFile,
+    ImportPending(Uuid),
+    CommittedUnavailable(Committed),
     Encoding,
     Denied,
     Rejected(Status),
@@ -68,6 +70,14 @@ impl Error {
             Self::LargeFile => (
                 "单个文本文件不能超过 4 MiB。",
                 "Choose a text file of 4 MiB or less.",
+            ),
+            Self::ImportPending(_) => (
+                "导入尚未结清，可重试原任务。",
+                "Import pending. Retry the existing task.",
+            ),
+            Self::CommittedUnavailable(_) => (
+                "内容已保存，暂时无法读取。",
+                "Saved, but the content is unavailable.",
             ),
             Self::UnreadableFile => (
                 "无法读取文件，请选择可用的本地文件。",
@@ -282,7 +292,7 @@ impl Tasks {
             id,
             intent,
             runtime::Activity::Operation {
-                choice: choice.clone(),
+                choice: Box::new(choice.clone()),
                 values,
             },
             run.cancel.clone(),

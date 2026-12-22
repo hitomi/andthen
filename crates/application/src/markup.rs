@@ -9,6 +9,7 @@ mod tests;
 pub use mounted::{Artwork, PointerLayout, Update};
 pub(crate) mod gestures;
 mod paint;
+pub(crate) use paint::reserved_masks;
 pub use paint::{Frozen, catalog_labels, flattened, portable, recognition_masks};
 pub mod presets;
 pub mod tools;

@@ -5,7 +5,7 @@ pub(crate) use andthen_application::ai::chat::Frame as ChatSnapshot;
 use andthen_application::ai::chat::{Choice, Picture, Turn};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, ElementExt, Icon, Sizable,
     button::{Button, ButtonVariants},
     input::{InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
@@ -41,27 +41,36 @@ pub(crate) fn answer_view(
     + 'static,
 ) -> Div {
     let editor = answer.clone();
-    div().min_w_0().child(reply_view(answer)).capture_action(
-        move |_: &gpui_component::input::Copy, w, cx| {
-            let state = editor.read(cx);
-            if state.selected_text().is_empty() {
-                return;
-            }
-            cx.stop_propagation();
-            if let Some(selection) = editor.read(cx).selected_source_range().and_then(&resolve) {
-                crate::platform::copy_selected_text(&selection, w, cx);
-            } else {
-                crate::feedback::show(
-                    label(
-                        "请重新选择一段已完成的回答。",
-                        "Select part of a completed answer again.",
-                    )
-                    .into(),
-                    cx,
-                );
-            }
-        },
-    )
+    let body = div().min_w_0().child(reply_view(answer));
+    #[cfg(feature = "operation-probe")]
+    let body = body.on_children_prepainted(|bounds, w, _| {
+        if let Some(rect) = bounds.first() {
+            crate::operations::probe::record(
+                w,
+                "reply-start",
+                &Bounds::new(rect.origin, size(px(2.), rect.size.height)),
+            );
+        }
+    });
+    body.capture_action(move |_: &gpui_component::input::Copy, w, cx| {
+        let state = editor.read(cx);
+        if state.selected_text().is_empty() {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some(selection) = editor.read(cx).selected_source_range().and_then(&resolve) {
+            crate::platform::copy_selected_text(&selection, w, cx);
+        } else {
+            crate::feedback::show(
+                label(
+                    "请重新选择一段已完成的回答。",
+                    "Select part of a completed answer again.",
+                )
+                .into(),
+                cx,
+            );
+        }
+    })
 }
 
 type HitLocation = (
@@ -70,6 +79,31 @@ type HitLocation = (
     Option<String>,
     Option<std::ops::Range<usize>>,
 );
+
+#[cfg(feature = "operation-probe")]
+impl super::Library {
+    pub(crate) fn reply_range(&self, cx: &App) -> Option<std::ops::Range<usize>> {
+        let chat = self.chat.read(cx);
+        chat.replies
+            .get(&chat.data.turns.last()?.id)?
+            .read(cx)
+            .selected_source_range()
+    }
+    pub(crate) fn shows_match(&self, hit: &andthen_application::pages::Hit, cx: &App) -> bool {
+        let chat = self.chat.read(cx);
+        chat.reveal.is_none()
+            && chat
+                .selected_hit
+                .as_ref()
+                .is_some_and(|(id, turn, field, range)| {
+                    id.parse::<uuid::Uuid>().ok() == Some(hit.owner)
+                        && Some(*turn) == hit.turn
+                        && *field == hit.field
+                        && *range == hit.range
+                })
+    }
+}
+
 pub(crate) struct Chat {
     overlay: Option<u64>,
     data: ChatSnapshot,
@@ -115,6 +149,13 @@ impl Chat {
         let target = self.overlay;
         let epoch = self.data.epoch;
         move |op, id, value| {
+            if op != "chat.new"
+                && !target
+                    .or_else(|| crate::conversation::library_token(id))
+                    .is_some_and(|token| crate::conversation::controls(token, target.is_none()))
+            {
+                return;
+            }
             let (op, value) = if epoch != 0
                 && matches!(
                     op,
@@ -210,9 +251,7 @@ impl Chat {
             .cloned()
     }
 
-    pub(crate) fn apply(&mut self, data: ChatSnapshot, w: &mut Window, cx: &mut Context<Self>) {
-        let near_end = self.scroll.max_offset().y + self.scroll.offset().y <= px(32.);
-        let switched = self.data.id != data.id;
+    fn locate_match(&mut self, data: &ChatSnapshot, force: bool) {
         let selected = if self.overlay.is_none() {
             andthen_application::workspace::DesktopWorkspace::library().and_then(|library| {
                 let hit = library.navigation_hit(data.id.parse().ok()?)?;
@@ -221,7 +260,7 @@ impl Chat {
         } else {
             None
         };
-        if switched || self.selected_hit != selected {
+        if force || self.selected_hit != selected {
             self.reveal = selected.as_ref().and_then(|(_, wanted, _, _)| {
                 data.turns
                     .iter()
@@ -229,6 +268,17 @@ impl Chat {
             });
             self.selected_hit = selected.filter(|_| self.reveal.is_some());
         }
+    }
+
+    pub(super) fn reveal_match(&mut self, cx: &mut Context<Self>) {
+        self.locate_match(&self.data.clone(), true);
+        cx.notify();
+    }
+
+    pub(crate) fn apply(&mut self, data: ChatSnapshot, w: &mut Window, cx: &mut Context<Self>) {
+        let near_end = self.scroll.max_offset().y + self.scroll.offset().y <= px(32.);
+        let switched = self.data.id != data.id;
+        self.locate_match(&data, switched);
         if switched || self.data.template_id != data.template_id {
             self.fields.clear();
             self.show_details = false;
@@ -704,6 +754,11 @@ impl Chat {
                 ("chat.copy", IconName::Copy, label("复制", "Copy")),
                 ("chat.pin", IconName::Pin, label("贴屏", "Pin")),
                 (
+                    "chat.process",
+                    IconName::Ellipsis,
+                    label("继续处理", "More actions"),
+                ),
+                (
                     "chat.note",
                     IconName::SquarePen,
                     label("存笔记", "Save as note"),
@@ -746,16 +801,27 @@ impl Chat {
                     let Some(input) = chat::selection(epoch, &id, &key, &displayed, range) else {
                         return;
                     };
-                    let Some(value) = input.single().and_then(|i| i.text()) else {
-                        return;
-                    };
                     let accepted = match op {
                         "chat.copy" => {
                             crate::platform::copy_selected_text(&input, w, cx);
                             true
                         }
-                        "chat.pin" => {
-                            andthen_application::pins::registry::managed::pin_result(value);
+                        "chat.pin" => app.pin_from_view(input, crate::english()).is_ok(),
+                        "chat.process" => {
+                            let id = id.clone();
+                            let key = key.clone();
+                            let displayed = displayed.clone();
+                            cx.defer(move |cx| {
+                                crate::operations::open_selection(
+                                    input,
+                                    move || {
+                                        chat::selection(epoch, &id, &key, &displayed, None)
+                                            .is_some()
+                                    },
+                                    || {},
+                                    cx,
+                                )
+                            });
                             true
                         }
                         "chat.qr" => crate::qr::open_selection(input, cx),
@@ -788,7 +854,11 @@ impl Chat {
                 .disabled(self.data.busy || self.data.unsaved)
                 .on_click(move |_, _, _| send("chat.retry", &session, &pair(&key, ""))),
             );
-        body = body.child(actions);
+        #[cfg(feature = "operation-probe")]
+        let actions = crate::operations::probe::measure(actions, 2, "reply-process");
+        // TextView clears an outside click during mouse-down capture, before
+        // these buttons can read the source range from the answer.
+        body = body.child(actions.keep_text_selection(("reply-actions", i)));
         if turn.complete && (self.show_details || turn.excluded) {
             let session = self.data.id.clone();
             let key = turn.id.clone();
@@ -1043,7 +1113,22 @@ impl Render for Chat {
                     .child(notice),
             );
         }
-        root.child(content)
-            .child(div().flex_shrink_0().p(px(12.)).child(self.composer(cx)))
+        let body = root
+            .child(content)
+            .child(div().flex_shrink_0().p(px(12.)).child(self.composer(cx)));
+        if self.overlay.is_none()
+            && let Some(request) = crate::conversation::library_request(&s.id)
+        {
+            let epoch = s.epoch;
+            let window = w.window_handle().window_id();
+            crate::overlay::after_content(w, move |w, cx| {
+                let ready = crate::shell::library_window() == Some(window)
+                    && w.is_visible()
+                    && w.is_window_active()
+                    && w.focused(cx).is_some();
+                crate::conversation::library_presented(request, epoch, ready);
+            });
+        }
+        body
     }
 }

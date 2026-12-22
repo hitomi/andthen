@@ -401,7 +401,7 @@ impl Runner {
         }
         let revision = self.book.revision();
         let editing = s.editor.borrow().as_ref().map(|e| e.revision);
-        if retry.is_none() && self.captures() {
+        if retry.is_none() && self.document.is_some() {
             let Some(requirements) = s.capture_requirements(&self.book) else {
                 self.state.changed();
                 return;
@@ -432,6 +432,9 @@ impl Runner {
         if s.populate(&mut input).is_none() {
             self.state.changed();
             return;
+        }
+        if !self.captures() {
+            input.uploads.clone_from(&self.uploads);
         }
         let model = input.model;
         let plan = match s.admit(&self.book, input, false, read) {
@@ -580,12 +583,18 @@ impl Runner {
                 }
             }
             "chat.images" if idle && draft => return self.edit_images(value),
-            "chat.edited" | "chat.draftEdited" | "chat.modelChanged" | "chat.templateChanged" => {
+            "chat.templateChanged" => {
+                self.prepare_recognition();
                 self.state.error.clear()
             }
+            "chat.edited" | "chat.draftEdited" | "chat.modelChanged" => self.state.error.clear(),
             "chat.send" | "chat.question" | "chat.field" | "chat.model" | "chat.template"
             | "chat.context" => match s.edit(&self.book, op, value) {
                 Some("chat.submit") => self.submit(None, read),
+                Some("chat.templateChanged") => {
+                    self.prepare_recognition();
+                    self.state.error.clear()
+                }
                 Some(_) => self.state.error.clear(),
                 None => return false,
             },

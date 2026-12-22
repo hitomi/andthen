@@ -25,6 +25,8 @@ pub struct Pending {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Material {
     pub source: ContentRef,
+    pub source_position: usize,
+    pub ocr_revision: Option<[u8; 32]>,
     pub member: Option<usize>,
     pub role: Role,
     pub event: Option<Uuid>,
@@ -55,7 +57,7 @@ impl Live {
             item_index,
             attempt,
             op,
-            std::slice::from_ref(source),
+            &Selection::from(source.clone()),
         )? {
             Ok(())
         } else {
@@ -71,8 +73,9 @@ impl Live {
         item_index: u32,
         attempt: u32,
         op: Delivery,
-        sources: &[Selected],
+        selection: &Selection,
     ) -> Result<bool> {
+        let sources = selection.items();
         if intent.is_nil() || attempt == 0 || sources.is_empty() || sources.len() > 4096 {
             return Err(INVALID_ARGUMENT);
         }
@@ -134,6 +137,7 @@ impl Live {
                 let role=code(json!(source.role()))?;
                 let representation=code(json!(source.representation()))?;
                 let range=source.range();
+                let revision=used_ocr_revision(source);
                 let material=[
                     args[0],args[1],Integer(index as i64),
                     item.as_deref().map_or(Null,Text),
@@ -141,13 +145,15 @@ impl Live {
                     event.as_deref().map_or(Null,Text),source.member().map_or(Null,|m|Integer(m as i64)),
                     Text(&role),Text(&representation),
                     range.as_ref().map_or(Null,|r|Integer(r.start as i64)),range.map_or(Null,|r|Integer(r.end as i64)),
-                    publication.map_or(Null,Text),output.map_or(Null,|p|Integer(p as i64))];
+                    publication.map_or(Null,Text),output.map_or(Null,|p|Integer(p as i64)),
+                    Integer(selection.source_position(index).try_into().map_err(|_|INVALID_ARGUMENT)?),
+                    revision.as_ref().map_or(Null,|r|Blob(r))];
                 if attempt==1{
-                    db.0.run(c"INSERT INTO delivery_materials VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",&material)?;
+                    db.0.run(c"INSERT INTO delivery_materials VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",&material)?;
                 }else if db.0.scalar(c"SELECT EXISTS(SELECT 1 FROM delivery_materials WHERE intent=?1 AND position=?2 AND ordinal=?3
                     AND item IS ?4 AND version IS ?5 AND occurrence IS ?6 AND member IS ?7 AND role=?8
                     AND representation=?9 AND start IS ?10 AND end IS ?11
-                    AND (?4 IS NOT NULL OR (publication=?12 AND output=?13)))",&material)?!=1{
+                    AND (?4 IS NOT NULL OR (publication=?12 AND output=?13)) AND source_position=?14 AND ocr_revision IS ?15)",&material)?!=1{
                     return Err(VOLUME_STALE)
                 }
             }
@@ -273,7 +279,7 @@ impl Catalog<'_> {
                 let intent=parse_uuid(row.bytes(0)?)?;
                 let mut materials=Vec::new();
                 let mut unresolved=false;
-                self.0.query(c"SELECT item,version,occurrence,member,role,representation,start,end,start IS NOT NULL,ordinal FROM delivery_materials
+                self.0.query(c"SELECT item,version,occurrence,member,role,representation,start,end,start IS NOT NULL,ordinal,source_position,ocr_revision FROM delivery_materials
                     WHERE intent=? AND position=? ORDER BY ordinal",&[Text(&key(intent)),Integer(row.integer(1))], |material|{
                     if material.bytes(0)?.is_empty(){unresolved=true;return Ok(())}
                     if unresolved{return Ok(())}
@@ -282,6 +288,7 @@ impl Catalog<'_> {
                     let event=if event.is_empty(){None}else{Some(parse_uuid(event)?)};
                     materials.push(Material{
                         source:reference(material)?,event,member:event.map(|_|material.integer(3) as usize),
+                        source_position:material.integer(10) as usize,ocr_revision:read_ocr_revision(material,11)?,
                         role:serde_json::from_value(json!(string(material,4)?)).map_err(|_|INVALID_ARGUMENT)?,
                         representation:serde_json::from_value(json!(string(material,5)?)).map_err(|_|INVALID_ARGUMENT)?,
                         range:(material.integer(8)!=0).then(||material.integer(6) as usize..material.integer(7) as usize)

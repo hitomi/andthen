@@ -344,14 +344,26 @@ fn paging_uses_the_live_revision_and_rebuilds_after_writes() {
     let first = query("refresh");
     assert_eq!(first.cards.len(), 100);
     assert_eq!(library.page_status(), (false, true, false));
-    let all = query("older");
-    assert!(Arc::ptr_eq(&first.cards[0], &all.cards[0]));
-    assert_eq!(all.cards.len(), 102);
-    assert_eq!(library.page_status(), (false, false, false));
+    let tail = query("older");
+    assert_eq!(tail.cards.len(), 2);
+    assert!(
+        tail.cards
+            .iter()
+            .all(|card| !first.positions.contains_key(&card.key))
+    );
+    assert_eq!(library.page_status(), (false, false, true));
+    let back = query("newer");
+    assert!(
+        back.cards
+            .iter()
+            .map(|c| c.key)
+            .eq(first.cards.iter().map(|c| c.key))
+    );
+    assert_eq!(library.page_status(), (false, true, false));
     let _ = query("filter");
     fixture.insert(103, 103);
     let updated = query("older");
-    assert_eq!(updated.cards.len(), 103);
+    assert_eq!(updated.cards.len(), 100);
     assert_eq!(updated.cards[0].key, *Uuid::from_u128(103).as_bytes());
 }
 
@@ -544,6 +556,20 @@ fn library_ai_keeps_material_in_rust_and_revalidates_the_selection_after_enqueue
     }
     let fixture = Fixture::new();
     fixture.insert(1, 2);
+    let model = Uuid::new_v4();
+    let settings = serde_json::json!({
+        "services":[{"id":Uuid::new_v4(),"name":"test","address":"http://127.0.0.1:1/v1",
+            "models":[{"id":model,"name":"text","contextCharacters":4096,"maxImages":0}]}],
+        "language":"简体中文",
+        "templates":andthen_core::actions::library::builtin_prompts().into_iter().map(crate::editor::Entry::from).collect::<Vec<_>>(),
+        "defaultModelID":model
+    });
+    fixture
+        .live
+        .as_ref()
+        .unwrap()
+        .write(|db| db.set_preference("ai", "settings", &serde_json::to_vec(&settings).unwrap()))
+        .unwrap();
     let _desktop = DesktopWorkspace::isolated(fixture.live.clone().unwrap());
     let app = DesktopWorkspace::application().unwrap();
     let library = &app.library;
@@ -553,11 +579,7 @@ fn library_ai_keeps_material_in_rust_and_revalidates_the_selection_after_enqueue
     ));
     let _editor = app.editor();
     Projection::refresh_local();
-    let menu = Projection {
-        lease: Projection::active_scripts().lease,
-        kind: 1,
-        suggestion: None,
-    };
+    let menu = Projection::text(None);
     let select = |number| library.set_selection(Selection::single(Some(Uuid::from_u128(number))));
     let jobs = crate::workspace::jobs::bind();
     presenter::install(Some(presenter::Present {
@@ -582,10 +604,14 @@ fn library_ai_keeps_material_in_rust_and_revalidates_the_selection_after_enqueue
                 .unwrap()
                 .unwrap();
             assert_eq!(selection.single().unwrap().text(), Some("测试"));
-            match menu.shortcut(Some("0:2"), &selection, false, false, || {
-                source.is_current()
-            }) {
-                Some(crate::editor::menu::Launch::Conversation(_)) => Ok(()),
+            match menu.shortcut(Some("0:2"), &selection, false, || source.is_current()) {
+                Some(crate::editor::menu::Launch::Action(choice, arguments)) => {
+                    let app = DesktopWorkspace::application().unwrap();
+                    app.tasks
+                        .invoke(Uuid::new_v4(), &choice, arguments)
+                        .map(|_| ())
+                        .map_err(|err| format!("{err:?}"))
+                }
                 _ => Err("stale".to_string()),
             }
         })
@@ -657,7 +683,10 @@ fn direct_navigation_owns_query_filters_selection_paging_and_rejects_retired_sco
     read(Mode::Refresh);
     assert_eq!(library.page_status(), (false, true, false));
     read(Mode::Older);
-    assert_eq!(library.frame().unwrap().cards.len(), 102);
+    assert_eq!(library.frame().unwrap().cards.len(), 2);
+    assert_eq!(library.page_status(), (false, false, true));
+    read(Mode::Newer);
+    assert_eq!(library.frame().unwrap().cards.len(), 100);
     let selection = Selection::single(Some(Uuid::from_u128(101)));
     library.set_selection(selection.clone());
     library.set_query("测试 live".into());
@@ -705,13 +734,13 @@ fn exercise_unknown_library_copy(
 ) {
     use crate::{
         delivery::Outcome, operations::Capabilities, operations::Delivery, workspace::Application,
-        workspace::DesktopWorkspace, workspace::jobs, workspace::tasks::PendingKind,
+        workspace::DesktopWorkspace, workspace::jobs,
     };
     fn verify(app: &Application, source: Uuid) {
         let [item] = app.tasks.pending()[..] else {
             panic!("expected one unresolved clipboard write")
         };
-        assert_eq!(item.kind(), PendingKind::Unknown);
+        assert!(item.is_unknown());
         assert!(!item.can_retry());
         let caps = Capabilities {
             clipboard_write: true,
@@ -719,7 +748,7 @@ fn exercise_unknown_library_copy(
             ..Default::default()
         };
         assert!(app.tasks.retry_delivery(item, &caps).is_err());
-        assert!(app.tasks.resume(item).is_err());
+        assert!(app.tasks.retry(item).is_err());
         app.store()
             .unwrap()
             .read(|db, _| {
@@ -817,7 +846,7 @@ fn screenshot_card_copy_rechecks_deletion_and_repairs_only_the_unknown_receipt()
     use crate::{
         BrowserEffect, content::Origin, content::Representation, images::publication::Render,
         input::output::Receipt, input::output::Write, operations::Capabilities,
-        pages::delivery::media::Work, workspace::jobs, workspace::tasks::PendingKind,
+        pages::delivery::media::Work, workspace::jobs,
     };
     let fixture = Fixture::new();
     let id = Uuid::new_v4();
@@ -875,7 +904,7 @@ fn screenshot_card_copy_rechecks_deletion_and_repairs_only_the_unknown_receipt()
         let [repair] = app.tasks.pending()[..] else {
             panic!("expected one outstanding receipt")
         };
-        assert_eq!(repair.kind(), PendingKind::Receipt);
+        assert!(repair.is_receipt());
         let caps = Capabilities {
             clipboard_write: true,
             ..Default::default()
@@ -2094,4 +2123,58 @@ fn merge_saves_the_frozen_preview_once_even_when_retried_from_pending() {
             .is_empty()
     );
     jobs::shutdown();
+}
+
+#[test]
+fn expanded_groups_remain_bounded_and_worker_results_are_rechecked_on_accept() {
+    use crate::input::archive::Content;
+    let fixture = Fixture::new();
+    let live = fixture.live.as_ref().unwrap();
+    let library = Library::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut owners = vec![];
+    for i in 1..=6 {
+        let text = format!("{i} {}", "needle ".repeat(41));
+        let owner = Content {
+            text: &text,
+            ..Default::default()
+        }
+        .save(live, Uuid::new_v4().to_string().to_uppercase(), i as f64)
+        .unwrap();
+        owners.push(owner);
+    }
+    let token = released(fixture.submit(&library, "refresh", "needle")).unwrap();
+    assert!(deliver(&library, token));
+    let frame = library.frame().unwrap();
+    assert!(frame.expanded.is_empty());
+    for id in &owners {
+        let owner = Uuid::parse_str(id).unwrap();
+        let key = owner.as_bytes();
+        library.set_selection(Selection::single(Some(owner)));
+        assert_eq!(library.frame().unwrap().hits(key).len(), 1);
+        let read = |back| runtime.block_on(library.read_matches(id, back));
+        assert!(read(false));
+        let first = library.frame().unwrap().hits(key).to_vec();
+        assert_eq!(first.len(), 20);
+        assert_eq!(library.match_status(), Some((false, true)));
+        assert!(read(false));
+        assert_eq!(library.match_status(), Some((true, true)));
+        assert_eq!(library.frame().unwrap().hits(key).len(), 20);
+        assert!(read(false));
+        assert_eq!(library.match_status(), Some((true, false)));
+        assert_eq!(library.frame().unwrap().hits(key).len(), 1);
+        assert!(read(true) && read(true));
+        assert_eq!(library.frame().unwrap().hits(key), first);
+    }
+    assert_eq!(library.frame().unwrap().expanded.len(), 5);
+    assert!(frame.expanded.is_empty());
+    let prior = library.frame().unwrap();
+    let selection = library.selection();
+    let stale = released(fixture.submit(&library, "refresh", "needle")).unwrap();
+    fixture.insert(101, 101);
+    assert!(!deliver(&library, stale));
+    assert!(Arc::ptr_eq(&prior, &library.frame().unwrap()));
+    assert_eq!(library.selection(), selection);
 }

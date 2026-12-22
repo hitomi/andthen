@@ -55,7 +55,6 @@ fn answer_hits_survive_restart_bind_the_used_range_and_never_revive_a_deleted_ch
         .select()
         .fragment(7..13)
         .unwrap();
-    Arc::make_mut(&mut journal.turns[0]).positions = vec![0];
     Arc::make_mut(&mut journal.turns[0]).inputs = Some(Selection::new(vec![selected]).unwrap());
     save(&store, &journal, true).unwrap();
     assert_eq!(journal.reconcile(&store, Err(VOLUME_STALE)), Ok(true));
@@ -186,7 +185,6 @@ fn private_input_is_neither_serialized_nor_linked_when_a_partial_answer_is_recov
     let turn = Uuid::new_v4();
     let temporary = ContentRef::new(Uuid::new_v4(), 1).unwrap();
     let mut journal = call(id, turn, "approved prompt");
-    Arc::make_mut(&mut journal.turns[0]).positions = vec![0];
     Arc::make_mut(&mut journal.turns[0]).inputs = Some(Selection::one(Revision::text(
         temporary,
         Origin::Selection,

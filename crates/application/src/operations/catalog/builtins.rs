@@ -6,32 +6,7 @@ use Representation as Rep;
 use access::Purpose;
 use andthen_core::ParameterKind;
 
-const COUNT: usize = 4096;
-const BYTES: usize = 16 * 1024 * 1024;
-
-fn split<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<String>, Error> {
-    let mut items = Vec::new();
-    for line in lines {
-        if items.len() == COUNT {
-            return Err(Error::OutputLimit(COUNT));
-        }
-        items.push(line.to_owned());
-    }
-    Ok(items)
-}
-
-fn join<'a>(texts: impl Iterator<Item = &'a str>, separator: &str) -> Result<String, Error> {
-    let mut merged = String::new();
-    for (i, value) in texts.enumerate() {
-        let delimiter = if i == 0 { "" } else { separator };
-        if value.len().saturating_add(delimiter.len()) > BYTES - merged.len() {
-            return Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)));
-        }
-        merged.push_str(delimiter);
-        merged.push_str(value);
-    }
-    Ok(merged)
-}
+use crate::content::media::transform::TEXT_LIMIT as BYTES;
 
 fn field(id: u128, key: &str, label: &str) -> ActionParameter {
     ActionParameter {
@@ -45,40 +20,14 @@ fn field(id: u128, key: &str, label: &str) -> ActionParameter {
     }
 }
 
-fn argument(arguments: &Arguments) -> Result<String, Error> {
-    match arguments.values().next() {
-        Some(script::Argument::Text(value)) if arguments.len() == 1 && !value.is_empty() => {
-            Ok(value.clone())
-        }
-        _ => Err(Error::Invalid),
-    }
-}
-
-fn texts(items: &[Operand<'_>]) -> Result<Vec<String>, Error> {
-    items
-        .iter()
-        .map(|item| match item {
-            Operand::Text(value) => Ok((*value).to_owned()),
-            _ => Err(Error::Invalid),
-        })
-        .collect()
-}
-
-fn products(values: Vec<String>) -> Result<Vec<Product>, Error> {
-    Ok(values
-        .into_iter()
-        .map(|s| Product::Text(s.into()))
-        .collect())
-}
-
 fn text_definitions() -> Result<Vec<Definition>, Error> {
     let clean = Definition::transform(
         "removeEmptyLines",
         1,
         ("去除空行", "Remove blank lines"),
         One,
-        |text| {
-            Ok(vec![join(
+        |text, cx| {
+            Ok(vec![cx.join(
                 text.lines().filter(|line| !line.trim().is_empty()),
                 "\n",
             )?])
@@ -89,42 +38,33 @@ fn text_definitions() -> Result<Vec<Definition>, Error> {
         1,
         ("按行拆分", "Split into lines"),
         ZeroOrMore,
-        |text| split(text.lines()),
+        |text, cx| text.lines().map(|s| cx.text(s)).collect(),
     )?;
-    let split_by = Definition::processor(
-        Operation::new(
-            OperationId::Native("splitBy"),
-            1,
-            Shape::List(One, TEXT),
-            Outputs::Content(Kind::Text, ZeroOrMore),
-            UsePurpose::Transform,
-        )
-        .with_parameters(vec![field(1, "delimiter", "分隔符")])
-        .with_limit(BYTES),
+    let split_by = Definition::parameterized_text(
+        "splitBy",
+        1,
         ("按分隔符拆分", "Split by delimiter"),
-        |items, args, _| {
-            let [Operand::Text(text)] = items else {
+        ZeroOrMore,
+        field(1, "delimiter", "分隔符"),
+        |text, delimiter, cx| {
+            if delimiter.is_empty() {
                 return Err(Error::Invalid);
-            };
-            products(split(text.split(&argument(args)?))?)
+            }
+            text.split(delimiter).map(|s| cx.text(s)).collect()
         },
     )?;
-    let join_with = Definition::processor(
-        Operation::new(
-            OperationId::Native("joinWith"),
-            1,
-            Shape::List(AtLeast(2), TEXT),
-            Outputs::Content(Kind::Text, One),
-            UsePurpose::Transform,
-        )
-        .with_parameters(vec![field(2, "separator", "连接符")])
-        .with_limit(BYTES),
+    let join_with = Definition::parameterized_text_list(
+        "joinWith",
+        1,
         ("按指定连接符拼接", "Join with separator"),
-        |items, args, _| {
-            products(vec![join(
-                texts(items)?.iter().map(String::as_str),
-                &argument(args)?,
-            )?])
+        AtLeast(2),
+        One,
+        field(2, "separator", "连接符"),
+        |values, separator, cx| {
+            if separator.is_empty() {
+                return Err(Error::Invalid);
+            }
+            Ok(vec![cx.join(values.iter().copied(), separator)?])
         },
     )?;
     Ok(vec![clean, lines, split_by, join_with])
@@ -286,11 +226,9 @@ pub(super) fn definitions() -> Vec<Definition> {
         )
         .with_limit(BYTES),
         ("合并文字", "Merge text"),
-        Native(Arc::new(|items, _, _| {
+        Native(Arc::new(|items, _, cx| {
             let values = texts(items)?;
-            Ok(vec![Product::Text(
-                join(values.iter().map(String::as_str), "\n")?.into(),
-            )])
+            Ok(vec![cx.join(values.into_iter(), "\n")?])
         })),
         Purpose::Derived,
     ));
@@ -302,18 +240,46 @@ pub(super) fn definitions() -> Vec<Definition> {
             Transform,
         ),
         ("取路径文字", "Get file paths"),
-        Native(Arc::new(|items, _, _| {
-            let [Operand::Files(files)] = items else {
+        Native(Arc::new(|items, _, cx| {
+            let [
+                Input {
+                    value: Operand::Files(files),
+                    ..
+                },
+            ] = items
+            else {
                 return Err(Error::Invalid);
             };
             let paths = files
                 .iter()
                 .map(|file| file.path.to_str().ok_or(Error::Invalid))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(vec![Product::Text(join(paths.into_iter(), "\n")?.into())])
+            Ok(vec![cx.join(paths.into_iter(), "\n")?])
         })),
         Purpose::Derived,
     ));
+    entries.push(
+        Definition::processor(
+            Operation::new(
+                OperationId::Native("grayscale"),
+                1,
+                List(One, IMAGE),
+                Content(Image, One),
+                Transform,
+            ),
+            ("转为灰度", "Grayscale"),
+            |items, _, _| {
+                let [item] = items else {
+                    return Err(Error::Invalid);
+                };
+                Ok(vec![
+                    item.image()?
+                        .transform(media::Transform::default().grayscale())?,
+                ])
+            },
+        )
+        .expect("valid grayscale definition"),
+    );
     entries.extend(text_definitions().expect("valid text definitions"));
     entries
 }

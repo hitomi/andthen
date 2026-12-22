@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub(super) enum Job {
     Recover,
-    Authorize(super::PendingSave),
+    ResolveSave(super::PendingSave),
     Capacity(i64),
     Allocation,
     Rebuild,
@@ -49,10 +49,14 @@ impl Job {
                 Reconnect(view.results.iter().position(|v| !v.online && v.id == id)?)
             }
             _ if !view.loaded => return None,
-            "authorize" => Authorize(
+            "authorize" | "discardSave" => ResolveSave(
                 view.saves
                     .iter()
-                    .find(|s| s.key.to_string() == id && s.generation.to_string() == value)?
+                    .find(|s| {
+                        s.expired_source == (op == "discardSave")
+                            && s.key.to_string() == id
+                            && s.generation.to_string() == value
+                    })?
                     .clone(),
             ),
             "capacity" => Capacity(CAPACITIES.into_iter().find(|n| n.to_string() == value)? << 30),
@@ -206,7 +210,7 @@ impl Manager {
         let t = |zh, en_label| if en { en_label } else { zh };
         let mut done = Done::default();
         done.status = match job {
-            Authorize(save) => {
+            ResolveSave(save) => {
                 let tasks = self
                     .tasks
                     .get()
@@ -215,6 +219,33 @@ impl Manager {
                 let writes = tasks.history_access();
                 if !writes.valid() {
                     return Err(t("当前未允许写入资料库。", "Library writes are disabled.").into());
+                }
+                if save.expired_source {
+                    let detail = t(
+                        "将删除这批尚未保存的暂存内容。此操作无法撤销，已保存的记录不受影响。",
+                        "This permanently removes the staged content. Saved records are unaffected.",
+                    );
+                    f.confirm(
+                        t("放弃这次保存？", "Discard this pending save?").into(),
+                        format!("{}\n{}\n{detail}", view.path, save.label),
+                        t("放弃保存", "Discard save"),
+                        true,
+                    )
+                    .await?;
+                    f.work(
+                        t("正在放弃保存…", "Discarding pending save…"),
+                        StorageCommand::DiscardSave {
+                            key: save.key,
+                            generation: save.generation,
+                            allowed: Box::new(move || writes.valid()),
+                        },
+                    )
+                    .await?;
+                    return Ok(Done {
+                        status: t("已放弃这次保存。", "Pending save discarded.").into(),
+                        changed: true,
+                        ..Done::default()
+                    });
                 }
                 let button = t("授权并保存", "Authorize and save");
                 let detail = t(

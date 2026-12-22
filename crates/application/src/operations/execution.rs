@@ -51,6 +51,12 @@ impl Run {
         if self.cancel.cancelled() {
             return Err(Error::Stale);
         }
+        if !binding
+            .selection()
+            .allows(binding.operation().purpose().permission())
+        {
+            return Err(Error::Denied);
+        }
         if self.verified.get().is_none() {
             self.content.check(&self.live, binding.selection())?;
             let _ = self.verified.set(());
@@ -120,13 +126,24 @@ impl Run {
                 }
             };
             self.content.frozen(&self.live, selection)?;
+            if !selection.allows(binding.operation().purpose().permission())
+                || (grant.retention() == Retention::Library
+                    && !selection.allows(andthen_core::content::Permission::Save))
+            {
+                return Err(Error::Denied);
+            }
             if values.len() > 4096 {
                 return Err(Error::OutputLimit(4096));
             }
             let mut budget = processors::Budget::default();
             for product in &values {
                 match product {
-                    Produced::Image { pixels, .. } => budget.image(pixels.len())?,
+                    Produced::Image { pixels, seal, .. } => {
+                        budget.image(pixels.len())?;
+                        if let Some(seal) = seal {
+                            budget.image(seal.len())?;
+                        }
+                    }
                     Produced::Text(s) => budget.text(s.len())?,
                     _ => (),
                 }
@@ -198,13 +215,9 @@ impl Admission {
         self.0
             .evaluate(None, Some(texts.into_iter().map(Produced::Text).collect()))
     }
-    pub fn publish_image(self, pixels: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> Completion {
-        let markup = match media::checked_seal(&pixels, markup.as_deref()) {
-            Ok(seal) => seal.filter(|s| !s.is_empty()),
-            Err(error) => return self.fail(error),
-        };
+    pub(crate) fn publish_image(self, encoded: media::transform::Encoded) -> Completion {
         let image = ContentRef::session(Uuid::new_v4())
-            .and_then(|r| Revision::session_image(r, Origin::Operation, pixels, markup));
+            .and_then(|r| Revision::session_image(r, Origin::Operation, encoded.png, None));
         match image {
             Ok(revision) => self.finish_image(Selection::one(revision)),
             Err(_) => self.fail(Error::Invalid),

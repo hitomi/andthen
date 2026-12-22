@@ -7,6 +7,7 @@ impl Snapshot {
         let mut data = Self {
             kind: if view.tip { "tipAI" } else { "chat" }.into(),
             id: view.frame.id.clone(),
+            epoch: view.frame.epoch,
             title: view.title,
             output: view.output,
             answer: view.answer,

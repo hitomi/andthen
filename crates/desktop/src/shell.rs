@@ -707,6 +707,9 @@ pub(super) fn show(route: &str, present: bool, cx: &mut App) {
     cx.spawn(async move |cx| {
         if result.await.is_err() {
             WINDOWS.with_borrow_mut(|slots| slots[key] = Slot::Closed);
+            if surface == Surface::Library {
+                crate::conversation::library_closed();
+            }
             surface.fallback();
         } else {
             cx.update(|cx| cx.activate(true))
@@ -728,6 +731,7 @@ pub(super) fn install(cx: &mut App) {
             if key == Surface::Library as usize
                 && let Some(app) = andthen_application::workspace::DesktopWorkspace::application()
             {
+                crate::conversation::library_closed();
                 app.library_closed(crate::english());
             }
             #[cfg(target_os = "macos")]

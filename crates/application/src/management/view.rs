@@ -67,6 +67,7 @@ pub struct PendingSave {
     pub key: uuid::Uuid,
     pub generation: uuid::Uuid,
     pub label: String,
+    pub expired_source: bool,
 }
 
 use super::{Receipt, Reply};

@@ -29,21 +29,8 @@ impl Picture {
     }
 }
 
-pub fn image(bytes: Arc<[u8]>) -> bool {
-    image_with_markup(bytes, None)
-}
-
-/// Only a flattened, normalized exclusion envelope may accompany a
-/// pasteboard image. It cannot supply an editable original or text layer.
-pub fn image_with_markup(bytes: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> bool {
-    from_clipboard(bytes, markup, None)
-}
-
-pub(crate) fn from_clipboard(
-    bytes: Arc<[u8]>,
-    markup: Option<Arc<[u8]>>,
-    done: Option<MountReceipt>,
-) -> bool {
+#[cfg(test)]
+pub(in crate::pins) fn fixture_image(bytes: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> bool {
     if markup
         .as_deref()
         .is_some_and(|data| crate::input::archive::validate_seal(data).is_err())
@@ -59,7 +46,7 @@ pub(crate) fn from_clipboard(
         markup,
         capture: None,
     };
-    launch(image, None, false, false, None, done)
+    launch(image, None, false, false, None, None)
 }
 
 pub(super) fn defaults() -> plist::Dictionary {
@@ -179,7 +166,7 @@ impl ImageSession {
         let initial = original(owner)?;
         let mut registry = app.pins.borrow_mut();
         let pin = registry.managed.rows.get_mut(&key)?;
-        if pin.picture_editor.upgrade().is_some() {
+        if pin.turning.is_some() || pin.picture_editor.upgrade().is_some() {
             return None;
         }
         let editor = Rc::new(Self {
@@ -270,6 +257,9 @@ pub fn original(owner: &str) -> Option<ImageSource> {
     let app = DesktopWorkspace::application()?;
     let registry = app.pins.borrow();
     let pin = registry.managed.rows.get(&Key::parse(owner)?)?;
+    if pin.turning.is_some() {
+        return None;
+    }
     Some(ImageSource(
         pin.picture.clone()?,
         pin.sheet

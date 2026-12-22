@@ -25,6 +25,17 @@ impl Mapping {
         }
     }
 
+    fn anchor(self, p: Point<f32>) -> andthen_core::Point {
+        andthen_core::Point::new(
+            (p.x / self.width).clamp(0., 1.).into(),
+            (p.y / self.height).clamp(0., 1.).into(),
+        )
+    }
+
+    fn in_text(self, p: Point<f32>) -> bool {
+        p.x >= 15. && p.y >= 15. && p.x < self.width - 15. && p.y < self.height - 15.
+    }
+
     fn center(self, p: Sample) -> Point<f32> {
         point((p.x as f32 + 0.5) * self.sx, (p.y as f32 + 0.5) * self.sy)
     }
@@ -83,15 +94,12 @@ impl Pin {
             && !resize
             && s.kind == "text"
             && (s.editing || (e.button == MouseButton::Left && !e.modifiers.control))
-            && p.x >= 15.
-            && p.y >= 15.
-            && p.x < map.width - 15.
-            && p.y < map.height - 15.
+            && map.in_text(p)
         {
             return;
         }
         if e.button == MouseButton::Right || e.modifiers.control {
-            send(self.token, "context", "", "");
+            managed::context_menu(self.token, map.anchor(p));
         } else if resize {
             send(self.token, "drag", "resize", "");
         } else if !s.folded && s.sampling && !e.modifiers.alt {
@@ -122,6 +130,28 @@ impl Pin {
                 if e.click_count == 2 { "double" } else { "move" },
                 "",
             );
+        }
+    }
+
+    fn scroll(&mut self, e: &ScrollEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let s = &self.data;
+        let map = Mapping::new(s, w);
+        let p = local(e.position);
+        if self.transition.is_some()
+            || s.folded
+            || s.sampling
+            || s.editing
+            || (s.kind == "text" && map.in_text(p))
+        {
+            return;
+        }
+        let delta = e.delta.pixel_delta(px(30.));
+        if delta.y == px(0.) || delta.x.abs() > delta.y.abs() {
+            return;
+        }
+        let steps = (f64::from(f32::from(delta.y)) / 30.).clamp(-3., 3.);
+        if managed::scroll(self.token, map.anchor(p), steps) {
+            cx.stop_propagation();
         }
     }
 
@@ -274,7 +304,11 @@ impl Pin {
                 canvas(
                     |_, _, _| (),
                     move |clip, _, w, _| {
-                        let target = ObjectFit::Cover.get_bounds(clip, image.size(0));
+                        let target = if folded == 0. {
+                            clip
+                        } else {
+                            ObjectFit::Cover.get_bounds(clip, image.size(0))
+                        };
                         let radii = Corners::all(px(10. * folded));
                         let _ = w.paint_image(clip, target, radii, image, 0, false);
                     },
@@ -388,7 +422,7 @@ impl Pin {
             _ => {
                 let mut view = div().relative().size_full().overflow_hidden();
                 if let Some(image) = &self.texture {
-                    view = view.child(img(image.clone()).size_full().object_fit(ObjectFit::Fill));
+                    view = view.child(Self::picture(image, 0., cx));
                 } else if !self.data.issue.is_empty() {
                     view = view
                         .flex()
@@ -441,13 +475,18 @@ impl Pin {
             managed::video_frame(self.token, animation.started, progress);
         }
         let frame = fold.bounds(progress);
+        // Desktop points and the GPUI viewport can have different scales
+        // on a secondary monitor. Match the live tile at both endpoints.
+        let viewport = w.viewport_size();
+        let x = |points: f64| viewport.width * (points / fold.window.width) as f32;
+        let y = |points: f64| viewport.height * (points / fold.window.height) as f32;
         let p = progress as f32;
         let rect = div()
             .absolute()
-            .left(px(frame.x as f32))
-            .top(px(frame.y as f32))
-            .w(px(frame.width as f32))
-            .h(px(frame.height as f32))
+            .left(x(frame.x))
+            .top(y(frame.y))
+            .w(x(frame.width))
+            .h(y(frame.height))
             .overflow_hidden()
             .opacity(s.opacity + (1. - s.opacity) * p);
         let body = if let Some(image) = &self.texture {
@@ -472,8 +511,8 @@ impl Pin {
                                 .opacity(1. - blend)
                                 .child(
                                     div()
-                                        .w(px(fold.expanded.width as f32))
-                                        .h(px(fold.expanded.height as f32))
+                                        .w(x(fold.expanded.width))
+                                        .h(y(fold.expanded.height))
                                         .child(self.text(cx)),
                                 ),
                         );
@@ -543,6 +582,7 @@ impl Pin {
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
+            .on_scroll(cx.listener(Self::scroll))
             .on_mouse_move(
                 cx.listener(|view, e: &MouseMoveEvent, w, _| view.track(e.position, false, w)),
             )

@@ -167,3 +167,42 @@ impl Orders {
         Ok(())
     }
 }
+
+use crate::workspace::tasks::{Pending, Tasks, runtime::Actions};
+pub(crate) static REPAIR: Actions = Actions {
+    label: (
+        "已复制，历史登记失败。重试仅补记这次复制。",
+        "Copied. Retry adds this event to history without copying again.",
+    ),
+    retry: Some(|owner, item, _| repair_event(owner, item, false).map(|()| None)),
+    abandon: Some(|owner, item| repair_event(owner, item, true)),
+    folder: false,
+};
+impl Orders {
+    pub(crate) fn append_pending(&self, owner: &Tasks, out: &mut Vec<Pending>) {
+        out.extend(
+            self.pending()
+                .into_iter()
+                .map(|(key, token)| Pending::new(owner, key, token, &REPAIR)),
+        );
+    }
+}
+fn repair_event(
+    owner: &Tasks,
+    item: Pending,
+    discard: bool,
+) -> std::result::Result<(), crate::workspace::tasks::Error> {
+    use crate::workspace::{DesktopWorkspace, tasks::Error};
+    let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
+    if !std::ptr::eq(owner, app.tasks.as_ref()) {
+        return Err(Error::Stale);
+    }
+    owner.history.repair(
+        &app.clipboard(0),
+        owner.live.get().ok_or(Error::Retired)?.clone(),
+        item.key,
+        item.token,
+        discard,
+    )?;
+    Ok(())
+}

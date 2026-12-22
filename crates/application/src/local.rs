@@ -7,7 +7,9 @@ pub use profile::Session;
 mod publication;
 #[cfg(test)]
 use crate::library::Mutation;
-use crate::{library::new_record_id, platform::ClipboardContent};
+use crate::library::new_record_id;
+#[cfg(test)]
+use crate::platform::ClipboardContent;
 use andthen_storage::live::Live;
 use image::{ImageDecoder, ImageFormat, codecs::png::PngDecoder};
 pub(crate) use publication::import_png;

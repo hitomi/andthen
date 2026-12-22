@@ -30,6 +30,180 @@ fn observation() -> Occurrence {
     }
 }
 
+#[test]
+fn staged_save_rechecks_every_source_and_preserves_local_recovery() {
+    use andthen_core::content::{Authority, Permission};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (fixture, live) = Fixture::create();
+    let reference = note(&live, "source");
+    let issuer = Authority::default();
+    let item = issuer
+        .issue(
+            Payload::note(reference, Origin::Authored, "source", reference).select(),
+            None,
+        )
+        .unwrap();
+    let selection = |purpose, active| {
+        Selection::new(vec![
+            item.clone(),
+            issuer.restrict_use(item.clone(), purpose, active).unwrap(),
+        ])
+        .unwrap()
+    };
+    let active = Arc::new(AtomicBool::new(true));
+    let restricted = selection(Permission::Save, active.clone());
+    let permitted = selection(Permission::Model, Arc::new(AtomicBool::new(false)));
+    let outputs = [Output::Rendered {
+        input: None,
+        id: Uuid::new_v4(),
+        bytes: b"restricted",
+        seal: None,
+    }];
+    let bound = plan(&restricted, &outputs);
+    let swapped = Publication {
+        grant: plan(&permitted, &outputs).grant,
+        ..bound
+    };
+    live.reserve_publication(&bound).unwrap();
+    assert_eq!(
+        live.authorize_batch(&swapped, true, || true),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.resume_publication(bound.key, || false),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.authorize_recovery(bound.key, live.generation(), || true),
+        Err(VOLUME_STALE)
+    );
+    live.authorize_batch(&bound, true, || true).unwrap();
+    active.store(false, Ordering::Release);
+    assert_eq!(live.publish_content(&bound, || false), Err(CANCELLED));
+    assert_eq!(live.authorize_batch(&bound, true, || true), Err(CANCELLED));
+
+    let local_outputs = [Output::Rendered {
+        input: None,
+        id: Uuid::new_v4(),
+        bytes: b"local",
+        seal: None,
+    }];
+    let local = plan(&permitted, &local_outputs);
+    live.reserve_publication(&local).unwrap();
+    drop(live);
+    let live = fixture.reopen();
+    assert_eq!(
+        live.recover_publications().unwrap(),
+        [(bound.key, VOLUME_STALE)]
+    );
+    assert_eq!(live.commit_fact(local.key), Ok(CommitFact::Committed));
+    let fresh = selection(Permission::Save, Arc::new(AtomicBool::new(true)));
+    let replacement = Publication {
+        grant: plan(&fresh, &outputs).grant,
+        ..bound
+    };
+    assert_eq!(
+        live.authorize_batch(&replacement, true, || true),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.publish_content(&replacement, || false),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(live.pending_publications().unwrap(), [bound.key]);
+}
+
+#[test]
+fn staged_import_recovery_respects_the_original_source_and_write_epochs() {
+    let (fixture, live) = Fixture::create();
+    let request = |key, event: &Occurrence| {
+        Ingest::new(
+            key,
+            event,
+            Material::Text("preserve the original event"),
+            grant(Origin::Import, Intent::Confirm),
+        )
+    };
+    let stage = |db: &Live, plan: &Ingest| {
+        // Interrupt only after the staging transaction has committed.
+        let checks = Cell::new(0);
+        let result = db.ingest_content(plan, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        });
+        assert_eq!(result, Err(CANCELLED));
+        assert_eq!(db.commit_fact(plan.key()), Ok(CommitFact::Uncommitted));
+        assert!(db.pending_publications().unwrap().contains(&plan.key()));
+    };
+    let local = request(Uuid::new_v4(), &observation());
+    let bound = request(Uuid::new_v4(), &observation()).require_source();
+    let resumed = request(Uuid::new_v4(), &observation()).require_source();
+    for plan in [&local, &bound, &resumed] {
+        stage(&live, plan);
+    }
+    let id = bound.key();
+    let generation = live.generation();
+    assert_eq!(live.resume_publication(id, || false), Err(VOLUME_STALE));
+    assert_eq!(live.ingest_content(&bound, || true), Err(CANCELLED));
+    assert_eq!(
+        live.ingest_content(&request(id, bound.event()), || false),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.discard_interrupted_save(id, generation, || true),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.ingest_content(&resumed, || false).unwrap().event(),
+        Some(resumed.event().id)
+    );
+    drop(live);
+    let live = fixture.reopen();
+    assert_eq!(live.recover_publications().unwrap(), [(id, VOLUME_STALE)]);
+    assert_eq!(
+        live.receipt(local.key()).unwrap().unwrap().event(),
+        Some(local.event().id)
+    );
+    assert_eq!(live.ingest_content(&bound, || false), Err(VOLUME_STALE));
+    let revoked = request(Uuid::new_v4(), &observation());
+    stage(&live, &revoked);
+    live.revoke_writes().unwrap();
+    drop(live);
+    let live = fixture.reopen();
+    assert_eq!(live.recover_publications().unwrap().len(), 2);
+    assert_eq!(
+        live.authorize_recovery(id, live.generation(), || true),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(
+        live.discard_interrupted_save(revoked.key(), live.generation(), || true),
+        Err(VOLUME_STALE)
+    );
+    let receipt = live
+        .authorize_recovery(revoked.key(), live.generation(), || true)
+        .unwrap();
+    assert_eq!(receipt.outputs(), [revoked.event().reference]);
+    assert_eq!(receipt.event(), Some(revoked.event().id));
+    assert_eq!(live.pending_publications().unwrap(), [id]);
+    assert_eq!(
+        live.discard_interrupted_save(id, generation, || true),
+        Err(VOLUME_STALE)
+    );
+    assert_eq!(live.commit_fact(id), Ok(CommitFact::Uncommitted));
+    live.discard_interrupted_save(id, live.generation(), || true)
+        .unwrap();
+    assert_eq!(live.commit_fact(id), Ok(CommitFact::Retired));
+    assert!(live.pending_publications().unwrap().is_empty());
+    assert_eq!(
+        live.discard_interrupted_save(id, live.generation(), || true),
+        Err(VOLUME_STALE)
+    );
+}
+
 pub(super) fn grant(origin: Origin, intent: Intent) -> ReadGrant {
     let policy = Policy {
         authorized: true,
@@ -196,8 +370,11 @@ fn native_text_and_clipboard_share_a_read_path_without_sharing_identity() {
             let revision = db.read_revision(event.reference)?.unwrap();
             assert_eq!(revision.text.as_deref(), Some(raw));
             assert!(!revision.note);
+            assert_eq!(db.acquisition_event(event.reference)?, Some(event.id));
+            assert_eq!(db.acquisition_event(event.reference.next().unwrap())?, None);
+            assert_eq!(db.acquisition_event(copied.outputs()[0])?, None);
             assert_eq!(
-                db.occurrence(event.reference, event.id)?,
+                db.member(event.reference, event.id, 0)?,
                 Some(event.clone())
             );
             let item =
@@ -229,7 +406,13 @@ fn native_text_and_clipboard_share_a_read_path_without_sharing_identity() {
             );
             let (rows, outside) = db.clipboard_snapshot("甲😀", "text", false)?;
             assert_eq!((rows.len(), outside, rows[0].events), (1, 0, 2));
-            assert_eq!(db.clipboard_order("甲😀", "text", true, 5)?, [rows[0].id]);
+            assert_eq!(
+                db.clipboard_page("甲😀", "text", true, Default::default(), 5)?
+                    .into_iter()
+                    .map(|o| o.entry)
+                    .collect::<Vec<_>>(),
+                [rows[0].id]
+            );
             assert_eq!(db.clipboard_snapshot("absent", "text", true)?.1, 1);
             assert_eq!(db.clipboard_owner(&key(event.id))?, None);
             Ok(())
@@ -651,9 +834,9 @@ fn file_identity_survives_backup_and_identical_paths_in_different_observations()
         let (mut old, mut latest) = live
             .read(|db, _| {
                 db.rebuild_search(fields)?;
-                assert!(db.file_refs(reference, None).is_err());
-                let old = db.file_refs(reference, Some(first))?;
-                let latest = db.file_refs(reference, Some(second))?;
+                assert!(db.file_refs(reference, None, None).is_err());
+                let old = db.file_refs(reference, Some(first), Some(0))?;
+                let latest = db.file_refs(reference, Some(second), Some(0))?;
                 assert_eq!(old.len(), 2);
                 assert_ne!(old[0].identity, latest[0].identity);
                 let forged = Payload::files(
@@ -664,7 +847,7 @@ fn file_identity_survives_backup_and_identical_paths_in_different_observations()
                 )
                 .unwrap()
                 .select()
-                .with_event(db.occurrence(reference, first)?.unwrap())
+                .with_event(db.member(reference, first, 0)?.unwrap())
                 .unwrap();
                 assert_eq!(db.validate_input(&forged), Err(VOLUME_STALE));
                 db.validate_input(&forged.represent(Representation::FilePaths).unwrap())?;
@@ -679,7 +862,7 @@ fn file_identity_survives_backup_and_identical_paths_in_different_observations()
         assert!(open_reviewed(&latest).is_ok());
     }
     let mut file = copy
-        .read(|db, _| db.file_refs(reference, Some(second)))
+        .read(|db, _| db.file_refs(reference, Some(second), Some(0)))
         .unwrap()
         .remove(0);
     let disconnected = fixture.0.join("detached");
@@ -717,7 +900,6 @@ fn prompt_is_navigation_and_the_answer_is_ordinary_content() {
                     template: Uuid::new_v4(),
                     template_snapshot: vec![],
                     turns: vec![ChatTurn {
-                        positions: &[],
                         id: turn,
                         time: 1.,
                         definition: 1,
@@ -761,7 +943,7 @@ fn prompt_is_navigation_and_the_answer_is_ordinary_content() {
 }
 
 #[test]
-fn image_ingestion_requires_acquired_bytes_and_a_registered_location() {
+fn image_ingestion_registers_acquired_bytes_and_checks_the_exact_location() {
     use andthen_core::content::Asset;
     let (_fixture, live) = Fixture::create();
     let event = observation();
@@ -779,10 +961,20 @@ fn image_ingestion_requires_acquired_bytes_and_a_registered_location() {
     };
     let rendered = b"reviewed render";
     assert_eq!(ingest(&[]), Err(INVALID_ARGUMENT));
-    assert_eq!(ingest(rendered), Err(crate::UNKNOWN_IMAGE));
-    let digest = live.put_image(rendered, 8.).unwrap();
+    let acquired = ingest(rendered).unwrap();
+    assert_eq!(acquired.outputs(), [event.reference]);
+    let digest = live
+        .read(|db, _| {
+            Ok(db
+                .read_revision(event.reference)?
+                .unwrap()
+                .rendered
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(live.image(&digest).unwrap().unwrap(), rendered);
     // A known address cannot be used to refer to the image by itself.
-    assert_eq!(ingest(digest.as_bytes()), Err(crate::UNKNOWN_IMAGE));
+    assert_eq!(ingest(digest.as_bytes()), Err(VOLUME_STALE));
     assert_eq!(ingest(rendered).unwrap().outputs(), [event.reference]);
     assert!(ingest(rendered).unwrap().replayed());
     assert_eq!(ingest(b"different bytes"), Err(VOLUME_STALE));
@@ -1067,6 +1259,7 @@ fn movie_uses_the_frozen_file_object_and_the_original_version_after_relink() {
     .unwrap();
     let input = Selection::from(movie(reference, 1));
     let outputs = [Output::Rendered {
+        input: None,
         id: Uuid::new_v4(),
         bytes: b"decoded frame",
         seal: None,
@@ -1165,6 +1358,7 @@ fn staged_batch_survives_revocation_without_reusing_the_authority_of_a_backup() 
     let input = Selection::one(Payload::note(parent, Origin::Authored, "source", parent));
     let outputs = [
         Output::Rendered {
+            input: None,
             id: Uuid::new_v4(),
             bytes: b"pixels",
             seal: Some(b"left"),
@@ -1174,11 +1368,13 @@ fn staged_batch_survives_revocation_without_reusing_the_authority_of_a_backup() 
             text: "caption",
         },
         Output::Rendered {
+            input: None,
             id: Uuid::new_v4(),
             bytes: b"another",
             seal: None,
         },
         Output::Rendered {
+            input: None,
             id: Uuid::new_v4(),
             bytes: b"pixels",
             seal: Some(b"right"),
@@ -1318,23 +1514,32 @@ fn grouped_history_preserves_repeated_positions_and_clears_only_matching_events(
             let latest = e3.receipt.event().unwrap();
             assert_eq!(db.history_latest(e1.entry)?, Some(latest));
             assert_eq!(
-                db.clipboard_hits("alpha", "image", true)?,
+                db.clipboard_page("alpha", "image", true, Default::default(), 5)?
+                    .into_iter()
+                    .map(|o| (o.entry, o.event))
+                    .collect::<Vec<_>>(),
                 [(e1.entry.into_bytes(), first.into_bytes())]
             );
             let items = db.history_event(first)?;
             assert_eq!(items.len(), 3);
             assert_eq!(
-                db.rich_text(items[0], first)?,
+                db.rich_text(items[0], first, 0)?,
                 Some(b"original-format".to_vec())
             );
-            assert_eq!(db.rich_text(items[2], first)?, None);
+            assert_eq!(db.rich_text(items[2], first, 2)?, None);
             assert_eq!(
                 db.member(items[2], first, 2)?.unwrap().app.as_deref(),
                 Some("Alpha")
             );
-            assert!(db.member(items[2], first, 0)?.is_none());
+            assert_eq!(items[0], items[2]);
+            assert!(db.member(items[2], first, 1)?.is_none());
+            assert_eq!(db.rich_text(items[0], latest, 0)?, None);
+            assert_eq!(
+                db.rich_text(items[2], latest, 2)?,
+                Some(b"original-format".to_vec())
+            );
             assert_eq!(db.history_event(latest)?.len(), 3);
-            assert_eq!(db.clipboard_order("", "all", false, -1)?.len(), 2);
+            assert_eq!(db.clipboard_count("", "all")?, 2);
             let all = db.clipboard_snapshot("", "image", false)?.0;
             assert_eq!(all.len(), 1);
             assert_eq!(all[0].observations.len(), 2);
@@ -1352,7 +1557,21 @@ fn grouped_history_preserves_repeated_positions_and_clears_only_matching_events(
             let snapshot = db.clipboard_snapshot("alpha", "image", false)?.0;
             assert_eq!(snapshot.len(), 1);
             assert_eq!(snapshot[0].observations.len(), 1);
-            Ok(snapshot)
+            // Changing a matched event with the same record, event ID and
+            // member count must invalidate the original confirmation.
+            db.0.run(
+                c"UPDATE events SET stamp=stamp+0.1 WHERE id=?",
+                &[crate::sqlite::Value::Text(&key(first))],
+            )?;
+            let changed = db.clipboard_snapshot("alpha", "image", false)?.0;
+            assert_ne!(snapshot, changed);
+            db.0.run(
+                c"UPDATE occurrences SET app='Alpha (changed)' WHERE id=? AND member=1",
+                &[crate::sqlite::Value::Text(&key(first))],
+            )?;
+            let current = db.clipboard_snapshot("alpha", "image", false)?.0;
+            assert_ne!(current, changed);
+            Ok(current)
         })
         .unwrap();
     live.publish_record(false, |repo| {
@@ -1408,7 +1627,6 @@ fn check_point_in_a_restored_conversation_is_history_not_authority() {
                         body,
                         references: vec![],
                         turns: vec![ChatTurn {
-                            positions: &[],
                             id: turn,
                             time: 1.,
                             definition: 1,
@@ -1498,6 +1716,7 @@ fn a_failed_revocation_stops_automatic_writes_even_across_reopen() {
     let parent = note(&live, "source");
     let input = Selection::one(Payload::note(parent, Origin::Authored, "source", parent));
     let outputs = [Output::Rendered {
+        input: None,
         id: Uuid::new_v4(),
         bytes: b"only pixels",
         seal: None,
@@ -1553,12 +1772,14 @@ fn lost_proof_requires_an_individual_grant_and_a_complete_manifest() {
     let parent = note(&live, "source");
     let input = Selection::one(Payload::note(parent, Origin::Authored, "source", parent));
     let outputs = [Output::Rendered {
+        input: None,
         id: Uuid::new_v4(),
         bytes: b"one",
         seal: None,
     }];
     let first = plan(&input, &outputs);
     let outputs = [Output::Rendered {
+        input: None,
         id: Uuid::new_v4(),
         bytes: b"two",
         seal: None,
@@ -1591,6 +1812,97 @@ fn lost_proof_requires_an_individual_grant_and_a_complete_manifest() {
         .unwrap();
     assert_eq!(live.reauthorize_publication(other.key), Err(VOLUME_STALE));
     assert_eq!(live.commit_fact(other.key), Ok(CommitFact::Uncommitted));
+}
+
+#[test]
+fn history_ocr_matches_only_the_displayed_member_and_survives_reopen() {
+    let (fixture, live) = Fixture::create();
+    let save = |stamp, markup| {
+        live.save_history(
+            Uuid::new_v4(),
+            stamp,
+            HistoryInfo {
+                source: Some(if stamp == 1. { "keep" } else { "erase" }),
+                ..Default::default()
+            },
+            &[HistoryMember {
+                material: Material::Image(b"same"),
+                markup: Some(markup),
+                rich: None,
+            }],
+            grant(Origin::Clipboard, Intent::Observe),
+        )
+        .unwrap()
+    };
+    let first = save(1., b"left");
+    let hidden = save(2., b"right");
+    let current = save(3., b"left");
+    let repeated = save(4., b"left");
+    let member = current.receipt.outputs()[0];
+    let kept = first.receipt.outputs()[0];
+    assert_ne!(kept, member);
+    assert_eq!(repeated.receipt.outputs()[0], member);
+    let owner = current.entry;
+    let id = key(owner);
+    live.publish_record(false, |repo| {
+        let body = repo.body(&id)?.unwrap();
+        let mut doc = parse(&body)?;
+        doc["ocr"] = json!("前甲乙　后");
+        repo.write_recognition(&id, &body, Some(b"left"), doc.to_string().as_bytes())
+    })
+    .unwrap();
+    drop(live);
+    let live = fixture.reopen();
+    live.read(|db, _| {
+        db.rebuild_search(fields)?;
+        for other in [first, hidden] {
+            assert!(
+                db.read_revision(other.receipt.outputs()[0])?
+                    .unwrap()
+                    .ocr
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            db.read_revision(member)?.unwrap().ocr.as_deref(),
+            Some("前甲乙　后")
+        );
+        let page = db.group_hits(
+            &query("甲乙"),
+            Chapter {
+                category: "clipboard",
+                recent: true,
+                images: false,
+            },
+            owner,
+            0,
+            20,
+            || Ok(()),
+        )?;
+        assert_eq!(page.hits.len(), 2);
+        for (hit, copy) in page.hits.iter().zip([repeated, current]) {
+            assert_eq!(hit.field.as_deref(), Some("ocr"));
+            assert_eq!(hit.reference(), Some(member));
+            assert_eq!(hit.member, Some(0));
+            assert_eq!(hit.event(), copy.receipt.event());
+            assert_eq!(hit.range, Some(3..9));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let snapshot = live
+        .read(|db, _| db.clipboard_snapshot("erase", "image", false))
+        .unwrap()
+        .0;
+    assert_eq!(snapshot[0].observations.len(), 3);
+    live.publish_record(false, |repo| repo.clear_history(&snapshot, |_| Ok(())))
+        .unwrap();
+    live.read(|db, _| {
+        assert!(db.read_revision(kept)?.unwrap().ocr.is_none());
+        assert_eq!(db.search_content(&query("甲乙"), 10, 0)?.total, 0);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

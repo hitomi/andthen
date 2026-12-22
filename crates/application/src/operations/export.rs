@@ -71,7 +71,7 @@ impl Tasks {
                 .pending()
                 .into_iter()
                 .find(|p| {
-                    p.kind() == PendingKind::Delivery(Delivery::Export)
+                    p.needs_folder()
                         && p.delivery(self)
                             .is_ok_and(|(key, _)| key.intent == intent && key.index == index)
                 })

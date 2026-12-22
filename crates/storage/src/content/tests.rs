@@ -310,10 +310,10 @@ fn event_filters_bind_the_same_observation_and_deletion_forgets_source() {
             );
             q.from = Some(1.1);
             assert_eq!(db.search_content(&q, 5, 0)?.total, 0);
-            let data = db.rich_text(source, event)?.unwrap();
+            let data = db.rich_text(source, event, 0)?.unwrap();
             assert_eq!(data, b"rich-one");
             Ok(Material::rich_text(
-                db.occurrence(source, event)?.unwrap(),
+                db.member(source, event, 0)?.unwrap(),
                 Origin::Clipboard,
                 Retention::Library,
                 "copy",
@@ -487,7 +487,7 @@ fn retained_images_protect_the_original_until_their_last_claim_is_released() {
                 let revised = db.search_content(&acquisition, 1, 0)?;
                 assert_eq!(revised.hits[0].reference().unwrap(), first.next().unwrap());
                 assert_eq!(revised.hits[0].event(), Some(event));
-                assert!(db.occurrence(first, event)?.is_some());
+                assert!(db.member(first, event, 0)?.is_some());
                 let row = db.read_revision(first)?.unwrap();
                 assert_eq!(row.rendered.as_ref(), Some(&old));
                 assert_eq!(row.original.as_ref(), Some(&shared));
@@ -519,8 +519,8 @@ fn retained_images_protect_the_original_until_their_last_claim_is_released() {
             .unwrap();
         library
             .read(|db, _| {
-                assert!(db.occurrence(first, event)?.is_none());
-                assert!(db.occurrence(first.next().unwrap(), event)?.is_some());
+                assert!(db.member(first, event, 0)?.is_none());
+                assert!(db.member(first.next().unwrap(), event, 0)?.is_some());
                 assert_eq!(db.0.scalar(c"SELECT count(*) FROM image_refs", &[])?, 2);
                 assert_eq!(
                     db.0.scalar(
@@ -580,6 +580,60 @@ fn abandoning_a_specific_pending_write_leaves_other_intents_recoverable() {
     .unwrap();
     live.abandon_image(&other, b"approved").unwrap();
     fixture.restore(&live);
+}
+
+#[test]
+fn normalized_matches_keep_counts_and_raw_byte_ranges_across_group_pages() {
+    let (_fixture, live) = Fixture::create();
+    let mut text = String::from("标题\n");
+    let mut ranges = Vec::new();
+    for word in ["Needle", "needle", "ＮＥＥＤＬＥ"]
+        .into_iter()
+        .cycle()
+        .take(21)
+    {
+        let start = text.len();
+        text.push_str(word);
+        ranges.push(Some(start..text.len()));
+        text.push(' ');
+    }
+    let accent = text.len();
+    text.push_str("e\u{301} Ｅ\u{301} ßs");
+    let id = note(&live, &text);
+    let chapter = Chapter {
+        category: "note",
+        recent: false,
+        images: false,
+    };
+    live.read(|db, _| {
+        for needle in ["needle", "NeEdLe", "ＮＥＥＤＬＥ"] {
+            let query = query(needle);
+            let counts = db.chapter_counts(&query, chapter, || Ok(()))?;
+            assert_eq!((counts.records, counts.hits), (1, ranges.len()));
+            let first = db.chapter_page(&query, chapter, Boundary::First, 1, || Ok(()))?;
+            assert_eq!(first[0].first.as_ref().unwrap().range, ranges[0]);
+            for offset in [0, 20, 0] {
+                let page = db.group_hits(&query, chapter, id.id(), offset, 20, || Ok(()))?;
+                assert_eq!(page.more, offset == 0);
+                assert_eq!(page.hits.len(), (ranges.len() - offset).min(20));
+                for (i, hit) in page.hits.iter().enumerate() {
+                    assert_eq!(hit.reference(), Some(id));
+                    assert_eq!(hit.field.as_deref(), Some("text"));
+                    assert_eq!(hit.range, ranges[offset + i]);
+                }
+            }
+        }
+        let accents = db.group_hits(&query("é"), chapter, id.id(), 0, 20, || Ok(()))?;
+        assert_eq!(accents.hits.len(), 2);
+        assert_eq!(accents.hits[0].range, Some(accent..accent + 3));
+        assert_eq!(accents.hits[1].range, Some(accent + 4..accent + 9));
+        let expanded = db.group_hits(&query("s"), chapter, id.id(), 0, 20, || Ok(()))?;
+        assert_eq!(expanded.hits.len(), 3);
+        assert!(expanded.hits[0].range.is_none() && expanded.hits[1].range.is_none());
+        assert_eq!(expanded.hits[2].range, Some(text.len() - 1..text.len()));
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -755,3 +809,4 @@ fn staged_image_result_restores_exact_input_or_retires_with_the_source() {
 }
 
 mod contracts;
+mod lineage;

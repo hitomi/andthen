@@ -1,5 +1,6 @@
 //! One execution path for matching, preview and submission. Template code
 //! only sees the presence of source fields. The formatter handles their values.
+mod matching;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -226,43 +227,11 @@ pub fn template_allowed(
     image_count: usize,
     ocr: Option<bool>,
 ) -> bool {
-    template_usage(
-        body,
-        fields,
-        text,
-        image_count,
-        ocr == Some(true),
-        &Values::new(),
-    )
-    .is_ok_and(|usage| usage.allowed(text, image_count, ocr))
-}
-
-/// A capture can recognize its composite before dispatch. Clipboard
-/// images do not offer this extra input.
-pub const CAPTURE_MENU: u8 = 4;
-
-/// Clipboard modes use (text | image << 1), plus the capture mode.
-pub fn template_menu(body: &str, fields: &[ActionParameter]) -> u8 {
-    let Ok(definition) = syntax::validate(body, Some(fields)) else {
-        return 0;
+    let matches = |values: &Values| {
+        template_usage(body, fields, text, image_count, ocr == Some(true), values)
+            .is_ok_and(|usage| usage.allowed(text, image_count, ocr))
     };
-    let mut flags = 0;
-    for mode in 0..=CAPTURE_MENU {
-        let capture = mode == CAPTURE_MENU;
-        let text = mode & 1 != 0;
-        let count = if capture { 1 } else { usize::from(mode >> 1) };
-        if let Ok((usage, _)) = execute(body, fields, (text, count, capture), &Values::new(), None)
-            && usage.allowed(text, count, capture.then_some(true))
-            && (count == 0
-                || usage.contains("ocr")
-                || usage.contains("image")
-                || (text && usage.contains("text"))
-                || (definition.references.contains("text") && !usage.contains("text")))
-        {
-            flags |= 1 << mode;
-        }
-    }
-    flags
+    matches(&Values::new()) || matching::other_branch(body, fields, None, matches)
 }
 
 pub fn template_tip(body: &str, fields: &[ActionParameter]) -> bool {

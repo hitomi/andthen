@@ -154,6 +154,33 @@ impl Local {
         for batch in pending {
             let key = batch.key;
             let count = batch.count;
+            if let Some(source) = batch.source_generation {
+                let generation = self.store.generation();
+                if source == generation {
+                    issues.push(if en {
+                        format!("Review save {key} in pending tasks.")
+                    } else {
+                        format!("请在待处理任务中核对保存请求 {key}。")
+                    });
+                } else {
+                    reply.saves.push(super::PendingSave {
+                        key,
+                        generation,
+                        label: if en {
+                            format!("Pending save × {count} · {key}")
+                        } else {
+                            format!("待保存 × {count} · {key}")
+                        },
+                        expired_source: true,
+                    });
+                    issues.push(if en {
+                        format!("Save {key} was interrupted. Its source authorization has expired.")
+                    } else {
+                        format!("保存请求 {key} 已中断，来源授权已失效。")
+                    });
+                }
+                continue;
+            }
             let action = match (batch.history, en) {
                 (true, true) => "Clipboard",
                 (true, false) => "剪贴板",
@@ -165,6 +192,7 @@ impl Local {
                     key,
                     generation: self.store.generation(),
                     label: format!("{action} × {count} · {key}"),
+                    expired_source: false,
                 });
                 issues.push(if en {
                     format!("Pending save {key} requires a new authorization.")
@@ -250,6 +278,18 @@ impl Local {
                 }
             }
             Recover => self.recover(reply, en)?,
+            DiscardSave {
+                key,
+                generation,
+                allowed,
+            } => {
+                db.discard_interrupted_save(key, generation, allowed)?;
+                self.issues
+                    .lock()
+                    .map_err(|_| STALE)?
+                    .publications
+                    .retain(|(id, _)| *id != key);
+            }
             Authorize {
                 key,
                 generation,

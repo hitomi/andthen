@@ -17,7 +17,6 @@ enum Operation {
 pub struct TextJob {
     job: Job,
     op: Operation,
-    focused: bool,
     reader: crate::content::Reader,
 }
 
@@ -56,7 +55,7 @@ impl TextJob {
     pub fn plan(id: Uuid, effect: &BrowserEffect, rich_text: bool) -> Option<Result<Self, i32>> {
         let (op, want) = match effect {
             BrowserEffect::CopyPaths => {
-                return Some(Self::prepare(id, Operation::Copy, Want::Paths, false));
+                return Some(Self::prepare(id, Operation::Copy, Want::Paths));
             }
             BrowserEffect::Copy | BrowserEffect::CopyPlain => (Operation::Copy, Want::Plain),
             BrowserEffect::Script => (Operation::Script, Want::Text),
@@ -84,10 +83,10 @@ impl TextJob {
                 return None;
             }
         }
-        Some(Self::prepare(id, op, want, false))
+        Some(Self::prepare(id, op, want))
     }
 
-    fn prepare(id: Uuid, op: Operation, want: Want, focused: bool) -> Result<Self, i32> {
+    fn prepare(id: Uuid, op: Operation, want: Want) -> Result<Self, i32> {
         let library = DesktopWorkspace::library().ok_or(STALE)?;
         let store = DesktopWorkspace::store().ok_or(STALE)?;
         let job = Job::prepare(&library, store, id, want).ok_or(STALE)?;
@@ -96,25 +95,19 @@ impl TextJob {
             .tasks
             .reader()
             .map_err(|_| STALE)?;
-        Ok(Self {
-            job,
-            op,
-            focused,
-            reader,
-        })
-    }
-
-    pub fn ocr(source: &ActiveSource, qr: bool) -> Result<Self, i32> {
-        Self::prepare(
-            source.current().ok_or(STALE)?,
-            if qr { Operation::Qr } else { Operation::Copy },
-            Want::OcrText,
-            true,
-        )
+        Ok(Self { job, op, reader })
     }
 
     // Called by a background executor with no GPUI or library owner borrowed.
     pub fn load(self) -> Result<Prepared, i32> {
+        if self.job.draft_revision.is_some() {
+            let input = self.job.draft_input(&self.reader)?;
+            return Ok(Prepared {
+                task: self,
+                input,
+                transfer: Armed(None),
+            });
+        }
         let item = self.job.load()?;
         self.job.check(&item, false)?;
         let text = if self.job.want == Want::Paths {
@@ -122,8 +115,6 @@ impl TextJob {
                 return Err(STALE);
             }
             item.paths.join("\n")
-        } else if self.job.want == Want::OcrText {
-            item.ocr.filter(|s| !s.is_empty()).ok_or(STALE)?
         } else {
             if item.image.is_some() || !item.paths.is_empty() {
                 return Err(STALE);
@@ -139,30 +130,18 @@ impl TextJob {
         let version = self.job.note_version.unwrap_or(self.job.card.version);
         let input = match self.job.want {
             Want::Paths => {
-                let reference =
-                    crate::content::ContentRef::new(id, version.try_into().map_err(|_| STALE)?)
-                        .map_err(|_| STALE)?;
-                let selected = if self.job.card.kind == "clipboard" {
-                    self.reader.history(reference, event)
-                } else {
-                    self.reader.select(reference, event, None)
-                }
-                .map_err(|_| STALE)?;
-                let paths = selected
+                let selected = self.job.selection(&self.reader)?;
+                let chosen = selected
                     .single()
                     .ok_or(STALE)?
                     .clone()
                     .represent(crate::content::Representation::FilePaths)
                     .map_err(|_| STALE)?;
-                if paths.text() != Some(&text) {
+                if chosen.text() != Some(&text) {
                     return Err(STALE);
                 }
-                paths.into()
+                chosen.into()
             }
-            Want::OcrText => self
-                .reader
-                .temporary(text, crate::content::Origin::Operation)
-                .map_err(|_| STALE)?,
             _ => self
                 .reader
                 .stored_text(id, version, event, &text)
@@ -187,27 +166,17 @@ impl Prepared {
             return Err(STALE);
         }
         let app = DesktopWorkspace::application().ok_or(STALE)?;
-        if !self.task.job.is_current(&app.library, self.task.focused) {
+        if !self.task.job.is_current(&app.library, false) {
             return Err(STALE);
         }
-        let caps = crate::operations::Capabilities {
-            clipboard_write: true,
-            ..Default::default()
-        };
-        let choice = app
-            .tasks
-            .available(&self.input, &caps)
-            .into_iter()
-            .find(|c| {
-                c.offer.id
-                    == crate::operations::OperationId::Builtin(crate::operations::Builtin::Copy)
-            })
-            .ok_or(STALE)?;
         let batch = app
             .tasks
-            .begin_delivery(Uuid::new_v4(), &choice, self.input.clone(), &caps)
+            .reserve_clipboard(
+                Uuid::new_v4(),
+                crate::operations::Builtin::Copy,
+                self.input.clone(),
+            )
             .map_err(|_| STALE)?;
-        app.tasks.release(batch.id());
         let runtime = crate::workspace::jobs::runtime().ok_or(STALE)?;
         self.transfer.0 = Some(
             runtime
@@ -225,9 +194,7 @@ impl Prepared {
 
     pub fn finish(self, write: impl FnOnce(&str) -> Write) -> Result<TextEffect, i32> {
         let Self {
-            task: TextJob {
-                job, op, focused, ..
-            },
+            task: TextJob { job, op, .. },
             input,
             mut transfer,
         } = self;
@@ -244,7 +211,7 @@ impl Prepared {
                 .map(TextEffect::Saving)
                 .map_err(|_| STALE);
         }
-        if !job.is_current(&app.library, focused) {
+        if !job.is_current(&app.library, false) {
             return Err(STALE);
         }
         Ok(match op {
@@ -279,7 +246,6 @@ impl Prepared {
             }
             Operation::Qr => TextEffect::Qr(input),
             Operation::Script => {
-                presenter::dismiss();
                 if !pad::open(pad::Request::default(), input) {
                     return Err(INVALID);
                 }

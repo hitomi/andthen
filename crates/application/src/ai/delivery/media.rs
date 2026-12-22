@@ -18,11 +18,18 @@ pub(super) struct Prepared {
     pub proof: Option<Proof>,
 }
 impl Proof {
+    pub(super) fn authorized(&self) -> bool {
+        self.source.authorized(&self.usage)
+    }
+
     pub fn verify(&self, catalog: &Catalog<'_>) -> Result<(), String> {
         let src = &self.source;
         // The catalog validated the final selection at admission. The
         // registration transaction checks its frozen versions again. A
         // background OCR refresh alone may not replace or invalidate it.
+        if !self.authorized() {
+            return Err(errors::input_changed(src.english));
+        }
         if src.selection.is_some() {
             return Ok(());
         }
@@ -163,8 +170,15 @@ impl Admission {
         let mut snapshots = vec![Vec::new(); rows.len()];
         let mut order = Vec::new();
         let mut failure = None;
+        // Conversion can outlive the source. Recheck before borrowing the
+        // next image and again under the volume writer, before any append.
+        let allowed = || {
+            !cancel.load(Ordering::Acquire)
+                && self.access.valid()
+                && self.guard.as_ref().is_none_or(Proof::authorized)
+        };
         let valid = submission::prepare(&mut rows, prior, |step, index, snapshot, source| {
-            if cancel.load(Ordering::Acquire) {
+            if !allowed() {
                 return MediaReply::default();
             }
             let mut reply = MediaReply {
@@ -230,9 +244,10 @@ impl Admission {
                     };
                 }
                 MediaStep::Write => {
-                    match self.store.put_chat_image(&snapshots[snapshot], now, || {
-                        self.access.valid() && !cancel.load(Ordering::Acquire)
-                    }) {
+                    match self
+                        .store
+                        .put_chat_image(&snapshots[snapshot], now, allowed)
+                    {
                         Ok(id) => {
                             reply.source = ids.len();
                             ids.push(id);
@@ -259,7 +274,10 @@ impl Admission {
             }
             reply
         });
-        if !valid || cancel.load(Ordering::Acquire) {
+        if !allowed() {
+            return Err(errors::input_changed(en));
+        }
+        if !valid {
             return Err(failure.unwrap_or_else(|| {
                 t(
                     en,

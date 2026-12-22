@@ -55,8 +55,8 @@ pub(crate) async fn review_video(
 }
 
 async fn pin_file(file: File, head: Head, cx: &mut AsyncApp) -> bool {
-    if let Some(mounted) = file.pin(head)
-        && mounted.recv().await == Ok(true)
+    if let Ok(pin) = file.pin(head).await
+        && pin.mounted().await.is_ok()
     {
         return true;
     }
@@ -321,12 +321,12 @@ pub(crate) fn perform(op: &str, id: Uuid, value: &str, cx: &mut AsyncApp) {
 }
 
 pub(crate) fn choose(cx: &mut AsyncApp) {
-    let Some(app) = DesktopWorkspace::application() else {
+    let Some(store) = DesktopWorkspace::store() else {
         return;
     };
-    let owner = Rc::downgrade(&app);
+    let owner = Arc::downgrade(&store);
     let current =
-        move || DesktopWorkspace::application().is_some_and(|a| owner.ptr_eq(&Rc::downgrade(&a)));
+        move || DesktopWorkspace::store().is_some_and(|s| owner.ptr_eq(&Arc::downgrade(&s)));
     cx.spawn(async move |cx| {
         let location = device::pick(false, cx).await;
         if !current() {

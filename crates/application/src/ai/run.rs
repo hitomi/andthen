@@ -143,7 +143,6 @@ impl Run {
                         if let Some(turn) = record.turns.last_mut() {
                             let turn = std::sync::Arc::make_mut(turn);
                             turn.inputs = None;
-                            turn.positions.clear();
                         }
                     }
                     *s.journal.borrow_mut() = staged.take();

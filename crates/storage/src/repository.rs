@@ -216,6 +216,11 @@ impl Repository {
     pub fn original_available(&self, digest: &str) -> Result<bool> {
         self.db.original_available(&self.root, digest)
     }
+    /// Discovery only. A matching volume and receipt say where to read,
+    /// never that the image bytes have passed verification.
+    pub fn image_status(&self, digest: &str) -> Result<andthen_core::content::Availability> {
+        self.db.image_status(&self.root, digest)
+    }
     pub fn catalog(&self) -> Catalog<'_> {
         Catalog(&self.db.0)
     }

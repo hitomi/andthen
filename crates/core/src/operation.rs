@@ -1,7 +1,7 @@
 //! A catalog entry describes inputs, results and required capabilities.
 //! Matching never opens an asset or a device. The application rechecks the
 //! selected definition and the same facts when freezing an invocation.
-use crate::content::{Kind, Representation as Rep, Role};
+use crate::content::{Kind, Permission, Representation as Rep, Role};
 use crate::{ActionParameter, actions};
 use uuid::Uuid;
 
@@ -105,6 +105,16 @@ pub enum UsePurpose {
     Deliver(Delivery),
     Edit,
     Save,
+}
+impl UsePurpose {
+    pub fn permission(self) -> Permission {
+        match self {
+            Self::Save | Self::Deliver(Delivery::Export) => Permission::Save,
+            Self::Ai => Permission::Model,
+            Self::Deliver(Delivery::Copy | Delivery::Paste) => Permission::Clipboard,
+            _ => Permission::Process,
+        }
+    }
 }
 
 /// One call slot. Several slots may consume different representations of
@@ -401,6 +411,7 @@ pub struct Capabilities {
     pub editor: bool,
     pub scripts: bool,
     pub ai: bool,
+    pub ai_model: Option<Uuid>,
     pub automatic: bool,
     pub max_images: Option<usize>,
 }

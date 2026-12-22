@@ -3,8 +3,8 @@
 use super::*;
 use andthen_application::{
     content::Kind, operations::Arguments, operations::Context, operations::IMAGE,
-    operations::Operand, operations::Operation, operations::Outputs, operations::Product,
-    operations::Shape, operations::UsePurpose,
+    operations::Input, operations::Operation, operations::Outputs, operations::Shape,
+    operations::UsePurpose,
 };
 use andthen_core::{ActionParameter, ParameterKind, actions::script::Argument};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,10 +28,8 @@ fn channel(values: &Arguments) -> Result<usize, Error> {
         .ok_or(Error::Invalid)
 }
 
-fn mean(item: &Operand<'_>, channel: usize, cx: &Context<'_>) -> Result<i32, Error> {
-    let Operand::RenderedImage(frame) = item else {
-        return Err(Error::Invalid);
-    };
+fn mean(item: &Input<'_>, channel: usize, cx: &Context<'_>) -> Result<i32, Error> {
+    let frame = item.image()?;
     let (mut sum, mut n) = (0_u64, 0_u64);
     frame.visit_pixels(cx, |_, _, pixel| {
         if pixel[3] == 255 {
@@ -84,9 +82,7 @@ pub(super) fn register(tasks: &Tasks) -> Result<(), Error> {
         |frames, args, cx| {
             let channel = channel(args)?;
             MEANS.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![Product::Text(
-                mean(&frames[0], channel, cx)?.to_string().into(),
-            )])
+            Ok(vec![cx.text(mean(&frames[0], channel, cx)?.to_string())?])
         },
     )?;
     let changes = spec(
@@ -101,10 +97,10 @@ pub(super) fn register(tasks: &Tasks) -> Result<(), Error> {
                 .iter()
                 .map(|f| mean(f, channel, cx))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(values
+            values
                 .windows(2)
-                .map(|pair| Product::Text((pair[1] - pair[0]).to_string().into()))
-                .collect())
+                .map(|pair| cx.text((pair[1] - pair[0]).to_string()))
+                .collect()
         },
     )?;
     for definition in [average, changes] {

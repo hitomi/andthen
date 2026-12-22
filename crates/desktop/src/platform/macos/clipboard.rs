@@ -336,6 +336,11 @@ impl ClipboardDevice for NativeBoard {
         Layout::Mac
     }
     fn write(&self, items: &[Item], intent: CopyIntent) -> NativeWrite {
+        // Probe clicks must use their synthetic board, even if hit testing
+        // accidentally lands on a neighbouring copy button.
+        if cfg!(any(feature = "operation-probe", feature = "editor-probe")) {
+            panic!("a GPUI probe tried to write to the system clipboard");
+        }
         if MainThreadMarker::new().is_none() {
             return NativeWrite::Failed;
         }

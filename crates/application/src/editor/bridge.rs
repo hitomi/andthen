@@ -239,7 +239,7 @@ impl Session {
 
     pub fn view(&self) -> View {
         let mut state = self.state.borrow_mut();
-        state.sync_execution(&mut false);
+        state.sync_execution();
         state.view()
     }
 
@@ -300,7 +300,7 @@ impl Session {
             if !state.observing(watch.id) {
                 break;
             }
-            if state.sync_execution(&mut false) && !state.observing(watch.id) {
+            if state.sync_execution() && !state.observing(watch.id) {
                 return true;
             }
         }
@@ -878,7 +878,15 @@ mod tests {
                 })
                 .approved
             );
-            assert_eq!(s.supports_ocr(), recognizes);
+            let menu = s.menu().unwrap();
+            let item = menu
+                .items
+                .iter()
+                .find(|i| !i.script && i.key() == T)
+                .unwrap();
+            let operation = &item.definition.operation;
+            assert!(operation.preview_fields(false, 1, true));
+            assert_eq!(!operation.preview_fields(false, 1, false), recognizes);
         }
     }
 

@@ -216,7 +216,7 @@ impl Selection {
             tags: vec![],
             cancelled: Arc::default(),
             completed: None,
-            menu: (check == 1).then(|| crate::editor::menu::Projection::preview_for(1, None)),
+            menu: (check == 1).then(|| crate::editor::menu::Projection::text(None)),
         });
         Some(sheet)
     }

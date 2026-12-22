@@ -215,7 +215,7 @@ impl Repository {
 
     /// Rebuild only the display of the newest surviving observation. An
     /// entry never owns a revision or an editable protection layer.
-    pub(crate) fn project_history(&self, entry: Uuid) -> Result<()> {
+    pub(crate) fn project_history(&self, entry: Uuid, previous: Option<ContentRef>) -> Result<()> {
         let catalog = self.catalog();
         let db = catalog.0;
         let event = catalog.history_latest(entry)?.ok_or(VOLUME_STALE)?;
@@ -272,10 +272,15 @@ impl Repository {
                 Ok(())
             },
         )?;
-        if db.scalar(
-            c"SELECT (SELECT bytes FROM attachments WHERE item=? AND slot=1) IS NOT ?",
-            &[Text(&owner), seal.as_deref().map_or(Null, Blob)],
-        )? != 0
+        // Removing several events can reveal a different member with the
+        // same bytes and protection. Its predecessor's OCR must not follow.
+        let changed_image =
+            card["imageID"].is_string() && previous.is_some_and(|old| members.as_slice() != [old]);
+        if changed_image
+            || db.scalar(
+                c"SELECT (SELECT bytes FROM attachments WHERE item=? AND slot=1) IS NOT ?",
+                &[Text(&owner), seal.as_deref().map_or(Null, Blob)],
+            )? != 0
         {
             if db.scalar(c"SELECT count(*)>1 FROM events WHERE item=?",&[Text(&owner)])?!=0
                 || db.scalar(c"SELECT EXISTS(SELECT 1 FROM searchable WHERE id=(SELECT rowid FROM records WHERE id=?))",&[Text(&owner)])?!=0 {
@@ -346,9 +351,11 @@ impl Repository {
             },
         )?;
         let mut previous = Vec::new();
+        let mut displayed = None;
         let entry = if let Some(entry) = entry {
             let latest = catalog.history_latest(entry)?.ok_or(VOLUME_STALE)?;
             let earlier = catalog.history_event(latest)?;
+            displayed = earlier.first().copied();
             if earlier.len() != members.len() {
                 return Err(VOLUME_STALE);
             }
@@ -421,8 +428,18 @@ impl Repository {
             ],
         )?;
         let mut outputs = Vec::with_capacity(members.len());
+        // A clipboard group may contain one immutable material more than
+        // once. Formats and file witnesses remain on its individual members.
+        let mut shared = std::collections::HashMap::new();
         for (position, member) in members.iter().enumerate() {
-            let reference = if let Some(&Some(reference)) = previous.get(position) {
+            let identity = (member.identity()?, member.markup);
+            let reference = if let Some(reference) = shared.get(&identity).copied() {
+                let revision = catalog.read_revision(reference)?.ok_or(VOLUME_STALE)?;
+                if !member.matches(&revision) || revision.markup.as_deref() != member.markup {
+                    return Err(VOLUME_STALE);
+                }
+                reference
+            } else if let Some(&Some(reference)) = previous.get(position) {
                 reference
             } else {
                 let reference = ContentRef::new(Uuid::new_v4(), 1).map_err(|_| INVALID_ARGUMENT)?;
@@ -436,28 +453,28 @@ impl Repository {
                 )?;
                 reference
             };
-            let id = key(reference.id());
-            versions::add_source(db, &observation, &id, stamp, &data, member.rich.is_some())?;
-            db.run(
-                c"UPDATE occurrences SET member=?,format=? WHERE item=? AND id=?",
-                &[
-                    Integer(position as i64),
-                    if single {
-                        Null
-                    } else {
-                        member.rich.map_or(Null, Blob)
-                    },
-                    Text(&id),
-                    Text(&observation),
-                ],
+            shared.insert(identity, reference);
+            let witnesses = match member.material {
+                Material::Files(files) => Some(files::witnesses(files)?),
+                _ => None,
+            };
+            versions::add_source(
+                db,
+                &observation,
+                &key(reference.id()),
+                stamp,
+                &data,
+                versions::Source {
+                    member: position,
+                    rich: member.rich.is_some(),
+                    format: if single { None } else { member.rich },
+                    witnesses,
+                },
             )?;
-            if let Material::Files(files) = member.material {
-                files::bind(db, &id, &observation, &files::witnesses(files)?)?;
-            }
             outputs.push(reference);
         }
         if catalog.history_latest(entry)? == Some(event) {
-            self.project_history(entry)?;
+            self.project_history(entry, displayed)?;
         }
         Ok(HistoryReceipt {
             entry,
@@ -535,7 +552,7 @@ impl Catalog<'_> {
             &key(member.id()),
             event.time,
             &data,
-            false,
+            versions::Source::default(),
         )?;
         self.0.run(
             c"INSERT INTO copy_details(event,dimensions,summary,thumbnail) VALUES(?,?,?,?)",
@@ -619,6 +636,10 @@ impl Repository {
             let mut remove=vec![];
             for entry in entries{
                 let id=key(Uuid::from_bytes(entry.id));
+                let latest = self.catalog().history_latest(Uuid::from_bytes(entry.id))?;
+                let previous = entry.observations.iter()
+                    .find(|event| Some(event.id) == latest)
+                    .and_then(|event| event.members.first()).copied();
                 for event in &entry.observations{
                     let event_id=key(event.id);
                     if self.catalog().history_event(event.id)?!=event.members{return Err(VOLUME_STALE)}
@@ -636,7 +657,7 @@ impl Repository {
                     remove.push(id)
                 }else{
                     db.run(c"UPDATE ranking SET used=(SELECT max(e.stamp) FROM events e JOIN occurrences o ON o.id=e.id WHERE e.item=?1) WHERE item=?1",&[Text(&id)])?;
-                    self.project_history(Uuid::from_bytes(entry.id))?;
+                    self.project_history(Uuid::from_bytes(entry.id), previous)?;
                 }
             }
             self.delete_records(&remove)?;

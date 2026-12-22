@@ -102,16 +102,11 @@ impl Platform for Launch {
     }
     fn install_menu(&self) {
         super::tray::install();
-        if !super::tray::active() {
-            self.foreground.set(true);
-            super::workspace::feedback(
-                label(
-                    "无法显示托盘图标，关闭最后一个窗口将退出。",
-                    "Tray unavailable. Closing the last window will quit AndThen.",
-                )
-                .into(),
-            );
-        }
+        crate::lifecycle::windows::tray_registered(
+            super::tray::active(),
+            || self.foreground.set(true),
+            super::workspace::feedback,
+        );
     }
     fn recheck_screen(&self, _: Option<&str>) {}
 }

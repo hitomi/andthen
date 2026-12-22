@@ -81,7 +81,7 @@ impl Tasks {
         }
         if entry.observers.is_empty()
             && matches!(entry.state, State::Running)
-            && entry.purpose() == UsePurpose::Script
+            && matches!(entry.purpose(), UsePurpose::Script | UsePurpose::Ai)
             && entry.publication.current().is_none()
         {
             entry.publication.cancel_before_freeze(&entry.cancel);
@@ -128,6 +128,31 @@ impl Subscription {
                 return Ok(snapshot);
             }
             self.wake.recv().await.map_err(|_| Error::Retired)?;
+        }
+    }
+    /// Pin shortcuts have a single destination. Enqueueing or receiving an
+    /// unknown receipt cannot retire the source.
+    pub async fn mounted(&self) -> Result<(), Error> {
+        let mut frame = self.snapshot()?;
+        while matches!(frame.state, State::Running) {
+            frame = self.changed().await?;
+        }
+        match frame.state {
+            State::Delivered
+                if matches!(
+                    frame.deliveries.as_slice(),
+                    [crate::delivery::Receipt {
+                        operation: andthen_core::operation::Delivery::Pin,
+                        outcome: crate::delivery::Outcome::Confirmed,
+                        ..
+                    }]
+                ) =>
+            {
+                Ok(())
+            }
+            State::Failed(e) => Err(e),
+            State::Cancelled => Err(Error::Stale),
+            _ => Err(Error::Invalid),
         }
     }
     pub async fn results(&self) -> Result<Results, Error> {

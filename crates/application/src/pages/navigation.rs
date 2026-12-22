@@ -45,6 +45,7 @@ pub struct Library {
 }
 
 struct Visible {
+    store: std::sync::Weak<Live>,
     revision: u64,
     frame: Arc<Frame>,
     filter: Arc<Criteria>,
@@ -52,6 +53,7 @@ struct Visible {
 
 #[derive(Default)]
 struct Pending {
+    store: std::sync::Weak<Live>,
     filter: Option<Arc<Criteria>>,
     generation: Option<u64>,
     revision: u64,
@@ -214,8 +216,8 @@ impl Library {
         let frame = visible.as_ref().map(|v| &v.frame);
         (
             self.state.borrow().running(),
-            frame.is_some_and(|f| f.end < f.candidates.len()),
-            frame.is_some_and(|f| f.start != 0),
+            frame.is_some_and(|f| f.more),
+            frame.is_some_and(|f| f.newer),
         )
     }
 
@@ -240,26 +242,31 @@ impl Library {
             .visible
             .borrow()
             .as_ref()
+            .filter(|v| v.store.ptr_eq(&Arc::downgrade(&store)))
             .map(|v| (v.frame.clone(), v.filter.clone()))
         else {
             return false;
         };
         let mut read = criteria.read(Mode::Refresh, false);
-        read.limit = prior.cards.len().max(100);
+        read.limit = andthen_core::browse::navigation::PAGE;
         read.anchors = self
+            .state
+            .borrow()
             .selection()
-            .chosen
-            .into_iter()
+            .focus
             .map(Uuid::into_bytes)
+            .or_else(|| {
+                prior
+                    .cards
+                    .first()
+                    .filter(|_| prior.newer)
+                    .map(|card| card.key)
+            })
+            .into_iter()
             .collect();
-        if prior.start != 0
-            && let Some(card) = prior.cards.first()
-        {
-            read.anchors.push(card.key);
-        }
-
         let epoch = self.bump_refresh();
         let (tx, rx) = async_channel::bounded(1);
+        let current = store.clone();
         let queued = self.queue.submit(Duration::ZERO, move |cancelled| {
             let revision = store.revision();
             let adapter = criteria.adapter(store.clone(), cancelled.clone(), localize);
@@ -276,7 +283,10 @@ impl Library {
         let Ok((page, revision)) = rx.recv().await else {
             return false;
         };
-        if self.refresh_epoch.get() != epoch || self.state.borrow().running() {
+        if self.refresh_epoch.get() != epoch
+            || self.state.borrow().running()
+            || !current.accepts_revision(revision)
+        {
             return false;
         }
         let selection = self.selection();
@@ -402,11 +412,11 @@ impl Library {
                 .state
                 .borrow()
                 .selection()
-                .chosen
-                .iter()
-                .map(|id| *id.as_bytes())
+                .focus
+                .or(top)
+                .map(Uuid::into_bytes)
+                .into_iter()
                 .collect();
-            read.anchors.extend(top.map(|id| *id.as_bytes()));
         } else {
             read.anchors.clear();
         }
@@ -414,12 +424,18 @@ impl Library {
             .visible
             .borrow()
             .as_ref()
-            .filter(|_| plan.reuse)
+            .filter(|v| {
+                plan.reuse
+                    && store
+                        .as_ref()
+                        .is_some_and(|db| v.store.ptr_eq(&Arc::downgrade(db)))
+            })
             .map(|page| (page.revision, page.frame.clone()));
         self.localizer.set(Some(localize));
         let generation = plan.generation;
         let inbox = self.pending.clone();
         *inbox.lock().unwrap() = Pending {
+            store: store.as_ref().map(Arc::downgrade).unwrap_or_default(),
             generation: Some(generation),
             revision: 0,
             filter: Some(criteria.clone()),
@@ -436,8 +452,12 @@ impl Library {
                         let previous = previous
                             .filter(|(v, _)| *v == revision)
                             .map(|(_, frame)| frame);
-                        let port = criteria.adapter(store, cancelled.clone(), localize);
+                        let port = criteria.adapter(store.clone(), cancelled.clone(), localize);
+                        let previous = previous.filter(|p| port.current_volumes(p));
                         let mut result = read.run(port, previous.as_deref())?;
+                        if store.revision() != revision {
+                            return None;
+                        }
                         result.reset |= previous.is_none();
                         Some(result)
                     });
@@ -463,3 +483,98 @@ impl Library {
 
 #[cfg(test)]
 mod tests;
+
+impl Library {
+    /// None means a collapsed group. Otherwise expose its independent
+    /// backward/forward boundaries, even for pure navigation matches.
+    pub fn match_status(&self) -> Option<(bool, bool)> {
+        let card = self.active_card()?;
+        let frame = self.frame()?;
+        frame
+            .expanded
+            .iter()
+            .find(|g| g.key == card.key)
+            .map(|g| (g.offset > 0, g.more))
+    }
+    pub async fn read_matches(&self, owner: &str, backwards: bool) -> bool {
+        if self.state.borrow().running() {
+            return false;
+        }
+        let Some(card) = self.active_card().filter(|c| c.id == owner) else {
+            return false;
+        };
+        let key = card.key;
+        let Some((prior, criteria, revision, Some(store))) =
+            self.visible.borrow().as_ref().map(|v| {
+                (
+                    v.frame.clone(),
+                    v.filter.clone(),
+                    v.revision,
+                    v.store.upgrade(),
+                )
+            })
+        else {
+            return false;
+        };
+        if prior.hits(&key).is_empty() {
+            return false;
+        }
+        let offset = match prior.expanded.iter().find(|g| g.key == key) {
+            Some(g) if backwards && g.offset > 0 => g.offset.saturating_sub(super::HITS),
+            Some(g) if !backwards && g.more => g.offset + super::HITS,
+            None if !backwards => 0,
+            _ => return false,
+        };
+        let Some(localize) = self.localizer.get() else {
+            return false;
+        };
+        let epoch = self.bump_refresh();
+        let (tx, rx) = async_channel::bounded(1);
+        let db = store.clone();
+        let check = prior.clone();
+        if !self.queue.submit(Duration::ZERO, move |cancelled| {
+            if db.revision() != revision {
+                return;
+            }
+            let port = criteria.adapter(db.clone(), cancelled.clone(), localize);
+            if port.current_volumes(&check)
+                && let Some(page) = port.group(&criteria.read(Mode::Refresh, false), key, offset)
+                && !page.hits.is_empty()
+                && db.revision() == revision
+                && !cancelled.load(Ordering::Acquire)
+            {
+                let _ = tx.try_send(page);
+            }
+        }) {
+            return false;
+        }
+        let Ok(page) = rx.recv().await else {
+            return false;
+        };
+        if self.refresh_epoch.get() != epoch
+            || !store.accepts_revision(revision)
+            || self
+                .active_card()
+                .is_none_or(|active| !Arc::ptr_eq(&active, &card))
+        {
+            return false;
+        }
+        let mut visible = self.visible.borrow_mut();
+        let Some(current) = visible.as_mut().filter(|v| Arc::ptr_eq(&v.frame, &prior)) else {
+            return false;
+        };
+        drop(prior);
+        let frame = Arc::make_mut(&mut current.frame);
+        frame.expanded.retain(|g| g.key != key);
+        if frame.expanded.len() == 5 {
+            frame.expanded.remove(0);
+        }
+        frame.expanded.push(super::catalog::Expanded {
+            key,
+            offset,
+            more: page.more,
+            hits: page.hits,
+        });
+        true
+    }
+}

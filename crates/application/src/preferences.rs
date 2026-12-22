@@ -19,6 +19,27 @@ pub enum Mode {
     Allowlist,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PinWheel {
+    #[default]
+    Zoom,
+    Opacity,
+    Disabled,
+}
+
+impl PinWheel {
+    pub const ALL: [Self; 3] = [Self::Zoom, Self::Opacity, Self::Disabled];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Zoom => "zoom",
+            Self::Opacity => "opacity",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Input {
@@ -57,6 +78,7 @@ pub enum Effect {
     ChooseApplications,
     Language,
     Fold,
+    Wheel(PinWheel),
     OpenActions,
     Notify,
     DisableNotifications,
@@ -172,6 +194,11 @@ impl Input {
                 }
             }
             "fold" if general && boolean => Fold,
+            "pin.wheel" if general => PinWheel::ALL
+                .into_iter()
+                .find(|mode| mode.tag() == value)
+                .map(Wheel)
+                .unwrap_or_default(),
             "manage" if general => OpenActions,
             _ => None,
         };

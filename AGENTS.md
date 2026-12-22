@@ -6,7 +6,7 @@
 
 AndThen 的唯一应用实现使用 Rust 和 GPUI。Application 调用 Core、Storage、Worker 及设备接口。根 Cargo workspace 包含 `crates/{core,application,storage,desktop,worker}`。macOS 与 Windows 共用这些包，分别从 `crates/desktop/src/bin/{macos,windows}.rs` 启动。只有确认必须保留的单项系统调用才进入 `platform/macos/adapter`。Rust 独立持有入口、主循环、业务对象、应用状态、数据、任务、取消、重试与恢复。GPUI 承担所有自绘界面。Swift 仅提供系统能力与必要的语言桥接。平台不得协调跨模块业务或重组 Rust 已有的数据。
 
-资料库使用 `AndThen-Content-5`。只在空目录新建，遇到未知格式、已选库缺失或损坏时停止并提示。不得扫描、迁移、删除或覆盖个人既有资料库、备份、历史文件、配置和应用。必须保护隐私、并发安全、事务一致性和异常恢复。macOS 使用 `~/Library/Application Support/AndThen Content 5`，Windows 使用 `%LOCALAPPDATA%\AndThen Content 5`，设置及选库在同级 `AndThen Content 5 Settings/SelectedLibrary`。密钥服务为 `AndThen.Content.AI`。试用使用自己的目录和设置。
+资料库使用 `AndThen-Content-6`。只在空目录新建，遇到未知格式、已选库缺失或损坏时停止并提示。不得扫描、迁移、删除或覆盖个人既有资料库、备份、历史文件、配置和应用。必须保护隐私、并发安全、事务一致性和异常恢复。macOS 使用 `~/Library/Application Support/AndThen Content 6`，Windows 使用 `%LOCALAPPDATA%\AndThen Content 6`，设置及选库在同级 `AndThen Content 6 Settings/SelectedLibrary`。密钥服务为 `AndThen.Content.AI`。试用使用自己的目录和设置。
 
 ## 开工与交付
 

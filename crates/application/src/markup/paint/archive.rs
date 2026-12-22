@@ -202,6 +202,7 @@ pub(super) fn decode(bytes: &[u8], original: Point) -> Option<Canvas> {
 }
 
 mod index;
+pub(crate) use index::reserved_masks;
 pub use index::{catalog_labels, flattened, recognition_masks};
 fn decode_document(document: Document<'_>, original: Point) -> Option<Canvas> {
     use andthen_core::canvas::andthen_crop_valid;

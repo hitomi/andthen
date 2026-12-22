@@ -110,7 +110,7 @@ impl Edit {
                     session.0.evaluate(
                         None,
                         Some(vec![processors::Produced::Image {
-                            input: None,
+                            input: processors::PixelSource::Transform(0),
                             pixels: pixels.into(),
                             seal,
                         }]),

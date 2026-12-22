@@ -255,6 +255,26 @@ impl Preferences {
             "Show a bubble when selecting text",
         );
         let fold = label("双击贴窗折叠为图标", "Double-click a pin to collapse it");
+        let wheel = row(
+            label("鼠标滚轮行为", "Mouse wheel"),
+            label(
+                "编辑和取色时暂停，文字区仍可滚动。",
+                "Pauses while editing or picking colors. Text still scrolls.",
+            ),
+            picker(
+                "pin.wheel",
+                d.pin_wheel.tag(),
+                &PinWheel::ALL.map(|mode| {
+                    let title = match mode {
+                        PinWheel::Zoom => label("缩放贴窗", "Resize pin"),
+                        PinWheel::Opacity => label("调整透明度", "Adjust opacity"),
+                        PinWheel::Disabled => label("不执行操作", "Do nothing"),
+                    };
+                    (mode.tag(), title)
+                }),
+            ),
+            cx,
+        );
         let notify = label(
             "后台录屏或 AI 回答完成时通知我",
             "Notify me when a background recording or AI reply finishes",
@@ -296,7 +316,9 @@ impl Preferences {
                 .child(self.applications(cx))))
             .child(section(label("贴窗","Pins"),group(cx)
                 .child(row(fold,label("双击图片、视频或文字贴窗的边缘可折叠，单击图标恢复。","Double-click an image, video, or the edge of a text pin. Click the icon to restore."),
-                    toggle("fold",fold,d.fold),cx))))
+                    toggle("fold",fold,d.fold),cx))
+                .child(divider(cx))
+                .child(wheel)))
             .child(group(cx)
                 .child(row(label("后续操作","Follow-up actions"),"",action("manage",label("在资料库中管理…","Manage in Library…")),cx))
                 .when(cfg!(target_os="macos"), |v| v.child(divider(cx)).child(row(notify,"",toggle("notifications",notify,d.notifications).disabled(d.requesting),cx))))

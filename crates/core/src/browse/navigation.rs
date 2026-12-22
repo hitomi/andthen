@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-const PAGE: usize = 100;
+pub const PAGE: usize = 100;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -463,9 +463,8 @@ impl Navigation {
         }
         let reset = input.mode == Filter;
         let limit = match input.mode {
-            Filter => PAGE,
-            Older | Newer => input.count.saturating_add(PAGE),
-            _ => input.count,
+            Filter | Older | Newer => PAGE,
+            _ => input.count.min(PAGE),
         };
         if reset {
             self.destination = None;
@@ -1076,7 +1075,7 @@ mod tests {
     fn filter_supersedes_a_page_and_preview_cannot_move_a_different_selection() {
         let mut nav = Navigation::default();
         let old = nav.start(start(Mode::Older));
-        assert!(old.reuse && old.limit == 200);
+        assert!(old.reuse && old.limit == PAGE);
         assert!(nav.start(start(Mode::Newer)).ignored);
         let fresh = nav.start(start(Mode::Filter));
         assert!(!fresh.reuse && !fresh.preserve && fresh.delay == 130);

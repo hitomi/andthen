@@ -12,13 +12,16 @@ pub enum Action {
     RetryCopy,
     ExportOnly,
     RetryPin,
+    PinAndCopy,
+    RetryBoth,
 }
 
 impl Action {
     pub fn decode(raw: u8) -> Option<Self> {
         use Action::*;
         [
-            Save, Copy, WindowCopy, Pin, Ai, Export, RetryCopy, ExportOnly, RetryPin,
+            Save, Copy, WindowCopy, Pin, Ai, Export, RetryCopy, ExportOnly, RetryPin, PinAndCopy,
+            RetryBoth,
         ]
         .get(usize::from(raw))
         .copied()
@@ -31,10 +34,15 @@ impl Action {
             Self::Copy | Self::RetryCopy if retry == Some((Retry::Copy, current)) => {
                 Some(Self::RetryCopy)
             }
-            Self::Pin | Self::RetryPin if retry == Some((Retry::Pin, current)) => {
+            Self::Pin | Self::RetryPin if matches!(retry, Some((Retry::Pin | Retry::Both, at)) if at == current) => {
                 Some(Self::RetryPin)
             }
-            Self::RetryCopy | Self::RetryPin => None,
+            Self::PinAndCopy | Self::RetryBoth if retry == Some((Retry::Both, current)) => {
+                Some(Self::RetryBoth)
+            }
+            Self::PinAndCopy if retry == Some((Retry::Pin, current)) => Some(Self::RetryPin),
+            Self::PinAndCopy if retry == Some((Retry::Copy, current)) => Some(Self::RetryCopy),
+            Self::RetryCopy | Self::RetryPin | Self::RetryBoth => None,
             _ => Some(self),
         }
     }
@@ -45,12 +53,12 @@ impl Action {
             early_copy: self == WindowCopy,
             choose_ai: self == Ai,
             write_png: matches!(self, Export | ExportOnly),
-            verify_receipt: matches!(self, RetryCopy | RetryPin),
-            persist: !matches!(self, RetryCopy | RetryPin | Ai | ExportOnly),
-            copy_after: matches!(self, Copy | RetryCopy),
-            pin: matches!(self, Pin | RetryPin),
+            verify_receipt: matches!(self, RetryCopy | RetryPin | RetryBoth),
+            persist: !matches!(self, RetryCopy | RetryPin | RetryBoth | Ai | ExportOnly),
+            copy_after: matches!(self, Copy | RetryCopy | PinAndCopy | RetryBoth),
+            pin: matches!(self, Pin | RetryPin | PinAndCopy | RetryBoth),
             suspend: matches!(self, Ai | Export | ExportOnly),
-            retain_focus: matches!(self, Ai | Pin | RetryPin),
+            retain_focus: matches!(self, Ai | Pin | RetryPin | PinAndCopy | RetryBoth),
         }
     }
 }
@@ -111,6 +119,7 @@ mod tests {
 pub enum Retry {
     Copy,
     Pin,
+    Both,
 }
 
 /// A failed destination can be retried only for the exact saved revision.
@@ -118,6 +127,7 @@ pub enum Retry {
 pub struct Delivery {
     pub retry: Option<(Retry, i64)>,
     pub save_only: bool,
+    pub copy_unknown: Option<i64>,
     pub export_only: bool,
 }
 
@@ -131,6 +141,9 @@ pub enum Outcome {
     StaleOrigin,
     Failed,
     PinFailed,
+    BothFailed,
+    CopyUnknown,
+    PinFailedCopyUnknown,
 }
 
 impl Delivery {
@@ -142,14 +155,23 @@ impl Delivery {
                 self.export_only
             }
             Edited | StaleOrigin => {
+                self.copy_unknown = None;
                 self.retry = None;
                 matches!(outcome, StaleOrigin)
             }
-            CopyFailed | PinFailed => {
-                let destination = if matches!(outcome, PinFailed) {
-                    Retry::Pin
-                } else {
-                    Retry::Copy
+            CopyUnknown | PinFailedCopyUnknown => {
+                self.copy_unknown = (submitted == revision && submitted >= 0).then_some(submitted);
+                self.retry = self
+                    .copy_unknown
+                    .filter(|_| matches!(outcome, PinFailedCopyUnknown))
+                    .map(|at| (Retry::Pin, at));
+                false
+            }
+            CopyFailed | PinFailed | BothFailed => {
+                let destination = match outcome {
+                    PinFailed => Retry::Pin,
+                    BothFailed => Retry::Both,
+                    _ => Retry::Copy,
                 };
                 self.retry =
                     (revision == submitted && submitted >= 0).then_some((destination, submitted));

@@ -9,6 +9,8 @@ use syn::visit::{self, Visit};
 struct Routes {
     aliases: HashSet<String>,
     dispatched: bool,
+    specialized: bool,
+    fabricated_capabilities: bool,
 }
 impl Routes {
     fn key(&self, e: &syn::Expr) -> bool {
@@ -22,11 +24,21 @@ impl Routes {
                 .get_ident()
                 .is_some_and(|i| self.aliases.contains(&i.to_string())),
             Field(v) => {
-                matches!(&v.member,syn::Member::Named(i) if i=="offer") || self.key(&v.base)
+                if let syn::Member::Named(name) = &v.member
+                    && name == "offer"
+                {
+                    return !self.specialized;
+                }
+                let offer = matches!(v.base.as_ref(),Field(base) if matches!(&base.member,syn::Member::Named(i) if i=="offer"));
+                (offer && matches!(&v.member,syn::Member::Named(i) if i=="label"||i=="name"))
+                    || self.key(&v.base)
             }
             MethodCall(v) => {
-                v.method == "key"
-                    || v.method == "label" && v.args.len() <= 1
+                let operation = matches!(v.receiver.as_ref(),Field(base) if matches!(&base.member,syn::Member::Named(i) if i=="id") &&
+                    matches!(base.base.as_ref(),Field(offer) if matches!(&offer.member,syn::Member::Named(i) if i=="offer")))
+                    || matches!(v.receiver.as_ref(),Path(v) if v.path.is_ident("choice")||v.path.is_ident("definition")||v.path.is_ident("operation"));
+                ((!self.specialized || operation)
+                    && (v.method == "key" || v.method == "label" && v.args.len() <= 1))
                     || self.key(&v.receiver)
             }
             _ => false,
@@ -34,6 +46,24 @@ impl Routes {
     }
 }
 impl<'ast> Visit<'ast> for Routes {
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        self.fabricated_capabilities |= expr
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Capabilities");
+        visit::visit_expr_struct(self, expr);
+    }
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        let previous = std::mem::take(&mut self.aliases);
+        visit::visit_item_fn(self, function);
+        self.aliases = previous;
+    }
+    fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+        let previous = std::mem::take(&mut self.aliases);
+        visit::visit_impl_item_fn(self, function);
+        self.aliases = previous;
+    }
     fn visit_local(&mut self, v: &'ast syn::Local) {
         if let (syn::Pat::Ident(binding), Some(init)) = (&v.pat, &v.init)
             && self.key(&init.expr)
@@ -55,6 +85,39 @@ impl<'ast> Visit<'ast> for Routes {
 }
 
 fn violations(relative: &Path, source: &str) -> Vec<&'static str> {
+    let app = relative.starts_with("application/src");
+    let desktop = relative.starts_with("desktop/src");
+    let scene = |name: &str| {
+        relative.starts_with(Path::new("application/src").join(name))
+            || relative == Path::new("application/src").join(name).with_extension("rs")
+    };
+    let caller = [
+        "editor/menu",
+        "editor/pad",
+        "ai/selection",
+        "ai/actions",
+        "pages/delivery",
+        "input/incoming",
+        "input/bubbles",
+        "input/archive/frame",
+        "input/archive/quick",
+        "capture/recognition",
+        "workspace/activation",
+        "delivery",
+    ]
+    .into_iter()
+    .any(scene);
+    if app
+        && !caller
+        && !relative.ends_with("operations/processors.rs")
+        && !relative.ends_with("operations/catalog/builtins.rs")
+    {
+        return if source.contains("PendingKind") {
+            vec!["central retry switch"]
+        } else {
+            vec![]
+        };
+    }
     let compact: String = source.split_whitespace().collect();
     let mut failures = Vec::new();
     let has = |keys: &[&str]| keys.iter().any(|key| compact.contains(key));
@@ -88,7 +151,71 @@ fn violations(relative: &Path, source: &str) -> Vec<&'static str> {
     ]) {
         failures.push("native dispatch");
     }
-    if relative.starts_with("desktop/src") {
+    if desktop || caller {
+        if has(&[
+            "template_menu(",
+            "template_usage(",
+            "template_allowed(",
+            "intelligence::expand(",
+            "pin_result(",
+            "PendingKind",
+        ]) {
+            failures.push("parallel policy");
+        }
+        if (desktop || !scene("delivery"))
+            && has(&[
+                ".begin_delivery(",
+                "Authority::issue(",
+                ".submit_operation(",
+                ".publish_content(",
+                "Selection::new(",
+                "Selection::bound(",
+                ".execute_builtin(",
+            ])
+        {
+            failures.push("unauthorized assembly");
+        }
+        if relative.ends_with("windows/commands.rs")
+            && has(&[
+                "System.read(seq,ContentKind::Png",
+                "System.read(seq,ContentKind::Image",
+                "managed::image(",
+            ])
+        {
+            failures.push("raw hotkey material");
+        }
+        if has(&[
+            ".offer.",
+            "Capabilities{",
+            "choice.label(",
+            "operation.key(",
+            "definition.key(",
+        ]) {
+            let mut routes = Routes {
+                specialized: true,
+                ..Default::default()
+            };
+            routes.visit_file(
+                &syn::parse_file(source)
+                    .or_else(|_| syn::parse_file(&format!("fn sample(){{{source};}}")))
+                    .unwrap(),
+            );
+            if routes.fabricated_capabilities {
+                failures.push("fabricated capabilities")
+            }
+            if routes.dispatched {
+                failures.push("specialized dispatch")
+            }
+        }
+        if has(&[
+            "state:andthen_application::workspace::tasks::State,",
+            "HashMap<ExecutionId,State>",
+            "Option<andthen_application::workspace::tasks::State>",
+        ]) {
+            failures.push("duplicate execution state");
+        }
+    }
+    if desktop {
         if compact
             .split("feature=\"operation-probe\"")
             .skip(1)
@@ -198,7 +325,10 @@ fn inspect(root: &Path, folder: &Path, errors: &mut Vec<String>) {
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let relative = path.strip_prefix(root).unwrap();
             // Test drivers identify the actual controls by their operation keys.
-            if relative == Path::new("desktop/src/operations/probe.rs")
+            if relative.starts_with("application/src")
+                && (relative.file_name().is_some_and(|n| n == "tests.rs")
+                    || relative.iter().any(|d| d == "tests"))
+                || relative == Path::new("desktop/src/operations/probe.rs")
                 || relative.starts_with("desktop/src/operations/probe")
             {
                 continue;
@@ -271,17 +401,55 @@ fn rejects_per_window_routes_and_forged_or_duplicate_work() {
 fn desktop_and_storage_respect_pipeline_ownership() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut errors = Vec::new();
-    for file in ["processors.rs", "catalog/builtins.rs"] {
-        let path = Path::new("application/src/operations").join(file);
-        for error in violations(&path, &fs::read_to_string(root.join(&path)).unwrap()) {
-            errors.push(format!("{} {error}", path.display()));
-        }
-    }
-    for folder in ["desktop/src", "storage/src"] {
+    for folder in ["desktop/src", "storage/src", "application/src"] {
         inspect(root, &root.join(folder), &mut errors);
     }
     assert!(
         errors.is_empty(),
         "Unexpected pipeline dependencies {errors:?}"
+    );
+}
+
+#[test]
+fn dedicated_surfaces_render_labels_and_forward_typed_choices_without_branching_on_keys() {
+    for file in [
+        "desktop/src/library/chat.rs",
+        "desktop/src/conversation.rs",
+        "desktop/src/assistant/pad.rs",
+        "desktop/src/recognition/active.rs",
+        "application/src/editor/menu/projection.rs",
+        "application/src/ai/selection.rs",
+        "application/src/pages/delivery/text.rs",
+        "application/src/input/incoming.rs",
+        "application/src/delivery/clipboard.rs",
+    ] {
+        let path = Path::new(file);
+        for sample in [
+            "let id=entry.offer.id.key(); let alias=id;match alias.as_str(){_=>dispatch()}",
+            "let text=choice.label(en); if text==name {launch()}",
+            "if choice.offer.name==name {invoke()}",
+            "pin_result(raw)",
+            "template_menu(template)",
+        ] {
+            assert!(!violations(path, sample).is_empty(), "{file} {sample}");
+        }
+        assert!(violations(path,"let title=choice.label(en);show(title);if choice.offer.id==requested {accept(choice)}").is_empty());
+    }
+    let hotkeys = Path::new("desktop/src/platform/windows/commands.rs");
+    for sample in [
+        "Selection::new(v)",
+        "Capabilities { ai:true }",
+        "System.read(seq,ContentKind::Png)",
+        "x.begin_delivery(job)",
+    ] {
+        assert!(!violations(hotkeys, sample).is_empty(), "{sample}");
+    }
+    assert!(violations(hotkeys, "match key { Key::Escape=>close(),_=>return }").is_empty());
+    assert!(
+        !violations(
+            Path::new("application/src/workspace/tasks/runtime.rs"),
+            "enum PendingKind { Pin, History }"
+        )
+        .is_empty()
     );
 }

@@ -362,8 +362,26 @@ impl Quick {
                     .child(format!(
                         "{} · {}",
                         tr("使用时间线", "Timeline"),
-                        p.events.len()
-                    )),
+                        p.event_total
+                    ))
+                    .when(p.event_offset > 0, |r| {
+                        r.child(action(
+                            t,
+                            "newerEvents",
+                            I::ChevronLeft,
+                            tr("较新", "Newer"),
+                            &p.id,
+                        ))
+                    })
+                    .when(p.event_offset + p.events.len() < p.event_total, |r| {
+                        r.child(action(
+                            t,
+                            "olderEvents",
+                            I::ChevronRight,
+                            tr("较早", "Earlier"),
+                            &p.id,
+                        ))
+                    }),
             )
             .child(subtle(cx).mb_2().child(format!(
                 "{} {}  ·  {} {}",

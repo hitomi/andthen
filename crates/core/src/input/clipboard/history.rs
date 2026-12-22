@@ -1,173 +1,13 @@
-//! Frozen order and queue. The visible range advances only after a successful
-//! load. Failed reads can request the same range again.
+//! The active history page is replaced only after successful loading.
+//! The explicit paste queue outlives paging and owns exact copy events.
 use super::control::{Entry, QueueOperation};
-use crate::input::{HISTORY, QUICK, history_page};
-use std::{collections::HashSet, ops::Range};
-
 type Id = [u8; 16];
-pub const RESET: i32 = 0;
-pub const OPEN: i32 = 1;
-pub const REFRESH: i32 = 2;
-pub const NEXT: i32 = 3;
-pub const BACK: i32 = 4;
-pub const EXPANDED: i32 = 5;
-pub const LOADED: i32 = 6;
-pub const REFILL: i32 = 7;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(i32)]
-pub enum Action {
-    #[default]
-    Done,
-    Replace,
-    Append,
-    Prepend,
-    Expand,
-}
-
-struct PageRequest {
-    operation: i32,
-    mode: i32,
-    selected: Option<Id>,
-    filtered: bool,
-    empty: bool,
-}
-
-pub struct Page {
-    pub range: Range<usize>,
-    pub first: usize,
-    pub size: usize,
-    pub action: Action,
-    pub previous: bool,
-    pub more: bool,
-}
 
 #[derive(Default)]
 struct Pages {
     history: bool,
     order: Vec<Id>,
-    visible: Range<usize>,
-    pending: Option<(Action, Range<usize>)>,
-    size: usize,
-    lazy: bool,
-    fill: bool,
 }
-
-impl Pages {
-    fn page(&mut self, action: Action, range: Range<usize>) -> Page {
-        self.pending = matches!(action, Action::Append | Action::Prepend | Action::Replace)
-            .then_some((action, range.clone()));
-        Page {
-            range,
-            first: self.visible.start,
-            size: self.size,
-            action,
-            previous: self.visible.start > 0,
-            more: self.visible.end < self.order.len(),
-        }
-    }
-    fn done(&mut self) -> Page {
-        self.page(Action::Done, 0..0)
-    }
-
-    fn read(&mut self, forward: bool) -> Page {
-        if forward && self.lazy && self.visible.end != 0 {
-            return self.page(Action::Expand, 0..0);
-        }
-        if forward && self.visible.end < self.order.len() {
-            let end = self
-                .visible
-                .end
-                .saturating_add(self.size)
-                .min(self.order.len());
-            return self.page(Action::Append, self.visible.end..end);
-        }
-        if (!forward || self.fill) && self.visible.start > 0 {
-            let start = self.visible.start.saturating_sub(self.size);
-            return self.page(Action::Prepend, start..self.visible.start);
-        }
-        self.done()
-    }
-
-    fn apply(&mut self, request: &PageRequest, ids: &[Id], matches: &[Id]) -> Page {
-        match request.operation {
-            RESET => {
-                *self = Self {
-                    size: if request.mode == HISTORY { 60 } else { 12 },
-                    ..Self::default()
-                };
-                self.done()
-            }
-            OPEN | REFRESH => {
-                self.history = request.mode == HISTORY;
-                self.size = if self.history { 60 } else { 12 };
-                self.lazy =
-                    request.operation == OPEN && request.mode == QUICK && ids.len() > self.size;
-                self.order = if request.filtered {
-                    let filter: HashSet<_> = matches.iter().copied().collect();
-                    ids.iter()
-                        .copied()
-                        .filter(|id| filter.contains(id))
-                        .collect()
-                } else {
-                    ids.to_vec()
-                };
-                if request.operation == OPEN {
-                    self.visible = 0..0;
-                }
-                let focus = if let Some(selected) = request.selected {
-                    self.order
-                        .iter()
-                        .position(|id| *id == selected)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                let range = history_page(
-                    self.order.len(),
-                    self.size,
-                    self.visible.start,
-                    self.visible.end,
-                    focus,
-                );
-                self.fill = true;
-                self.page(Action::Replace, range.start..range.end)
-            }
-            NEXT | BACK | REFILL => {
-                self.fill = request.operation == REFILL;
-                self.read(request.operation != BACK)
-            }
-            EXPANDED => {
-                // A slow query must extend the same WAL snapshot. Never swap
-                // in a reordered live list after the menu is already visible.
-                if !self.lazy || !ids.starts_with(&self.order) {
-                    return self.done();
-                }
-                self.lazy = false;
-                self.order = ids.to_vec();
-                self.read(true)
-            }
-            LOADED => {
-                let Some((action, range)) = self.pending.take() else {
-                    return self.done();
-                };
-                match action {
-                    Action::Replace => self.visible = range,
-                    Action::Prepend => self.visible.start = range.start,
-                    Action::Append => self.visible.end = range.end,
-                    _ => return self.done(),
-                }
-                if request.empty {
-                    self.read(action != Action::Prepend)
-                } else {
-                    self.done()
-                }
-            }
-            _ => self.done(),
-        }
-    }
-}
-
 pub const PICK: i32 = 0;
 pub const MOVE: i32 = 1;
 pub const REMOVE: i32 = 2;
@@ -195,7 +35,7 @@ struct Queue {
 }
 
 impl Queue {
-    fn update(&mut self, request: &QueueRequest, rows: &[Entry], pages: &Pages) -> bool {
+    fn update(&mut self, request: &QueueRequest, rows: &[Entry]) -> bool {
         if request.revision != self.revision {
             return false;
         }
@@ -204,8 +44,7 @@ impl Queue {
         let next = match request.operation {
             SYNC => request.enabled.then(|| rows.to_vec()),
             PREVIEW => {
-                return index(&request.source).is_some()
-                    && pages.order.contains(&request.source.id);
+                return index(&request.source).is_some();
             }
             SUBMIT => return !queue.is_empty() && queue == rows,
             UPDATE => {
@@ -299,47 +138,22 @@ pub struct Focus {
     pub events: i64,
 }
 impl History {
-    /// Rust clients read the proposed page by borrowing the pending range.
-    /// The visible range still only advances after LOADED.
-    pub fn navigate(
-        &mut self,
-        operation: i32,
-        mode: i32,
-        selected: Option<Id>,
-        ids: &[Id],
-        matches: Option<&[Id]>,
-        empty: bool,
-    ) -> (Page, &[Id]) {
-        if matches!(operation, RESET | OPEN | REFRESH) {
-            self.focus = None;
-        }
-        let input = PageRequest {
-            operation,
-            mode,
-            selected,
-            filtered: matches.is_some(),
-            empty,
+    pub fn show(&mut self, history: bool, rows: impl IntoIterator<Item = Id>) {
+        self.focus = None;
+        self.pages = Pages {
+            history,
+            order: rows.into_iter().collect(),
         };
-        let page = self.pages.apply(&input, ids, matches.unwrap_or_default());
-        let ids = &self.pages.order[page.range.clone()];
-        (page, ids)
     }
     pub fn revise(&mut self, request: QueueRequest, rows: &[Entry]) -> bool {
-        self.queue.update(&request, rows, &self.pages)
+        self.queue.update(&request, rows)
     }
     pub fn revision(&self) -> u64 {
         self.queue.revision
     }
 
     pub fn bind(&mut self, focus: Option<Focus>) {
-        self.focus = focus.filter(|f| {
-            self.pages.history
-                && self
-                    .pages
-                    .order
-                    .get(self.pages.visible.clone())
-                    .is_some_and(|page| page.contains(&f.id))
-        });
+        self.focus = focus.filter(|f| self.pages.history && self.pages.order.contains(&f.id));
     }
     pub fn focus(&self, session: u64, frame: u64, revision: u64) -> Option<Focus> {
         self.focus
@@ -400,25 +214,6 @@ pub fn andthen_sequence(
 mod tests {
     use super::*;
 
-    fn request(operation: i32) -> PageRequest {
-        PageRequest {
-            operation,
-            mode: QUICK,
-            selected: None,
-            filtered: false,
-            empty: false,
-        }
-    }
-    fn acknowledge(pages: &mut Pages, empty: bool) -> Page {
-        pages.apply(
-            &PageRequest {
-                empty,
-                ..request(LOADED)
-            },
-            &[],
-            &[],
-        )
-    }
     fn item(n: u8) -> Entry {
         Entry {
             id: [n; 16],
@@ -443,69 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_window_expands_only_when_requested_and_skips_whole_deleted_pages() {
-        let mut pages = Pages::default();
-        let ids: Vec<_> = (0..50).map(|i| [i; 16]).collect();
-        let first = pages.apply(&request(OPEN), &ids[..13], &[]);
-        assert_eq!(first.range.len(), 12);
-        assert!(acknowledge(&mut pages, false).more);
-        assert_eq!(pages.apply(&request(NEXT), &[], &[]).action, Action::Expand);
-        let mut newer = ids.clone();
-        newer.swap(1, 2);
-        assert_eq!(
-            pages.apply(&request(EXPANDED), &newer, &[]).action,
-            Action::Done
-        );
-        assert_eq!(pages.visible, 0..12);
-        let next = pages.apply(&request(EXPANDED), &ids, &[]);
-        assert_eq!(next.action, Action::Append);
-        // The caller may abort before materialization and retry the same page.
-        let retry = pages.apply(&request(NEXT), &[], &[]);
-        assert_eq!(next.range, retry.range);
-        assert_eq!(acknowledge(&mut pages, true).range.len(), 12);
-        assert_eq!(acknowledge(&mut pages, true).range.len(), 12);
-        assert_eq!(pages.visible, 0..36);
-        assert!(acknowledge(&mut pages, false).more);
-        let hits = [ids[10], ids[3], ids[20], [99; 16]];
-        pages.apply(
-            &PageRequest {
-                filtered: true,
-                ..request(REFRESH)
-            },
-            &ids,
-            &hits,
-        );
-        assert_eq!(pages.order, [ids[3], ids[10], ids[20]]);
-    }
-
-    #[test]
-    fn old_link_loads_only_its_page_and_empty_tail_backfills() {
-        let mut pages = Pages::default();
-        let ids: Vec<_> = (0..200).map(|i| [i; 16]).collect();
-        let old = pages.apply(
-            &PageRequest {
-                mode: HISTORY,
-                selected: Some(ids[190]),
-                ..request(REFRESH)
-            },
-            &ids,
-            &[],
-        );
-        assert_eq!(old.range.len(), 40);
-        let before = acknowledge(&mut pages, true);
-        assert_eq!(before.action, Action::Prepend);
-        assert_eq!(before.range.len(), 60);
-        let done = acknowledge(&mut pages, false);
-        assert_eq!(done.first, 100);
-        assert!(done.previous && !done.more);
-    }
-
-    #[test]
     fn queue_preserves_exact_rich_event_and_rejects_stale_actions() {
-        let pages = Pages {
-            order: vec![item(1).id, item(2).id],
-            ..Default::default()
-        };
         let mut q = Queue::default();
         let list = [item(1), item(2), item(3)];
         assert!(q.update(
@@ -514,25 +247,23 @@ mod tests {
                 ..command(PICK, 0)
             },
             &list,
-            &pages
         ));
         let rev = q.revision;
-        assert!(q.update(&command(SUBMIT, rev), &list[..2], &pages));
+        assert!(q.update(&command(SUBMIT, rev), &list[..2]));
         let mut changed = item(1);
         changed.event = [44; 16];
-        assert!(!q.update(&command(SUBMIT, rev), &[changed, item(2)], &pages));
+        assert!(!q.update(&command(SUBMIT, rev), &[changed, item(2)]));
         assert!(!q.update(
             &QueueRequest {
                 source: changed,
                 ..command(MOVE, rev)
             },
             &[],
-            &pages
         ));
-        assert!(q.update(&command(MOVE, rev), &[], &pages));
-        assert!(!q.update(&command(REMOVE, rev), &[], &pages));
-        assert!(q.update(&command(SUBMIT, q.revision), &[item(2), item(1)], &pages));
-        assert!(q.update(&command(PREVIEW, q.revision), &[], &pages));
+        assert!(q.update(&command(MOVE, rev), &[]));
+        assert!(!q.update(&command(REMOVE, rev), &[]));
+        assert!(q.update(&command(SUBMIT, q.revision), &[item(2), item(1)]));
+        assert!(q.update(&command(PREVIEW, q.revision), &[]));
     }
 
     #[test]

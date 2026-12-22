@@ -10,7 +10,7 @@ use crate::library::{
     routes::{self, Binding, Envelope},
     runtime::Hooks,
 };
-use crate::{platform::input::*, qr, shell};
+use crate::{lifecycle::windows::Trigger, platform::input::*, qr, shell};
 use andthen_application::{
     filters::Update,
     input::output::{CopyIntent, Write},
@@ -58,7 +58,7 @@ enum Event {
     Feedback(String),
     Show,
     Quit,
-    Visit(u64, Section, Option<uuid::Uuid>),
+    Visit(u64, Section, Option<u64>),
     Library(Binding, Box<Envelope>),
     PickMovie(Binding),
     Note(u64, DesktopNoteEvent),
@@ -102,22 +102,15 @@ impl From<andthen_application::Command<'_>> for Command {
 }
 
 // Device triggers never wait behind the library's modal or writer queue.
-struct Trigger {
-    generation: u64,
-    pressed: std::time::Instant,
-    screen: Option<Screen>,
-    key: Option<(u32, Result<Sequence, ReadError>)>,
-}
-static TRIGGERS: OnceLock<async_channel::Sender<Trigger>> = OnceLock::new();
+static TRIGGERS: OnceLock<async_channel::Sender<Trigger<Screen>>> = OnceLock::new();
 fn trigger(generation: u64, token: Option<u32>, pressed: std::time::Instant) {
-    if let Some(tx) = TRIGGERS.get() {
-        let _ = tx.try_send(Trigger {
-            generation,
-            pressed,
-            screen: Screen::at_pointer(),
-            key: token.map(|t| (t, System.sequence())),
-        });
+    Trigger {
+        generation,
+        pressed,
+        screen: Screen::at_pointer(),
+        key: token.map(|t| (t, System.sequence())),
     }
+    .submit(TRIGGERS.get(), feedback);
 }
 pub(super) fn shortcut(token: u32, generation: u64) {
     // Called synchronously from the WM_HOTKEY message loop. Both ticks
@@ -147,51 +140,26 @@ fn install_activations(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while let Ok(event) = rx.recv().await {
-            if DesktopWorkspace::generation() != Some(event.generation) {
-                continue;
-            }
             let host = Activation(cx, &event);
-            let Some((token, revision)) = event.key else {
-                host.capture(false);
-                continue;
-            };
-            if let Some((id, binding)) = super::hotkey::pressed(token) {
-                if id == andthen_application::preferences::hotkeys::windows::QR_OR_PIN {
-                    clipboard_item(revision);
-                } else if id == "资料库" {
-                    queue(Event::Show);
-                } else if let Some(app) = DesktopWorkspace::application()
-                    && let Err(error) = app.activate(&host, &id, Some(binding), crate::english())
-                    && let Some(message) = crate::feedback::failure(error)
-                {
-                    cx.update(|cx| crate::feedback::show(message, cx));
+            let issue = event.activate(&host, |token, revision| {
+                let (id, binding) = super::hotkey::pressed(token)?;
+                match id.as_str() {
+                    andthen_application::preferences::hotkeys::windows::QR_OR_PIN => {
+                        clipboard_item(revision)
+                    }
+                    "资料库" => queue(Event::Show),
+                    _ => return Some((id, binding)),
                 }
+                None
+            });
+            if let Some(message) = issue {
+                cx.update(|cx| crate::feedback::show(message, cx));
             }
         }
     })
     .detach();
 }
-struct Activation<'a>(&'a AsyncApp, &'a Trigger);
-impl Activation<'_> {
-    fn capture(&self, repeat: bool) {
-        let owner = self
-            .0
-            .update(|cx| cx.active_window().or_else(|| cx.windows().first().copied()));
-        if let (Some(screen), Some(owner)) = (self.1.screen, owner)
-            && andthen_application::workspace::timely(self.1.pressed.elapsed())
-        {
-            capture::open(screen, owner, repeat, self.1.pressed, self.0);
-        } else {
-            feedback(
-                label(
-                    "无法及时截取当前屏幕，请重试。",
-                    "Could not capture the screen in time. Try again.",
-                )
-                .into(),
-            );
-        }
-    }
-}
+struct Activation<'a>(&'a AsyncApp, &'a Trigger<Screen>);
 impl andthen_application::workspace::ActivationPort for Activation<'_> {
     fn input(
         &self,
@@ -219,7 +187,12 @@ impl andthen_application::workspace::ActivationPort for Activation<'_> {
             RecordToggle => super::recording::shortcut(Intent::Toggle),
             RecordSnapshot => super::recording::shortcut(Intent::Snapshot),
             Previous | Capture => {
-                self.capture(matches!(command, Previous));
+                match self.1.display(std::time::Instant::now()) {
+                    Ok(screen) => {
+                        capture::open(screen, matches!(command, Previous), self.1.pressed, self.0)
+                    }
+                    Err(issue) => feedback(issue.into()),
+                }
                 true
             }
             _ => false,
@@ -290,10 +263,17 @@ pub(crate) fn services_changed() {
     schedule(Work::Project);
 }
 
-pub(crate) fn show_conversation(id: uuid::Uuid) {
-    if let Some(generation) = DesktopWorkspace::generation() {
-        queue(Event::Visit(generation, Section::Conversations, Some(id)));
-    }
+pub(crate) fn show_conversation(request: u64) -> bool {
+    DesktopWorkspace::generation().is_some_and(|generation| {
+        EVENTS.get().is_some_and(|tx| {
+            tx.try_send(Event::Visit(
+                generation,
+                Section::Conversations,
+                Some(request),
+            ))
+            .is_ok()
+        })
+    })
 }
 
 pub(crate) fn apply_filter(section: &str, update: Update<'_>) {
@@ -610,12 +590,20 @@ pub(super) fn start(cx: &mut App) {
         while let Ok(event) = receiver.recv().await {
             match (event, adapter.as_ref()) {
                 (Event::Feedback(message), _) => cx.update(|cx| crate::feedback::show(message, cx)),
-                (Event::Visit(generation, section, id), port) => {
+                (Event::Visit(generation, section, request), port) => {
                     if DesktopWorkspace::generation() != Some(generation) {
                         continue;
                     }
                     let Some(active) = DesktopWorkspace::application() else {
                         continue;
+                    };
+                    let id = if let Some(request) = request {
+                        let Some(id) = crate::conversation::reveal(request) else {
+                            continue;
+                        };
+                        Some(id)
+                    } else {
+                        None
                     };
                     active.visit_library(section, id);
                     cx.update(|cx| shell::show(self::section(), true, cx));
@@ -750,7 +738,7 @@ pub(super) fn start(cx: &mut App) {
                     }
                     let result = cx
                         .background_executor()
-                        .spawn(async move { System.read(seq?, ContentKind::ImageOrText) })
+                        .spawn(async move { super::clipboard::explicit(seq?) })
                         .await;
                     if !binding.current() {
                         continue;

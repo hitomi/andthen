@@ -489,7 +489,8 @@ fn browser_freezes_order_and_timeline_choices_without_exposing_rows_to_the_platf
     .save(&db, newer.clone(), REFERENCE + 19.)
     .unwrap();
     assert_eq!(browser.perform("more", "", ""), Effect::Refresh);
-    assert_eq!(browser.project().rows.len(), 18);
+    assert_eq!(browser.project().rows.len(), 6);
+    assert!(browser.project().previous);
     assert!(
         browser
             .project()

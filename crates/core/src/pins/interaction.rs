@@ -58,6 +58,10 @@ pub struct Pointer {
 }
 
 impl Gesture {
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
     fn rebase(&mut self, start: Pointer) {
         self.origin = start.point;
         self.frame = start.frame;
@@ -104,7 +108,9 @@ pub fn andthen_pin_drag(gesture: &mut Gesture, sample: Pointer, pressed: bool) -
     }
     let dx = sample.point.x - gesture.origin.x;
     let dy = sample.point.y - gesture.origin.y;
-    if !gesture.dragging && dx.abs() + dy.abs() <= 1. {
+    // Polling may first observe the pointer *after* the user has released
+    // and moved away. Only a sample with the button held can start a drag.
+    if !gesture.dragging && (!pressed || dx.abs() + dy.abs() <= 1.) {
         return Drag {
             action: if !pressed && gesture.folded {
                 GestureAction::Fold
@@ -142,6 +148,35 @@ pub fn andthen_pin_resize_frame(frame: Rect, size: Point, area: Rect, valid: boo
     } else {
         Rect::default()
     }
+}
+
+/// Zoom about the pointer, expressed as fractions from the top left. Clamp
+/// the scale before translating so reaching a limit never moves the anchor.
+pub fn zoom_frame(
+    frame: Rect,
+    anchor: Point,
+    factor: f64,
+    area: Rect,
+    video: bool,
+    image: bool,
+) -> Rect {
+    let size = Point::new(frame.width, frame.height);
+    let minimum = super::session::andthen_pin_resized(Point::default(), size, video, image);
+    let min = (minimum.x / size.x).max(minimum.y / size.y).min(1.);
+    let max = (area.width / size.x).min(area.height / size.y).max(1.);
+    let scale = factor.clamp(min, max);
+    if scale == 1. {
+        return frame;
+    }
+    let width = size.x * scale;
+    let height = size.y * scale;
+    let zoomed = Rect::new(
+        frame.x + anchor.x * (size.x - width),
+        frame.y + (1. - anchor.y) * (size.y - height),
+        width,
+        height,
+    );
+    zoomed.fit(area)
 }
 
 #[repr(C)]
@@ -215,5 +250,61 @@ pub fn visible_icon(content: Rect, proposed: Rect, displays: &[Display]) -> Rect
     })
 }
 
-// The content window, toolbar and close control have independent pointer and
-// focus events. Ordering out one panel can immediately refocus another.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressing_a_pin_does_not_start_moving_or_resizing_it() {
+        let start = Pointer {
+            frame: Rect::new(-120.5, 27.5, 300.5, 91.5),
+            point: Point::new(150., 45.),
+            revision: 0,
+        };
+        let jitter = Pointer {
+            point: Point::new(150.5, 45.5),
+            ..start
+        };
+        for resize in [false, true] {
+            let mut g = andthen_pin_gesture(Activity::default(), start, false, resize, false);
+            for pressed in [true, false] {
+                let drag = andthen_pin_drag(&mut g, jitter, pressed);
+                assert!(matches!(drag.action, GestureAction::Ignore) && !g.is_dragging());
+            }
+            let mut g = andthen_pin_gesture(Activity::default(), start, false, resize, false);
+            let moved = Pointer {
+                point: Point::new(152., 46.),
+                ..start
+            };
+            assert!(matches!(
+                andthen_pin_drag(&mut g, moved, false).action,
+                GestureAction::Ignore
+            ));
+            let mut g = andthen_pin_gesture(Activity::default(), start, false, resize, false);
+            assert!(andthen_pin_drag(&mut g, moved, true).begin && g.is_dragging());
+            assert!(!andthen_pin_drag(&mut g, moved, false).begin);
+        }
+    }
+
+    #[test]
+    fn wheel_keeps_the_pointer_fixed_and_respects_size_limits() {
+        let area = Rect::new(-900., -200., 900., 700.);
+        let frame = Rect::new(-650., 100., 200., 100.);
+        let at = Point::new(0.25, 0.75);
+        let zoom = |r, k| zoom_frame(r, at, k, area, false, true);
+        let larger = zoom(frame, 2.);
+        assert_eq!(larger, Rect::new(-700., 75., 400., 200.));
+        assert_eq!(zoom(larger, 0.5), frame);
+        let small = zoom(frame, 0.01);
+        assert_eq!((small.width, small.height), (60., 30.));
+        assert_eq!(zoom(small, 0.9), small);
+        let tiny = Rect::new(-650., 100., 22., 11.);
+        assert_eq!(zoom(tiny, 0.9), tiny);
+        let large = zoom(frame, 10.);
+        assert!(area.encloses(large));
+        assert_eq!(large.width, 900.);
+        assert_eq!(zoom(large, 1.1), large);
+        assert_eq!(zoom_frame(frame, at, 0.1, area, true, false).height, 96.);
+        assert_eq!(zoom_frame(frame, at, 0.1, area, false, false).width, 154.);
+    }
+}

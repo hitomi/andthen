@@ -100,7 +100,10 @@ impl Panel {
             return;
         };
         let check = || {
-            if !mount.current(cx)
+            if !window.is_visible()
+                || !window.is_window_active()
+                || !self.focus.contains_focused(window, cx)
+                || !mount.current(cx)
                 || !matches!(&self.page, Page::Content(c) if c.selected.as_ref().is_some_and(Selection::valid))
             {
                 return Err(Error::Stale);
@@ -217,6 +220,7 @@ fn open(request: Request, cx: &mut App) {
     if OPENING.replace(true) {
         return;
     }
+    cx.activate(true);
     let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

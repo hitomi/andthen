@@ -192,9 +192,8 @@ fn suggestions_identify_the_exact_builtin_script_without_host_lookup() {
 }
 
 pub use template::{
-    CAPTURE_MENU, Expansion, TemplateUsage, expand, template_allowed, template_menu,
-    template_preview, template_preview_with_inputs, template_references, template_tip,
-    template_usage,
+    Expansion, TemplateUsage, expand, template_allowed, template_preview,
+    template_preview_with_inputs, template_references, template_tip, template_usage,
 };
 pub(crate) use template::{template_image_field, template_variables};
 

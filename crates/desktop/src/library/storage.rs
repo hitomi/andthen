@@ -537,10 +537,18 @@ pub(super) fn render(s: &StorageSnapshot, _w: &mut Window, cx: &mut App) -> Div 
                 .child(title(label("需要核对", "Review required")))
                 .children(s.issues.clone())
                 .children(s.saves.iter().map(|save| {
-                    row().child(save.label.clone()).child(
-                        action(
+                    let (command, text) = if save.expired_source {
+                        ("storage.discardSave", label("放弃保存…", "Discard save…"))
+                    } else {
+                        (
                             "storage.authorize",
                             label("重新授权保存…", "Authorize save…"),
+                        )
+                    };
+                    row().child(save.label.clone()).child(
+                        action(
+                            command,
+                            text,
                             &save.key.to_string(),
                             &save.generation.to_string(),
                         )

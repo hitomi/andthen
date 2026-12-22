@@ -2,6 +2,29 @@
 //! retain an approved render by its input position, never by a caller-supplied
 //! digest, file path, original layer or database identifier.
 use super::*;
+use media::transform::{Allocation, Encoded, IMAGE_LIMIT, OUTPUT_LIMIT, Pool, TEXT_LIMIT};
+
+/// Read-only material with its original choice and declared role. The
+/// processor receives entries in use order, including repeated positions.
+pub struct Input<'a> {
+    pub position: usize,
+    pub role: Role,
+    pub value: Operand<'a>,
+}
+impl<'a> Input<'a> {
+    pub fn text(&self) -> Result<&'a str, Error> {
+        match &self.value {
+            Operand::Text(text) => Ok(text),
+            _ => Err(Error::Invalid),
+        }
+    }
+    pub fn image(&self) -> Result<&ImageOperand, Error> {
+        match &self.value {
+            Operand::RenderedImage(image) => Ok(image),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
 
 pub enum Operand<'a> {
     Text(&'a str),
@@ -13,29 +36,28 @@ pub enum Operand<'a> {
 /// Only composited pixels and projected exclusion rectangles travel forward.
 /// The editable document, labels and original asset stay at the source.
 pub struct ImageOperand {
-    content: content::Content,
+    use_index: usize,
+    pool: Arc<Pool>,
+    _seal: Option<Allocation>,
     pixels: Arc<[u8]>,
     seal: Option<Arc<[u8]>>,
 }
 impl ImageOperand {
-    fn project(frame: &media::Rendered, content: &content::Content) -> Result<Self, Error> {
-        let seal = media::checked_seal(&frame.pixels, frame.markup.as_deref())?;
+    fn project(use_index: usize, frame: &media::Rendered, pool: &Arc<Pool>) -> Result<Self, Error> {
+        let (image, _decoded) = pool.decode(&frame.pixels)?;
+        let (seal, held) = Transform::flatten(
+            pool,
+            frame.markup.as_deref().filter(|m| !m.is_empty()),
+            image.width(),
+            image.height(),
+        )?;
         Ok(Self {
-            content: content.clone(),
+            use_index,
+            pool: pool.clone(),
             pixels: frame.pixels.clone(),
             seal,
+            _seal: held,
         })
-    }
-    fn decode(&self) -> Result<(image::DynamicImage, content::Reservation), Error> {
-        use image::ImageDecoder;
-        let header = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&self.pixels))
-            .map_err(|_| Error::Invalid)?;
-        let bytes = usize::try_from(header.total_bytes()).map_err(|_| Error::LargeFile)?;
-        let lease = self.content.reserve_pixels(bytes)?;
-        Ok((
-            crate::local::decode(&self.pixels).map_err(|_| Error::Invalid)?,
-            lease,
-        ))
     }
 
     /// Visit only permitted samples in top-left pixel coordinates.
@@ -48,10 +70,9 @@ impl ImageOperand {
         if cx.cancelled() {
             return Err(Error::Stale);
         }
-        let (image, _lease) = self.decode()?;
+        let (image, _lease) = self.pool.decode(&self.pixels)?;
         let (w, h) = image.dimensions();
-        let masks =
-            crate::markup::recognition_masks(self.exclusions(), w, h).ok_or(Error::Denied)?;
+        let (masks, _rects) = self.pool.masks(self.exclusions(), w, h)?;
         for y in 0..h {
             if cx.cancelled() {
                 return Err(Error::Stale);
@@ -69,55 +90,25 @@ impl ImageOperand {
     /// Pixel coordinates are relative to the visible top-left corner.
     /// Preserve protected intersections independently of the editor document.
     pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Product, Error> {
-        use andthen_core::Rect;
-        let (image, _lease) = self.decode()?;
-        if width == 0
-            || height == 0
-            || x.checked_add(width).is_none_or(|n| n > image.width())
-            || y.checked_add(height).is_none_or(|n| n > image.height())
-        {
-            return Err(Error::Invalid);
-        }
-        let masks =
-            crate::markup::recognition_masks(self.exclusions(), image.width(), image.height())
-                .ok_or(Error::Denied)?;
-        let region = Rect::new(
-            x.into(),
-            (image.height() - y - height).into(),
-            width.into(),
-            height.into(),
-        );
-        let projected = masks
-            .iter()
-            .filter_map(|r| r.intersection(region))
-            .map(|rect| {
-                Rect::new(
-                    (rect.x - region.x) / region.width,
-                    (region.top() - rect.top()) / region.height,
-                    rect.width / region.width,
-                    rect.height / region.height,
-                )
-            })
-            .collect::<Vec<_>>();
-        let seal = if projected.is_empty() {
-            None
-        } else {
-            Some(Arc::from(
-                crate::input::archive::encode_seal(&projected).map_err(|_| Error::Denied)?,
-            ))
-        };
-        let mut png = std::io::Cursor::new(Vec::new());
-        image
-            .crop_imm(x, y, width, height)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .map_err(|_| Error::Invalid)?;
+        self.transform(Transform::default().crop(x, y, width, height))
+    }
+
+    pub fn transform(&self, transform: Transform) -> Result<Product, Error> {
+        let derived = transform.render(&self.pool, &self.pixels, self.exclusions())?;
         Ok(Product::Image(SafeImage {
-            pixels: png.into_inner().into(),
-            seal,
+            pool: self.pool.clone(),
+            use_index: Some(self.use_index),
+            encoded: derived.encoded,
+            seal: derived.seal,
+            _seal: derived._seal,
         }))
     }
-    pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+
+    pub fn unprotected_png(&self) -> Result<&[u8], Error> {
+        if self.exclusions().is_some() {
+            return Err(Error::Denied);
+        }
+        Ok(&self.pixels)
     }
     pub fn exclusions(&self) -> Option<&[u8]> {
         self.seal.as_deref().filter(|v| !v.is_empty())
@@ -126,20 +117,118 @@ impl ImageOperand {
 
 /// A new composite and its verified protection travel as one value.
 pub struct SafeImage {
-    pixels: Arc<[u8]>,
+    pool: Arc<Pool>,
+    use_index: Option<usize>,
+    encoded: Encoded,
     seal: Option<Arc<[u8]>>,
+    _seal: Option<Allocation>,
+}
+
+impl Context<'_> {
+    /// Only invocations whose material consists entirely of text can draw
+    /// a fresh image. A protected render cannot enter this constructor.
+    pub fn generate(
+        &self,
+        width: u32,
+        height: u32,
+        mut pixel: impl FnMut(u32, u32) -> [u8; 4],
+    ) -> Result<Product, Error> {
+        let pool = self.generator.ok_or(Error::Denied)?;
+        let encoded = pool.png(width, height, png::ColorType::Rgba, |y, row| {
+            for (x, cell) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                cell.copy_from_slice(&pixel(x as u32, y));
+            }
+        })?;
+        Ok(Product::Image(SafeImage {
+            pool: pool.clone(),
+            use_index: None,
+            encoded,
+            seal: None,
+            _seal: None,
+        }))
+    }
+}
+
+pub struct TextProduct {
+    pool: Arc<Pool>,
+    bytes: Allocation,
+    slot: Reservation,
+    text: Arc<str>,
+}
+
+impl Context<'_> {
+    /// Charge the entire batch before copying a single byte to a result.
+    pub fn text(&self, value: impl AsRef<str>) -> Result<Product, Error> {
+        let value = value.as_ref();
+        let slot = self.pool.output()?;
+        let bytes = self.pool.text(value.len())?;
+        Ok(Product::Text(TextProduct {
+            pool: self.pool.clone(),
+            bytes,
+            slot,
+            text: value.into(),
+        }))
+    }
+    pub fn join<'a>(
+        &self,
+        parts: impl Iterator<Item = &'a str> + Clone,
+        separator: &str,
+    ) -> Result<Product, Error> {
+        let mut scan = parts.clone();
+        let Some(first) = scan.next() else {
+            return self.text("");
+        };
+        let mut size = first.len();
+        for piece in scan {
+            self.pool.check()?;
+            size = size
+                .checked_add(separator.len())
+                .and_then(|s| s.checked_add(piece.len()))
+                .filter(|&s| s <= TEXT_LIMIT)
+                .ok_or(Error::Rejected(Status::Forbidden(Reason::TooLarge)))?;
+        }
+        if first.len() == size {
+            return self.text(first);
+        }
+        let slot = self.pool.output()?;
+        let _scratch = self.pool.text(size)?;
+        let bytes = self.pool.text(size)?;
+        let mut text = String::with_capacity(size);
+        for (i, part) in parts.enumerate() {
+            let prefix = if i == 0 { "" } else { separator };
+            if prefix.len().saturating_add(part.len()) > size - text.len() {
+                return Err(Error::Invalid);
+            }
+            text.push_str(prefix);
+            text.push_str(part);
+        }
+        if text.len() != size {
+            return Err(Error::Invalid);
+        }
+        Ok(Product::Text(TextProduct {
+            pool: self.pool.clone(),
+            bytes,
+            slot,
+            text: text.into(),
+        }))
+    }
 }
 
 pub enum Product {
     Image(SafeImage),
-    Text(Arc<str>),
+    Text(TextProduct),
     RenderedImage(usize),
 }
 
+pub(crate) enum PixelSource {
+    Reuse(usize),
+    Transform(usize),
+    New,
+}
 pub(crate) enum Produced {
     Text(Arc<str>),
     Image {
-        input: Option<usize>,
+        input: PixelSource,
         seal: Option<Arc<[u8]>>,
         pixels: Arc<[u8]>,
     },
@@ -162,8 +251,9 @@ impl Produced {
 }
 
 fn operand<'a>(
+    use_index: usize,
     lease: &'a content::Lease,
-    content: &content::Content,
+    pool: &Arc<Pool>,
 ) -> Result<Operand<'a>, Error> {
     let item = lease.item();
     Ok(match item.representation() {
@@ -171,8 +261,9 @@ fn operand<'a>(
             Operand::Text(item.text().ok_or(Error::Invalid)?)
         }
         Representation::RenderedImage => Operand::RenderedImage(ImageOperand::project(
+            use_index,
             lease.rendered().ok_or(Error::Missing)?,
-            content,
+            pool,
         )?),
         Representation::Files => Operand::Files(item.files().ok_or(Error::Missing)?),
         Representation::Video => {
@@ -196,10 +287,10 @@ impl Budget {
         Ok(())
     }
     pub(crate) fn image(&mut self, len: usize) -> Result<(), Error> {
-        Self::add(&mut self.images, len, 128 * 1024 * 1024)
+        Self::add(&mut self.images, len, IMAGE_LIMIT)
     }
     pub(crate) fn text(&mut self, len: usize) -> Result<(), Error> {
-        Self::add(&mut self.texts, len, 16 * 1024 * 1024)
+        Self::add(&mut self.texts, len, TEXT_LIMIT)
     }
 }
 
@@ -210,75 +301,110 @@ pub(crate) fn execute(
     content: &content::Content,
     live: &Live,
     runner: Option<&crate::script::Runner>,
-    cancel: &Cancellation,
+    cancel: &Arc<Cancellation>,
 ) -> Result<Vec<Produced>, Error> {
     let _handler = content.enter_handler()?;
+    let pool = Arc::new(Pool::new(content, cancel.clone()));
+    let mut charges = Vec::new();
     let mut leases = Vec::with_capacity(binding.uses().len());
-    let mut budget = Budget::default();
     for index in 0..binding.uses().len() {
         if cancel.cancelled() {
             return Err(Error::Stale);
         }
-        let lease = content.borrow(live, binding, index)?;
-        if let Some(frame) = lease.rendered() {
-            budget.image(frame.pixels.len())?;
-        }
+        let lease = content.borrow_for(live, binding, index, &pool)?;
         if let Some(text) = lease.item().text() {
-            budget.text(text.len())?;
+            charges.push(pool.text_input(text.len())?);
         }
         leases.push(lease);
     }
     let operands = leases
         .iter()
-        .map(|lease| operand(lease, content))
-        .collect::<Result<Vec<_>, _>>()?;
+        .enumerate()
+        .map(|(index, lease)| {
+            Ok(Input {
+                position: binding.selection().source_position(index),
+                role: lease.item().role(),
+                value: operand(index, lease, &pool)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
     if cancel.cancelled() {
         return Err(Error::Stale);
     }
-    let products = binding.compute(&operands, runner, cancel)?;
-    if products.len() > 4096 {
-        return Err(Error::OutputLimit(4096));
+    let generator = operands
+        .iter()
+        .all(|item| matches!(item.value, Operand::Text(_)))
+        .then_some(&pool);
+    let products = binding.compute(
+        &operands,
+        runner,
+        &Context {
+            cancellation: cancel,
+            generator,
+            pool: &pool,
+        },
+    )?;
+    if products.len() > OUTPUT_LIMIT {
+        return Err(Error::OutputLimit(OUTPUT_LIMIT));
     }
     let mut values = Vec::with_capacity(products.len());
-    let mut bytes = 0usize;
-    let mut rendered_bytes = 0usize;
+    let mut retained = Vec::new();
     for product in products {
         if cancel.cancelled() {
             return Err(Error::Stale);
         }
         let output = match product {
             Product::Image(image) => {
-                let seal = media::checked_seal(&image.pixels, image.seal.as_deref())?;
+                if !Arc::ptr_eq(&image.pool, &pool) {
+                    return Err(Error::Stale);
+                }
+                let input = match image.use_index {
+                    Some(index) => {
+                        let source = operands.get(index).ok_or(Error::Invalid)?.image()?;
+                        if source.use_index != index {
+                            return Err(Error::Invalid);
+                        }
+                        PixelSource::Transform(index)
+                    }
+                    None if generator.is_some() && image.seal.is_none() => PixelSource::New,
+                    None => return Err(Error::Denied),
+                };
+                let Encoded {
+                    png,
+                    _bytes,
+                    _output,
+                } = image.encoded;
+                charges.push(_output);
+                retained.push(_bytes);
+                retained.extend(image._seal);
                 Produced::Image {
-                    input: None,
-                    pixels: image.pixels,
-                    seal,
+                    input,
+                    pixels: png,
+                    seal: image.seal,
                 }
             }
             Product::Text(text) => {
-                bytes = bytes
-                    .checked_add(text.len())
-                    .filter(|&n| n <= 16 * 1024 * 1024)
-                    .ok_or(Error::Rejected(Status::Forbidden(Reason::TooLarge)))?;
-                Produced::Text(text)
+                if !Arc::ptr_eq(&text.pool, &pool) {
+                    return Err(Error::Stale);
+                }
+                charges.push(text.slot);
+                retained.push(text.bytes);
+                Produced::Text(text.text)
             }
             Product::RenderedImage(index) => {
-                let Some(Operand::RenderedImage(image)) = operands.get(index) else {
-                    return Err(Error::Invalid);
-                };
+                charges.push(pool.output()?);
+                let image = operands.get(index).ok_or(Error::Invalid)?.image()?;
+                retained.push(pool.reserve(image.pixels.len())?);
+                if let Some(seal) = &image.seal {
+                    retained.push(pool.reserve(seal.len())?);
+                }
                 Produced::Image {
-                    input: Some(index),
+                    input: PixelSource::Reuse(index),
                     seal: image.seal.clone(),
                     pixels: image.pixels.clone(),
                 }
             }
         };
-        if let Produced::Image { pixels, .. } = &output {
-            rendered_bytes = rendered_bytes
-                .checked_add(pixels.len())
-                .filter(|n| *n <= 128 * 1024 * 1024)
-                .ok_or(Error::Rejected(Status::Forbidden(Reason::TooLarge)))?;
-        }
         values.push(output);
     }
     Ok(values)
@@ -293,7 +419,9 @@ fn crop_projects_top_left_into_bottom_left_recognition_masks() {
         .write_to(&mut png, image::ImageFormat::Png)
         .unwrap();
     let input = ImageOperand {
-        content: Default::default(),
+        use_index: 0,
+        pool: Arc::new(Pool::new(&Default::default(), Default::default())),
+        _seal: None,
         pixels: png.into_inner().into(),
         seal: Some(seal.into()),
     };
@@ -314,4 +442,67 @@ fn crop_projects_top_left_into_bottom_left_recognition_masks() {
         .crop(1, 1, 8, 8)
         .is_ok()
     );
+}
+
+#[test]
+fn a6_text_and_image_counts_reject_cumulative_overflow() {
+    let mut budget = Budget::default();
+    budget.text(TEXT_LIMIT - 1).unwrap();
+    budget.text(1).unwrap();
+    budget.image(IMAGE_LIMIT - 1).unwrap();
+    budget.image(1).unwrap();
+    for extra in [1, usize::MAX] {
+        assert_eq!(
+            budget.text(extra),
+            Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)))
+        );
+        assert_eq!(
+            budget.image(extra),
+            Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)))
+        );
+    }
+}
+
+#[test]
+fn a6_charge_text_and_each_verified_stream_before_allocating() {
+    let content = Content::default();
+    let cancel = Arc::new(Cancellation::default());
+    let pool = Arc::new(Pool::new(&content, cancel.clone()));
+    let context = Context {
+        pool: &pool,
+        cancellation: &cancel,
+        generator: Some(&pool),
+    };
+    let hold = pool.text_input(TEXT_LIMIT - 6).unwrap();
+    assert!(context.join(["aa", "bb"].into_iter(), "").is_err());
+    assert_eq!(content.loaned_bytes(), 0);
+    let output = context.join(["a", "b"].into_iter(), "|").unwrap();
+    assert_eq!(content.loaned_bytes(), 3);
+    let second = context.text("123").unwrap();
+    assert!(context.text("x").is_err());
+    drop((second, output, hold));
+    assert_eq!(content.loaned_bytes(), 0);
+    let hold = pool.reserve(IMAGE_LIMIT - 4).unwrap();
+    assert!(
+        pool.load(|sink| {
+            assert!(sink(true, b"123"));
+            assert!(!sink(false, b"45"));
+            Ok(true)
+        })
+        .is_err()
+    );
+    assert_eq!(content.loaned_bytes(), IMAGE_LIMIT - 4);
+    drop(hold);
+    let (bytes, ticket) = pool
+        .load(|sink| {
+            assert!(sink(true, b"partial corrupt candidate"));
+            assert!(sink(true, b"new"));
+            assert!(sink(false, b" image"));
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"new image");
+    assert_eq!(content.loaned_bytes(), 9);
+    drop(ticket);
+    assert_eq!(content.loaned_bytes(), 0);
 }

@@ -15,7 +15,7 @@ use crate::{
 use definitions::{ArgumentHost, Definition, DefinitionEditor, DefinitionHost};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, Sizable,
+    ActiveTheme, Disableable, ElementExt, Icon, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
@@ -44,6 +44,7 @@ pub(crate) struct Field {
 
 #[derive(Default)]
 struct Snapshot {
+    epoch: u64,
     kind: String,
     id: String,
     title: String,
@@ -216,6 +217,7 @@ impl Assistant {
             (data, None)
         } else {
             let Some(view) = crate::conversation::view(self.token) else {
+                crate::overlay::close(self.token);
                 return;
             };
             Snapshot::conversation(view, self.token, w)
@@ -430,8 +432,73 @@ impl Assistant {
         } else {
             tool(op, icon, title)
         };
+        let source = (op == "process").then(|| {
+            (
+                self.output.clone(),
+                self.reply.clone(),
+                self.data.answer.clone(),
+            )
+        });
         button.on_click(move |_, w, cx| {
-            if op == "copy" {
+            if let Some((field, reply, displayed)) = &source {
+                use andthen_application::editor::pad;
+                // The visible preview may be shorter than the result. Resolve a
+                // selection against that exact text and never widen a bad range.
+                let range = if let Some(reply) = reply {
+                    let state = reply.read(cx);
+                    let range = state.selected_source_range();
+                    if range.is_none() && !state.selected_text().is_empty() {
+                        return;
+                    }
+                    range
+                } else {
+                    let state = field.read(cx);
+                    let ranges = state.selections();
+                    match ranges.as_slice() {
+                        [] => None,
+                        [(range, _)] if range.is_empty() => None,
+                        [(range, _)] if state.value() == *displayed => Some(range.clone()),
+                        _ => return,
+                    }
+                };
+                let input = if id.starts_with("pad:") {
+                    match range {
+                        Some(range) => pad::copy_fragment(token, &id, &result, displayed, range),
+                        None => match pad::dispatch(token, &id, "copy", &result) {
+                            Some((_, pad::Effect::Copy(selection))) => Some(selection),
+                            _ => None,
+                        },
+                    }
+                } else {
+                    Self::answer(
+                        token,
+                        &id,
+                        &result,
+                        range.map(|range| (displayed.as_str(), range)),
+                    )
+                };
+                if let Some(input) = input {
+                    let id = id.clone();
+                    let result = result.clone();
+                    cx.defer(move |cx| {
+                        crate::operations::open_selection(
+                            input,
+                            move || {
+                                if id.starts_with("pad:") {
+                                    matches!(
+                                        pad::dispatch(token, &id, "copy", &result),
+                                        Some((_, pad::Effect::Copy(_)))
+                                    )
+                                } else {
+                                    Self::answer(token, &id, &result, None).is_some()
+                                }
+                            },
+                            || {},
+                            cx,
+                        )
+                    });
+                }
+            } else if op == "copy" {
                 Self::copy_result(token, &id, &result, w, cx);
             } else if op == "qr" && id.starts_with("pad:") {
                 use andthen_application::editor::pad;
@@ -525,6 +592,11 @@ impl Assistant {
     fn copy_pin(&self, mut bar: Div) -> Div {
         if self.data.actionable {
             bar = bar.child(self.action(
+                "process",
+                IconName::Ellipsis,
+                label("继续处理", "More actions"),
+            ));
+            bar = bar.child(self.action(
                 "copy",
                 IconName::Copy,
                 label("复制结果  ⇧⌘C", "Copy result  ⇧⌘C"),
@@ -533,7 +605,7 @@ impl Assistant {
                 bar = bar.child(self.action("pin", IconName::Pin, label("贴屏", "Pin to screen")));
             }
         }
-        bar
+        bar.keep_text_selection("process-reply-selection")
     }
 
     fn tip(&self, cx: &mut Context<Self>) -> Div {
@@ -670,7 +742,18 @@ impl Assistant {
         } else {
             self.action("close", IconName::X, label("关闭  Esc", "Close  Esc"))
         };
-        body = body.child(bar.child(close));
+        let bar = bar.child(close);
+        #[cfg(feature = "operation-probe")]
+        let bar = if d.expandable && !ai {
+            bar.on_children_prepainted(|children, w, _| {
+                if let Some(rect) = children.iter().rev().nth(1) {
+                    crate::operations::probe::record(w, "expand-script", rect)
+                }
+            })
+        } else {
+            bar
+        };
+        body = body.child(bar);
         if d.choosing && !ai {
             let mut list = stack().gap(px(2.)).w_full();
             if d.choices.is_empty() {
@@ -691,6 +774,13 @@ impl Assistant {
                         .on_click(move |_, _, _| send(token, "choose", &id, &pick)),
                 );
             }
+            #[cfg(feature = "operation-probe")]
+            let list = if let Some(index) = d.choices.iter().position(|choice| choice.label == "S")
+            {
+                crate::operations::probe::measure(list, index, "choose-script")
+            } else {
+                list
+            };
             body = body.child(div().flex_1().min_h_0().overflow_y_scrollbar().child(list));
         } else if !d.choosing && !d.inline {
             if !d.fields.is_empty() {
@@ -806,6 +896,22 @@ impl Render for Assistant {
                 );
             }
         }
+        if matches!(self.data.kind.as_str(), "tipAI" | "chat")
+            && !self.data.id.is_empty()
+            && self.data.epoch != 0
+        {
+            let epoch = self.data.epoch;
+            self.first_frame.rendered(self.token, w, move |token| {
+                crate::conversation::presented(token, epoch);
+            });
+        }
         surface
+    }
+}
+
+#[cfg(feature = "operation-probe")]
+impl Assistant {
+    pub(crate) fn probe_script(&self) -> (&str, &str, &str) {
+        (&self.data.id, &self.data.output, &self.data.answer)
     }
 }

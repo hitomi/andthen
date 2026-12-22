@@ -536,12 +536,11 @@ impl Transient {
         else {
             return None;
         };
-        let app = DesktopWorkspace::application()?;
         Some(crate::ai::runner::document::Document::from_composite(
             data.as_slice().into(),
             masks.map(Into::into),
             d.board.vision()?,
-            app.editor().supports_ocr(),
+            self.recognition(),
         ))
     }
 

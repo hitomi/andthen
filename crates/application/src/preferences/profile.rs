@@ -1,6 +1,6 @@
 //! Machine policy is never read from a library snapshot. A restored catalog
 //! must not re-enable observation or remove excluded applications.
-use super::{Edit, Effect, Input, Receipt, tools::Tools, valid_bundle};
+use super::{Edit, Effect, Input, PinWheel, Receipt, tools::Tools, valid_bundle};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -64,6 +64,8 @@ struct Settings {
     asked: bool,
     acknowledged: bool,
     fold: bool,
+    #[serde(default)]
+    pin_wheel: PinWheel,
     notifications: bool,
 }
 impl Default for Settings {
@@ -78,6 +80,7 @@ impl Default for Settings {
             asked: false,
             acknowledged: false,
             fold: true,
+            pin_wheel: PinWheel::default(),
             notifications: false,
         }
     }
@@ -318,6 +321,9 @@ impl Profile {
     pub fn motion(&self) -> super::tools::Motion {
         self.settings.borrow().current.tools.motion.clone()
     }
+    pub fn pin_wheel(&self) -> PinWheel {
+        self.settings.borrow().current.pin_wheel
+    }
     pub fn capture(&self) -> super::tools::Capture {
         self.settings.borrow().current.tools.capture.clone()
     }
@@ -403,6 +409,7 @@ impl Profile {
         match result.effect {
             Effect::Language => next.language = language.unwrap_or(next.language),
             Effect::Fold => next.fold = flag,
+            Effect::Wheel(mode) => next.pin_wheel = mode,
             Effect::DisableNotifications => next.notifications = false,
             _ => (),
         }
@@ -454,6 +461,81 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn screenshot_double_click_survives_reopen_and_tool_resets() {
+        use crate::preferences::tools::DoubleClick;
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let mut old = serde_json::to_value(Settings {
+            pin_wheel: PinWheel::Opacity,
+            ..Default::default()
+        })
+        .unwrap();
+        old["tools"]["capture"]
+            .as_object_mut()
+            .unwrap()
+            .remove("doubleClick")
+            .unwrap();
+        let file = root.join("settings.json");
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let profile = Profile::open(&root);
+        assert_eq!(profile.capture().double_click, DoubleClick::Copy);
+        for mode in DoubleClick::ALL.into_iter().rev() {
+            assert_eq!(
+                profile.panel_edit("capture.doubleClick", "", mode.tag(), false),
+                Some("")
+            );
+            profile.panel_edit("restoreTools", "", "", true);
+            profile.panel_edit("capture.doubleClick", "", "unknown", true);
+            let reopened = Profile::open(&root);
+            assert_eq!(reopened.capture().double_click, mode);
+            assert_eq!(reopened.pin_wheel(), PinWheel::Opacity);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pin_wheel_defaults_to_zoom_and_saves_independently_of_fold() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let mut existing = serde_json::to_value(Settings {
+            fold: false,
+            language: Language::English,
+            ..Default::default()
+        })
+        .unwrap();
+        existing
+            .as_object_mut()
+            .unwrap()
+            .remove("pin_wheel")
+            .unwrap();
+        let file = root.join("settings.json");
+        let bytes = serde_json::to_vec(&existing).unwrap();
+        fs::write(&file, &bytes).unwrap();
+
+        let profile = Profile::open(&root);
+        assert_eq!(profile.pin_wheel(), PinWheel::Zoom);
+        profile.edit(edit("tab.privacy", "pin.wheel", "opacity"));
+        assert_eq!(
+            profile.panel_edit("pin.wheel", "", "unknown", false),
+            Some("")
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        for mode in [PinWheel::Opacity, PinWheel::Disabled, PinWheel::Zoom] {
+            assert_eq!(
+                profile.panel_edit("pin.wheel", "", mode.tag(), false),
+                Some("")
+            );
+            assert_eq!(profile.pin_wheel(), mode);
+            let reopened = Profile::open(&root);
+            assert_eq!(reopened.pin_wheel(), mode);
+            assert!(!reopened.panel().1);
+            assert_eq!(reopened.language(), Language::English);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn locale_is_machine_scoped_and_never_overridden_by_a_trial() {
         let root = std::env::temp_dir().join(crate::library::new_record_id());

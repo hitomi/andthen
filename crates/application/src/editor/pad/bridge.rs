@@ -13,6 +13,8 @@ pub(crate) struct Request {
     pub(crate) english: bool,
     #[serde(skip)]
     pub(crate) mounted: Option<async_channel::Sender<()>>,
+    #[serde(skip)]
+    pub(crate) current: Option<Box<dyn FnOnce() -> bool>>,
 }
 
 impl Pad {

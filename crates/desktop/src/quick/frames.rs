@@ -192,9 +192,12 @@ impl State {
         } else if matches!(self.mode.as_str(), "peek" | "special") && !frame.files.is_empty() {
             preview.text = summary(&frame, false);
         }
+        preview.event_total = frame.event_total;
+        preview.event_offset = frame.event_offset;
         preview.events = frame
             .events
             .iter()
+            .take(20.min(frame.event_total.saturating_sub(frame.event_offset)))
             .enumerate()
             .map(|(index, event)| Event {
                 id: event.id.clone(),
@@ -347,6 +350,10 @@ impl State {
         if page.issue != 0 && !self.access {
             self.error = match page.issue {
                 -14 => tr("此项已删除或变更。", "This item was removed or changed."),
+                -603 => tr(
+                    "列表已变化，请刷新或重新打开。",
+                    "List changed. Refresh or reopen it.",
+                ),
                 -605 => tr(
                     "未找到本次复制记录，请重新选择。",
                     "This copy could not be found. Select it again.",

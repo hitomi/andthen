@@ -89,10 +89,31 @@ pub(crate) fn edit_code(key: &str) -> Option<u8> {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DoubleClick {
+    #[default]
+    Copy,
+    PinAndCopy,
+    Pin,
+}
+impl DoubleClick {
+    pub const ALL: [Self; 3] = [Self::Copy, Self::PinAndCopy, Self::Pin];
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::PinAndCopy => "pinAndCopy",
+            Self::Pin => "pin",
+        }
+    }
+}
+
 pub const VISIBLE: usize = 6;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Capture {
+    #[serde(default)]
+    pub double_click: DoubleClick,
     pub include_pins: bool,
     pub tools: Vec<String>,
     #[serde(with = "bindings")]
@@ -101,6 +122,7 @@ pub struct Capture {
 impl Default for Capture {
     fn default() -> Self {
         Self {
+            double_click: DoubleClick::default(),
             include_pins: true,
             tools: TOOLS[..VISIBLE].iter().map(|s| s.to_string()).collect(),
             keys: EDIT.map(|(k, v)| (k.into(), v.into())).into(),
@@ -188,6 +210,7 @@ impl Tools {
 }
 
 pub enum Command {
+    SetDoubleClick(DoubleClick),
     RestoreEdit,
     RestoreTools,
     IncludePins {
@@ -282,6 +305,7 @@ impl Profile {
             }
             command => {
                 match command {
+                    SetDoubleClick(mode) => capture.double_click = mode,
                     RestoreEdit => capture.keys = super::tools::Capture::default().keys,
                     RestoreTools => capture.tools = super::tools::Capture::default().tools,
                     IncludePins { enabled } => capture.include_pins = enabled,

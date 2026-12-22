@@ -434,6 +434,15 @@ fn png_length(bytes: &[u8]) -> Option<usize> {
 
 /// Snapshot file references behind the same privacy gate. Do not read file
 /// contents or trigger a cloud download while the system board is locked.
+pub(super) fn explicit(
+    seq: Sequence,
+) -> Result<andthen_application::input::output::NativeRead, ReadError> {
+    if password_field() {
+        return Err(ReadError::Sensitive);
+    }
+    snapshot(seq)
+}
+
 pub(super) fn snapshot(
     seq: Sequence,
 ) -> Result<andthen_application::input::output::NativeRead, ReadError> {

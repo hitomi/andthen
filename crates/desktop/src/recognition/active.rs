@@ -32,7 +32,7 @@ impl Source {
 }
 enum Source {
     Still(recognition::Still),
-    Library(Arc<vision::Subject>),
+    Library(Rc<recognition::LibraryImage>),
     Canvas(
         Rc<live::Scanner>,
         andthen_application::capture::edit::ReadIntent,
@@ -261,6 +261,33 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
         // callback cannot borrow the app to update the 46-point viewport.
         // Place on the foreground executor after the borrow is released.
         Delivery::Height(height) => cx.spawn(async move |_| place(token, Some(height))).detach(),
+        Delivery::CopyStored(input) => {
+            let Some(app) = andthen_application::workspace::DesktopWorkspace::application() else {
+                return;
+            };
+            cx.spawn(async move |cx| {
+                let result = app
+                    .copy_selected_text(&input, |text| {
+                        copy.filter(|_| current(token))
+                            .map_or(Write::Failed, |ticket| {
+                                platform::publish_readout(text, ticket)
+                            })
+                    })
+                    .await;
+                cx.update(|cx| match result.outcome() {
+                    CopyOutcome::Confirmed => {
+                        if let Some(frame) = recognition::frame(token) {
+                            frame.copied.set(true);
+                        }
+                        active.refresh();
+                        toast("已复制", "Copied", cx)
+                    }
+                    CopyOutcome::Unknown => Action::ClipboardUnknown.apply(cx),
+                    _ => Action::ClipboardFailure.apply(cx),
+                });
+            })
+            .detach();
+        }
         Delivery::Copy(CopyOutcome::Confirmed) => {
             active.copied();
             if active.source.is_capture() {
@@ -285,6 +312,26 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
                     }),
                 );
             }
+        }
+        Delivery::Process(input) => {
+            let key = id.to_owned();
+            let current = move || {
+                get(token).is_some_and(|source| source.valid())
+                    && recognition::frame(token)
+                        .and_then(|frame| frame.selected_input(&key))
+                        .is_some_and(|input| input.valid())
+            };
+            let accepted = current.clone();
+            crate::operations::open_selection(
+                input,
+                current,
+                move || {
+                    if accepted() {
+                        close(token);
+                    }
+                },
+                cx,
+            );
         }
         Delivery::Pinning(receipt) => {
             let Some(frame) = recognition::frame(token) else {
@@ -344,7 +391,32 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             .detach();
         }
         Delivery::Open(url) => cx.open_url(&url),
-        Delivery::Dismiss => close(token),
+        Delivery::Opening(receipt) => {
+            let Some(frame) = recognition::frame(token) else {
+                return;
+            };
+            let index = frame.selected.get();
+            cx.spawn(async move |cx| {
+                let opened = receipt.recv().await.is_ok();
+                cx.update(|cx| {
+                    if recognition::frame(token).is_some_and(|active| Rc::ptr_eq(&active, &frame))
+                        && frame.selected.get() == index
+                        && get(token).is_some_and(|s| s.valid())
+                    {
+                        if opened {
+                            close(token)
+                        } else {
+                            toast(
+                                "无法打开操作窗口，请重试。",
+                                "Could not open the action. Try again.",
+                                cx,
+                            )
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
         Delivery::Manage => {
             close(token);
             platform::manage_follow_ups();
@@ -442,7 +514,7 @@ fn read_still(token: u64, ticket: u64, qr: bool, n: u32) {
     }
 }
 pub(crate) fn library(id: uuid::Uuid, retry: bool, read: vision::Reader) {
-    let Some(subject) = vision::Subject::selected(id).map(Arc::new) else {
+    let Some(subject) = recognition::LibraryImage::selected(id).map(Rc::new) else {
         return;
     };
     let p = platform::pin_panel::mouse();
@@ -450,13 +522,18 @@ pub(crate) fn library(id: uuid::Uuid, retry: bool, read: vision::Reader) {
     let Some((token, ticket)) = start(anchor, Source::Library(subject.clone()), false) else {
         return;
     };
-    vision::start(
-        subject,
-        retry,
-        read,
-        crate::english(),
-        Some(Box::new(move |answer| text_complete(token, ticket, answer))),
-    );
+    subject.recognize(retry, read, crate::english(), move |answer| match answer {
+        Ok(Some(input)) => {
+            let Some(active) = get(token) else { return };
+            if active.valid() && recognition::finish_library(token, ticket, input) {
+                active.refresh();
+            } else {
+                close(token);
+            }
+        }
+        Ok(None) => text_complete(token, ticket, Ok("".into())),
+        Err(error) => text_complete(token, ticket, Err(error)),
+    });
 }
 fn text_complete(token: u64, ticket: u64, answer: vision::Outcome) {
     let Some(active) = get(token) else {

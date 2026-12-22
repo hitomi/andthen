@@ -121,7 +121,12 @@ impl Panel {
                     self.issue = Some(outcomes.join(" · "));
                 }
                 State::HandedOff => {
-                    self.issue = Some(label("已打开会话", "Conversation opened").into())
+                    self.issue = Some(label("已打开会话", "Conversation opened").into());
+                    if self.source_current()
+                        && let Some(done) = self.transferred.clone()
+                    {
+                        cx.defer(move |_| done());
+                    }
                 }
                 State::Cancelled => self.issue = Some(label("已取消", "Cancelled").to_owned()),
                 State::Failed(error)
