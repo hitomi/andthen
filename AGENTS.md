@@ -167,6 +167,8 @@ git status --short
 
 [Release macOS and Windows](.github/workflows/release.yml) 并行构建 macOS 和 Windows。macOS 使用 [xcode-27 镜像](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)，仅发布 Apple Silicon（arm64）包，最低系统版本以 `platform/macos/Resources/Info.plist` 为准。本地构建保留原签名设置，发布包使用独立自签名身份。Windows 使用 `windows-2025` 和 x64 MSVC 工具链生成未签名的便携包。
 
+两端分别缓存 Cargo 依赖及其编译产物。仅从 `main` 成功构建后写入缓存，标签构建只读取。Rust、SDK 或依赖变更后可在 `main` 手动构建预热。命中缓存仍构建主程序与 Worker，重新打包并校验。签名材料和发布包不进入缓存。
+
 1. 发布前在本机完成相关模块和平台验收。CI 不运行测试或 Worker 自检。Windows 本地脚本默认保留自检，CI 使用 `-Package`。核对应用版本、递增的构建号和 README，检查目标提交已进入 `main`。在 Actions 里从 `main` 手动运行只生成 `signed-macos` 和 `windows-x86_64` 两份构件，保留 7 天，分别下载验收。
 2. 仅在获得发布授权后推送指定标签。`scripts/release-version.sh "$tag"` 可在本地校验。版本须与 `CFBundleShortVersionString` 一致，`vX.Y.Z` 发布正式版，`-alpha.N`、`-beta.N` 和 `-rc.N` 生成预发布版。普通分支提交不发布。
 3. 工作流检查版本与源码。macOS 在临时钥匙串签名，解压后核对主程序和 Worker 的签名及证书。Windows 核对 ZIP 内的两个程序、许可证和第三方依赖说明。两端成功后，单独的发布任务确认两个构建均来自当前标签指向的提交，复核两份 SHA-256，再创建同一条 GitHub Release。

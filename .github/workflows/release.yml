@@ -43,15 +43,24 @@ jobs:
             export DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           fi
-          xcodebuild -version
+          xcode=$(xcodebuild -version | awk '/^Build version/ {print $3}')
           sdk=$(xcrun --sdk macosx --show-sdk-version)
-          echo "macOS SDK $sdk"
+          minimum=$(plutil -extract LSMinimumSystemVersion raw platform/macos/Resources/Info.plist)
+          echo "Xcode build $xcode, macOS SDK $sdk, deployment target $minimum"
+          echo "toolchain=xcode-$xcode-sdk-$sdk-min-$minimum" >> "$GITHUB_OUTPUT"
           awk -F. '{ exit !($1 > 27 || ($1 == 27 && $2 >= 3)) }' <<< "$sdk"
 
       - name: Prepare Rust for Apple Silicon
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo fetch --locked --target aarch64-apple-darwin
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # Only main warms the dependency caches. Tags restore them and rebuild the app.
+      - name: Cache Rust dependencies for macOS
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ steps.source.outputs.toolchain }}
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build native arm64 app and worker
         env:
@@ -100,6 +109,14 @@ jobs:
       - name: Prepare Rust for Windows MSVC
         shell: pwsh
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+
+      - name: Cache Rust dependencies for Windows
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-2025-msvc-${{ hashFiles('vendor/accesskit_windows/**') }}
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and package Windows app and worker
         shell: pwsh
