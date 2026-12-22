@@ -1,4 +1,4 @@
-name: Release macOS
+name: Release macOS and Windows
 
 on:
   push:
@@ -13,10 +13,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  macos:
+    name: macOS universal
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 120
     environment: release
     outputs:
       commit: ${{ steps.source.outputs.commit }}
@@ -73,8 +74,50 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  windows:
+    name: Windows x64
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Rust for Windows MSVC
+        shell: pwsh
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+
+      - name: Build and package Windows app and worker
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          ./scripts/build-windows.ps1 -Package -OutputDirectory "$env:RUNNER_TEMP/release" -ReleaseTag $env:RELEASE_TAG
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x86_64
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   publish:
-    needs: build
+    needs: [macos, windows]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -84,27 +127,46 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: signed-macos
+          path: macos
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-x86_64
+          path: windows
 
       - name: Publish the verified tag without replacing existing releases
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+          MACOS_COMMIT: ${{ needs.macos.outputs.commit }}
+          WINDOWS_COMMIT: ${{ needs.windows.outputs.commit }}
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" == "$BUILT_COMMIT" ]]
-          archive="AndThen-$tag-macOS-universal.zip"
-          sha256sum --check "$archive.sha256"
-          flags=()
+          tag_commit="$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)"
+          if [[ -z "$tag_commit" || "$MACOS_COMMIT" != "$tag_commit" || "$WINDOWS_COMMIT" != "$tag_commit" ]]; then
+            echo "Both builds must match the current release tag." >&2
+            exit 1
+          fi
+          mac="AndThen-$tag-macOS-universal.zip"
+          win="AndThen-$tag-Windows-x86_64.zip"
+          (cd macos && sha256sum "$mac" | cmp - "$mac.sha256")
+          (cd windows && sha256sum "$win" | cmp - "$win.sha256")
+          flags=(--verify-tag --title "AndThen $tag" --generate-notes --notes-file notes.md)
           if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
           cat > notes.md <<EOF
           **macOS 26+ · Apple Silicon / Intel**
 
-          下载下方的 **$archive**。这是 AndThen 自签名构建，未经 Apple 公证，首次打开时可能出现系统提示。[安装与校验](https://github.com/$GH_REPO/blob/$BUILT_COMMIT/README.md#下载与安装)
+          下载 **$mac**。这是 AndThen 自签名构建，未经 Apple 公证，首次打开时可能出现系统提示。[安装与校验](https://github.com/$GH_REPO/blob/$MACOS_COMMIT/README.md#下载与安装)
 
-          Download **$archive** below. This build is self-signed and has not been notarized by Apple.
+          Download **$mac**. This build is self-signed and has not been notarized by Apple.
+
+          **Windows x64**
+
+          下载 **$win**，完整解压到新目录后运行 AndThen.exe。请将 andthen-worker.exe 保留在同一目录。此便携包未签名，首次运行可能出现系统提示。
+
+          Download **$win**, extract all files to a new folder and run AndThen.exe. Keep andthen-worker.exe alongside it. The Windows build is unsigned.
+
+          两个压缩包各附 SHA-256 校验文件。Both archives include a separate SHA-256 checksum file.
           EOF
-          gh release create "$tag" "$archive" "$archive.sha256" \
-            --verify-tag --title "AndThen $tag" --generate-notes "${flags[@]}" --notes-file notes.md
+          gh release create "$tag" "macos/$mac" "macos/$mac.sha256" "windows/$win" "windows/$win.sha256" "${flags[@]}"
