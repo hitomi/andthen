@@ -32,6 +32,25 @@ const SECTIONS: [Section; 9] = [
     Section(c"storage", "存储管理", "Storage", IconName::HardDrive),
 ];
 
+#[cfg(windows)]
+pub(crate) fn windows_tools() -> [(&'static str, &'static str, IconName); 4] {
+    use crate::library::label;
+    [
+        ("capture", label("截图", "Capture screen"), IconName::Camera),
+        (
+            "snipping",
+            label("系统截图工具", "Snipping Tool"),
+            IconName::Scissors,
+        ),
+        (
+            "qr",
+            label("生成二维码", "Create QR code"),
+            IconName::QrCode,
+        ),
+        ("pins", label("管理贴窗", "Manage pins"), IconName::Pin),
+    ]
+}
+
 fn dispatch(name: &'static CStr) {
     if let Ok(op) = name.to_str() {
         andthen_application::dispatch(
@@ -182,6 +201,7 @@ impl Shell {
         if let Content::Library(library) = &self.detail {
             library.update(cx, |view, _| view.inset = width);
         }
+        #[cfg(target_os = "macos")]
         let header = crate::chrome::header(w, cx, true);
         let theme = cx.theme();
         let active = theme.sidebar_accent;
@@ -199,8 +219,17 @@ impl Shell {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .pb(px(10.))
-            .gap(px(3.))
-            .child(header);
+            .gap(px(3.));
+        #[cfg(target_os = "macos")]
+        {
+            nav = nav.child(header);
+        }
+        #[cfg(windows)]
+        {
+            // Windows already has a title bar above both columns. Align the
+            // first 34 px row with the 49 px library toolbar.
+            nav = nav.pt(px(7.5));
+        }
 
         // The icon rail never moves. Clip the single-line labels instead of
         // letting their intrinsic widths push the icons or wrap a row.
@@ -238,26 +267,6 @@ impl Shell {
                         .child(label),
                 )
         };
-        #[cfg(windows)]
-        let footer = [
-            Section(
-                c"capture",
-                "截取当前屏幕",
-                "Capture screen",
-                IconName::Camera,
-            ),
-            Section(
-                c"snipping",
-                "系统截图工具",
-                "Snipping Tool",
-                IconName::Scissors,
-            ),
-            Section(c"qr", "生成二维码", "Create QR code", IconName::QrCode),
-            Section(c"pins", "贴窗管理", "Manage pins", IconName::Pin),
-            Section(c"settings", "设置", "Settings", IconName::Settings),
-            Section(c"more", "更多工具", "More tools", IconName::CircleEllipsis),
-        ];
-        #[cfg(target_os = "macos")]
         let footer = [
             Section(c"settings", "设置", "Settings", IconName::Settings),
             Section(c"more", "更多工具", "More tools", IconName::CircleEllipsis),

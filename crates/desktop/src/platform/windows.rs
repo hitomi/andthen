@@ -13,6 +13,7 @@ pub(crate) use capture::{
 };
 mod pin_visibility;
 pub(crate) mod tips;
+pub(crate) mod tray;
 
 pub(crate) fn recognize_image(id: uuid::Uuid, version: i64, digest: &str, markup: Option<&[u8]>) {
     use andthen_application::images::vision;

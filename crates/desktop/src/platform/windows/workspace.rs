@@ -57,6 +57,7 @@ impl Adapter {
 enum Event {
     Feedback(String),
     Show,
+    Quit,
     Visit(u64, Section, Option<uuid::Uuid>),
     Library(Binding, Box<Envelope>),
     PickMovie(Binding),
@@ -72,6 +73,17 @@ static EVENTS: OnceLock<async_channel::Sender<Event>> = OnceLock::new();
 
 pub(super) fn feedback(text: String) {
     queue(Event::Feedback(text));
+}
+pub(super) fn tray_command(op: &'static str) {
+    match op {
+        "library" => queue(Event::Show),
+        "capture" => capture_command(),
+        "quit" => queue(Event::Quit),
+        _ => queue(Event::Command(Command {
+            op: op.into(),
+            ..Default::default()
+        })),
+    }
 }
 fn queue(event: Event) {
     if let Some(tx) = EVENTS.get() {
@@ -609,6 +621,12 @@ pub(super) fn start(cx: &mut App) {
                     cx.update(|cx| shell::show(self::section(), true, cx));
                     if let Some(port) = port {
                         port.render(Some(Mode::Refresh));
+                    }
+                }
+                (Event::Quit, _) => {
+                    if DesktopWorkspace::should_terminate() {
+                        cx.update(|cx| cx.quit());
+                        return;
                     }
                 }
                 (Event::Show, _) => cx.update(|cx| shell::show(self::section(), true, cx)),

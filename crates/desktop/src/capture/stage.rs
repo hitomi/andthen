@@ -268,6 +268,63 @@ fn refresh(token: u64) -> bool {
     })
 }
 
+#[cfg(all(feature = "editor-probe", windows))]
+pub(in crate::capture) async fn exercise_strip_order(
+    cx: &gpui::AsyncApp,
+    bar: &Panel,
+    frame: Rect,
+) {
+    use crate::capture::host::interaction::until;
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        UI::WindowsAndMessaging::*,
+    };
+    let token = Stage::new(
+        frame,
+        Content::Display {
+            scale: bar.scale(),
+            selection: Selection::default(),
+            marks: Rect::default(),
+        },
+        true,
+    )
+    .reserve();
+    crate::raster::put(
+        token,
+        0,
+        crate::capture::freeze::texture(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([50, 50, 50, 255]),
+        )),
+    );
+    assert!(refresh(token));
+    let screen = || STAGES.with_borrow(|m| m.get(&token)?.window.clone());
+    until(cx, "visible capture display", || {
+        screen().is_some_and(|p| {
+            // SAFETY: the stage retains its own live HWND.
+            unsafe { IsWindowVisible(p.borrowed()) != 0 }
+        })
+    })
+    .await;
+    let display = screen().unwrap();
+    display.show(true, 1., false, true);
+    // SAFETY: inspect only the two synthetic windows, without sending clicks.
+    let hit = || unsafe {
+        let mut r = RECT::default();
+        assert_ne!(GetWindowRect(bar.borrowed(), &mut r), 0);
+        WindowFromPoint(POINT {
+            x: r.left + 22,
+            y: (r.top + r.bottom) / 2,
+        })
+    };
+    until(cx, "toolbar above active capture display", || {
+        hit() == bar.borrowed()
+    })
+    .await;
+    finish(token, None);
+}
+
 /// Exercise the production popup and AppKit placement with synthetic pixels.
 #[cfg(all(feature = "editor-probe", target_os = "macos"))]
 pub(in crate::capture) async fn exercise_display_bounds(cx: &gpui::AsyncApp) {

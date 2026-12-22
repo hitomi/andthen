@@ -100,7 +100,19 @@ impl Platform for Launch {
     fn start_services(&self) {
         DesktopWorkspace::start_services();
     }
-    fn install_menu(&self) {}
+    fn install_menu(&self) {
+        super::tray::install();
+        if !super::tray::active() {
+            self.foreground.set(true);
+            super::workspace::feedback(
+                label(
+                    "无法显示托盘图标，关闭最后一个窗口将退出。",
+                    "Tray unavailable. Closing the last window will quit AndThen.",
+                )
+                .into(),
+            );
+        }
+    }
     fn recheck_screen(&self, _: Option<&str>) {}
 }
 
@@ -127,6 +139,7 @@ pub(super) async fn start(cx: &mut AsyncApp) -> Option<Connection> {
     let browser = launch.browser.take()?;
     cx.update(|cx| {
         cx.on_app_quit(move |_| {
+            super::tray::remove();
             runtime.terminate();
             async {}
         })

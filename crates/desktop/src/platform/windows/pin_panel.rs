@@ -9,6 +9,34 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+// SAFETY: callers borrow a live GPUI popup on the window thread.
+pub(super) unsafe fn frameless(hwnd: HWND) {
+    unsafe {
+        // GPUI creates popups with style zero. Win32 adds a caption to
+        // overlapped windows, reducing the usable area of narrow strips.
+        let native = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if native & WS_THICKFRAME == 0 {
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                ((native & !WS_CAPTION) | WS_POPUP) as isize,
+            );
+        }
+    }
+}
+
+pub(super) unsafe fn notify_size(hwnd: HWND) {
+    unsafe {
+        // SetWindowPos synchronously calls GPUI while it is already
+        // updating the window. Deliver the client extent after return.
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client) != 0 {
+            let size = client.right as isize | ((client.bottom as isize) << 16);
+            PostMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, size);
+        }
+    }
+}
+
 pub(crate) fn scale() -> f64 {
     // SAFETY: no handles, returns system DPI, independent of current monitor.
     f64::from(unsafe { GetDpiForSystem() }.max(96)) / 96.
@@ -113,10 +141,61 @@ pub(crate) fn output(
         super::enqueue_save(owner, None, image).is_ok()
     }
 }
+// Win32 has only one topmost band. Activating a frozen display can
+// otherwise cover its passive toolbar, even after both are visible.
+struct Layer {
+    hwnd: HWND,
+    order: isize,
+}
+
+thread_local! {
+    static LAYERS: std::cell::RefCell<Vec<std::rc::Weak<Layer>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Layer {
+    fn register(hwnd: HWND, order: isize) -> std::rc::Rc<Self> {
+        let layer = std::rc::Rc::new(Self { hwnd, order });
+        LAYERS.with_borrow_mut(|layers| {
+            layers.retain(|entry| entry.strong_count() != 0);
+            layers.push(std::rc::Rc::downgrade(&layer));
+        });
+        layer
+    }
+
+    fn restore_above(&self) {
+        let mut above = LAYERS.with_borrow(|layers| {
+            layers
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .filter(|other| other.order > self.order)
+                .collect::<Vec<_>>()
+        });
+        above.sort_by_key(|item| item.order);
+        // SAFETY: weak registrations follow GPUI panel lifetimes on the UI
+        // thread. Never hold the registry borrow across Win32 callbacks.
+        for item in above {
+            unsafe {
+                if IsWindowVisible(item.hwnd) != 0 {
+                    SetWindowPos(
+                        item.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Panel {
     hwnd: HWND,
     instance: u32,
+    layer: Option<std::rc::Rc<Layer>>,
     _pin: Option<std::rc::Rc<super::pin_visibility::Member>>,
 }
 impl Panel {
@@ -135,6 +214,7 @@ impl Panel {
         let hwnd = super::hwnd(w)?;
         // SAFETY: GPUI supplied this live HWND and owns its lifetime.
         unsafe {
+            frameless(hwnd);
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW as isize);
             SetWindowPos(
@@ -144,7 +224,7 @@ impl Panel {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
             );
         }
         // The managed pin family occupies the local body/toolbar layers.
@@ -157,6 +237,7 @@ impl Panel {
         Some(Self {
             hwnd,
             instance: Self::next_id()?,
+            layer: (layer >= 24).then(|| Layer::register(hwnd, layer)),
             _pin: pin,
         })
     }
@@ -226,6 +307,9 @@ impl Panel {
                     h,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
+                if (prev.right - prev.left, prev.bottom - prev.top) != (w, h) {
+                    notify_size(self.hwnd);
+                }
             }
         }
     }
@@ -264,11 +348,18 @@ impl Panel {
             if bits != 0 {
                 SetLayeredWindowAttributes(self.hwnd, 0, (opacity * 255.).round() as u8, LWA_ALPHA);
             }
-            if (IsWindowVisible(self.hwnd) != 0) != visible {
+            let changed = (IsWindowVisible(self.hwnd) != 0) != visible;
+            if changed {
                 ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
             if editing && visible {
                 SetForegroundWindow(self.hwnd);
+            }
+            if visible
+                && (changed || editing)
+                && let Some(layer) = &self.layer
+            {
+                layer.restore_above();
             }
         }
     }
@@ -293,6 +384,7 @@ impl Panel {
         Some(Self {
             hwnd: super::hwnd(w)?,
             instance: Self::next_id()?,
+            layer: None,
             _pin: None,
         })
     }
@@ -300,6 +392,10 @@ impl Panel {
     pub(crate) fn bring_forward(&self) {
         // SAFETY: activation never transfers ownership of the GPUI HWND.
         unsafe {
+            // Editors are created hidden until their first image is ready.
+            if IsWindowVisible(self.hwnd) == 0 {
+                ShowWindow(self.hwnd, SW_SHOW);
+            }
             SetForegroundWindow(self.hwnd);
         }
     }

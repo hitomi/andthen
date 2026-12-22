@@ -208,7 +208,7 @@ fn remaining(exclude: Option<gpui::WindowId>) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn before_close(id: gpui::WindowId, cx: &mut gpui::App) -> bool {
-    if DesktopWorkspace::generation().is_none() || remaining(Some(id)) {
+    if platform::tray::active() || DesktopWorkspace::generation().is_none() || remaining(Some(id)) {
         return true;
     }
     if !DesktopWorkspace::should_terminate() {
@@ -224,7 +224,10 @@ pub(crate) fn before_close(id: gpui::WindowId, cx: &mut gpui::App) -> bool {
 pub(crate) fn watch_windows(cx: &mut gpui::App) {
     cx.on_window_closed(|cx, _| {
         cx.defer(|cx| {
-            if DesktopWorkspace::generation().is_some() && !remaining(None) {
+            if !platform::tray::active()
+                && DesktopWorkspace::generation().is_some()
+                && !remaining(None)
+            {
                 if DesktopWorkspace::should_terminate() {
                     cx.quit();
                 } else {

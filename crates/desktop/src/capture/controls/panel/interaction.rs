@@ -80,6 +80,8 @@ async fn exercise_tooltip(cx: &gpui::AsyncApp) {
         window(id).is_some_and(|(_, v, _)| v.height == px(44.))
     })
     .await;
+    #[cfg(windows)]
+    crate::capture::stage::exercise_strip_order(cx, &strip_window(id).unwrap(), area).await;
     let dispatch = |input| {
         cx.update(|cx| {
             overlay::probe_window(id)
@@ -140,6 +142,8 @@ async fn exercise(cx: &gpui::AsyncApp) {
         crate::pin::managed::probe::exercise(cx).await;
     }
     exercise_tooltip(cx).await;
+    #[cfg(windows)]
+    crate::platform::recording::exercise_outline(cx).await;
     crate::quick::active::exercise_tooltip(cx).await;
     let generation = DesktopWorkspace::generation().unwrap();
     let mut png = Cursor::new(Vec::new());

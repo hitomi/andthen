@@ -106,7 +106,6 @@ fn sound(compressed: bool) -> Result<IMFMediaType> {
 }
 pub struct Sink {
     writer: IMFSinkWriter,
-    stream: IMFByteStream,
     index: u32,
     audio: Option<u32>,
     size: (u32, u32),
@@ -155,7 +154,6 @@ impl Sink {
             writer.BeginWriting().ok()?;
             Some(Self {
                 writer,
-                stream: file,
                 index,
                 audio,
                 size: (w, h),
@@ -218,11 +216,11 @@ impl Sink {
         Ok(())
     }
     pub fn finish(self) -> Option<(Witness, PacketClock)> {
-        // SAFETY: finalize before closing the stream or admitting a reader.
+        // SAFETY: the MPEG-4 sink owns the byte stream and closes it on shutdown.
+        // Finalize and release the writer before verifying the published file.
         unsafe {
             self.writer.Finalize().ok()?;
             drop(self.writer);
-            self.stream.Close().ok()?;
         }
         Some((self.witness, self.clock.get()))
     }

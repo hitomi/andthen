@@ -27,7 +27,7 @@ function Write-DependencyNotices {
     $packages = ($metadata | ConvertFrom-Json).packages
     $text = [System.Text.StringBuilder]::new()
     foreach ($package in ($packages | Sort-Object name, version)) {
-        if (!$package.source) { continue }
+        if (!$package.source -and $package.name -ne 'accesskit_windows') { continue }
         $root = Split-Path -Parent $package.manifest_path
         [void]$text.AppendLine("===== $($package.name) $($package.version) - $($package.license) =====")
         $files = @(Get-ChildItem -LiteralPath $root -File | Where-Object {

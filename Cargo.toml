@@ -8,3 +8,7 @@ strip = true
 # Keep the native JS engine within the same execution deadline in debug builds.
 [profile.dev.package.rquickjs-sys]
 opt-level = 2
+
+# UIA providers can outlive their HWND. Return UIA_E_ELEMENTNOTAVAILABLE on teardown.
+[patch.crates-io]
+accesskit_windows = { path = "vendor/accesskit_windows" }

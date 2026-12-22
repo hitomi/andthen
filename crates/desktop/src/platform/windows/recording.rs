@@ -144,6 +144,16 @@ impl Driver {
     pub(crate) fn preview_scene(self: &Rc<Self>, _: &Capture) {
         self.show_chooser();
     }
+    fn open_border(&self) -> bool {
+        let token = self.device.border.get();
+        if token != 0 {
+            overlay::refresh(token);
+            return true;
+        }
+        let token = overlay::reserve();
+        self.device.border.set(token);
+        overlay::recording(token, false, 200., 200.)
+    }
     fn show_chooser(self: &Rc<Self>) -> bool {
         let chooser = self.device.chooser;
         let target = self.device.inherited;
@@ -152,7 +162,9 @@ impl Driver {
         } else {
             (680., 505.)
         };
-        if !overlay::recording(chooser, target.is_none(), width, height) {
+        if (target.is_some() && !self.open_border())
+            || !overlay::recording(chooser, target.is_none(), width, height)
+        {
             self.fail();
             return false;
         }
@@ -163,7 +175,9 @@ pub(crate) const ISOLATED_WINDOWS: bool = true;
 pub(crate) fn border(token: u64) -> Option<Snapshot> {
     let d = current()?;
     (token != 0 && token == d.device.border.get()).then(|| Snapshot {
-        surface: PanelSurface::Outline { live: true },
+        surface: PanelSurface::Outline {
+            live: d.token.get() != d.device.chooser,
+        },
         ..Default::default()
     })
 }
@@ -346,10 +360,7 @@ impl Driver {
     }
     pub(crate) fn await_controls(&self) {
         self.token.set(overlay::reserve());
-        self.device.border.set(overlay::reserve());
-        if !overlay::recording(self.device.border.get(), false, 200., 200.)
-            || !overlay::recording(self.token.get(), false, 330., 52.)
-        {
+        if !self.open_border() || !overlay::recording(self.token.get(), false, 330., 52.) {
             self.fail()
         }
     }
@@ -537,4 +548,68 @@ impl Driver {
             })
             .detach()
     }
+}
+
+#[cfg(feature = "editor-probe")]
+pub(crate) async fn exercise_outline(cx: &AsyncApp) {
+    use crate::capture::host::interaction::until;
+    use andthen_core::{Rect, recording::controls::andthen_recording_outline};
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        UI::WindowsAndMessaging::*,
+    };
+    install(cx);
+    let area = super::pin_panel::drawing_displays()[0].0;
+    let area = Rect::new(
+        area.x * super::pin_panel::scale(),
+        area.y * super::pin_panel::scale(),
+        area.width * super::pin_panel::scale(),
+        area.height * super::pin_panel::scale(),
+    );
+    let target = Rect::new(area.x + 80., area.y + 120., 480., 256.);
+    let d = create(Some((target, None))).ok().unwrap();
+    assert!(d.show_chooser());
+    let token = d.device.border.get();
+    let expected = andthen_recording_outline(target, area);
+    until(cx, "recording preview outline", || {
+        cx.update(|cx| overlay::probe_viewport(token, cx))
+            .is_some_and(|size| {
+                let scale = super::pin_panel::scale();
+                (f64::from(f32::from(size.width)) * scale - expected.width).abs() < 1.
+                    && (f64::from(f32::from(size.height)) * scale - expected.height).abs() < 1.
+            })
+    })
+    .await;
+    assert!(matches!(
+        border(token).unwrap().surface,
+        PanelSurface::Outline { live: false }
+    ));
+    let hwnd = d.device.surface.border.get();
+    // SAFETY: this is the test driver's own GPUI preview window.
+    unsafe {
+        let mut rect = RECT::default();
+        assert_ne!(IsWindowVisible(hwnd), 0);
+        assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        assert_eq!(
+            (rect.left, rect.top),
+            (expected.x as i32, -expected.top() as i32)
+        );
+        let mut affinity = 0;
+        assert_ne!(GetWindowDisplayAffinity(hwnd, &mut affinity), 0);
+        assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+        assert_ne!(
+            WindowFromPoint(POINT {
+                x: rect.left + 1,
+                y: rect.top + 30
+            }),
+            hwnd
+        );
+        let flags = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags, flags);
+    }
+    stop();
+    until(cx, "recording preview dismissed", || {
+        overlay::probe_window(token).is_none() && overlay::probe_window(d.device.chooser).is_none()
+    })
+    .await;
 }

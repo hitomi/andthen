@@ -302,6 +302,25 @@ pub(crate) fn tools_menu(
     ] {
         menu = menu.item(menu_item(name, op, "", "").icon(icon));
     }
+    #[cfg(windows)]
+    {
+        menu = menu.separator();
+        for (op, name, icon) in crate::shell::windows_tools() {
+            menu = menu.item(
+                PopupMenuItem::new(name)
+                    .icon(icon)
+                    .on_click(move |_, _, _| {
+                        andthen_application::dispatch(
+                            &crate::platform::System,
+                            andthen_application::Surface::Shell,
+                            op,
+                            "",
+                            "",
+                        );
+                    }),
+            );
+        }
+    }
     menu.separator().submenu_with_icon(
         Some(Icon::new(IconName::Trash)),
         label("清空一类历史", "Clear history by type"),

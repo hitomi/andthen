@@ -1,5 +1,6 @@
 //! Border and controls must both opt out of desktop capture *before* WGC
 //! starts. The transparent border never participates in hit-testing.
+use super::super::pin_panel::{frameless, notify_size};
 use super::*;
 use andthen_core::{
     Rect,
@@ -15,7 +16,7 @@ use windows_sys::Win32::{
 #[derive(Default)]
 pub(super) struct Surface {
     chooser: Cell<HWND>,
-    border: Cell<HWND>,
+    pub(super) border: Cell<HWND>,
     bar: Cell<HWND>,
     last: Cell<Option<Rect>>,
     display: Cell<Rect>,
@@ -23,6 +24,8 @@ pub(super) struct Surface {
 fn place(hwnd: HWND, r: Rect) {
     // SAFETY: only live GPUI windows are positioned on the foreground thread.
     unsafe {
+        let mut previous = windows_sys::Win32::Foundation::RECT::default();
+        GetClientRect(hwnd, &mut previous);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -30,8 +33,11 @@ fn place(hwnd: HWND, r: Rect) {
             (-r.top()).round() as i32,
             r.width.round() as i32,
             r.height.round() as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         );
+        if previous.right != r.width.round() as i32 || previous.bottom != r.height.round() as i32 {
+            notify_size(hwnd);
+        }
     }
 }
 impl Surface {
@@ -98,38 +104,64 @@ pub(crate) fn ready(token: u64, w: &mut gpui::Window) -> bool {
             d.later(0, |d| d.fail());
             return false;
         }
+        if !chooser || d.device.inherited.is_some() {
+            frameless(hwnd);
+        }
         if chooser {
             ui.chooser.set(hwnd);
-            if let Some((r, window)) = d.device.inherited {
-                let area = d
-                    .panel
-                    .borrow()
-                    .as_ref()
-                    .expect("Win32 chooser installed")
-                    .screen()
-                    .frame;
-                place(hwnd, toolbar(bar_size(area.width, window, false), r, area));
-                let scale = f64::from(GetDpiForWindow(hwnd).max(96)) / 96.;
-                let size = bar_size(area.width / scale, window, false);
-                let size = andthen_core::Point::new(size.x * scale, size.y * scale);
-                place(hwnd, toolbar(size, r, area));
-            }
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            d.later(0, |d| d.preview_ready());
-            return true;
-        }
-        if border {
+        } else if border {
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongW(
                 hwnd,
                 GWL_EXSTYLE,
                 (ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED) as _,
             );
+            // A newly layered window needs an explicit opacity before
+            // Windows will composite its GPUI surface.
+            if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+                d.later(0, |d| d.fail());
+                return false;
+            }
             ui.border.set(hwnd);
         } else {
             ui.bar.set(hwnd);
         }
+    }
+    if d.token.get() == d.device.chooser {
+        let controls = ui.chooser.get();
+        if controls.is_null() {
+            return true;
+        }
+        if let Some((r, window)) = d.device.inherited {
+            let edge = ui.border.get();
+            if edge.is_null() {
+                return true;
+            }
+            let area = d
+                .panel
+                .borrow()
+                .as_ref()
+                .expect("Win32 chooser installed")
+                .screen()
+                .frame;
+            place(edge, outline(r, area));
+            place(
+                controls,
+                toolbar(bar_size(area.width, window, false), r, area),
+            );
+            // SAFETY: GPUI owns the chooser on this thread.
+            let scale = f64::from(unsafe { GetDpiForWindow(controls) }.max(96)) / 96.;
+            let size = bar_size(area.width / scale, window, false);
+            let size = andthen_core::Point::new(size.x * scale, size.y * scale);
+            place(controls, toolbar(size, r, area));
+        }
+        // SAFETY: activate only the chooser, never the click-through outline.
+        unsafe {
+            ShowWindow(controls, SW_SHOW);
+            SetForegroundWindow(controls);
+        }
+        d.later(0, |d| d.preview_ready());
+        return true;
     }
     if !ui.bar.get().is_null() && !ui.border.get().is_null() {
         ui.display.set(
