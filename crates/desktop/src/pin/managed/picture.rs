@@ -1,0 +1,181 @@
+//! Pin editors own a Rust document per instance. Color conversion and
+//! display profiles are the only device operations.
+mod color;
+#[cfg(target_os = "macos")]
+mod profiles;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Port;
+mod editor;
+
+use super::super::label;
+use super::{Event, Part, Snapshot, get, os, pins, post, sampling};
+use color::Preview;
+use editor::Edit;
+pub(crate) use editor::{changed_edit, dismiss_edit, finish_edit, sample_edit};
+use gpui::{AnyWindowHandle, App, AsyncApp, Task};
+#[cfg(target_os = "macos")]
+use pins::BytesRef;
+use std::cell::{Cell, OnceCell, RefCell};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Port {
+    convert: extern "C" fn(
+        *const c_void,
+        u8,
+        BytesRef,
+        *mut c_void,
+        extern "C" fn(*mut c_void, u32, u32, usize, BytesRef),
+    ),
+}
+thread_local! {
+    #[cfg(target_os = "macos")]
+    static PORT:Cell<Option<Port>>=const{Cell::new(None)};
+    static APP:OnceCell<AsyncApp>=const{OnceCell::new()};
+}
+pub(super) fn install(cx: &mut App) {
+    APP.with(|v| {
+        let _ = v.set(cx.to_async());
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+extern "C" fn andthen_pin_decoder_bind(port: Port) {
+    PORT.set(Some(port));
+}
+
+// The editor probe runs without the Swift color converter. Return the same
+// opaque RGBA fixture supplied to the real PNG decoder for the original mode.
+#[cfg(all(feature = "editor-probe", target_os = "macos"))]
+pub(super) fn probe_colors() -> impl Drop {
+    extern "C" fn convert(
+        _: *const c_void,
+        mode: u8,
+        _: BytesRef,
+        context: *mut c_void,
+        done: extern "C" fn(*mut c_void, u32, u32, usize, BytesRef),
+    ) {
+        if mode == 0 {
+            let pixels = super::probe::pixels();
+            let (w, h) = pixels.dimensions();
+            done(context, w, h, w as usize * 4, BytesRef::of(pixels.as_raw()));
+        }
+    }
+    struct Restore(Option<Port>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PORT.set(self.0);
+        }
+    }
+    Restore(PORT.replace(Some(Port { convert })))
+}
+
+pub(super) struct Decoder {
+    port: Port,
+    cx: AsyncApp,
+    token: u64,
+    owner: String,
+    parent: AnyWindowHandle,
+    pub state: RefCell<Snapshot>,
+    pub(super) sampling: sampling::Panel,
+    edit: RefCell<Option<std::rc::Rc<Edit>>>,
+    opening: Cell<bool>,
+    color: Preview,
+}
+impl Decoder {
+    pub fn new(w: &gpui::Window, token: u64, owner: &str) -> Option<Self> {
+        let parent = w.window_handle();
+        let result = Self {
+            #[cfg(target_os = "macos")]
+            port: PORT.get()?,
+            #[cfg(windows)]
+            port: Port,
+            cx: APP.with(|cx| cx.get().cloned())?,
+            owner: owner.into(),
+            token,
+            parent,
+            state: RefCell::new(Snapshot {
+                title: pins::title(owner)?,
+                ..Default::default()
+            }),
+            sampling: sampling::Panel::new(token, owner, parent),
+            edit: Default::default(),
+            opening: Cell::new(false),
+            color: Preview::default(),
+        };
+        result.render();
+        Some(result)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn copy(&self, image: &pins::ImageSource) -> bool {
+        let pixels = image.pixels();
+        let copied = crate::platform::copy_composite(
+            &pixels,
+            image.markup().as_deref(),
+            crate::platform::copy_intent(),
+        );
+        if copied {
+            post(Event::Feedback(super::super::label(
+                "已复制图片",
+                "Image copied",
+            )));
+        }
+        copied
+    }
+    pub(super) fn export(&self, image: &pins::ImageSource) -> bool {
+        os::output(self.parent, image.pixels().to_vec(), None)
+    }
+    pub fn invoke(&self, op: &str, id: &str, value: &str, _colors: bool) -> bool {
+        if matches!(op, "canSample" | "beginSample" | "checkpoint") && !self.checkpoint() {
+            return false;
+        }
+        if op == "beginSample" {
+            self.profiles();
+        }
+        if let Some(done) = self.sampling.invoke(op, id, value) {
+            if done && op == "endSample" {
+                self.clear_samples()
+            }
+            return done;
+        }
+        match op {
+            "checkpoint" => true,
+            "edit" => self.open_editor(),
+            "profiles" => {
+                self.profiles();
+                true
+            }
+            "effect" | "gray" => self.effect(op, id),
+            _ => false,
+        }
+    }
+    pub fn project(&self, part: Part, s: &mut Snapshot) {
+        let state = self.state.borrow();
+        s.title = state.title.clone();
+        s.effect = state.effect.clone();
+        s.image = state.image;
+        s.issue = state.issue.clone();
+        s.ready = state.ready;
+        if matches!(part, Part::Menu | Part::Colors) {
+            s.profile = state.profile.clone();
+            s.profiles = state.profiles.clone();
+        }
+        drop(state);
+        self.sampling.project(part, s);
+    }
+    pub fn expire_lens(&self, epoch: u64) -> bool {
+        self.sampling.expire_lens(epoch)
+    }
+    pub fn lens(&self) -> Option<andthen_core::Point> {
+        self.sampling.lens()
+    }
+    pub fn inspect(&self) -> bool {
+        self.sampling.inspect()
+    }
+}

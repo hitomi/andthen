@@ -1,0 +1,602 @@
+//! Selection, explicit-copy and hint windows are non-activating. All windows
+//! and menu callbacks belong to one exact Rust frame or board generation.
+use super::*;
+use crate::{
+    overlay,
+    platform::{self, pin_panel::Panel},
+};
+use andthen_application::input::{ClipboardFrame, bubbles};
+use andthen_core::{
+    Point as Pt, Rect,
+    input::placement::{Metrics, andthen_input_fit, andthen_input_panel},
+};
+use std::{cell::RefCell, time::Duration};
+
+fn window_number(panel: &Panel) -> Option<i64> {
+    #[cfg(windows)]
+    {
+        panel.screen_id()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        panel.screen_id().map(i64::from)
+    }
+}
+#[derive(Clone, Copy)]
+pub(super) enum Content {
+    Palette(i32),
+    Progress,
+    Toolbar(u64),
+    Menu(u64),
+    Hint(i64),
+}
+pub(super) struct Surface {
+    pub(super) id: u64,
+    owner: Option<(AnyWindowHandle, WeakEntity<Quick>)>,
+    expanded: bool,
+    pub(super) progress: Option<andthen_application::input::paste::Progress>,
+    #[cfg(target_os = "macos")]
+    pub(super) keys: Option<platform::PaletteKeys>,
+    content: Content,
+    pub(super) bounds: Rect,
+    pub(super) panel: Option<Panel>,
+}
+#[derive(Default)]
+pub(super) struct Windows {
+    pub(super) palette: Option<Surface>,
+    pub(super) progress: Option<Surface>,
+    toolbar: Option<Surface>,
+    menu: Option<Surface>,
+    hint: Option<Surface>,
+}
+thread_local! {pub(super) static LIVE:RefCell<Windows>=RefCell::new(Windows::default());}
+impl Windows {
+    fn find(&self, id: u64) -> Option<&Surface> {
+        [
+            &self.toolbar,
+            &self.menu,
+            &self.hint,
+            &self.palette,
+            &self.progress,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| s.id == id)
+    }
+    fn slot(&mut self, c: Content) -> &mut Option<Surface> {
+        match c {
+            Content::Toolbar(_) => &mut self.toolbar,
+            Content::Palette(_) => &mut self.palette,
+            Content::Progress => &mut self.progress,
+            Content::Menu(_) => &mut self.menu,
+            Content::Hint(_) => &mut self.hint,
+        }
+    }
+}
+
+pub(super) fn hide(window: Option<Surface>) {
+    if let Some(s) = window {
+        overlay::close(s.id);
+    }
+}
+pub(crate) fn cancel_hint() {
+    hide(LIVE.with_borrow_mut(|m| m.hint.take()));
+}
+pub(super) fn close_menu() -> bool {
+    let item = LIVE.with_borrow_mut(|m| m.menu.take());
+    let had = item.is_some();
+    hide(item);
+    had
+}
+pub(crate) fn retire(frame: u64) {
+    let toolbar = LIVE.with_borrow_mut(|m| {
+        m.toolbar
+            .take_if(|s| matches!(s.content,Content::Toolbar(id) if id==frame))
+    });
+    if toolbar.is_some() {
+        close_menu();
+        hide(toolbar);
+    }
+}
+
+pub(super) fn mount(content: Content, bounds: Rect, state: State) -> Option<u64> {
+    let id = overlay::reserve();
+    let old = LIVE.with_borrow_mut(|m| {
+        m.slot(content).replace(Surface {
+            id,
+            owner: None,
+            expanded: false,
+            content,
+            bounds,
+            panel: None,
+            progress: None,
+            #[cfg(target_os = "macos")]
+            keys: None,
+        })
+    });
+    hide(old);
+    if overlay::quick_input(id, bounds.width as f32, bounds.height as f32, state) {
+        Some(id)
+    } else {
+        LIVE.with_borrow_mut(|m| m.slot(content).take());
+        None
+    }
+}
+
+pub(super) fn bind(token: u64, window: AnyWindowHandle, owner: WeakEntity<Quick>) {
+    LIVE.with_borrow_mut(|m| {
+        if let Some(content) = m.find(token).map(|s| s.content)
+            && let Some(s) = m.slot(content)
+        {
+            s.owner = Some((window, owner));
+        }
+    })
+}
+
+pub(super) fn owner(token: u64) -> Option<(AnyWindowHandle, WeakEntity<Quick>)> {
+    LIVE.with_borrow(|m| m.find(token)?.owner.clone())
+}
+
+#[cfg(feature = "operation-probe")]
+pub(crate) fn operation_panel(
+    window: AnyWindowHandle,
+    cx: &App,
+) -> Option<Entity<crate::operations::Panel>> {
+    let view = LIVE.with_borrow(|m| {
+        [&m.toolbar, &m.palette]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.owner.as_ref())
+            .find(|(handle, _)| *handle == window)?
+            .1
+            .upgrade()
+    })?;
+    view.read(cx).processing.clone()
+}
+
+pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
+    LIVE.with_borrow_mut(|m| {
+        if let Some(content) = m.find(token).map(|s| s.content)
+            && let Some(s) = m.slot(content)
+        {
+            s.expanded = expanded;
+        }
+    });
+    cx.spawn(async move |_| {
+        let Some((panel, bounds, key)) = LIVE.with_borrow(|m| {
+            let s = m.find(token)?;
+            (s.expanded == expanded).then_some((
+                s.panel.clone()?,
+                s.bounds,
+                matches!(s.content, Content::Palette(_)),
+            ))
+        }) else {
+            return;
+        };
+        let frame = if expanded {
+            floating((560., 660.), bounds).unwrap_or(bounds)
+        } else {
+            bounds
+        };
+        panel.input_panel(key || expanded);
+        panel.place(frame);
+        panel.show(true, 1., false, key || expanded);
+    })
+    .detach();
+}
+
+pub(crate) fn ready(token: u64, w: &Window, cx: &mut App) -> bool {
+    let Some(content) = LIVE.with_borrow(|m| m.find(token).map(|s| s.content)) else {
+        return false;
+    };
+    let Some(panel) = Panel::attach(
+        w,
+        if matches!(content, Content::Menu(_)) {
+            99
+        } else {
+            98
+        },
+    ) else {
+        return false;
+    };
+    LIVE.with_borrow_mut(|m| {
+        if let Some(s) = m.slot(content) {
+            s.panel = Some(panel);
+        }
+    });
+    // Frame changes may synchronously re-enter AppKit. Defer until GPUI has
+    // released the window borrow, and verify ownership again before showing.
+    cx.spawn(async move |_| {
+        if let Some((panel, bounds)) = LIVE.with_borrow(|m| {
+            let s = m.find(token)?;
+            Some((s.panel.clone()?, s.bounds))
+        }) {
+            panel.place(bounds);
+            let key = matches!(content, Content::Palette(_));
+            panel.input_panel(key);
+            panel.show(true, 1., false, key);
+            if let Content::Palette(mode) = content {
+                if let Some(number) = window_number(&panel) {
+                    palette::ready(token, number, mode);
+                } else {
+                    palette::command(token, "close", "", "");
+                }
+            }
+        }
+    })
+    .detach();
+    true
+}
+
+pub(crate) fn closed(token: u64) {
+    let old = LIVE.with_borrow_mut(|m| {
+        let content = m.find(token)?.content;
+        m.slot(content).take()
+    });
+    if let Some(content @ (Content::Palette(_) | Content::Progress)) =
+        old.as_ref().map(|s| s.content)
+    {
+        close_menu();
+        andthen_application::workspace::jobs::task(async move {
+            use bubbles::surface;
+            match content {
+                Content::Progress => surface::progress_event(token, "close"),
+                _ => surface::panel_event(token, "close", ""),
+            };
+            Ok(())
+        });
+    }
+    if let Some(Surface {
+        content: Content::Toolbar(frame),
+        ..
+    }) = old
+    {
+        close_menu();
+        bubbles::command(frame, "close");
+    }
+}
+
+pub(crate) fn area(anchor: Rect) -> Option<Rect> {
+    platform::input_area(Pt::new(
+        anchor.right() - anchor.width.min(0.5),
+        anchor.y + anchor.height * 0.5,
+    ))
+}
+pub(super) fn floating(size: (f64, f64), anchor: Rect) -> Option<Rect> {
+    let area = area(anchor)?;
+    Some(andthen_input_panel(
+        size.0,
+        size.1,
+        anchor,
+        area,
+        Metrics {
+            chrome: 60.,
+            row_height: 34.,
+        },
+        true,
+        false,
+    ))
+}
+fn mouse() -> Rect {
+    let p = platform::pin_panel::mouse();
+    Rect::new(p.x, p.y, 0., 0.)
+}
+
+pub(crate) fn present(frame: u64, anchor: Rect) -> bool {
+    let Some(data) = ClipboardFrame::get(frame) else {
+        return false;
+    };
+    let Some(view) = bubbles::describe(frame, crate::english()) else {
+        return false;
+    };
+    let kind = if data.image.is_some() {
+        "image"
+    } else if data.files.is_empty() {
+        "text"
+    } else {
+        "files"
+    };
+    let snapshot = State {
+        mode: if view.special { "special" } else { "selection" }.into(),
+        preview: Some(Preview {
+            id: frame.to_string(),
+            frame: Some(frame),
+            can_disable: view.disable,
+            kind: kind.into(),
+            video: platform::clipboard::movie(&data.files),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let Some(bounds) = floating((view.width + 32., 44.), anchor) else {
+        return false;
+    };
+    close_menu();
+    let existing = LIVE.with_borrow_mut(|m| {
+        let s = m
+            .toolbar
+            .as_mut()
+            .filter(|s| matches!(s.content,Content::Toolbar(id) if id==frame))?;
+        s.bounds = bounds;
+        Some(s.panel.clone().filter(|_| !s.expanded))
+    });
+    if let Some(panel) = existing {
+        if let Some(panel) = panel {
+            panel.place(bounds);
+        }
+        return true;
+    }
+    mount(Content::Toolbar(frame), bounds, snapshot).is_some()
+}
+
+#[cfg(feature = "editor-probe")]
+pub(crate) async fn exercise_tooltip(cx: &gpui::AsyncApp) {
+    use crate::capture::host::interaction::until;
+    let area = platform::pin_panel::screens()[0].area();
+    let selection = || State {
+        mode: "selection".into(),
+        preview: Some(Preview {
+            kind: "text".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let id = mount(
+        Content::Toolbar(u64::MAX),
+        Rect::new(area.x + 6., area.y, 260., 44.),
+        selection(),
+    )
+    .unwrap();
+    let info = |token| {
+        cx.update(|cx| {
+            overlay::probe_window(token)?
+                .update(cx, |_, w, _| {
+                    (w.bounds(), w.viewport_size(), w.is_window_active())
+                })
+                .ok()
+        })
+    };
+    until(cx, "selection toolbar", || {
+        info(id).is_some_and(|(_, size, _)| size.height == px(44.))
+    })
+    .await;
+    let handle = overlay::probe_window(id).unwrap();
+    let tip = || overlay::probe_tooltip(handle.window_id());
+    let dispatch = |input| {
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, w, cx| w.dispatch_event(input, cx))
+                .unwrap();
+        })
+    };
+    let enter = |x| {
+        dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(x), px(22.)),
+            ..Default::default()
+        }))
+    };
+    until(cx, "hover copy", || {
+        enter(22.);
+        tip().is_some()
+    })
+    .await;
+    dispatch(PlatformInput::MouseExited(MouseExitEvent {
+        position: point(px(22.), px(-1.)),
+        ..Default::default()
+    }));
+    assert!(tip().is_none());
+    enter(22.);
+    enter(54.);
+    until(cx, "external pin tooltip", || {
+        // Streaming results or recording progress must not restart the delay.
+        overlay::update(id, overlay::Frame::Input(Update::state(selection())));
+        tip()
+            .and_then(info)
+            .is_some_and(|(_, size, _)| size.height == px(28.))
+    })
+    .await;
+    let token = tip().unwrap();
+    let (bubble, _, active) = info(token).unwrap();
+    let (bar, _, _) = info(id).unwrap();
+    assert!(!active && bubble.bottom() <= bar.top());
+    // Remove the button without moving the pointer.
+    overlay::update(id, overlay::Frame::Input(Update::state(State::default())));
+    until(cx, "retire tooltip with its button", || {
+        tip().is_none() && info(token).is_none()
+    })
+    .await;
+    overlay::update(id, overlay::Frame::Input(Update::state(selection())));
+    until(cx, "replacement toolbar tooltip", || {
+        enter(22.);
+        tip().and_then(info).is_some()
+    })
+    .await;
+    let token = tip().unwrap();
+    overlay::close(id);
+    until(cx, "close selection and tooltip", || {
+        tip().is_none() && info(token).is_none() && info(id).is_none()
+    })
+    .await;
+}
+
+pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
+    let Some(content) = LIVE.with_borrow(|m| m.find(token).map(|s| s.content)) else {
+        return;
+    };
+    let frame = match content {
+        Content::Hint(generation) => {
+            if op == "peek" {
+                cancel_hint();
+                bubbles::open_hint(generation);
+            }
+            return;
+        }
+        Content::Progress => {
+            palette::progress_command(token, op);
+            return;
+        }
+        Content::Palette(_) => token,
+        Content::Toolbar(frame) | Content::Menu(frame) => frame,
+    };
+    if matches!(content, Content::Menu(_)) && crate::recognition::owns(frame) {
+        close_menu();
+        crate::recognition::command(frame, op, id, value);
+        return;
+    }
+    if op == "manage" {
+        if matches!(content, Content::Menu(_)) {
+            close_menu();
+        }
+        if LIVE.with_borrow(|m| m.palette.as_ref().is_some_and(|s| s.id == frame)) {
+            palette::command(frame, "close", "", "");
+        } else {
+            bubbles::command(frame, "close");
+        }
+        crate::platform::manage_follow_ups();
+        return;
+    }
+    if op == "menu" {
+        open_menu(frame, id, value);
+        return;
+    }
+    if LIVE.with_borrow(|m| m.palette.as_ref().is_some_and(|s| s.id == frame)) {
+        if matches!(content, Content::Menu(_)) {
+            close_menu();
+        }
+        palette::command(frame, op, id, value);
+        return;
+    }
+    if op == "close" || id == frame.to_string() {
+        bubbles::command(frame, op);
+    }
+}
+
+/// A matching native window must not be mistaken for an outside click.
+/// Escape closes a nested menu before dismissing its parent.
+pub(crate) fn andthen_input_pointer(number: i64) -> bool {
+    if number < 0 {
+        return close_menu();
+    }
+    let hit = LIVE.with_borrow(|m| {
+        let owns = |s: &Option<Surface>| {
+            s.as_ref().and_then(|s| window_number(s.panel.as_ref()?)) == Some(number)
+        };
+        (
+            owns(&m.menu),
+            owns(&m.toolbar),
+            owns(&m.hint),
+            owns(&m.palette) || owns(&m.progress),
+        )
+    });
+    if !hit.0 {
+        close_menu();
+    }
+    hit.0 || hit.1 || hit.2 || hit.3
+}
+
+pub(crate) fn hint(
+    generation: i64,
+    kind: i32,
+    reserved: Rect,
+) -> Option<async_channel::Sender<Vec<u8>>> {
+    cancel_hint();
+    let screen = area(mouse())?;
+    let area = Rect::new(
+        screen.x + 16.,
+        screen.y + 16.,
+        screen.width - 32.,
+        screen.height - 32.,
+    );
+    let mut frame = Rect::new(area.right() - 48., area.y, 48., 48.);
+    if reserved.width > 0. && frame.intersection(reserved).is_some() {
+        frame.y = reserved.top() + 10.;
+    }
+    let kind = match kind {
+        1 => "image",
+        3 => "files",
+        _ => "text",
+    };
+    let snapshot = State {
+        mode: "hint".into(),
+        kind: kind.into(),
+        ..Default::default()
+    };
+    let id = mount(
+        Content::Hint(generation),
+        andthen_input_fit(frame, area),
+        snapshot,
+    )?;
+    let scheduled = andthen_application::workspace::jobs::task(async move {
+        platform::input_delay(Duration::from_secs(5)).await;
+        let old = LIVE.with_borrow_mut(|m| m.hint.take_if(|s| s.id == id));
+        hide(old);
+        Ok(())
+    });
+    if !scheduled {
+        cancel_hint();
+        return None;
+    }
+    if kind != "image" {
+        return None;
+    }
+    let (tx, rx) = async_channel::bounded(1);
+    andthen_application::workspace::jobs::task(async move {
+        if let Ok(image) = rx.recv().await
+            && LIVE.with_borrow(|m| m.hint.as_ref().is_some_and(|s| s.id == id))
+        {
+            overlay::update(id, overlay::Frame::Input(Update::Thumbnail(image)));
+        }
+        Ok(())
+    });
+    Some(tx)
+}
+
+pub(crate) fn thumbnail(frame: u64, pixels: Vec<u8>) {
+    if let Some(token) = LIVE.with_borrow(|m| {
+        m.toolbar
+            .as_ref()
+            .filter(|s| matches!(s.content,Content::Toolbar(id) if id==frame))
+            .map(|s| s.id)
+    }) {
+        overlay::update(token, overlay::Frame::Input(Update::Thumbnail(pixels)));
+    }
+}
+
+pub(crate) fn open_menu(frame: u64, id: &str, value: &str) {
+    let Ok(n) = id.parse::<usize>() else {
+        return;
+    };
+    let size = if n == 0 {
+        (340., 216.)
+    } else {
+        (272., 14. + 32. * n.min(13) as f64)
+    };
+    if let Some(bounds) = floating(size, mouse()) {
+        let snapshot = State {
+            mode: "menu".into(),
+            menu: value.into(),
+            ..Default::default()
+        };
+        mount(Content::Menu(frame), bounds, snapshot);
+    }
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn close_for(frame: u64) -> bool {
+    LIVE.with_borrow(|m| {
+        m.menu
+            .as_ref()
+            .is_some_and(|w| matches!(w.content,Content::Menu(owner) if owner==frame))
+    }) && close_menu()
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn menu_hit(frame: u64, number: isize) -> bool {
+    LIVE.with_borrow(|m| {
+        m.menu.as_ref().is_some_and(|w| {
+            matches!(w.content,Content::Menu(owner) if owner==frame)
+                && w.panel
+                    .as_ref()
+                    .and_then(Panel::screen_id)
+                    .is_some_and(|n| n as isize == number)
+        })
+    })
+}

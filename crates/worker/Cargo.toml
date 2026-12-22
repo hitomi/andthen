@@ -1,0 +1,23 @@
+[package]
+name = "andthen-worker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Embeds QuickJS-NG. Do not enable module loaders or native extensions.
+rquickjs = "=0.15.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[dev-dependencies]
+andthen-application = { path = "../application" }
+andthen-storage = { path = "../storage" }
+uuid = { version = "1", features = ["v4"] }

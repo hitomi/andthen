@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/application", "crates/core", "crates/desktop", "crates/worker", "crates/storage"]
+resolver = "3"
+
+[profile.release]
+strip = true
+
+# Keep the native JS engine within the same execution deadline in debug builds.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2

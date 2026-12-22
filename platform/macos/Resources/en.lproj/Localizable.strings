@@ -1,0 +1,28 @@
+/* ImageCodec */
+"图像过大，请缩小选区或画布尺寸。" = "Image too large. Reduce the selection or canvas size.";
+
+/* ImageCodec, NativeCamera */
+"无法读取或生成图像，请检查原件。" = "Can’t read or create the image. Check the original.";
+
+/* NativeCamera */
+"无法及时截取当前屏幕，请重试。" = "Could not capture the screen in time. Try again.";
+"原窗口已关闭或不可用，请重新选择。" = "Original window closed or unavailable. Select another.";
+"显示器暂不可用或布局已改变，请重新取景。" = "Display unavailable or layout changed. Select the area again.";
+
+/* RecordingOutput */
+"目标显示器已断开或显示参数已变化。" = "Display disconnected or its settings changed.";
+"窗口已移出原录制范围。" = "The window moved outside the recording area.";
+"请在一块屏幕内选择至少 16 × 16 点的区域。" = "Select at least 16 × 16 pt on a single display.";
+"未获麦克风权限，已关闭麦克风，仍可使用系统声音或静音录制。" = "Microphone access denied. You can still record system audio or mute all sound.";
+"窗口已关闭、最小化或无法访问。" = "Window closed, minimized, or inaccessible.";
+"无法写入录屏目录，请在「设置 → 截取」中选择可用目录。" = "Can’t write recordings here. Choose a folder in Settings → Capture.";
+"无法完成录制，请检查磁盘空间和屏幕录制权限。" = "Recording failed. Check free space and Screen Recording permission.";
+"无法确认录屏中应包含的窗口，请重新选择录制范围。" = "Couldn’t verify which windows to include. Select the recording area again.";
+
+/* ScreenFeed */
+"显示器" = "Display";
+"窗口" = "Window";
+"区域" = "Region";
+
+/* VisionDevice */
+"当前 OCR 模式不再支持所选语言，请在「设置」的「高级」面板检查识别模式。" = "This OCR mode no longer supports the selected language. Check Settings → Advanced.";

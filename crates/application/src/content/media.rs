@@ -1,0 +1,251 @@
+//! The raster and its exclusions travel together. Original layers are only
+//! resolved by the editor. Recognition and sharing use the visible composite.
+use super::*;
+mod editor;
+pub use editor::{Edit, EditorPort};
+
+pub(crate) fn checked_seal(
+    pixels: &[u8],
+    markup: Option<&[u8]>,
+) -> Result<Option<Arc<[u8]>>, Error> {
+    if pixels.len() > 64 * 1024 * 1024 || markup.is_some_and(|m| m.len() > 16 * 1024 * 1024) {
+        return Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)));
+    }
+    let decoded = crate::local::decode(pixels).map_err(|_| Error::Invalid)?;
+    markup
+        .map(|m| {
+            crate::markup::flattened(m, decoded.width(), decoded.height())
+                .map(Arc::from)
+                .ok_or(Error::Denied)
+        })
+        .transpose()
+}
+
+#[derive(Clone)]
+pub struct Rendered {
+    pub reference: ContentRef,
+    pub pixels: Arc<[u8]>,
+    pub markup: Option<Arc<[u8]>>,
+    pub ocr: Option<String>,
+}
+
+impl Reader {
+    /// Run off the event loop. An offline volume cannot substitute a preview.
+    pub fn rendered(&self, selection: &Selection) -> Result<Rendered, Error> {
+        self.check()?;
+        if !self.content.owns(selection) {
+            return Err(Error::Retired);
+        }
+        self.frozen_render(selection)
+    }
+    pub(crate) fn frozen_render(&self, selection: &Selection) -> Result<Rendered, Error> {
+        self.check()?;
+        let item = selection.single().ok_or(Error::Invalid)?;
+        self.content.check(&self.live, selection)?;
+        let frame = rendered(&self.live, item)?;
+        self.content.check(&self.live, selection)?;
+        self.check()?;
+        Ok(frame)
+    }
+
+    pub fn temporary_image(
+        &self,
+        pixels: Arc<[u8]>,
+        markup: Option<Arc<[u8]>>,
+        origin: Origin,
+    ) -> Result<Selection, Error> {
+        self.check()?;
+        let reference = ContentRef::session(Uuid::new_v4())?;
+        let seal = checked_seal(&pixels, markup.as_deref())?.filter(|m| !m.is_empty());
+        let image = Revision::session_image(reference, origin, pixels, seal)?;
+        self.content.accept(Selection::one(image))
+    }
+}
+
+impl Tasks {
+    pub(crate) fn published_render(
+        &self,
+        publication: &crate::images::publication::Publication,
+    ) -> Result<Selection, Error> {
+        self.check_open()?;
+        if self.live.get().ok_or(Error::Retired)?.generation() != publication.generation {
+            return Err(Error::Retired);
+        }
+        let selection = publication.selection();
+        let item = selection.single().ok_or(Error::Invalid)?;
+        if item.kind() != Kind::Image
+            || item.reference().id().to_string().to_uppercase() != publication.record.id
+        {
+            return Err(Error::Invalid);
+        }
+        self.content.certified(item.clone())
+    }
+    /// Resolve the current definition on the foreground thread. The
+    /// admission, rather than the view, travels with the background work.
+    pub(crate) fn admit_media(
+        &self,
+        intent: Uuid,
+        operation: Builtin,
+        input: &Selection,
+        caps: &Capabilities,
+    ) -> Result<Admission, Error> {
+        let choice = self
+            .available(input, caps)
+            .into_iter()
+            .find(|c| c.offer.id == OperationId::Builtin(operation))
+            .ok_or(Error::Stale)?;
+        if !matches!(
+            choice.definition.implementation,
+            catalog::Implementation::Interactive(_)
+        ) {
+            return Err(Error::Invalid);
+        }
+        match self.submit(intent, &choice, input.clone(), HashMap::new(), caps)? {
+            Submission::Interactive(admission) => Ok(admission),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+impl Admission {
+    pub(crate) fn derivation(&self) -> Option<andthen_storage::content::Derivation> {
+        (self.selection().retention() == Retention::Library).then(|| {
+            andthen_storage::content::Derivation {
+                key: Uuid::new_v4(),
+                execution: self.id().uuid(),
+                operation: self.operation().id().key(),
+                definition: self.operation().revision(),
+                inputs: self.selection().clone(),
+            }
+        })
+    }
+}
+
+/// An interactive operation owns a single terminal receipt. Dropping a
+/// debounce task or closing a window retires an unsubmitted result as well.
+pub(crate) struct Request {
+    owner: std::rc::Rc<Tasks>,
+    admission: Option<Admission>,
+}
+impl Request {
+    pub(crate) fn start(
+        owner: std::rc::Rc<Tasks>,
+        action: Builtin,
+        input: &Selection,
+        caps: &Capabilities,
+    ) -> Result<Self, Error> {
+        let admission = owner.admit_media(Uuid::new_v4(), action, input, caps)?;
+        Ok(Self {
+            owner,
+            admission: Some(admission),
+        })
+    }
+    pub(crate) fn selection(&self) -> &Selection {
+        self.authorization().selection()
+    }
+    pub(crate) fn derivation(&self) -> Option<andthen_storage::content::Derivation> {
+        self.authorization().derivation()
+    }
+    fn authorization(&self) -> &Admission {
+        self.admission.as_ref().expect("open media operation")
+    }
+    pub(crate) fn published(
+        self,
+        result: &crate::images::publication::Publication,
+    ) -> Result<Selection, Error> {
+        if let Some(derivation) = result.record.derivation.as_ref()
+            && derivation.execution != self.authorization().id().uuid()
+        {
+            return Err(Error::Stale);
+        }
+        let image = self.owner.published_render(result)?;
+        self.settle(|admission| admission.finish_image(image))
+    }
+    pub(crate) fn preview(self, pixels: Arc<[u8]>) -> Result<Selection, Error> {
+        self.settle(|admission| admission.publish_image(pixels, None))
+    }
+    fn settle(mut self, receipt: impl FnOnce(Admission) -> Completion) -> Result<Selection, Error> {
+        let admission = self.admission.take().ok_or(Error::Stale)?;
+        let id = admission.id();
+        let state = self.owner.finish(receipt(admission));
+        self.owner.release(id);
+        match state? {
+            State::Complete(output) => Ok(output.select(&[0])?),
+            State::Failed(error) => Err(error),
+            _ => Err(Error::Stale),
+        }
+    }
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Some(admission) = self.admission.take() {
+            let id = admission.id();
+            self.owner.cancel(id);
+            let _ = self.owner.finish(admission.fail(Error::Stale));
+            self.owner.release(id);
+        }
+    }
+}
+
+pub(crate) fn rendered(live: &Live, item: &Selected) -> Result<Rendered, Error> {
+    if item.representation() != Representation::RenderedImage {
+        return Err(Error::Invalid);
+    }
+    let reference = item.reference();
+    if item.retention() == Retention::Session {
+        let frame = item.session_image().ok_or(Error::Missing)?;
+        return Ok(Rendered {
+            reference,
+            pixels: frame.pixels.clone(),
+            markup: frame.markup.clone(),
+            ocr: None,
+        });
+    }
+    let digest = &item.asset().ok_or(Error::Invalid)?.digest;
+    let frame = live
+        .read(|db, reserved| {
+            db.validate_input(item)?;
+            let revision = db
+                .read_revision(reference)?
+                .ok_or(andthen_storage::VOLUME_STALE)?;
+            let mut ocr = None;
+            if revision.current {
+                let id = reference.id().to_string().to_uppercase();
+                db.browse(&[id], false, |_, row| {
+                    #[derive(serde::Deserialize)]
+                    struct Body {
+                        #[serde(rename = "imageID")]
+                        digest: String,
+                        version: u64,
+                        ocr: Option<String>,
+                    }
+                    let body: Body = serde_json::from_slice(row.body)
+                        .map_err(|_| andthen_storage::VOLUME_STALE)?;
+                    if Some(body.version) != reference.version()
+                        || body.digest != *digest
+                        || revision.markup.as_deref() != row.markup
+                    {
+                        return Err(andthen_storage::VOLUME_STALE);
+                    }
+                    ocr = body.ocr;
+                    Ok(())
+                })?;
+            }
+            let bytes = db.original_for_paste(live.root(), digest, reserved)?;
+            Ok(bytes.map(|bytes| Rendered {
+                reference,
+                pixels: bytes.into(),
+                markup: revision.markup.map(Into::into),
+                ocr,
+            }))
+        })
+        .map_err(|e| {
+            if e == andthen_storage::VOLUME_STALE {
+                Error::Stale
+            } else {
+                Error::Storage(e)
+            }
+        })?
+        .ok_or(Error::Missing)?;
+    Ok(frame)
+}

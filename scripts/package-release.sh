@@ -14,7 +14,10 @@ info="$app/Contents/Info.plist"
 scripts="$(cd "$(dirname "$0")" && pwd)"
 tag="$("$scripts/release-version.sh" "$tag" "$info")"
 [[ "$(plutil -extract CFBundleIdentifier raw "$info")" == app.hitomi.AndThen ]]
-for arch in arm64 x86_64; do lipo "$app/Contents/MacOS/AndThen" -verify_arch "$arch"; done
+nested=(Helpers/andthen-worker)
+for part in MacOS/AndThen "${nested[@]}"; do
+    lipo "$app/Contents/$part" -verify_arch arm64 x86_64
+done
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/andthen-sign.XXXXXXXX")"
 keychain="$work/signing.keychain-db"
 cleanup() {
@@ -41,18 +44,24 @@ security import "$work/signing.p12" -k "$keychain" -P "$ANDTHEN_P12_PASSWORD" -T
 unset ANDTHEN_P12_PASSWORD
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 unset password
+for part in "${nested[@]}"; do
+    codesign --force --keychain "$keychain" --sign "$identity" --timestamp=none "$app/Contents/$part"
+done
 codesign --force --keychain "$keychain" --sign "$identity" --timestamp=none --identifier app.hitomi.AndThen "$app"
 security delete-keychain "$keychain"
-codesign --verify --strict --all-architectures "$app"
+codesign --verify --deep --strict --all-architectures "$app"
 
 archive="AndThen-$tag-macOS-universal.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$work/$archive"
 ditto -x -k "$work/$archive" "$work/check"
 unpacked="$work/check/AndThen.app"
-codesign --verify --strict --all-architectures "$unpacked"
+codesign --verify --deep --strict --all-architectures "$unpacked"
 for arch in arm64 x86_64; do
-    codesign -d --arch "$arch" --extract-certificates="$work/$arch-" "$unpacked"
-    cmp "$work/leaf.der" "$work/$arch-0"
+    for binary in "$unpacked" "$unpacked/Contents/${nested[0]}"; do
+        prefix="$work/$arch-$(basename "$binary")-"
+        codesign -d --arch "$arch" --extract-certificates="$prefix" "$binary"
+        cmp "$work/leaf.der" "${prefix}0"
+    done
 done
 mkdir "$dest"
 mv "$work/$archive" "$dest/"

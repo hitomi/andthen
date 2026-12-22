@@ -1,7 +1,9 @@
-# SwiftPM, Xcode and local application bundles
+# Cargo, macOS device builds and local app bundles
+/target/
 .build/
 .swiftpm/
 DerivedData/
+node_modules/
 xcuserdata/
 *.xcuserstate
 dist/
@@ -45,7 +47,5 @@ dist/
 *.log
 *.zip
 
-# Local design notes and prototypes
+# Local design and acceptance materials
 /docs/
-/Web/
-node_modules/

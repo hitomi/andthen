@@ -1,0 +1,4 @@
+module CAndThenDesktop [system] {
+    header "include/AndThenDesktop.h"
+    export *
+}

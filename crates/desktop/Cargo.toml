@@ -1,0 +1,73 @@
+[package]
+name = "andthen-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+andthen-application = { path = "../application" }
+andthen-core = { path = "../core" }
+gpui = "=0.3.0"
+gpui-component = "=1.0.0"
+gpui-kit-assets = { version = "=1.0.0", features = ["bundled"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+image = { version = "0.25", default-features = false, features = ["png","bmp","jpeg","gif","webp","tiff"] }
+async-channel = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+raw-window-handle = "0.6"
+uuid = "1"
+sha2 = "0.11"
+zeroize = "1"
+jiff = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+core-foundation = "0.10"
+objc2 = "0.6"
+objc2-user-notifications = {version="0.3", default-features=false, features=["UNUserNotificationCenter","UNNotificationContent","UNNotificationRequest","UNNotificationTrigger","block2"]}
+objc2-uniform-type-identifiers = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["objc2-uniform-type-identifiers", "block2", "NSEvent", "NSCursor", "NSColor", "NSColorSpace", "NSImage", "NSGraphicsContext", "NSBitmapImageRep", "NSImageRep", "objc2-core-graphics", "NSAlert", "NSButton", "NSControl", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSWorkspace", "NSRunningApplication","libc", "NSFont", "NSFontDescriptor", "NSMenu", "NSMenuItem", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSCell"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFNumber", "CFAttributedString", "CFCGTypes", "CFDictionary", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGColor", "CGAffineTransform", "CGDirectDisplay", "CGGeometry"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont", "CTLine", "CTStringAttributes", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSUserDefaults", "NSAttributedString", "NSGeometry", "NSString", "NSURL", "NSDate", "NSDateFormatter", "NSCalendar", "NSFormatter", "NSBundle", "NSData", "NSFileManager", "NSPathUtilities", "NSRunLoop", "NSTimer", "NSNotification", "NSOperation", "NSDictionary", "block2"] }
+security-framework = "3.7"
+security-framework-sys = "2.17"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-capture = "=1.5.0"
+windows = { version = "0.61.3", features = ["Win32_UI_Accessibility", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_System_Performance", "Devices_Enumeration", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Com", "Win32_System_WinRT_Direct3D11", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Graphics_DirectX_Direct3D11", "Media_Core", "Media_Playback", "Media_Ocr", "Graphics_Imaging", "Globalization", "Foundation_Collections", "Storage_Streams"] }
+rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemServices", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Globalization", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Ole", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[features]
+editor-probe = []
+operation-probe = []
+mac-adapter = []
+
+[[bin]]
+name = "andthen-mac"
+path = "src/bin/macos.rs"
+required-features = ["mac-adapter"]
+test = false
+bench = false
+
+# Opt in explicitly from a logged-in graphical session. GPUI's native event
+# loop needs main(), so this target does not use Rust's threaded test harness.
+[[test]]
+name = "editor_interaction"
+harness = false
+required-features = ["editor-probe"]
+
+[[test]]
+name = "operation_interaction"
+harness = false
+required-features = ["operation-probe"]
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }

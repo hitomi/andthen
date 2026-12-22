@@ -1,0 +1,537 @@
+//! Reserve immutable inputs separately from computation. For cross-volume
+//! work, stage just the approved result bytes and the durable input edges.
+use super::*;
+use crate::{CANCELLED, live::Live, media::hex};
+use andthen_core::content::{FileRef, access::Purpose};
+use sha2::{Digest, Sha256};
+
+pub(super) fn file_bytes(files: &[FileRef]) -> Result<Vec<u8>> {
+    let paths = files.iter().map(|file| &file.path).collect::<Vec<_>>();
+    serde_json::to_vec(&(paths, files::witnesses(files)?)).map_err(|_| INVALID_ARGUMENT)
+}
+fn decode_files(bytes: &[u8]) -> Result<Vec<FileRef>> {
+    let (paths, witnesses): (Vec<Json>, Vec<u8>) =
+        serde_json::from_slice(bytes).map_err(|_| VOLUME_STALE)?;
+    files::decode(&paths, &witnesses)
+}
+
+impl Catalog<'_> {
+    pub fn pending_image_digests(&self) -> Result<Vec<String>> {
+        let mut digests = vec![];
+        self.0.query(c"SELECT kind,body FROM staged_outputs JOIN commits USING(publication)
+            WHERE kind IN ('image','rendered') AND state='pending' AND instance=(SELECT value FROM properties WHERE name='instance')",&[],|row|{
+            let digest=if row.bytes(0)?==b"image"{string(row,1)?}else{hex(&Sha256::digest(row.bytes(1)?))};
+            digests.push(digest);
+            Ok(())
+        })?;
+        Ok(digests)
+    }
+}
+
+/// Metadata safe for the recovery list. In particular, clipboard source
+/// metadata is retained in the job but never exposed as an action name.
+pub struct PendingPublication {
+    pub key: Uuid,
+    pub history: bool,
+    pub count: i64,
+    pub needs_grant: bool,
+}
+
+impl Live {
+    pub fn reserve_publication(&self, plan: &Publication<'_>) -> Result<()> {
+        self.authorize_batch(plan, false, || true)
+    }
+
+    pub fn authorize_batch(
+        &self,
+        plan: &Publication<'_>,
+        retry: bool,
+        allowed: impl Fn() -> bool,
+    ) -> Result<()> {
+        plan.validate()?;
+        if plan.grant.purpose() == Purpose::Ai {
+            return Err(INVALID_ARGUMENT);
+        }
+        self.stage_publication(plan, &plan.fingerprint()?, retry, allowed)
+            .map(|_| ())
+    }
+    pub(super) fn stage_publication(
+        &self,
+        plan: &Publication<'_>,
+        hash: &[u8],
+        retry: bool,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Option<Receipt>> {
+        self.write(|catalog|{
+            self.check()?;
+            let db=catalog.0;
+            db.transaction(||{
+                let publication=key(plan.key);
+                if db.scalar(c"SELECT EXISTS(SELECT 1 FROM commits WHERE publication=? AND state='committed')",&[Text(&publication)])?==1 {
+                    return catalog.reserve(plan.key,"publication",hash,plan.outputs.len())
+                }
+                if !allowed(){return Err(CANCELLED)}
+                if retry {catalog.reauthorize(plan.key,Some(hash))?}
+                if let Some(receipt)=catalog.reserve(plan.key,"publication",hash,plan.outputs.len())? {return Ok(Some(receipt))}
+                for (index,item) in plan.persistent_inputs(){
+                    catalog.validate_frozen_input(item)?;
+                    let r=item.reference();
+                    let range=item.range();
+                    let event=item.event().map(key);
+                    db.run(c"INSERT INTO commit_dependencies(publication,position,item,version,occurrence,role,representation,start,end,member)
+                      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(publication,position) DO NOTHING",
+                      &[Text(&publication),Integer(index as i64),Text(&key(r.id())),Integer(r.version().ok_or(INVALID_ARGUMENT)? as i64),
+                      event.as_deref().map_or(Null,Text),Text(&code(json!(item.role()))?),Text(&code(json!(item.representation()))?),
+                      range.as_ref().map_or(Null,|r|Integer(r.start as i64)),range.map_or(Null,|r|Integer(r.end as i64)),
+                      item.member().map_or(Null,|m|Integer(m as i64))])?;
+                }
+                if plan.outputs.iter().any(|o|matches!(o,Output::Rendered{..})){
+                    catalog.stage_outputs(plan,&publication)?;
+                }
+                Ok(None)
+            })
+        })
+    }
+    /// Only active work of this library. Snapshot materials have separate
+    /// lifetime and cannot take part in automatic recovery.
+    pub fn pending_publications(&self) -> Result<Vec<Uuid>> {
+        Ok(self
+            .pending_batches()?
+            .into_iter()
+            .map(|batch| batch.key)
+            .collect())
+    }
+    pub fn pending_batches(&self) -> Result<Vec<PendingPublication>> {
+        self.read(|catalog, _| {
+            self.check()?;
+            let mut batches = Vec::new();
+            let mut epoch = None;
+            catalog.0.query(
+                c"SELECT publication,purpose='history',count,epoch
+                  FROM publish_jobs JOIN commits USING(publication)
+                  WHERE instance=(SELECT value FROM properties WHERE name='instance')
+                    AND state='pending' ORDER BY stamp,publication",
+                &[],
+                |row| {
+                    let current = epoch.get_or_insert_with(|| authority::epoch(catalog.0).ok());
+                    batches.push(PendingPublication {
+                        key: parse_uuid(row.bytes(0)?)?,
+                        history: row.integer(1) != 0,
+                        count: row.integer(2),
+                        needs_grant: *current != Some(row.integer(3)),
+                    });
+                    Ok(())
+                },
+            )?;
+            Ok(batches)
+        })
+    }
+
+    /// A user grant is valid only for this open library and this staged
+    /// batch. Check the live write generation after acquiring the writer.
+    pub fn authorize_recovery(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Receipt> {
+        self.write(|catalog| {
+            self.check()?;
+            catalog.0.transaction(|| {
+                if generation != self.generation()
+                    || !allowed()
+                    || catalog.0.scalar(
+                        c"SELECT NOT EXISTS(SELECT 1 FROM publish_jobs WHERE publication=?)",
+                        &[Text(&key(id))],
+                    )? != 0
+                {
+                    return Err(VOLUME_STALE);
+                }
+                catalog.reauthorize(id, None)
+            })
+        })?;
+        self.resume_publication(id, || !allowed())
+    }
+
+    pub fn recover_publications(&self) -> Result<Vec<(Uuid, i32)>> {
+        let mut issues = vec![];
+        for id in self.pending_publications()? {
+            if let Err(e) = self.resume_publication(id, || false) {
+                issues.push((id, e))
+            }
+        }
+        Ok(issues)
+    }
+    pub fn resume_publication(&self, id: Uuid, cancelled: impl Fn() -> bool) -> Result<Receipt> {
+        let publication = key(id);
+        if let Some(receipt) = self.receipt(id)? {
+            return Ok(receipt);
+        }
+        self.publish(|repo|{
+            let catalog=repo.catalog();
+            if let Some(receipt)=catalog.read_receipt(id)? {return Ok(receipt);}
+            let db=catalog.0;
+            let job=catalog.job(&publication)?;
+            let mut digests=std::collections::HashSet::new();
+            for (position,kind) in job.kinds.iter().enumerate(){
+                if cancelled(){return Err(CANCELLED)}
+                if kind!="rendered" && kind!="image"{ continue }
+                let row=catalog.staged(&publication,position)?;
+                let digest=if kind=="image" {
+                    std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?.to_owned()
+                } else {hex(&Sha256::digest(&row.body))};
+                if !digests.insert(digest.clone())||repo.original_available(&digest)?{continue}
+                if kind=="image" || db.scalar(c"SELECT EXISTS(SELECT 1 FROM locations WHERE digest=?1) OR EXISTS(SELECT 1 FROM operations WHERE digest=?1)", &[Text(&digest)])?!=0 {
+                    return Err(crate::media::operations::OFFLINE)
+                }
+                authority::check(db,&publication)?;
+                repo.db.put_image(&repo.root,&row.body,repo.target,job.time)?;
+            }
+            db.transaction(||{
+                if cancelled(){return Err(CANCELLED)}
+                let job=catalog.job(&publication)?;
+                for digest in digests{
+                    if !repo.original_available(&digest)?{return Err(VOLUME_STALE)}
+                }
+                if db.scalar(c"SELECT purpose='history' FROM commits WHERE publication=?",&[Text(&publication)])?!=0{
+                    let rows=job.kinds.iter().enumerate().map(|(index,kind)|{
+                        let row=catalog.staged(&publication,index)?;
+                        let files=if kind=="files"{decode_files(&row.body)?}else{vec![]};
+                        Ok((row,files))
+                    }).collect::<Result<Vec<_>>>()?;
+                    let members=job.kinds.iter().zip(&rows).map(|(kind,(row,files))|{
+                        let (material,rich,markup)=match kind.as_str(){
+                            "text"=>(Material::Text(std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?),row.seal.as_deref(),None),
+                            "rendered"=>(Material::Image(&row.body),None,row.seal.as_deref()),
+                            "files"=>(Material::Files(files),None,None),
+                            _=>return Err(VOLUME_STALE)
+                        };
+                        Ok(HistoryMember{material,rich,markup})
+                    }).collect::<Result<Vec<_>>>()?;
+                    return repo.commit_history(history::Observation::new(id,job.time),&job.operation,&members).map(|saved|saved.receipt)
+                }
+                let execution=key(job.execution);
+                catalog.reserve_execution(job.execution,id,&job.operation,job.definition,job.time,&job.hash)?;
+                db.run(c"UPDATE executions SET frame_seconds=(SELECT frame_seconds FROM publish_jobs WHERE publication=?)
+                    WHERE id=?",&[Text(&publication),Text(&execution)])?;
+                db.run(c"INSERT INTO inputs SELECT ?,position,item,version,occurrence,role,representation,start,end,member
+                    FROM commit_dependencies WHERE publication=?",&[Text(&execution),Text(&publication)])?;
+                let mut outputs=vec![];
+                for (position,kind) in job.kinds.iter().enumerate(){
+                    let row=catalog.staged(&publication,position)?;
+                    let id=row.id;
+                    let seal=row.seal.as_deref();
+                    let files;
+                    let output=match kind.as_str(){
+                        "text"=>Output::Text{id,text:std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?},
+                        "files"=>{files=decode_files(&row.body)?; Output::Files{id,files:&files}},
+                        "video"=>{files=decode_files(&row.body)?; Output::Video{id,file:files.first().ok_or(VOLUME_STALE)?}},
+                        "rendered"=>Output::Rendered{id,bytes:&row.body,seal},
+                        "image"=>{
+                            let digest=std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?;
+                            let pixels=repo.original(digest)?.ok_or(VOLUME_STALE)?;
+                            outputs.push(catalog.publish_output(&execution,position,&[],Output::Rendered{id,bytes:&pixels,seal},job.time)?);
+                            continue
+                        }
+                        _=>return Err(VOLUME_STALE)
+                    };
+                    outputs.push(catalog.publish_output(&execution,position,&[],output,job.time)?);
+                }
+                if cancelled(){return Err(CANCELLED)}
+                catalog.complete(id,outputs,None)
+            })
+        })
+    }
+}
+
+struct Job {
+    execution: Uuid,
+    operation: String,
+    definition: u64,
+    time: f64,
+    hash: Vec<u8>,
+    kinds: Vec<String>,
+}
+struct Staged {
+    id: Uuid,
+    body: Vec<u8>,
+    seal: Option<Vec<u8>>,
+}
+impl Catalog<'_> {
+    pub(super) fn stage_history(
+        &self,
+        publication: &str,
+        time: f64,
+        metadata: &str,
+        members: &[HistoryMember<'_>],
+        thumbnail: Option<&[u8]>,
+    ) -> Result<()> {
+        let db = self.0;
+        db.run(c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,thumbnail) VALUES(?1,?1,?2,'1',?3,?4)
+              ON CONFLICT(publication) DO NOTHING",&[Text(publication),Text(metadata),Real(time),thumbnail.map_or(Null,Blob)])?;
+        if db.changes() == 0 {
+            return Ok(());
+        }
+        for (index, member) in members.iter().enumerate() {
+            let bytes;
+            let (kind, body, seal) = match member.material {
+                Material::Text(text) => ("text", text.as_bytes(), member.rich),
+                Material::Image(pixels) => ("rendered", pixels, member.markup),
+                Material::Files(files) => {
+                    bytes = file_bytes(files)?;
+                    ("files", bytes.as_slice(), None)
+                }
+            };
+            db.run(
+                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?)",
+                &[
+                    Text(publication),
+                    Integer(index as i64),
+                    Text(&key(Uuid::new_v4())),
+                    Text(kind),
+                    Blob(body),
+                    seal.map_or(Null, Blob),
+                ],
+            )?;
+        }
+        let manifest = self.manifest(publication)?;
+        db.run(
+            c"UPDATE publish_jobs SET manifest=? WHERE publication=?",
+            &[Blob(&manifest), Text(publication)],
+        )
+    }
+
+    fn stage_outputs(&self, plan: &Publication<'_>, publication: &str) -> Result<()> {
+        let db = self.0;
+        db.run(c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,frame_seconds) VALUES(?,?,?,?,?,?)
+              ON CONFLICT(publication) DO NOTHING",&[Text(publication),Text(&key(plan.execution)),Text(plan.operation),Text(&plan.definition.to_string()),Real(plan.time),plan.frame_seconds.map_or(Null, Real)])?;
+        if db.changes() == 0 {
+            return Ok(());
+        }
+        for (position, &output) in plan.outputs.iter().enumerate() {
+            let bytes;
+            let (kind, body, seal) = match output {
+                Output::Text { text, .. } => ("text", text.as_bytes(), None),
+                Output::Rendered { bytes, seal, .. } if !bytes.is_empty() => {
+                    ("rendered", bytes, seal)
+                }
+                Output::Image { input, seal, .. } => {
+                    bytes = self
+                        .rendered_input(plan.grant.inputs().items(), input, seal)?
+                        .into_bytes();
+                    ("image", bytes.as_slice(), seal)
+                }
+                Output::Files { files, .. } => {
+                    bytes = file_bytes(files)?;
+                    ("files", bytes.as_slice(), None)
+                }
+                Output::Video { file, .. } => {
+                    bytes = file_bytes(std::slice::from_ref(file))?;
+                    ("video", bytes.as_slice(), None)
+                }
+                _ => return Err(INVALID_ARGUMENT),
+            };
+            db.run(
+                c"INSERT INTO staged_outputs VALUES(?,?,?,?,?,?)",
+                &[
+                    Text(publication),
+                    Integer(position as i64),
+                    Text(&key(output.id())),
+                    Text(kind),
+                    Blob(body),
+                    seal.map_or(Null, Blob),
+                ],
+            )?;
+        }
+        let manifest = self.manifest(publication)?;
+        db.run(
+            c"UPDATE publish_jobs SET manifest=? WHERE publication=?",
+            &[Blob(&manifest), Text(publication)],
+        )
+    }
+    fn manifest(&self, publication: &str) -> Result<Vec<u8>> {
+        let mut hash = Sha256::new();
+        for (sql,count) in [
+            (c"SELECT publication,execution,operation,definition,quote(stamp),fingerprint,count,purpose,thumbnail,thumbnail IS NULL,quote(frame_seconds) FROM publish_jobs JOIN commits USING(publication) WHERE publication=?",11),
+            (c"SELECT position,item,version,occurrence,role,representation,start,end,member FROM commit_dependencies WHERE publication=? ORDER BY position",9),
+            (c"SELECT position,id,kind,body,seal,seal IS NULL FROM staged_outputs WHERE publication=? ORDER BY position",6)
+        ]{
+            self.0.query(sql,&[Text(publication)],|row|{
+                for column in 0..count{
+                    let value=row.bytes(column)?;
+                    hash.update((value.len() as u64).to_le_bytes());
+                    hash.update(value);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(hash.finalize().to_vec())
+    }
+    fn job(&self, publication: &str) -> Result<Job> {
+        authority::check(self.0, publication)?;
+        self.verified_job(publication)
+    }
+    pub(super) fn verify_manifest(&self, publication: &str) -> Result<()> {
+        self.verified_job(publication).map(drop)
+    }
+    fn verified_job(&self, publication: &str) -> Result<Job> {
+        let mut job = None;
+        let manifest = self.manifest(publication)?;
+        self.0.query(c"SELECT execution,operation,definition,stamp,fingerprint,count,manifest FROM publish_jobs JOIN commits USING(publication) WHERE publication=?", &[Text(publication)], |r|{
+            if r.bytes(6)?!=manifest {return Err(VOLUME_STALE)}
+            let mut kinds=vec![];
+            self.0.query(c"SELECT position,kind FROM staged_outputs WHERE publication=? ORDER BY position",&[Text(publication)],|row|{
+                if row.integer(0) as usize!=kinds.len(){return Err(VOLUME_STALE)}
+                kinds.push(string(row,1)?);
+                Ok(())
+            })?;
+            if r.integer(5) as usize!=kinds.len(){return Err(VOLUME_STALE)}
+            job=Some(Job{execution:parse_uuid(r.bytes(0)?)?,operation:string(r,1)?,definition:string(r,2)?.parse().map_err(|_|VOLUME_STALE)?,time:r.real(3),hash:r.bytes(4)?.to_vec(),kinds});
+            Ok(())
+        })?;
+        job.ok_or(VOLUME_STALE)
+    }
+    fn staged(&self, publication: &str, position: usize) -> Result<Staged> {
+        let mut result = None;
+        self.0.query(c"SELECT id,body,seal,seal IS NULL FROM staged_outputs WHERE publication=? AND position=?", &[Text(publication),Integer(position as i64)],|r|{
+            result=Some(Staged{id:parse_uuid(r.bytes(0)?)?,body:r.bytes(1)?.to_vec(),seal:if r.integer(3)==0{Some(r.bytes(2)?.to_vec())}else{None}});
+            Ok(())
+        })?;
+        result.ok_or(VOLUME_STALE)
+    }
+}
+
+/// A restored snapshot owns bytes, never a continuation of the old job.
+/// Every new use requires its own authorization and publication key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SnapshotMaterial {
+    Text(String),
+    Rendered {
+        bytes: Vec<u8>,
+        seal: Option<Vec<u8>>,
+    },
+    Files(Vec<FileRef>),
+    Video(FileRef),
+    ImageIntent {
+        intent: Vec<u8>,
+        layers: Vec<(String, Vec<u8>)>,
+    },
+}
+
+impl Live {
+    pub fn inherited_publications(&self) -> Result<Vec<Uuid>> {
+        self.repository(|repo| {
+            let mut keys = vec![];
+            repo.catalog().0.query(
+                c"SELECT publication FROM inherited_images UNION
+              SELECT publication FROM publish_jobs JOIN commits USING(publication)
+              WHERE instance<>(SELECT value FROM properties WHERE name='instance')",
+                &[],
+                |r| {
+                    keys.push(parse_uuid(r.bytes(0)?)?);
+                    Ok(())
+                },
+            )?;
+            Ok(keys)
+        })
+    }
+
+    pub fn inherited_material(&self, id: Uuid, position: usize) -> Result<SnapshotMaterial> {
+        self.repository(|repo| {
+            let catalog = repo.catalog();
+            let db = catalog.0;
+            let publication = key(id);
+            catalog.ensure_inherited(&publication)?;
+            let mut image = None;
+            db.query(
+                c"SELECT intent,fingerprint FROM inherited_images WHERE publication=?",
+                &[Text(&publication)],
+                |r| {
+                    let intent = r.bytes(0)?.to_vec();
+                    if position != 0 || r.bytes(1)? != &Sha256::digest(&intent)[..] {
+                        return Err(VOLUME_STALE);
+                    }
+                    let mut layers = vec![];
+                    db.query(
+                        c"SELECT digest,bytes FROM inherited_layers WHERE publication=?",
+                        &[Text(&publication)],
+                        |row| {
+                            let digest = string(row, 0)?;
+                            let bytes = row.bytes(1)?.to_vec();
+                            if digest != hex(&Sha256::digest(&bytes)) {
+                                return Err(VOLUME_STALE);
+                            }
+                            layers.push((digest, bytes));
+                            Ok(())
+                        },
+                    )?;
+                    image = Some(SnapshotMaterial::ImageIntent { intent, layers });
+                    Ok(())
+                },
+            )?;
+            if let Some(image) = image {
+                return Ok(image);
+            }
+            let job = catalog.verified_job(&publication)?;
+            let row = catalog.staged(&publication, position)?;
+            Ok(match job.kinds.get(position).map(String::as_str) {
+                Some("text") => {
+                    SnapshotMaterial::Text(String::from_utf8(row.body).map_err(|_| VOLUME_STALE)?)
+                }
+                Some("rendered") => SnapshotMaterial::Rendered {
+                    bytes: row.body,
+                    seal: row.seal,
+                },
+                Some("image") => {
+                    let digest = std::str::from_utf8(&row.body).map_err(|_| VOLUME_STALE)?;
+                    let bytes = repo.original(digest)?.ok_or(VOLUME_STALE)?;
+                    SnapshotMaterial::Rendered {
+                        bytes,
+                        seal: row.seal,
+                    }
+                }
+                Some("files") => SnapshotMaterial::Files(decode_files(&row.body)?),
+                Some("video") => {
+                    SnapshotMaterial::Video(decode_files(&row.body)?.pop().ok_or(VOLUME_STALE)?)
+                }
+                _ => return Err(VOLUME_STALE),
+            })
+        })
+    }
+
+    pub fn discard_inherited_publication(&self, id: Uuid) -> Result<()> {
+        self.repository(|repo| {
+            let catalog = repo.catalog();
+            let db = catalog.0;
+            let publication = key(id);
+            db.transaction(|| {
+                authority::epoch(db)?;
+                catalog.ensure_inherited(&publication)?;
+                let p = &[Text(&publication)];
+                db.run(
+                    c"UPDATE commits SET state='retired',fingerprint=NULL WHERE publication=?",
+                    p,
+                )?;
+                db.run(c"DELETE FROM inherited_images WHERE publication=?", p)?;
+                db.run(c"DELETE FROM publish_jobs WHERE publication=?", p)?;
+                db.run(c"DELETE FROM commit_dependencies WHERE publication=?", p)
+            })
+        })
+    }
+}
+
+impl Catalog<'_> {
+    fn ensure_inherited(&self, publication: &str) -> Result<()> {
+        if self.0.scalar(
+            c"SELECT EXISTS(SELECT 1 FROM commits WHERE publication=?1
+            AND instance<>(SELECT value FROM properties WHERE name='instance')
+            AND (EXISTS(SELECT 1 FROM inherited_images WHERE publication=?1)
+                 OR EXISTS(SELECT 1 FROM publish_jobs WHERE publication=?1)))",
+            &[Text(publication)],
+        )? != 1
+        {
+            return Err(VOLUME_STALE);
+        }
+        Ok(())
+    }
+}

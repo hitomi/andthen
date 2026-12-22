@@ -45,6 +45,12 @@ jobs:
           echo "macOS SDK $sdk"
           awk -F. '{ exit !($1 > 27 || ($1 == 27 && $2 >= 3)) }' <<< "$sdk"
 
+      - name: Prepare Rust for both macOS architectures
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          cargo +stable fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+
       - name: Build universal app
         env:
           ANDTHEN_OUTPUT_DIR: ${{ runner.temp }}/build
