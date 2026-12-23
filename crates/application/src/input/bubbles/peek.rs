@@ -98,7 +98,7 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
     };
     (source.app, source.url) = monitor.identity(source.generation);
     if let monitor::NativeSnapshot::Group(items) = material {
-        group(d, ticket, source, items, false);
+        group(d, ticket, source, items, None);
         return;
     }
     let session = DesktopWorkspace::worker_token().unwrap_or_default();
@@ -109,6 +109,8 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
         return;
     };
     let info = Transient {
+        event: Record::now(),
+        member: 0,
         ticket,
         special: false,
         peek: true,
@@ -210,7 +212,7 @@ pub(super) fn group(
     ticket: u64,
     source: Reading,
     items: Vec<monitor::NativeSnapshot>,
-    special: bool,
+    copy: Option<Record>,
 ) {
     use monitor::NativeSnapshot as Port;
     let Some(session) = DesktopWorkspace::worker_token() else {
@@ -222,8 +224,10 @@ pub(super) fn group(
         return;
     };
     let info = Transient {
+        event: copy.unwrap_or_else(Record::now),
+        member: 0,
         ticket,
-        special,
+        special: copy.is_some(),
         peek: true,
         anchor: source.facts.anchor,
         bundle: source.bundle.map(Into::into),
@@ -262,7 +266,7 @@ pub(super) fn group(
             return Ok(());
         };
         let mut book = Book::default();
-        for (item, thumb) in members {
+        for (member, (item, thumb)) in members.into_iter().enumerate() {
             let files = if let Port::Files { paths, .. } = &item {
                 paths.clone()
             } else {
@@ -270,7 +274,10 @@ pub(super) fn group(
             };
             let id = ClipboardFrame::peek(
                 session,
-                info.clone(),
+                Transient {
+                    member,
+                    ..info.clone()
+                },
                 item.text().unwrap_or_default().to_owned(),
                 source.app.clone(),
                 source.url.clone(),

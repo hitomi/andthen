@@ -11,7 +11,7 @@ use andthen_storage::documents::Catalog;
 use std::{
     collections::HashMap,
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -205,28 +205,40 @@ fn discard_review(ticket: u64) {
     drop(retired);
 }
 
-pub type PictureBytes = (Vec<u8>, Option<Vec<u8>>);
-
 impl super::load::ClipboardFrame {
-    /// Read on a worker with the session and protection layer frozen at
-    /// presentation time. Recheck the mounted card on return to the UI.
-    pub fn load_picture(&self) -> Result<PictureBytes> {
-        if self.ephemeral || self.image.is_none() {
+    /// Keep the exact event member with the pixels. Closing the history
+    /// window may retire the token while a reader still offers a retry.
+    pub fn picture_job(
+        token: u64,
+    ) -> Result<impl FnOnce() -> Result<crate::capture::recognition::Still> + Send> {
+        let frame = Self::get(token).ok_or(MISSING)?;
+        if frame.ephemeral || frame.image.is_none() {
             return Err(MISSING);
         }
-        let live = CatalogSession::resolve(self.session).ok_or(MISSING)?;
-        live.read(|db, reserved| {
-            let target = image_owner(&db, &key(self.id), false)?.ok_or(MISSING)?;
-            if self.version != target.version
-                || self.image.as_ref() != Some(&target.image)
-                || self.markup != target.markup
-            {
-                return Err(MISSING);
-            }
-            let bytes = db
-                .original_for_paste(live.root(), &target.image, reserved)?
-                .ok_or(-601)?;
-            Ok((bytes, target.markup))
+        let read = Self::selection_job(token).map_err(|_| MISSING)?;
+        let grant = crate::workspace::DesktopWorkspace::application()
+            .ok_or(MISSING)?
+            .tasks
+            .recognition_grant();
+        Ok(move || {
+            let selection = read().map_err(|_| MISSING)?;
+            let item = selection.single().ok_or(MISSING)?;
+            let digest = &item.asset().ok_or(MISSING)?.digest;
+            let live = CatalogSession::resolve(frame.session).ok_or(MISSING)?;
+            let pixels = live.read(|db, reserved| {
+                frame.validate_pixels(&db, item)?;
+                if let Some(mask) = &frame.markup {
+                    masks::validate(mask)?;
+                }
+                db.original_for_paste(live.root(), digest, reserved)?
+                    .ok_or(-601)
+            })?;
+            Ok(crate::capture::recognition::Still::clipboard(
+                pixels.into(),
+                frame.markup.clone().map(Arc::from),
+                Some((frame, selection)),
+                grant.into(),
+            ))
         })
     }
 }
@@ -256,36 +268,35 @@ fn key(bytes: [u8; 16]) -> String {
 pub(crate) fn pending(
     live: &andthen_storage::live::Live,
     owner: &str,
+    event: Uuid,
+    uses: Arc<[andthen_core::content::UseGrant]>,
 ) -> Result<Option<super::commit::Recognition>> {
-    live.read(|db, _| image_owner(&db, owner, true))
-}
-
-fn image_owner(
-    db: &Catalog<'_>,
-    owner: &str,
-    pending: bool,
-) -> Result<Option<super::commit::Recognition>> {
-    let mut target = None;
-    db.browse(&[owner.to_owned()], false, |_, row| {
-        let doc: serde_json::Value = serde_json::from_slice(row.body).map_err(|_| INVALID)?;
-        if doc["kind"] != "clipboard" || doc["id"] != owner {
-            return Err(MISSING);
-        }
-        if pending && doc["ocr"].is_string() {
-            return Ok(());
-        }
-        if let Some(masks) = row.markup {
-            masks::validate(masks)?;
-        }
-        target = Some(super::commit::Recognition {
-            id: Uuid::parse_str(owner).map_err(|_| INVALID)?,
-            version: doc["version"].as_i64().ok_or(INVALID)?,
-            image: doc["imageID"].as_str().ok_or(INVALID)?.to_owned(),
-            markup: row.markup.map(<[u8]>::to_vec),
-        });
-        Ok(())
-    })?;
-    Ok(target)
+    live.read(|db, _| {
+        let mut target = None;
+        db.browse(&[owner.to_owned()], false, |_, row| {
+            let doc: serde_json::Value = serde_json::from_slice(row.body).map_err(|_| INVALID)?;
+            if doc["kind"] != "clipboard" || doc["id"] != owner {
+                return Err(MISSING);
+            }
+            if doc["ocr"].is_string() {
+                return Ok(());
+            }
+            if let Some(masks) = row.markup {
+                masks::validate(masks)?;
+            }
+            target = Some(
+                super::commit::Recognition::new(
+                    Uuid::parse_str(owner).map_err(|_| INVALID)?,
+                    doc["version"].as_i64().ok_or(INVALID)?,
+                    doc["imageID"].as_str().ok_or(INVALID)?,
+                    row.markup,
+                )
+                .history(event, uses.clone()),
+            );
+            Ok(())
+        })?;
+        Ok(target)
+    })
 }
 
 fn active(db: &Catalog<'_>, focus: Focus) -> Result<Entry> {

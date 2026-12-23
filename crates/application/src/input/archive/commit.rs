@@ -1,16 +1,9 @@
 //! Commit receipts stay on the Rust side. The FIFO owns the database write;
 //! only the UI thread may resolve a workspace or update a visible menu.
 use super::*;
+pub use crate::images::vision::Subject as Recognition;
 use crate::{input::history::browser, workspace::DesktopWorkspace};
 use std::sync::Arc;
-use uuid::Uuid;
-
-pub struct Recognition {
-    pub id: Uuid,
-    pub version: i64,
-    pub image: String,
-    pub markup: Option<Vec<u8>>,
-}
 pub enum Commit {
     Failed(i32),
     Saved {
@@ -19,11 +12,16 @@ pub enum Commit {
     },
 }
 
-pub(in crate::input) fn saved(live: &Live, owner: &str, image: bool) -> Commit {
+pub(in crate::input) fn saved(
+    live: &Live,
+    owner: &str,
+    image: Option<uuid::Uuid>,
+    uses: Arc<[andthen_core::content::UseGrant]>,
+) -> Commit {
     // Failure to load a scan must never report a successfully committed copy
     // as missing, or prevent the library and its focused timeline refreshing.
-    let scan = if image {
-        super::index::pending(live, owner)
+    let scan = if let Some(event) = image {
+        super::index::pending(live, owner, event, uses)
     } else {
         Ok(None)
     };
@@ -111,8 +109,9 @@ mod tests {
                 image: Some(b"image"),
                 ..Default::default()
             };
-            let owner = content.publish(db)?;
-            Ok(saved(db, &owner, true))
+            let event = uuid::Uuid::new_v4();
+            let owner = content.save(db, event.to_string().to_ascii_uppercase(), now())?;
+            Ok(saved(db, &owner, Some(event), Arc::default()))
         };
         submit(&monitor, db.clone(), publish);
         dispatch();
@@ -124,7 +123,7 @@ mod tests {
         else {
             panic!("image target missing")
         };
-        assert!(!job.image.is_empty());
+        assert!(!job.digest.is_empty());
 
         // A stale receipt cannot start recognition in a different workspace.
         submit(&monitor, db.clone(), publish);

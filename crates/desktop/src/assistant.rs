@@ -7,7 +7,7 @@ mod script;
 use crate::{
     library::{
         Editor,
-        chat::{Chat, answer_view, reply_state},
+        chat::{Chat, answer_range, answer_view, reply_state},
         label, style,
     },
     overlay::tool,
@@ -56,6 +56,7 @@ struct Snapshot {
     expandable: bool,
     busy: bool,
     unsaved: bool,
+    reread: bool,
     note_saved: bool,
     retry: bool,
     actionable: bool,
@@ -206,10 +207,12 @@ impl Assistant {
             }
             if data.note_saved {
                 use gpui_component::{WindowExt, notification::Notification};
-                w.push_notification(
-                    Notification::success(label("已保存为笔记。", "Saved as a note.")),
-                    cx,
-                );
+                let text = label("已保存为笔记。", "Saved as a note.");
+                if panel.expanded {
+                    w.push_notification(Notification::success(text), cx);
+                } else {
+                    cx.defer(move |cx| crate::feedback::show(text.into(), cx));
+                }
             }
             if panel.expansion_failed {
                 cx.defer(|cx| crate::feedback::show(crate::feedback::window_error().into(), cx));
@@ -248,7 +251,8 @@ impl Assistant {
             self.waiting = None;
         }
         let switched = data.id != self.data.id;
-        if switched || data.output != self.data.output {
+        let replaced = switched || data.output != self.data.output;
+        if replaced {
             self.expanded = false;
         }
         if switched || data.issue != self.data.issue {
@@ -284,10 +288,7 @@ impl Assistant {
             } else {
                 self.reply = Some(reply_state(&data.answer, cx));
             }
-        } else if self.reply.take().is_some()
-            || data.answer != self.data.answer
-            || data.output != self.data.output
-        {
+        } else if self.reply.take().is_some() || data.answer != self.data.answer || replaced {
             let preserve = !switched && data.output == self.data.output && self.data.busy;
             self.output.update(cx, |o, cx| {
                 let offset = o.scroll_offset();
@@ -321,8 +322,10 @@ impl Assistant {
         send(self.token, op, &self.data.id, value)
     }
     fn action_value(&self, op: &str) -> &str {
-        if matches!(op, "stop" | "retry" | "checkpoint" | "discardSave")
-            && let Some(state) = &self.data.script_state
+        if matches!(
+            op,
+            "stop" | "retry" | "checkpoint" | "discardSave" | "reread"
+        ) && let Some(state) = &self.data.script_state
         {
             return state;
         }
@@ -432,67 +435,96 @@ impl Assistant {
         } else {
             tool(op, icon, title)
         };
-        let source = (op == "process").then(|| {
-            (
-                self.output.clone(),
-                self.reply.clone(),
-                self.data.answer.clone(),
-            )
-        });
+        if id.starts_with("pad:") && matches!(op, "process" | "note" | "qr" | "ai") {
+            let output = self.output.clone();
+            return button.on_click(move |_, _, cx| {
+                let field = output.read(cx);
+                let Ok(range) = crate::script::selected_range(field) else {
+                    return;
+                };
+                let text = field.value();
+                crate::script::output(
+                    token,
+                    op,
+                    &id,
+                    &result,
+                    range.map(|range| (text.as_ref(), range)),
+                    cx,
+                );
+            });
+        }
+        if op == "discardSave" {
+            return button.on_click(move |_, w, cx| {
+                use andthen_application::editor::pad;
+                let Some(discard) = pad::request_discard(token, &id, &result) else {
+                    return;
+                };
+                let detail = label(
+                    "会移除待保存项，脚本结果仍可使用。",
+                    "The pending save will be removed. The script result will remain available.",
+                );
+                let prompt = w.prompt(
+                    gpui::PromptLevel::Warning,
+                    label("放弃这次保存？", "Discard this pending save?"),
+                    Some(detail),
+                    &[
+                        gpui::PromptButton::Cancel(label("取消", "Cancel").into()),
+                        gpui::PromptButton::new(label("放弃保存", "Discard save")),
+                    ],
+                    cx,
+                );
+                cx.spawn(async move |_| {
+                    if let Ok(1) = prompt.await
+                        && let Some(token) = discard()
+                    {
+                        pad::refresh(token);
+                    }
+                })
+                .detach();
+            });
+        }
+        let source =
+            (self.data.kind == "tipAI" && matches!(op, "process" | "copy" | "pin")).then(|| {
+                (
+                    self.output.clone(),
+                    self.reply.clone(),
+                    self.data.answer.clone(),
+                )
+            });
         button.on_click(move |_, w, cx| {
             if let Some((field, reply, displayed)) = &source {
-                use andthen_application::editor::pad;
-                // The visible preview may be shorter than the result. Resolve a
-                // selection against that exact text and never widen a bad range.
                 let range = if let Some(reply) = reply {
-                    let state = reply.read(cx);
-                    let range = state.selected_source_range();
-                    if range.is_none() && !state.selected_text().is_empty() {
+                    let Ok(range) = answer_range(reply, cx) else {
                         return;
-                    }
+                    };
                     range
                 } else {
-                    let state = field.read(cx);
-                    let ranges = state.selections();
-                    match ranges.as_slice() {
-                        [] => None,
-                        [(range, _)] if range.is_empty() => None,
-                        [(range, _)] if state.value() == *displayed => Some(range.clone()),
-                        _ => return,
+                    let field = field.read(cx);
+                    if field.value() != *displayed {
+                        return;
                     }
+                    let Ok(range) = crate::script::selected_range(field) else {
+                        return;
+                    };
+                    range
                 };
-                let input = if id.starts_with("pad:") {
-                    match range {
-                        Some(range) => pad::copy_fragment(token, &id, &result, displayed, range),
-                        None => match pad::dispatch(token, &id, "copy", &result) {
-                            Some((_, pad::Effect::Copy(selection))) => Some(selection),
-                            _ => None,
-                        },
+                if let Some(input) = Self::answer(
+                    token,
+                    &id,
+                    &result,
+                    range.map(|range| (displayed.as_str(), range)),
+                ) {
+                    match op {
+                        "copy" => return crate::platform::copy_selected_text(&input, w, cx),
+                        "pin" => return pin(input),
+                        _ => {}
                     }
-                } else {
-                    Self::answer(
-                        token,
-                        &id,
-                        &result,
-                        range.map(|range| (displayed.as_str(), range)),
-                    )
-                };
-                if let Some(input) = input {
                     let id = id.clone();
                     let result = result.clone();
                     cx.defer(move |cx| {
                         crate::operations::open_selection(
                             input,
-                            move || {
-                                if id.starts_with("pad:") {
-                                    matches!(
-                                        pad::dispatch(token, &id, "copy", &result),
-                                        Some((_, pad::Effect::Copy(_)))
-                                    )
-                                } else {
-                                    Self::answer(token, &id, &result, None).is_some()
-                                }
-                            },
+                            move || Self::answer(token, &id, &result, None).is_some(),
                             || {},
                             cx,
                         )
@@ -500,20 +532,13 @@ impl Assistant {
                 }
             } else if op == "copy" {
                 Self::copy_result(token, &id, &result, w, cx);
-            } else if op == "qr" && id.starts_with("pad:") {
-                use andthen_application::editor::pad;
-                if let Some((_, pad::Effect::Qr(selection))) =
-                    pad::dispatch(token, &id, op, &result)
-                {
-                    crate::qr::open_selection(selection, cx);
-                }
             } else {
                 send(token, op, &id, &result);
             }
         })
     }
     fn run(&mut self, cx: &mut Context<Self>) {
-        if self.data.busy {
+        if self.data.busy || self.data.reread || self.data.unsaved && self.script.is_some() {
             return;
         }
         if self.script.is_some() && !self.data.fields.is_empty() && self.page != Page::Parameters {
@@ -564,12 +589,13 @@ impl Assistant {
             ("s", true, false) if self.script.is_some() && self.page == Page::Main => {
                 self.cmd("save", "")
             }
-            ("c", true, true) if d.actionable => {
+            ("c", true, true) if d.actionable && !d.answer.is_empty() => {
                 Self::copy_result(self.token, &d.id, &d.output, w, cx);
             }
             ("r", true, false) if d.unsaved && d.script_state.is_some() => {
                 self.cmd("checkpoint", self.action_value("checkpoint"))
             }
+            ("r", true, false) if d.reread => self.cmd("reread", self.action_value("reread")),
             ("r", true, false) if d.retry => self.cmd("retry", self.action_value("retry")),
             _ => return,
         }
@@ -591,18 +617,48 @@ impl Assistant {
     }
     fn copy_pin(&self, mut bar: Div) -> Div {
         if self.data.actionable {
-            bar = bar.child(self.action(
+            let process = self.action(
                 "process",
                 IconName::Ellipsis,
                 label("继续处理", "More actions"),
-            ));
-            bar = bar.child(self.action(
+            );
+            #[cfg(feature = "operation-probe")]
+            let process =
+                crate::operations::probe::measure(div().child(process), 0, "process-script");
+            bar = bar.child(process);
+        }
+        if self.data.actionable && !self.data.answer.is_empty() {
+            let copy = self.action(
                 "copy",
                 IconName::Copy,
-                label("复制结果  ⇧⌘C", "Copy result  ⇧⌘C"),
-            ));
+                if self.data.kind == "tipAI" {
+                    label("复制", "Copy")
+                } else {
+                    label("复制结果  ⇧⌘C", "Copy result  ⇧⌘C")
+                },
+            );
+            #[cfg(feature = "operation-probe")]
+            let copy = crate::operations::probe::measure(div().child(copy), 0, "assistant-copy");
+            bar = bar.child(copy);
+            if self.data.kind == "tipScript"
+                && !self.data.unsaved
+                && !self.data.busy
+                && !self.data.reread
+            {
+                let note = self.action(
+                    "note",
+                    IconName::NotebookPen,
+                    label("保存为笔记", "Save as note"),
+                );
+                #[cfg(feature = "operation-probe")]
+                let note = crate::operations::probe::measure(div().child(note), 0, "note-script");
+                bar = bar.child(note);
+            }
             if self.data.can_pin {
-                bar = bar.child(self.action("pin", IconName::Pin, label("贴屏", "Pin to screen")));
+                let pin = self.action("pin", IconName::Pin, label("贴屏", "Pin to screen"));
+                #[cfg(feature = "operation-probe")]
+                let pin = crate::operations::probe::measure(div().child(pin), 0, "assistant-pin");
+                bar = bar.child(pin);
             }
         }
         bar.keep_text_selection("process-reply-selection")
@@ -682,22 +738,34 @@ impl Assistant {
                         .child(text),
                 );
             }
-            if d.busy {
+            if d.busy && (!d.actionable || ai) {
                 bar = bar.child(self.action("stop", IconName::Square, label("停止", "Stop")));
             }
-            if d.retry {
+            if d.reread {
                 bar = bar.child(self.action(
-                    "retry",
+                    "reread",
                     IconName::RotateCcw,
-                    label("重试  ⌘R", "Retry  ⌘R"),
+                    label("重新读取  ⌘R", "Read again  ⌘R"),
                 ));
             }
+            if d.retry {
+                let retry =
+                    self.action("retry", IconName::RotateCcw, label("重试  ⌘R", "Retry  ⌘R"));
+                #[cfg(feature = "operation-probe")]
+                let retry =
+                    crate::operations::probe::measure(div().child(retry), 0, "assistant-retry");
+                bar = bar.child(retry);
+            }
             if d.unsaved {
-                bar = bar.child(self.action(
+                let retry = self.action(
                     "checkpoint",
                     IconName::Save,
                     label("重试保存", "Retry saving"),
-                ));
+                );
+                #[cfg(feature = "operation-probe")]
+                let retry =
+                    crate::operations::probe::measure(div().child(retry), 0, "retry-saving");
+                bar = bar.child(retry);
             }
             if ai && (!d.issue.is_empty() || !d.fields.is_empty()) {
                 bar = bar.child(self.action(
@@ -723,6 +791,13 @@ impl Assistant {
             }
             bar = self.copy_pin(bar);
         }
+        if d.unsaved && !ai {
+            bar = bar.child(self.action(
+                "discardSave",
+                IconName::Trash,
+                label("放弃保存", "Discard pending save"),
+            ));
+        }
         if d.expandable && !(ai && d.choosing) {
             bar = bar.child(
                 crate::overlay::floating_tool(
@@ -733,21 +808,14 @@ impl Assistant {
                 .on_click(cx.listener(|s, _, _, cx| s.expand(cx))),
             );
         }
-        let close = if d.unsaved && !ai {
-            self.action(
-                "discardSave",
-                IconName::Trash,
-                label("放弃保存", "Discard pending save"),
-            )
-        } else {
-            self.action("close", IconName::X, label("关闭  Esc", "Close  Esc"))
-        };
-        let bar = bar.child(close);
+        let bar = bar.child(self.action("close", IconName::X, label("关闭  Esc", "Close  Esc")));
         #[cfg(feature = "operation-probe")]
         let bar = if d.expandable && !ai {
-            bar.on_children_prepainted(|children, w, _| {
-                if let Some(rect) = children.iter().rev().nth(1) {
-                    crate::operations::probe::record(w, "expand-script", rect)
+            bar.on_children_prepainted(move |children, w, _| {
+                use crate::operations::probe::record;
+                if let [.., expand, close] = children.as_slice() {
+                    record(w, "expand-script", expand);
+                    record(w, "close-script", close);
                 }
             })
         } else {
@@ -911,7 +979,23 @@ impl Render for Assistant {
 
 #[cfg(feature = "operation-probe")]
 impl Assistant {
+    pub(crate) fn probe_note_saved(&self) -> bool {
+        self.data.note_saved && self.data.issue.is_empty() && !self.data.busy && !self.data.unsaved
+    }
+
     pub(crate) fn probe_script(&self) -> (&str, &str, &str) {
         (&self.data.id, &self.data.output, &self.data.answer)
+    }
+
+    pub(crate) fn reply_range(&self, cx: &App) -> Option<std::ops::Range<usize>> {
+        self.reply.as_ref()?.read(cx).selected_source_range()
+    }
+}
+
+pub(crate) fn pin(input: andthen_application::content::Selection) {
+    if let Some(app) = andthen_application::workspace::DesktopWorkspace::application()
+        && let Err(e) = app.pin_from_view(input, crate::english())
+    {
+        andthen_application::workspace::jobs::task(async move { Err(e.message(crate::english())) });
     }
 }

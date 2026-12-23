@@ -57,15 +57,15 @@ impl Quick {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(85))
                 .await;
+            let load = ClipboardFrame::picture_job(token);
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let frame = ClipboardFrame::get(token).ok_or(-14)?;
-                    let (pixels, masks) = frame.load_picture()?;
-                    let bitmap = crate::platform::preview_pixels(&pixels, 1600, false)
+                    let still = load?()?;
+                    let bitmap = crate::platform::preview_pixels(&still.pixels, 1600, false)
                         .and_then(|p| image::RgbaImage::from_raw(p.width, p.height, p.bgra))
                         .ok_or(-602)?;
-                    Ok::<_, i32>((frame, bitmap, Arc::from(pixels), masks.map(Arc::from)))
+                    Ok::<_, i32>((still, bitmap))
                 })
                 .await;
             let source = weak.update(cx, |this, cx| {
@@ -74,7 +74,7 @@ impl Quick {
                     .preview
                     .as_mut()
                     .filter(|p| p.frame == Some(token))?;
-                let (frame, bitmap, pixels, masks) = match result {
+                let (still, bitmap) = match result {
                     Ok(v) if v.0.pixels_current() => v,
                     failed => {
                         preview.issue = match failed.err() {
@@ -97,12 +97,15 @@ impl Quick {
                 };
                 this.photo.bitmap = Some(Arc::new(RenderImage::new([image::Frame::new(bitmap)])));
                 cx.notify();
-                Some((frame, pixels, masks))
+                Some(still)
             });
-            let Ok(Some((frame, pixels, masks))) = source else {
+            let Ok(Some(still)) = source else {
                 return;
             };
-            if crate::recognition::probe_pixels(pixels, masks).await != Some(true) {
+            let Some(probe) = still.recognize(crate::recognition::probe_pixels) else {
+                return;
+            };
+            if probe.await != Some(true) {
                 return;
             }
             let _ = weak.update(cx, |this, cx| {
@@ -114,7 +117,7 @@ impl Quick {
                 else {
                     return;
                 };
-                if frame.pixels_current() {
+                if still.current() {
                     preview.qr = true;
                     cx.notify();
                 }

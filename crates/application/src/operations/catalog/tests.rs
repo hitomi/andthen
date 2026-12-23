@@ -86,6 +86,26 @@ fn one_protected_render_and_its_ocr_are_checked_separately_for_one_attachment() 
         assert_eq!(output.text(), Some("乙"));
         assert_eq!(output.reference().version(), None);
         assert_eq!(output.retention(), Retention::Session);
+        let save = tasks
+            .menu(&selection)
+            .into_iter()
+            .find(|choice| choice.offer.id == OperationId::Builtin(Builtin::SaveSelected))
+            .unwrap();
+        let saved = tasks
+            .invoke(Uuid::new_v4(), &save, Default::default())
+            .unwrap();
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        let State::Complete(result) = saved.snapshot().unwrap().state else {
+            panic!("OCR fragment save failed")
+        };
+        let stored = reader
+            .select(result.single().unwrap().reference(), None, None)
+            .unwrap();
+        let item = stored.single().unwrap();
+        assert_eq!(item.kind(), Kind::Text);
+        assert_eq!(item.retention(), Retention::Library);
+        assert_eq!(item.text(), Some("乙"));
+        assert!(item.ocr().is_none() && item.asset().is_none());
         jobs::shutdown();
         let template = Uuid::new_v4();
         let entry = Definition::template(

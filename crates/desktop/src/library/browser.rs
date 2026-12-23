@@ -199,6 +199,11 @@ fn match_label(hit: &andthen_application::pages::Hit) -> String {
 }
 
 impl Library {
+    #[cfg(all(feature = "operation-probe", target_os = "macos"))]
+    pub(crate) fn probe_search(&self) -> Entity<InputState> {
+        self.search.clone()
+    }
+
     fn match_page(&self, backwards: bool, cx: &mut Context<Self>) {
         use andthen_application::workspace::DesktopWorkspace;
         let Some(library) = DesktopWorkspace::library() else {
@@ -648,6 +653,8 @@ impl Library {
         } else {
             picture.child(Icon::new(item.icon()).size(px(18.)).text_color(muted))
         };
+        #[cfg(feature = "operation-probe")]
+        let picture = crate::operations::probe::measure(picture, 0, format!("library-card-{i}"));
         let info = div()
             .flex()
             .items_center()

@@ -238,5 +238,3 @@ pub(crate) async fn pick(relink: bool, cx: &mut AsyncApp) -> Result<Option<Picke
         _access: access,
     }))
 }
-
-pub(in crate::platform::macos) use crate::playback::pin_video;

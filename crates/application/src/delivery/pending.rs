@@ -15,10 +15,10 @@ impl Pending {
         ))
     }
     pub fn is_receipt(self) -> bool {
-        self.handled_by(&RECEIPT)
+        self.handled_by(&RECEIPT) || self.handled_by(&UNSENT_RECEIPT)
     }
     pub fn is_unknown(self) -> bool {
-        self.handled_by(&UNKNOWN)
+        self.handled_by(&UNKNOWN) || self.handled_by(&UNKNOWN_INSERTION)
     }
     pub fn retries_delivery(self, operation: Delivery) -> bool {
         self.handled_by(action(operation))
@@ -47,7 +47,7 @@ fn retry(
     if item.handled_by(&COPY) {
         tasks.copy_batch(batch)?
     } else if item.handled_by(&PIN) {
-        tasks.pin_batch(batch)?
+        tasks.mount_batch(batch, None)?
     } else {
         tasks.export_batch(batch, folder.ok_or(Error::Denied)?)?
     }
@@ -62,10 +62,37 @@ static RECEIPT: Actions = Actions {
     abandon: Some(discard),
     folder: false,
 };
+static UNSENT_RECEIPT: Actions = Actions {
+    label: (
+        "复制成功，未发送粘贴。重试只补记回执，放弃后重开可能无法核实结果。",
+        "Copied. Paste was not sent. Retry saves only the receipt. Discarding it may lose this information on reopen.",
+    ),
+    ..RECEIPT
+};
 static UNKNOWN: Actions = Actions {
     label: (
         "交付结果未知，请核对目标。不会重新发送",
         "Outcome unknown. Check the destination. Nothing will be resent.",
+    ),
+    retry: None,
+    abandon: Some(discard),
+    folder: false,
+};
+static UNKNOWN_INSERTION: Actions = Actions {
+    label: (
+        "复制成功，粘贴结果未知。请核对目标，不会重新发送。",
+        "Copied. Paste outcome unknown. Check the destination. Nothing will be resent.",
+    ),
+    ..UNKNOWN
+};
+static UNSENT: Actions = Actions {
+    label: ("复制成功，未发送粘贴。", "Copied. Paste was not sent."),
+    ..PASTE
+};
+static RESELECT: Actions = Actions {
+    label: (
+        "交付失败，原授权不可用。请重新选择内容",
+        "Delivery failed. Choose the content again to authorize a new action.",
     ),
     retry: None,
     abandon: Some(discard),
@@ -109,14 +136,18 @@ static EXPORT: Actions = Actions {
 };
 impl Ledger {
     pub(crate) fn append_pending(&self, owner: &Tasks, out: &mut Vec<Pending>) {
-        for (key, token, phase, op, _) in self.pending() {
-            let actions = match phase {
+        for (key, entry) in &self.items {
+            let actions = match entry.phase {
                 Phase::Active => continue,
+                Phase::Unknown if entry.clipboard_confirmed => &UNKNOWN_INSERTION,
                 Phase::Unknown => &UNKNOWN,
-                Phase::Retry => action(op),
+                Phase::Retry if entry.clipboard_confirmed => &UNSENT,
+                Phase::Retry if !entry.source.permits(entry.op) => &RESELECT,
+                Phase::Retry => action(entry.op),
+                Phase::Record(Outcome::Failed) if entry.clipboard_confirmed => &UNSENT_RECEIPT,
                 Phase::Record(_) => &RECEIPT,
             };
-            let mut item = Pending::new(owner, key.intent, token, actions);
+            let mut item = Pending::new(owner, key.intent, entry.token, actions);
             item.slot = Some(key.index);
             out.push(item);
         }

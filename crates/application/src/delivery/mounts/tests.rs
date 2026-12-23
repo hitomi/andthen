@@ -8,6 +8,7 @@ use std::{fs, path::PathBuf};
 
 thread_local! {
     static OPENED:RefCell<Vec<String>>=const{RefCell::new(vec![])};
+    static SAMPLING:Cell<bool>=const{Cell::new(false)};
     static REJECT:Cell<bool>=const{Cell::new(false)};
     static OFFLINE:Cell<bool>=const{Cell::new(false)};
 }
@@ -55,7 +56,7 @@ fn attach() {
                 let store = DesktopWorkspace::application().unwrap().store().unwrap();
                 fs::rename(store.root(), store.root().with_file_name("unmounted")).unwrap();
             }
-            pins::mounted(id);
+            SAMPLING.set(pins::mounted(id));
             true
         },
     });
@@ -89,6 +90,175 @@ fn restored(id: &str) -> Selection {
     assert_eq!(material.retention(), Retention::Session);
     assert!(pins::view(id).unwrap().note.is_none());
     material
+}
+
+#[test]
+fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
+    use crate::input::incoming::Imported;
+    let directory = Sandbox::new();
+    let _queue = jobs::bind();
+    let db = Live::open(&directory.library(), false, 1 << 20).unwrap();
+    let _desktop = DesktopWorkspace::isolated(db);
+    let app = DesktopWorkspace::application().unwrap();
+    attach();
+    let tasks = &app.tasks;
+    for permission in [Permission::Save, Permission::Process] {
+        let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+        let input = app
+            .begin_import(&grant, Uuid::new_v4())
+            .unwrap()
+            .read(|| Ok(Imported::Text("private".into())))
+            .unwrap()
+            .selection(&app)
+            .unwrap();
+        let caps = tasks.capabilities();
+        let choice = tasks
+            .menu(&input)
+            .into_iter()
+            .find(|c| c.offer.id == OperationId::Builtin(Builtin::Pin))
+            .unwrap();
+        assert_eq!(choice.offer.status, Status::Ready);
+        let batch = tasks
+            .begin_delivery(Uuid::new_v4(), &choice, input.clone(), &caps)
+            .unwrap();
+        let transfer = batch.prepare(0).unwrap();
+        grant.revoke_use(permission);
+        assert!(
+            Operation::delivery(Delivery::Pin)
+                .preflight_each(&input, &caps)
+                .is_err()
+        );
+        assert_ne!(
+            tasks.preflight_choice(&choice, &HashMap::new()),
+            Status::Ready
+        );
+        assert!(tasks.pin_at(input, None).is_err());
+        let result = jobs::runtime()
+            .unwrap()
+            .block_on(transfer.mount(|_| panic!("revoked pin mounted")));
+        assert!(matches!(result, Err(Error::Stale)));
+        assert!(OPENED.take().is_empty());
+        let [pending] = tasks.pending()[..] else {
+            panic!("expected failed pin")
+        };
+        assert!(!pending.can_retry() && !pending.is_unknown());
+        tasks.abandon(pending).unwrap();
+        tasks.release(batch.id());
+    }
+    let input = tasks.temporary("temporary", Origin::Selection);
+    let choice = tasks
+        .menu(&input)
+        .into_iter()
+        .find(|c| c.offer.id == OperationId::Builtin(Builtin::Pin))
+        .unwrap();
+    let batch = tasks
+        .begin_delivery(
+            Uuid::new_v4(),
+            &choice,
+            input.clone(),
+            &tasks.capabilities(),
+        )
+        .unwrap();
+    let transfer = batch.prepare(0).unwrap();
+    tasks.set_library_writable(false).unwrap();
+    assert!(tasks.pin_at(input, None).is_err());
+    tasks.set_library_writable(true).unwrap();
+    let result = jobs::runtime()
+        .unwrap()
+        .block_on(transfer.mount(|_| panic!("old pin authority restored")));
+    assert!(matches!(result, Err(Error::Stale)));
+    tasks.release(batch.id());
+    for pending in tasks.pending() {
+        tasks.abandon(pending).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_live_import_keeps_its_receipt_but_reopening_cannot_reissue_the_grant() {
+    use crate::input::incoming::Imported;
+    let directory = Sandbox::new();
+    let queue = jobs::bind();
+    let caps = Capabilities {
+        clipboard_write: true,
+        ..Default::default()
+    };
+    let (source, ticket) = {
+        let db = Live::open(&directory.library(), false, 1 << 20).unwrap();
+        let app = Application::new(db);
+        let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+        let input = app
+            .begin_persistent_import(&grant, Uuid::new_v4())
+            .unwrap()
+            .read(|| Ok(Imported::Text("source-owned".into())))
+            .unwrap()
+            .selection(&app)
+            .unwrap();
+        let ticket = Uuid::new_v4();
+        let source = input.single().unwrap().clone();
+        let batch = app
+            .tasks
+            .reserve_clipboard(ticket, Builtin::Copy, input)
+            .unwrap();
+        let fail = |batch: Batch| {
+            batch
+                .prepare(0)
+                .unwrap()
+                .dispatch(|_, _| ((), Outcome::Failed))
+                .unwrap()
+                .1
+                .settle()
+                .unwrap()
+        };
+        fail(batch);
+        let retry = app
+            .tasks
+            .retry_delivery(app.tasks.pending()[0], &caps)
+            .unwrap();
+        fail(retry);
+        let [failure] = app.tasks.pending()[..] else {
+            panic!("expected failed copy")
+        };
+        assert!(failure.can_retry());
+        grant.revoke_use(Permission::Clipboard);
+        assert!(!app.tasks.pending()[0].can_retry());
+        assert!(app.tasks.retry_delivery(failure, &caps).is_err());
+        (source, ticket)
+    };
+    let db = Live::open(&directory.library(), true, 1 << 20).unwrap();
+    let app = Application::new(db.clone());
+    app.tasks.restore_deliveries(true);
+    pump(&queue);
+    let [failure] = app.tasks.pending()[..] else {
+        panic!("receipt lost")
+    };
+    assert!(!failure.is_unknown() && !failure.can_retry());
+    assert!(app.tasks.retry_delivery(failure, &caps).is_err());
+    let fresh = app
+        .tasks
+        .reader()
+        .unwrap()
+        .select_member(source.reference(), source.event(), source.member(), None)
+        .unwrap();
+    assert!(
+        db.prepare_materials(ticket, 0, 3, Delivery::Copy, &fresh, false)
+            .is_err()
+    );
+    let saved = db.read(|db, _| db.pending_deliveries()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].outcome, saved[0].attempt), (Outcome::Failed, 2));
+    assert!(saved[0].requires_source);
+    app.tasks.abandon(failure).unwrap();
+    jobs::runtime().unwrap().block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.tasks.blocks_close() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    assert!(app.tasks.pending().is_empty());
+    assert!(db.read(|db, _| db.pending_deliveries()).unwrap().is_empty());
 }
 
 #[test]
@@ -253,7 +423,7 @@ fn video_repair_writes_only_the_missing_copy_and_reopens_at_the_same_playhead() 
         // first frame. The verified movie remains accessible throughout.
         OFFLINE.set(true);
         let runtime = jobs::runtime().unwrap();
-        let receipt = runtime.block_on(video.pin(head)).unwrap();
+        let receipt = runtime.block_on(video.pin(head, None)).unwrap();
         pump(&queue);
         runtime.block_on(receipt.mounted()).unwrap();
         let [id] = OPENED.take().try_into().unwrap();
@@ -482,4 +652,119 @@ fn pin_conversion_retries_the_same_note_and_restores_its_edit_binding() {
     pump(&queue);
 }
 
+#[test]
+fn ocr_range_pins_and_retries_the_same_note_after_reselection_and_reopen() {
+    use crate::{
+        capture::recognition::{self, Delivery as Readout},
+        input::output::Write,
+    };
+    let directory = Sandbox::new();
+    let queue = jobs::bind();
+    let rt = jobs::runtime().unwrap();
+    let (pin, middle, last) = {
+        let db = Live::open(&directory.library(), false, 1 << 20).unwrap();
+        let _desktop = DesktopWorkspace::isolated(db);
+        let app = DesktopWorkspace::application().unwrap();
+        attach();
+        const TEXT: &str = "甲乙丙";
+        let ticket = recognition::begin(107, false, false, None, |_| {});
+        assert!(recognition::finish_ocr(107, ticket, TEXT, ""));
+        let frame = recognition::frame(107).unwrap();
+        let select = |range| frame.follow_target(TEXT, Some(range)).unwrap();
+        let act = |op, id: &str| {
+            recognition::perform(107, op, id, "", Rect::default(), true, |text| {
+                assert_eq!(text, TEXT);
+                Write::Published {
+                    generation: 2,
+                    application: None,
+                }
+            })
+        };
+        let key = select(3..6);
+        let Readout::Process(input) = act("process", &key) else {
+            panic!()
+        };
+        let copied = frame.copy_fragment(0, TEXT, 3..6).unwrap();
+        assert!(input.same_inputs(&copied));
+        let copy = rt.block_on(app.copy_selected_text(&copied, |text| {
+            assert_eq!(text, "乙");
+            Write::Published {
+                generation: 1,
+                application: None,
+            }
+        }));
+        assert_eq!(copy.outcome(), Outcome::Confirmed);
+        let original = format!("{}/0", frame.id);
+        assert!(matches!(
+            act("copy", &original),
+            Readout::Copy(Outcome::Confirmed)
+        ));
+        for op in ["note", "pin"] {
+            assert!(matches!(act(op, &original), Readout::Ignore));
+        }
+        pump(&queue);
+
+        let Readout::Saving(first) = act("note", &key) else {
+            panic!()
+        };
+        fs::rename(directory.library(), directory.0.join("unmounted")).unwrap();
+        pump(&queue);
+        directory.reconnect();
+        assert!(rt.block_on(first.receipt()).is_err());
+        let [pending] = app.tasks.pending()[..] else {
+            panic!()
+        };
+        let execution = pending.execution().unwrap();
+
+        let Readout::Pinning(mounted) = act("pin", &key) else {
+            panic!()
+        };
+        assert!(matches!(act("pin", &key), Readout::Ignore));
+        let other = select(6..9);
+        for op in ["note", "pin"] {
+            assert!(matches!(act(op, &key), Readout::Ignore));
+        }
+        let Readout::Saving(last) = act("note", &other) else {
+            panic!()
+        };
+        pump(&queue);
+        assert!(mounted.try_recv().unwrap());
+        assert!(frame.selected_input(&key).is_none());
+        let last = rt.block_on(last.receipt()).unwrap();
+        assert_eq!(app.tasks.pending(), [pending]);
+        let retry = select(3..6);
+        assert_ne!(key, retry);
+        let Readout::Saving(middle) = act("note", &retry) else {
+            panic!()
+        };
+        assert!(matches!(app.tasks.observe(execution), Some(State::Running)));
+        let _ = select(0..3);
+        pump(&queue);
+        let middle = rt.block_on(middle.receipt()).unwrap();
+        assert!(frame.selected_input(&retry).is_none());
+        assert!(matches!(act("note", &select(3..6)), Readout::Ignore));
+        assert!(app.tasks.pending().is_empty());
+        recognition::close(107);
+        let [pin] = OPENED.take().try_into().unwrap();
+        assert!(pins::checkpoint_workspace());
+        pins::failed(&pin);
+        (pin, middle, last)
+    };
+    let db = Live::open(&directory.library(), true, 1 << 20).unwrap();
+    let _desktop = DesktopWorkspace::isolated(db.clone());
+    attach();
+    assert_eq!(OPENED.take(), std::slice::from_ref(&pin));
+    assert_eq!(restored(&pin).single().unwrap().text(), Some("乙"));
+    db.read(|db, _| {
+        for (note, text) in [(middle, "乙"), (last, "丙")] {
+            assert_eq!(db.read_revision(note)?.unwrap().text.as_deref(), Some(text));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(pins::remove(&pin));
+    pump(&queue);
+}
+
+mod gestures;
 mod shortcuts;

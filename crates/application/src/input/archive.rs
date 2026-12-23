@@ -26,14 +26,15 @@ use andthen_storage::{
     content::{HistoryInfo, HistoryMember, Material, freeze_file},
     live::Live,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const REFERENCE: f64 = 978_307_200.;
 const INVALID: i32 = -2;
 type Result<T> = std::result::Result<T, i32>;
 
-#[derive(Default, Deserialize)]
+#[cfg(test)]
+#[derive(Default, serde::Deserialize)]
 pub(crate) struct Details {
     pub source: Option<String>,
     pub url: Option<String>,
@@ -42,6 +43,7 @@ pub(crate) struct Details {
     pub files: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Content<'a> {
     pub text: &'a str,
@@ -99,8 +101,8 @@ fn history_grant(intent: Intent, allowed: bool) -> Result<ReadGrant> {
         .map_err(|_| INVALID)
 }
 
+#[cfg(test)]
 impl Content<'_> {
-    #[cfg(test)]
     fn event(&self, id: String, stamp: f64) -> Event<'_> {
         Event {
             id,
@@ -116,7 +118,6 @@ impl Content<'_> {
         }
     }
 
-    #[cfg(test)]
     fn body(&self, key: &str, event: &Event<'_>, digest: Option<&str>) -> serde_json::Value {
         use serde_json::json;
         let mut doc = json!({
@@ -140,7 +141,6 @@ impl Content<'_> {
         doc
     }
 
-    #[cfg(test)]
     fn intent(&self, key: &str, event: &Event<'_>, digest: &str) -> Option<Vec<u8>> {
         use plist::{Dictionary, Value};
         let date = Value::Date(
@@ -172,17 +172,7 @@ impl Content<'_> {
     }
 
     pub(crate) fn save(&self, live: &Live, id: String, stamp: f64) -> Result<String> {
-        // The enclosing journal has already accepted this explicit copy.
-        self.save_authorized(live, id, stamp, history_grant(Intent::Copy, true)?)
-    }
-
-    fn save_authorized(
-        &self,
-        live: &Live,
-        id: String,
-        stamp: f64,
-        grant: ReadGrant,
-    ) -> Result<String> {
+        let grant = history_grant(Intent::Copy, true)?;
         let files = !self.details.files.is_empty();
         let image = self.image.is_some();
         if (image && files)
@@ -221,11 +211,10 @@ impl Content<'_> {
             file_summary: self.metadata,
             file_caption: files.then_some(self.text),
         };
-        let saved = live.save_history(event, stamp, info, &[member], grant)?;
+        let saved = live.save_history(event, stamp, info, &[member], grant, || false)?;
         Ok(saved.entry.to_string().to_ascii_uppercase())
     }
 
-    #[cfg(test)]
     pub(crate) fn interrupted_intent(
         &self,
         key: &str,
@@ -249,21 +238,22 @@ impl crate::workspace::Application {
         version: i64,
         event: Option<uuid::Uuid>,
     ) -> bool {
-        let Ok(id) = uuid::Uuid::parse_str(owner) else {
+        let (Ok(id), Some(event), Some(live)) = (uuid::Uuid::parse_str(owner), event, self.store())
+        else {
             return false;
         };
-        self.store().is_some_and(|live| {
-            live.read(|db, _| {
-                if !db.is_current_delivery(owner, version, "clipboard")? {
-                    return Ok(false);
-                }
-                let Some(event) = event else { return Ok(false) };
-                Ok(db.clipboard_owner(&event.to_string().to_ascii_uppercase())?
-                    == Some(id.into_bytes())
-                    && db.history_event(event)?.len() == 1)
-            })
-            .unwrap_or(false)
-        })
+        let Ok(members) = live.read(|db, _| {
+            if !db.is_current_delivery(owner, version, "clipboard")?
+                || db.clipboard_owner(&event.to_string().to_ascii_uppercase())?
+                    != Some(id.into_bytes())
+            {
+                return Err(INVALID);
+            }
+            db.history_event(event)
+        }) else {
+            return false;
+        };
+        matches!(members.as_slice(), [member] if self.tasks.content.member_available(*member, event, 0))
     }
     /// The history item owns its timeline even for a plain-text copy of
     /// an originally rich event. Never mint a second clipboard record.

@@ -1,6 +1,7 @@
 //! Auxiliary windows share GPUI's event loop, without hosting a second view
 //! hierarchy. A queued command is delivered to the originating panel only.
 use crate::{library::Editor, overlay, qr, shell};
+use andthen_application::content::Selection;
 use gpui::*;
 use gpui_component::input::InputEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,13 +111,16 @@ impl PasteOwner {
             Self::Qr => qr_token,
         }
     }
-    pub(crate) fn insert(self, token: u64, text: &str, cx: &mut App) -> bool {
+    pub(crate) fn insert(self, token: u64, input: &Selection, cx: &mut App) -> bool {
+        let Some(text) = input.single().and_then(|item| item.text()) else {
+            return false;
+        };
         match self {
             Self::Library => shell::with_library(cx, |view, w, cx| view.paste(token, text, w, cx))
                 .unwrap_or(false),
             Self::Settings => shell::settings_paste(Some((token, text)), cx) == Some(token),
             Self::Overlay(_) => token & OVERLAY_TOKEN != 0 && overlay::paste(token, text, cx),
-            Self::Qr => qr::paste_token(cx) == Some(token) && qr::paste(token, text, cx),
+            Self::Qr => qr::paste_selection(token, input, cx),
         }
     }
 }

@@ -4,7 +4,7 @@
 use super::{
     TurnId,
     archive::FREE,
-    delivery::{Attachment, Input},
+    delivery::{Attachment, Clipboard, Input},
     service::Book,
     session::{Action, LibraryInput, Origin, Session},
 };
@@ -321,10 +321,11 @@ impl Session {
                 origin: Origin::Native(seed.input.origin),
                 selection: seed.input.selection,
                 text: seed.input.text,
+                text_uses: seed.input.text_uses,
                 app: seed.input.app,
                 url: seed.input.url,
                 ocr: seed.input.ocr,
-                recognition: None,
+                live_reader: false,
                 source: seed.input.source,
                 temporary: seed.input.temporary,
                 rows: seed.input.images,
@@ -565,7 +566,12 @@ pub fn tip_values(id: &str, json: &str) -> bool {
     true
 }
 
-pub(super) fn install(s: &Session, op: u8, first: &str, app: Option<&str>) -> bool {
+pub(super) enum Supplement<'a> {
+    Paste(Clipboard),
+    Ocr(&'a str),
+}
+
+pub(super) fn install(s: &Session, value: Supplement<'_>) -> bool {
     if s.journal.borrow().is_some() || s.running.borrow().is_some() {
         return false;
     }
@@ -577,11 +583,16 @@ pub(super) fn install(s: &Session, op: u8, first: &str, app: Option<&str>) -> bo
     let Some(b) = batch.as_mut() else {
         return false;
     };
-    match op {
-        1 if b.text.is_none() && nonblank(first) => {
-            b.app = app.map(str::to_owned);
+    match value {
+        Supplement::Paste(clip)
+            if b.text.is_none()
+                && clip.authorized()
+                && clip.text.as_deref().is_some_and(nonblank) =>
+        {
+            b.app = clip.app;
             b.url = None;
-            b.text = Some(first.to_owned());
+            b.text = clip.text;
+            b.text_uses = clip.uses;
             for key in ["app", "url", "text"] {
                 e.fields.remove(key);
             }
@@ -590,8 +601,8 @@ pub(super) fn install(s: &Session, op: u8, first: &str, app: Option<&str>) -> bo
                 e.replace(free(b))
             }
         }
-        2 if b.ocr.is_none() => {
-            b.ocr = Some(first.to_owned());
+        Supplement::Ocr(text) if b.ocr.is_none() => {
+            b.ocr = Some(text.to_owned());
             if let [image] = b.rows.as_mut_slice() {
                 image.fields.ocr.clone_from(&b.ocr);
             }

@@ -1,4 +1,5 @@
 use super::*;
+use andthen_application::preferences::tools;
 
 // A jump from Capture scrolls to this child, independent of the number of
 // global shortcuts, pin preferences, and the window's current scale.
@@ -148,7 +149,7 @@ impl Preferences {
                                 .on_click(move |_, _, _| send("edit", &clear, "")),
                         )
                         .separator();
-                    for text in andthen_application::preferences::tools::edit_keys(&id) {
+                    for text in tools::edit_keys(&id) {
                         let id = id.clone();
                         m = m.item(
                             PopupMenuItem::new(text.clone())
@@ -158,8 +159,19 @@ impl Preferences {
                     }
                     m
                 });
+            let detail = match key.id.as_str() {
+                tools::TOGGLE_LOUPE => label(
+                    "截图时默认显示指针下的像素和色值。",
+                    "Shows the pixels and color under the pointer by default during capture.",
+                ),
+                tools::CYCLE_COLOR_FORMAT => label(
+                    "适用于截图时的跟随放大镜和取色工具。",
+                    "Applies to the cursor magnifier and color picker during capture.",
+                ),
+                _ => "",
+            };
             edit = edit
-                .child(row(key.title.clone(), "", control, cx))
+                .child(row(key.title.clone(), detail, control, cx))
                 .child(divider(cx));
         }
         edit=edit.child(line().py(px(10.)).child(small(label("框选前可切换窗口吸附与整屏选择，或恢复上次选区。框选后，按方向键每次移动选区一个像素。",

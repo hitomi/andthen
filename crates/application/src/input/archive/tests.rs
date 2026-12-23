@@ -193,6 +193,13 @@ fn copying_a_rich_library_entry_logs_the_selected_format_and_rejects_a_stale_ver
         app.copy_library(output(2), |_| panic!("stale version touched pasteboard")),
         Receipt::Failed
     ));
+    {
+        let _rollback = app.tasks.before_delete(&[output(1).id]).unwrap();
+        assert!(matches!(
+            app.copy_library(output(1), |_| panic!("pending deletion touched pasteboard")),
+            Receipt::Failed
+        ));
+    }
     let Receipt::Recording(rx) = app.copy_library(output(1), |value| {
         assert_eq!(value.rich.as_deref(), sample.rich);
         Write::Published {
@@ -327,10 +334,10 @@ fn masks_are_bound_to_each_copy_before_ocr_and_corruption_fails_closed() {
 #[test]
 fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
     use crate::{
-        input::monitor::{Board, Capture, Commit, Frontmost, Header},
-        platform::ClipboardContent,
+        input::monitor::{Board, Commit, Frontmost, Header, NativeSnapshot},
         preferences::Profile,
         workspace::DesktopWorkspace,
+        workspace::jobs,
     };
     use andthen_storage::clipboard::index::match_key;
     use std::rc::Rc;
@@ -340,7 +347,6 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
         marker: &'static str,
         fail: bool,
         reads: usize,
-        saved: Option<async_channel::Receiver<Commit>>,
     }
     const TEXT: &str = "\u{feff}中文\n👩‍💻";
     impl Board for MockBoard {
@@ -377,10 +383,8 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
         fn readable(&self) -> bool {
             true
         }
-        fn capture(&mut self) -> Option<Capture> {
-            let (tx, rx) = async_channel::bounded(1);
-            self.saved = Some(rx);
-            Some(Capture::Owned(ClipboardContent::Text(TEXT.into()), tx))
+        fn capture(&mut self) -> Option<NativeSnapshot> {
+            Some(NativeSnapshot::plain(TEXT.into()))
         }
         fn hint(&self, _: i64) -> Option<async_channel::Sender<Vec<u8>>> {
             panic!("hint was not enabled");
@@ -393,12 +397,18 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
         .preferences
         .get_or_init(|| Rc::new(Profile::open(&root.0.join("prefs"))));
     let monitor = app.clipboard(1);
+    thread_local! { static COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    COMMITS.set(0);
+    monitor.on_commit(Some(|result| {
+        assert!(matches!(result, Commit::Saved { scan: Ok(None), .. }));
+        COMMITS.set(COMMITS.get() + 1);
+    }));
+    let queue = jobs::bind();
     let mut sample = MockBoard {
         count: 2,
         marker: "org.test",
         reads: 0,
         fail: false,
-        saved: None,
     };
     assert!(!monitor.pending(2));
     profile.remember(true);
@@ -408,13 +418,10 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
     sample.fail = true;
     monitor.observe(&mut sample);
     assert_eq!(sample.count, 4);
-    assert!(sample.saved.is_none());
+    assert!(queue.is_empty());
     sample.fail = false;
     monitor.observe(&mut sample);
-    assert!(matches!(
-        sample.saved.take().unwrap().recv_blocking(),
-        Ok(Commit::Saved { scan: Ok(None), .. })
-    ));
+    jobs::drive(queue.try_recv().unwrap()).unwrap();
     assert_eq!(
         monitor.identity(4),
         (Some("Front".into()), Some("https://example.org".into()))
@@ -422,10 +429,7 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
     sample.marker = "org.other";
     sample.count = 5;
     monitor.observe(&mut sample);
-    assert!(matches!(
-        sample.saved.take().unwrap().recv_blocking(),
-        Ok(Commit::Saved { scan: Ok(None), .. })
-    ));
+    jobs::drive(queue.try_recv().unwrap()).unwrap();
     assert_eq!(monitor.identity(4), (None, None));
     assert_eq!(monitor.identity(5), (Some("org.other".into()), None));
     let id = db
@@ -452,8 +456,10 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
     monitor.own_write(6);
     sample.count = 6;
     monitor.observe(&mut sample);
-    assert!(sample.saved.is_none());
+    assert!(queue.is_empty());
     assert_eq!(sample.reads, 3);
+    assert_eq!(COMMITS.get(), 2);
+    jobs::shutdown();
 }
 
 #[test]

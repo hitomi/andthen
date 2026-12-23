@@ -14,7 +14,7 @@ use andthen_core::{
     actions::{self, editor::Toolbar, library, script},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 use uuid::Uuid;
 
 type Values = HashMap<String, String>;
@@ -188,7 +188,6 @@ struct Draft {
     input: String,
     original_input: Option<String>,
     input_selection: Option<crate::content::Selection>,
-    output: Option<String>,
     revision: Uuid,
     instance: Uuid,
     execution: Option<pad::Execution>,
@@ -204,7 +203,6 @@ impl Draft {
             input: String::new(),
             original_input: None,
             input_selection: None,
-            output: None,
             revision: Uuid::new_v4(),
             instance: Uuid::new_v4(),
             execution: None,
@@ -224,10 +222,13 @@ impl Draft {
         self.execution.as_ref().is_some_and(pad::Execution::running)
     }
 
+    fn output(&self) -> Option<&str> {
+        self.produced.as_ref()?.single()?.text()
+    }
+
     fn invalidate(&mut self) {
         self.execution.take();
         self.produced = None;
-        self.output = None;
         self.revision = Uuid::new_v4();
     }
 }
@@ -410,7 +411,49 @@ impl Editor {
         true
     }
 
-    fn output(&mut self, op: &str, state: &str) -> Option<crate::content::Selection> {
+    // Both editors borrow the frozen result, even while its save is pending.
+    // An empty text is a result. A missing or stale item is not.
+    fn result(
+        &self,
+        state: &str,
+        range: Option<Range<usize>>,
+    ) -> Option<crate::content::Selection> {
+        let draft = self.draft.as_ref()?;
+        if !draft.entry.script()
+            || draft.stale(&self.catalog)
+            || Uuid::parse_str(state).ok() != Some(draft.revision)
+        {
+            return None;
+        }
+        let result = draft.produced.as_ref().filter(|item| item.valid())?;
+        Some(match range {
+            Some(range) => result.single()?.clone().fragment(range).ok()?.into(),
+            None => result.clone(),
+        })
+    }
+
+    fn use_result(
+        &mut self,
+        state: &str,
+        range: Option<Range<usize>>,
+    ) -> Option<crate::content::Selection> {
+        let selected = self.result(state, range)?;
+        if !selected.allows(crate::content::Permission::Process) {
+            return None;
+        }
+        let draft = self.draft.as_mut()?;
+        let value = selected.single()?.text()?;
+        draft
+            .original_input
+            .get_or_insert_with(|| std::mem::take(&mut draft.input));
+        value.clone_into(&mut draft.input);
+        draft.input_selection = Some(selected.clone());
+        draft.invalidate();
+        self.issue.clear();
+        Some(selected)
+    }
+
+    fn clear_output(&mut self, op: &str, state: &str) -> Option<()> {
         let draft = self.draft.as_mut()?;
         if !draft.entry.script() || Uuid::parse_str(state).ok() != Some(draft.revision) {
             return None;
@@ -422,29 +465,10 @@ impl Editor {
                 draft.input_selection = None;
                 draft.invalidate();
             }
-            "copy" | "use" if !draft.running() => {
-                if draft.stale(&self.catalog) {
-                    self.issue = self.catalog.stale(true).into();
-                    return None;
-                }
-                if op == "copy" {
-                    let result = draft.produced.as_ref()?;
-                    let text = result.single()?.text()?;
-                    return (!text.is_empty() && Some(text) == draft.output.as_deref())
-                        .then(|| result.clone());
-                }
-                let value = draft.output.take()?;
-                draft
-                    .original_input
-                    .get_or_insert_with(|| std::mem::take(&mut draft.input));
-                draft.input = value;
-                draft.input_selection = draft.produced.take();
-                draft.invalidate();
-            }
             _ => return None,
         }
         self.issue.clear();
-        None
+        Some(())
     }
 }
 

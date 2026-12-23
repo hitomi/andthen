@@ -1,6 +1,24 @@
 //! Playback controls operate on the current decoder sample, never on a
 //! potentially delayed UI snapshot. Files remain usable only through a lease.
 use super::{Arc, File, Job, Lease, Result};
+use crate::content::{Retention, Selected};
+use std::rc::Rc;
+
+/// The pause command belongs to the sampled decoder instance. It stays
+/// on the UI thread while the reviewed file is checked on a worker.
+#[derive(Clone)]
+pub struct Handoff {
+    pub(crate) file: File,
+    pub(crate) head: super::Head,
+    pub(crate) pause: Rc<dyn Fn()>,
+}
+pub type ActivePlayer = fn(&Selected) -> Option<Handoff>;
+
+impl crate::workspace::tasks::Tasks {
+    pub fn install_player(&self, player: ActivePlayer) {
+        self.player.set(Some(player));
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Sample {
@@ -62,6 +80,34 @@ pub struct Player {
     issue: Option<&'static str>,
 }
 impl Player {
+    pub fn handoff(
+        &self,
+        selected: &Selected,
+        sample: Sample,
+        pause: Rc<dyn Fn()>,
+    ) -> Option<Handoff> {
+        let target = &self.target;
+        let same = if target.recording() {
+            selected.reference().id() == target.id()
+                && selected.reference().version() == target.source.version.try_into().ok()
+        } else {
+            selected.event() == target.event && selected.member() == Some(0)
+        };
+        if selected.retention() != Retention::Library
+            || !same
+            || !target.current()
+            || sample.interrupted
+            || !sample.seconds.is_finite()
+            || sample.seconds < 0.
+        {
+            return None;
+        }
+        Some(Handoff {
+            file: self.file.clone()?,
+            head: sample.into(),
+            pause,
+        })
+    }
     pub fn new(target: Arc<Lease>) -> Self {
         Self {
             target,
@@ -131,6 +177,16 @@ impl Player {
         };
         self.busy = true;
         Action::Access(access, job)
+    }
+}
+
+impl From<Sample> for super::Head {
+    fn from(sample: Sample) -> Self {
+        Self {
+            seconds: sample.seconds,
+            muted: sample.muted,
+            looping: sample.looping,
+        }
     }
 }
 

@@ -3,10 +3,7 @@
 use super::*;
 use crate::{
     images::vision,
-    input::{
-        monitor::NativeSnapshot,
-        output::{CopyIntent, Write},
-    },
+    input::output::{ClipboardWrite, CopyIntent, Write},
     workspace::{Application, jobs},
 };
 use std::rc::Rc;
@@ -19,7 +16,7 @@ pub struct Devices {
     pub codes: Option<CodeReader>,
     pub recognize: vision::Reader,
     pub copy_intent: fn() -> CopyIntent,
-    pub write: fn(&Application, CopyIntent, &[NativeSnapshot]) -> Write,
+    pub write: fn(&Application, CopyIntent, ClipboardWrite<'_>) -> Write,
 }
 
 impl Tasks {
@@ -94,7 +91,9 @@ impl Tasks {
                 let subscription = self.subscribe(batch.id())?;
                 match choice.definition.implementation {
                     Implementation::Delivery(Delivery::Copy) => self.copy_batch(batch)?,
-                    Implementation::Delivery(Delivery::Pin) => self.pin_batch(batch)?,
+                    Implementation::Delivery(Delivery::Pin) => {
+                        self.pin_batch(batch, &choice.selection)?
+                    }
                     Implementation::Delivery(Delivery::Export) => {
                         self.export_batch(batch, folder.ok_or(Error::Denied)?)?
                     }

@@ -197,13 +197,18 @@ impl Surface {
     }
 }
 impl Render for Surface {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
             .size_full()
             .track_focus(&self.focus)
             .capture_any_mouse_down(|_, w, _| tooltip::cancel(w.window_handle().window_id()))
             .capture_key_down(|_, w, _| tooltip::cancel(w.window_handle().window_id()))
-            .child(self.child.clone())
+            .child(self.child.clone());
+        #[cfg(windows)]
+        if let Ok(view) = self.child.clone().downcast::<crate::quick::Quick>() {
+            return crate::quick::palette::keyboard(root, view, _cx);
+        }
+        root
     }
 }
 
@@ -430,6 +435,12 @@ pub(crate) fn owner(w: WindowId) -> Option<u64> {
         })
     })
 }
+pub(crate) fn transient(window: WindowId) -> bool {
+    owner(window).is_some_and(|token| {
+        LOCAL.with_borrow(|entries| entries.get(&token).is_some_and(|entry| entry.transient))
+    })
+}
+
 pub(crate) fn allow_close(window: &mut Window, _cx: &mut App) -> bool {
     let id = window.window_handle().window_id();
     let Some(token) = owner(id) else { return true };
@@ -640,11 +651,13 @@ fn start(tool: Tool, token: u64, resizable: bool, width: f32, height: f32, frame
 }
 
 pub(super) fn install(cx: &mut App) {
+    #[cfg(windows)]
+    cx.bind_keys(crate::quick::palette::search_bindings());
     andthen_application::input::bubbles::install(andthen_application::input::bubbles::Presenter {
         present: crate::quick::active::present,
         retire: crate::quick::active::retire,
         cancel_hint: crate::quick::active::cancel_hint,
-        pin_video: crate::platform::pin_clipboard_video,
+        movie: crate::platform::clipboard::movie,
         thumbnail: crate::quick::active::thumbnail,
         peek: crate::quick::palette::peek,
         history_changed: crate::quick::palette::history_changed,

@@ -26,8 +26,15 @@ pub const TOOLS: &[&str] = &[
 ];
 pub const TOGGLE_DISPLAY: &str = "切换显示器选择";
 pub const REFRESH_CAPTURE: &str = "刷新截图";
-const SCREEN: [(&str, &str); 2] = [(TOGGLE_DISPLAY, "Tab"), (REFRESH_CAPTURE, "F5")];
-pub const EDIT: [(&str, &str); 8] = [
+pub const TOGGLE_LOUPE: &str = "切换跟随放大镜";
+pub const CYCLE_COLOR_FORMAT: &str = "切换色值格式";
+const SCREEN: [(&str, &str); 4] = [
+    (TOGGLE_DISPLAY, "Tab"),
+    (REFRESH_CAPTURE, "F5"),
+    (TOGGLE_LOUPE, "Z"),
+    (CYCLE_COLOR_FORMAT, "C"),
+];
+pub const EDIT: [(&str, &str); 10] = [
     ("矩形", "R"),
     ("文字", "T"),
     ("箭头", "A"),
@@ -36,6 +43,8 @@ pub const EDIT: [(&str, &str); 8] = [
     ("上次选区", "F"),
     SCREEN[0],
     SCREEN[1],
+    SCREEN[2],
+    SCREEN[3],
 ];
 
 // Existing profiles omit actions introduced after they were saved. An
@@ -59,12 +68,15 @@ mod bindings {
     ) -> Result<BTreeMap<String, String>, D::Error> {
         let mut keys = BTreeMap::<String, String>::deserialize(deserializer)?;
         for (id, default) in SCREEN {
-            if keys
-                .entry(id.into())
-                .or_insert_with(|| default.into())
-                .is_empty()
-            {
-                keys.remove(id);
+            // An older profile may already use the new default for another tool.
+            match keys.get(id) {
+                Some(value) if value.is_empty() => {
+                    keys.remove(id);
+                }
+                None if !keys.values().any(|value| value == default) => {
+                    keys.insert(id.into(), default.into());
+                }
+                _ => {}
             }
         }
         Ok(keys)
@@ -75,7 +87,7 @@ pub fn edit_keys(id: &str) -> impl Iterator<Item = String> {
     let screen = SCREEN.iter().any(|(name, _)| *name == id);
     SCREEN
         .iter()
-        .filter(move |_| screen)
+        .filter(move |(_, key)| screen && key.len() > 1)
         .map(|(_, key)| key.to_string())
         .chain(('A'..='Z').map(|c| c.to_string()))
 }
@@ -366,6 +378,8 @@ pub fn label(id: &str, en: bool) -> &str {
         "上次选区" => "Previous selection",
         TOGGLE_DISPLAY => "Switch between window and display",
         REFRESH_CAPTURE => "Refresh screenshot",
+        TOGGLE_LOUPE => "Toggle cursor magnifier",
+        CYCLE_COLOR_FORMAT => "Cycle color format",
         _ => id,
     }
 }
@@ -380,6 +394,8 @@ mod tests {
                 .unwrap();
         assert_eq!(saved.keys[TOGGLE_DISPLAY], "Tab");
         assert_eq!(saved.keys[REFRESH_CAPTURE], "F5");
+        assert_eq!(saved.keys[TOGGLE_LOUPE], "Z");
+        assert_eq!(saved.keys[CYCLE_COLOR_FORMAT], "C");
         assert_eq!(saved.keys["文字"], "B");
         assert!(!saved.keys.contains_key("上次选区"));
 
@@ -398,13 +414,35 @@ mod tests {
         assert!(bind(REFRESH_CAPTURE, "left").is_err());
         bind(TOGGLE_DISPLAY, "").unwrap();
         bind(REFRESH_CAPTURE, "Tab").unwrap();
+        bind(TOGGLE_LOUPE, "").unwrap();
+        bind(CYCLE_COLOR_FORMAT, "z").unwrap();
         let reopened = Profile::open(&root);
         let keys = reopened.capture().keys;
         assert!(!keys.contains_key(TOGGLE_DISPLAY));
         assert_eq!(keys[REFRESH_CAPTURE], "Tab");
+        assert!(!keys.contains_key(TOGGLE_LOUPE));
+        assert_eq!(keys[CYCLE_COLOR_FORMAT], "Z");
         reopened.configure(Command::RestoreEdit).unwrap();
         assert_eq!(Profile::open(&root).capture().keys, Capture::default().keys);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loupe_defaults_never_take_over_an_existing_tool_binding() {
+        let saved: Capture = serde_json::from_str(
+            r#"{"includePins":false,"tools":[],"keys":{"矩形":"Z","取色":"C"}}"#,
+        )
+        .unwrap();
+        assert!(saved.valid());
+        assert_eq!(saved.keys["矩形"], "Z");
+        assert_eq!(saved.keys["取色"], "C");
+        for id in [TOGGLE_LOUPE, CYCLE_COLOR_FORMAT] {
+            assert!(!saved.keys.contains_key(id));
+            let options: Vec<_> = edit_keys(id).collect();
+            assert_eq!(options.iter().collect::<BTreeSet<_>>().len(), options.len());
+        }
+        let json = serde_json::to_string(&saved).unwrap();
+        assert_eq!(serde_json::from_str::<Capture>(&json).unwrap(), saved);
     }
 
     #[test]

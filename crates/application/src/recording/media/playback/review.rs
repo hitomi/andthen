@@ -196,7 +196,11 @@ impl File {
     }
     /// Recover the precise version or clipboard event behind this decoder.
     /// External picks stay temporary and never acquire a catalog identity.
-    pub async fn pin(self, head: Head) -> std::result::Result<Subscription, Error> {
+    pub async fn pin(
+        self,
+        head: Head,
+        pause: Option<std::rc::Rc<dyn Fn()>>,
+    ) -> std::result::Result<Subscription, Error> {
         let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
         let reader = app.tasks.reader()?;
         let checked = self.clone();
@@ -227,8 +231,13 @@ impl File {
             })
             .await
             .map_err(|_| Error::Retired)??;
-        let source = self.target.as_ref().map(|l| l.id());
-        app.tasks.pin_reviewed(selection, self, head, source, None)
+        let source = self.source_id();
+        app.tasks
+            .pin_reviewed(selection, self, head, source, None, pause)
+    }
+
+    pub(crate) fn source_id(&self) -> Option<uuid::Uuid> {
+        self.target.as_ref().map(|l| l.id())
     }
 
     pub(crate) fn on_page(&self) -> bool {
@@ -510,7 +519,7 @@ impl Job {
 pub(crate) fn frame(
     file: &FileRef,
     seconds: f64,
-    read: FrameReader,
+    read: impl FnOnce(&str, f64, Duration) -> Option<(Decode, f64)>,
 ) -> std::result::Result<(File, Arc<[u8]>, f64), Error> {
     if !seconds.is_finite() || seconds < 0. {
         return Err(Error::Invalid);

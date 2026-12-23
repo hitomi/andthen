@@ -954,7 +954,7 @@ fn saved_file_card_copies_in_order_and_rejects_a_replaced_member() {
                 paths: paths.to_vec(),
                 describe: |_| None,
             },
-            tasks.recognition_grant(),
+            [tasks.recognition_grant().into()].into(),
         )
         .unwrap();
     let save = tasks
@@ -1358,9 +1358,13 @@ fn gallery_only_delivers_the_live_frame_and_never_reuses_pixels_from_an_old_sele
     let Hint::Inspect(ticket) = lib.code_hint() else {
         panic!("missing scan request")
     };
-    let input = lib.probe_reader(ticket).unwrap().load().unwrap();
-    assert_eq!(input.pixels().as_ref(), &[0]);
-    assert!(input.markup().is_none());
+    let input = lib.probe_reader(ticket).unwrap()().unwrap();
+    input
+        .recognize(|pixels, markup| {
+            assert_eq!(pixels.as_ref(), &[0]);
+            assert!(markup.is_none());
+        })
+        .unwrap();
     assert!(input.validate());
     assert!(matches!(lib.code_hint(), Hint::Idle));
     let first = show(&ids[0]);
@@ -1375,11 +1379,12 @@ fn gallery_only_delivers_the_live_frame_and_never_reuses_pixels_from_an_old_sele
         Some(Effect::Project)
     );
     assert_eq!(lib.preview_card().unwrap().id, ids[1]);
-    assert!(!lib.mark_code(ticket));
+    assert!(input.recognize(|_, _| panic!("stale image")).is_none());
+    assert!(!lib.mark_code(input));
     let Hint::Inspect(next) = lib.code_hint() else {
         panic!("no scan after navigating")
     };
-    assert!(lib.mark_code(next));
+    assert!(lib.mark_code(lib.probe_reader(next).unwrap()().unwrap()));
     assert!(matches!(lib.code_hint(), Hint::Detected(id) if id == ids[1]));
     let second = show(&ids[1]);
     assert_ne!(first.frame, second.frame);
@@ -1395,6 +1400,101 @@ fn gallery_only_delivers_the_live_frame_and_never_reuses_pixels_from_an_old_sele
     lib.close_page();
     assert!(!lib.probe_active(next));
     assert!(lib.preview_card().is_none());
+}
+
+#[test]
+fn library_code_probe_uses_the_selected_copy_seal_and_rechecks_before_dispatch() {
+    use crate::{
+        capture::recognition::Still,
+        input::archive::{Content, encode_seal},
+        pages::{delivery::media::Work, probe::Hint},
+        workspace::DesktopWorkspace,
+    };
+    use andthen_core::browse::navigation::{CopyRef, DateBits};
+    let fixture = Fixture::new();
+    let live = fixture.live.as_ref().unwrap();
+    let _desktop = DesktopWorkspace::isolated(live.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let lib = &app.library;
+    let [left, right] =
+        [0., 0.6].map(|x| encode_seal(&[andthen_core::Rect::new(x, 0., 0.3, 0.4)]).unwrap());
+    let save = |seal: &[u8], stamp| {
+        let event = Uuid::new_v4();
+        let owner = Content {
+            image: Some(b"same pixels"),
+            masks: Some(seal),
+            ..Default::default()
+        }
+        .save(live, event.to_string().to_ascii_uppercase(), stamp)
+        .unwrap();
+        (owner.parse::<Uuid>().unwrap(), event)
+    };
+    let (owner, first) = save(&left, 1_000_000_000.);
+    assert_eq!(save(&right, 1_000_000_001.).0, owner);
+    assert!(deliver(
+        lib,
+        released(fixture.submit(lib, "refresh", "")).unwrap()
+    ));
+    lib.reveal_inspector(owner);
+    let probe = || {
+        let Hint::Inspect(token) = lib.code_hint() else {
+            panic!("missing probe")
+        };
+        lib.probe_reader(token).unwrap()().unwrap()
+    };
+    let latest = probe();
+    latest
+        .recognize(|_, seal| assert_eq!(seal.as_deref(), Some(right.as_slice())))
+        .unwrap();
+    lib.choose_event(
+        owner,
+        Some(CopyRef {
+            id: owner,
+            event: first,
+            date: DateBits((1_000_000_000_f64 - 978_307_200.).to_bits()),
+            app: None,
+            url: None,
+            format: Some("图片".into()),
+        }),
+    );
+    assert!(latest.recognize(|_, _| panic!("changed event")).is_none());
+    assert!(!lib.mark_code(latest));
+    let earlier = probe();
+    let (_, output) = Work::plan(owner, &crate::BrowserEffect::Qr)
+        .unwrap()
+        .load(true, |_, marks| Some(marks.to_vec()), |_| unreachable!())
+        .unwrap()
+        .finish(true)
+        .unwrap();
+    let manual = Still::library(output).unwrap();
+    {
+        let _pending = app.tasks.before_delete(&[owner]).unwrap();
+        assert!(
+            earlier
+                .recognize(|_, _| panic!("pending deletion"))
+                .is_none()
+        );
+        assert!(
+            manual
+                .recognize(|_, _| panic!("pending deletion"))
+                .is_none()
+        );
+    }
+    let check = |bytes: Arc<[u8]>, seal: Option<Arc<[u8]>>| {
+        assert_eq!(bytes.as_ref(), b"same pixels");
+        assert_eq!(seal.as_deref(), Some(left.as_slice()));
+    };
+    earlier.recognize(check).unwrap();
+    manual.recognize(check).unwrap();
+    assert!(earlier.validate());
+    app.tasks.set_recognition_allowed(false).unwrap();
+    app.tasks.set_recognition_allowed(true).unwrap();
+    assert!(earlier.recognize(|_, _| panic!("revoked")).is_none());
+    assert!(!lib.mark_code(earlier));
+    assert!(lib.mark_code(probe()));
+    assert!(matches!(lib.code_hint(), Hint::Detected(_)));
+    lib.choose_event(owner, None);
+    assert!(matches!(lib.code_hint(), Hint::Inspect(_)));
 }
 
 #[test]

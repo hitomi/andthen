@@ -14,11 +14,15 @@ use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
 thread_local! {
     static WRITES:Cell<u64>=const{Cell::new(0)};
     static CONFIRM:Cell<Option<u64>>=const{Cell::new(None)};
+    static REVOKE:Cell<Option<crate::input::incoming::SourceGrant>>=const{Cell::new(None)};
 }
 
 struct Device;
 impl ClipboardDevice for Device {
     fn sequence(&self) -> Option<Sequence> {
+        if let Some(grant) = REVOKE.take() {
+            grant.revoke_use(crate::content::Permission::Clipboard);
+        }
         Some(Sequence(50 + WRITES.get()))
     }
     fn layout(&self) -> Layout {
@@ -114,6 +118,114 @@ fn drain(queue: &async_channel::Receiver<jobs::Job>) {
     while let Ok(job) = queue.try_recv() {
         jobs::drive(job).unwrap();
     }
+}
+
+#[test]
+fn delayed_history_write_rechecks_the_original_grant_under_the_writer_lease() {
+    use andthen_storage::content::{HistoryInfo, HistoryMember, Material};
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let access = app.tasks.history_access();
+    let grant = crate::input::archive::history_grant(Intent::Copy, access.valid()).unwrap();
+    // The adapter has admitted the read, but a revoke and regrant complete
+    // before the prepared image gets the writer. Only new reads may commit.
+    app.tasks.set_library_writable(false).unwrap();
+    app.tasks.set_library_writable(true).unwrap();
+    assert!(app.tasks.history_access().valid());
+    let event = Uuid::new_v4();
+    let saved = db.save_history(
+        event,
+        123.,
+        HistoryInfo::default(),
+        &[HistoryMember {
+            material: Material::Image(b"delayed clipboard image"),
+            rich: None,
+            markup: None,
+        }],
+        grant,
+        || {
+            assert_eq!(db.try_movie_commit(|_| Ok(false)), Ok(None));
+            !access.valid()
+        },
+    );
+    assert_eq!(saved, Err(andthen_storage::CANCELLED));
+    assert!(db.pending_publications().unwrap().is_empty());
+    assert!(
+        db.read(|db, _| db.clipboard_snapshot("", "all", true))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn generic_copy_rechecks_permission_after_the_native_sequence_callback() {
+    use crate::input::incoming::Imported;
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db);
+    let app = DesktopWorkspace::application().unwrap();
+    attach(&app);
+    let queue = jobs::bind();
+    for revoke in [true, false] {
+        let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+        let input = app
+            .begin_import(&grant, Uuid::new_v4())
+            .unwrap()
+            .read(|| Ok(Imported::Text("limited".into())))
+            .unwrap()
+            .selection(&app)
+            .unwrap();
+        copy(&app, &input);
+        REVOKE.set(revoke.then_some(grant));
+        drain(&queue);
+        assert!(REVOKE.take().is_none());
+        assert_eq!(WRITES.get(), u64::from(!revoke));
+    }
+}
+
+#[test]
+fn restricted_source_can_copy_without_adding_an_observation() {
+    use crate::{content::Permission, input::incoming::Imported, input::output::Write};
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    attach(&app);
+    let queue = jobs::bind();
+    for revoke_early in [true, false] {
+        let grant = app.authorize_import(Uuid::new_v4()).unwrap();
+        let input = app
+            .begin_persistent_import(&grant, Uuid::new_v4())
+            .unwrap()
+            .read(|| Ok(Imported::Text("limited".into())))
+            .unwrap()
+            .selection(&app)
+            .unwrap();
+        if revoke_early {
+            grant.revoke_use(Permission::Save);
+        }
+        let intent = CopyIntent::issue(Device.sequence());
+        let result = app.copy_materials(
+            true,
+            app.tasks.history_access(),
+            input.items(),
+            vec![NativeSnapshot::plain("limited".into())],
+            |items| {
+                grant.revoke_use(Permission::Save);
+                app.write_clipboard(intent, &Device, items)
+            },
+        );
+        assert!(matches!(result, Write::Published { .. }));
+    }
+    drain(&queue);
+    assert_eq!(WRITES.get(), 2);
+    assert!(
+        db.read(|db, _| db.clipboard_snapshot("", "all", true))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    jobs::shutdown();
 }
 
 #[test]
@@ -273,6 +385,379 @@ fn staged_image_history_stays_pending_until_the_original_volume_returns() {
 
 #[test]
 fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
+    replay_and_remove(false);
+}
+
+#[test]
+fn deleting_the_latest_copy_preserves_transfers_from_the_earlier_event() {
+    replay_and_remove(true);
+}
+
+fn select_group(app: &Application, owner: [u8; 16]) {
+    use andthen_core::browse::navigation::{Mode, Section};
+    let library = &app.library;
+    library.local_dates(|_| Default::default(), |_, _| 20261221.);
+    library.visit(Section::Clipboard, Some(Uuid::from_bytes(owner)));
+    let page = library
+        .request_page(app.store().unwrap(), Mode::Refresh, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        library
+            .accept_page(page.recv_blocking().unwrap())
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(library.chosen_ids(), Some(vec![owner]));
+}
+
+fn shared_frames(
+    app: &Application,
+    mut content: crate::input::archive::Content<'_>,
+) -> (Uuid, [u64; 2]) {
+    use andthen_core::input::clipboard::control::Entry as Pick;
+    let live = app.store().unwrap();
+    let [old, recent] = [(1., "Alpha"), (2., "Gamma")].map(|(stamp, name)| {
+        let event = Uuid::new_v4();
+        content.details.source = Some(name.into());
+        let owner = content
+            .save(&live, key(event.into_bytes()), 1_000_000_000. + stamp)
+            .unwrap();
+        (Uuid::parse_str(&owner).unwrap(), event)
+    });
+    assert_eq!(old.0, recent.0);
+    let tokens = [old.1, recent.1].map(|event| {
+        let pick = Pick {
+            id: old.0.into_bytes(),
+            event: event.into_bytes(),
+            has_event: true,
+            version: 1,
+            plain: false,
+            original: false,
+        };
+        let (_, frame) = crate::input::archive::load::display(
+            DesktopWorkspace::worker_token().unwrap(),
+            &[pick],
+            true,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        frame.retain()
+    });
+    let inputs =
+        tokens.map(|token| crate::input::ClipboardFrame::selection_job(token).unwrap()().unwrap());
+    let [first, second] = inputs.each_ref().map(|input| input.single().unwrap());
+    assert_eq!(first.reference(), second.reference());
+    assert_eq!(first.event(), Some(old.1));
+    assert_eq!(second.event(), Some(recent.1));
+    (old.0, tokens)
+}
+
+#[test]
+fn history_path_copy_stays_bound_to_the_selected_event_through_delete_and_rollback() {
+    use crate::input::{
+        ClipboardFrame, QuickEffect,
+        archive::{Content, Details},
+        output::{Receipt, Write},
+    };
+    let (root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db);
+    let app = DesktopWorkspace::application().unwrap();
+    let file = root.0.join("shared.txt");
+    std::fs::write(&file, b"file").unwrap();
+    let path = file.to_str().unwrap();
+    let (owner, tokens) = shared_frames(
+        &app,
+        Content {
+            text: path,
+            details: Details {
+                files: vec![path.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let commands = tokens.map(|t| ClipboardFrame::get(t).unwrap().toolbar(t, false));
+    let reveal = |n: usize| match commands[n].execute("reveal", "0", true, |_| panic!("write")) {
+        QuickEffect::Reveal(target) => {
+            assert_eq!(target, path);
+            true
+        }
+        QuickEffect::Stale => false,
+        _ => panic!("unexpected reveal command"),
+    };
+    let read = |n: usize| {
+        let QuickEffect::CopyPaths(read) =
+            commands[n].execute("literal", "", true, |_| panic!("raw path write"))
+        else {
+            panic!("expected an event-bound path selection")
+        };
+        read()
+    };
+    let writes = Cell::new(0);
+    let send = |input: &Selection| {
+        jobs::runtime()
+            .unwrap()
+            .block_on(app.copy_selected_text(input, |value| {
+                assert_eq!(value, path);
+                writes.set(writes.get() + 1);
+                Write::Published {
+                    generation: writes.get(),
+                    application: None,
+                }
+            }))
+    };
+    let inputs = [read(0).unwrap(), read(1).unwrap()];
+    {
+        let _rollback = app.tasks.before_delete(&[owner]).unwrap();
+        for (n, input) in inputs.iter().enumerate() {
+            assert!(!reveal(n));
+            assert!(read(n).is_err());
+            assert!(matches!(send(input), Receipt::Failed));
+        }
+        assert_eq!(writes.get(), 0);
+    }
+    for (n, input) in inputs.iter().enumerate() {
+        assert!(reveal(n));
+        assert!(matches!(send(input), Receipt::Copied));
+    }
+    assert_eq!(writes.get(), 2);
+    let one = request(4, 0, "Alpha").unwrap().ticket;
+    let hold = app.tasks.before_delete(&[owner]).unwrap();
+    delete(one).unwrap();
+    drop(hold);
+    assert!(!reveal(0));
+    assert!(reveal(1));
+    assert!(read(0).is_err());
+    assert!(matches!(send(&inputs[0]), Receipt::Failed));
+    assert_eq!(writes.get(), 2);
+    assert!(matches!(send(&read(1).unwrap()), Receipt::Copied));
+    assert_eq!(writes.get(), 3);
+    tokens.into_iter().for_each(ClipboardFrame::retire);
+}
+
+#[test]
+fn history_text_shortcuts_require_the_displayed_event_through_delete_and_rollback() {
+    use crate::input::{
+        ClipboardFrame, QuickEffect,
+        archive::Content,
+        output::{Receipt, Write},
+    };
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db);
+    let app = DesktopWorkspace::application().unwrap();
+    let (owner, tokens) = shared_frames(
+        &app,
+        Content {
+            text: "#123456",
+            ..Default::default()
+        },
+    );
+    let url = "https://example.org/selected";
+    let (link, links) = shared_frames(
+        &app,
+        Content {
+            text: url,
+            ..Default::default()
+        },
+    );
+    let open = links.map(|t| ClipboardFrame::get(t).unwrap().toolbar(t, false));
+    let commands = tokens.map(|t| ClipboardFrame::get(t).unwrap().toolbar(t, false));
+    let writes = Cell::new(0);
+    let check = |n: usize, allowed: bool| {
+        let effect = open[n].execute("open", "", true, |_| panic!("unexpected write"));
+        if allowed {
+            assert!(matches!(effect, QuickEffect::Open(target) if target == url));
+        } else {
+            assert!(matches!(effect, QuickEffect::Stale));
+        }
+        for (op, expected) in [
+            ("copy", "#123456"),
+            ("literal", "#123456"),
+            ("rgb", "rgb(18, 52, 86)"),
+        ] {
+            let before = writes.get();
+            let effect = commands[n].execute(op, "", true, |text| {
+                assert_eq!(text, expected);
+                writes.set(writes.get() + 1);
+                Write::Published {
+                    generation: writes.get(),
+                    application: None,
+                }
+            });
+            assert_eq!(writes.get() - before, i64::from(allowed), "{op}");
+            if allowed {
+                assert!(matches!(effect, QuickEffect::Copied(Receipt::Copied)));
+            } else {
+                assert!(matches!(effect, QuickEffect::Stale));
+            }
+        }
+    };
+    {
+        let _rollback = app.tasks.before_delete(&[owner, link]).unwrap();
+        check(0, false);
+        check(1, false);
+    }
+    check(0, true);
+    check(1, true);
+    let one = request(4, 0, "Alpha").unwrap().ticket;
+    let hold = app.tasks.before_delete(&[owner, link]).unwrap();
+    delete(one).unwrap();
+    drop(hold);
+    check(0, false);
+    check(1, true);
+    tokens
+        .into_iter()
+        .chain(links)
+        .for_each(ClipboardFrame::retire);
+}
+
+#[test]
+fn history_code_retry_keeps_the_image_event_after_the_preview_retires() {
+    use crate::{
+        capture::recognition,
+        input::{ClipboardFrame, archive::Content},
+    };
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db);
+    let app = DesktopWorkspace::application().unwrap();
+    let (owner, tokens) = shared_frames(
+        &app,
+        Content {
+            image: Some(b"pixels"),
+            ..Default::default()
+        },
+    );
+    let shots = tokens.map(|token| ClipboardFrame::picture_job(token).unwrap()().unwrap());
+    tokens.into_iter().for_each(ClipboardFrame::retire);
+    let calls = Cell::new(0);
+    let retry = |image: &recognition::Still| {
+        image
+            .recognize(|pixels, masks| {
+                assert_eq!(pixels.as_ref(), b"pixels");
+                assert!(masks.is_none());
+                calls.set(calls.get() + 1);
+            })
+            .is_some()
+    };
+    assert!(shots.iter().all(&retry));
+    {
+        let _rollback = app.tasks.before_delete(&[owner]).unwrap();
+        assert!(!shots.iter().any(&retry));
+    }
+    assert_eq!(calls.get(), 2);
+    assert!(shots.iter().all(&retry));
+    let one = request(4, 0, "Alpha").unwrap().ticket;
+    let hold = app.tasks.before_delete(&[owner]).unwrap();
+    delete(one).unwrap();
+    drop(hold);
+    assert!(!retry(&shots[0]));
+    assert!(retry(&shots[1]));
+    assert_eq!(calls.get(), 5);
+    app.tasks.set_recognition_allowed(false).unwrap();
+    app.tasks.set_recognition_allowed(true).unwrap();
+    assert!(shots[1].pixels_current() && !retry(&shots[1]));
+}
+
+#[test]
+fn library_vision_rechecks_the_exact_event_after_loading_before_native_dispatch() {
+    use crate::{
+        capture::recognition::LibraryImage,
+        input::{
+            ClipboardFrame,
+            archive::{Content, pending_recognition},
+        },
+    };
+    use std::task::{Context, Wake, Waker};
+    // Hold the read lease through the first poll so even a hot-cache read
+    // cannot finish inline. The wake occurs after the worker releases it.
+    struct Ready(mpsc::Sender<()>);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+    thread_local! { static READS: Cell<usize> = const {Cell::new(0)}; }
+    READS.set(0);
+    let (_root, db) = setup();
+    let _workspace = DesktopWorkspace::isolated(db.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let (owner, tokens) = shared_frames(
+        &app,
+        Content {
+            image: Some(b"pixels"),
+            ..Default::default()
+        },
+    );
+    let [first, second] = tokens.map(|token| {
+        let frame = ClipboardFrame::get(token).unwrap();
+        let event = frame.choice().unwrap().id.parse().unwrap();
+        ClipboardFrame::retire(token);
+        pending_recognition(&db, &key(owner.into_bytes()), event, Arc::default())
+            .unwrap()
+            .unwrap()
+    });
+    select_group(&app, owner.into_bytes());
+    let queue = jobs::bind();
+    let before_dispatch = || {
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        let mut read = queue.try_recv().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Ready(tx)));
+        db.read(|_, _| {
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            Ok(())
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        read
+    };
+    let read: crate::images::vision::Reader = |bytes, _, done| {
+        assert_eq!(bytes, b"pixels");
+        READS.set(READS.get() + 1);
+        done(Ok("recognized".into()));
+        Box::new(|| {})
+    };
+    let failed = Rc::new(Cell::new(0));
+    let launch = || {
+        let failed = failed.clone();
+        let selected = Rc::new(LibraryImage::selected(owner).unwrap());
+        selected.recognize(true, read, true, move |result| {
+            assert!(result.is_err());
+            failed.set(failed.get() + 1);
+        });
+        before_dispatch()
+    };
+    let first_try = launch();
+    {
+        let _pending = app.tasks.before_delete(&[owner]).unwrap();
+        jobs::drive(first_try).unwrap();
+    }
+    assert_eq!(failed.get(), 1);
+    assert_eq!(READS.get(), 0);
+    let second_try = launch();
+    // The earlier occurrence requests the same pixels while the scan of
+    // Gamma is still waiting. Only Gamma should be cancelled on deletion.
+    first.index(read, true);
+    let one = request(4, 0, "Gamma").unwrap().ticket;
+    let hold = app.tasks.before_delete(&[owner]).unwrap();
+    delete(one).unwrap();
+    drop(hold);
+    jobs::drive(second_try).unwrap();
+    assert_eq!(failed.get(), 2);
+    assert_eq!(READS.get(), 0);
+    second.index(|_, _, _| panic!("deleted event dispatched again"), true);
+    drain(&queue);
+    assert_eq!(READS.get(), 1);
+    jobs::shutdown();
+}
+
+fn replay_and_remove(newest: bool) {
     use crate::delivery::Outcome;
     use crate::input::{
         ClipboardFrame,
@@ -283,6 +768,16 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
     use andthen_core::input::clipboard::{control::Entry as Pick, history::Cursor};
     use andthen_storage::live::Live;
     use std::sync::Arc;
+    // The clipboard journal and delivery receipts run on different queues.
+    // Close the last connection here so its WAL checkpoint cannot race the
+    // next open's file identity check. A leaked owner must fail the test.
+    fn close_library(live: Arc<Live>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&live) != 1 {
+            assert!(std::time::Instant::now() < deadline, "library still in use");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     thread_local! {
         static SENT:std::cell::RefCell<Vec<Vec<Item>>>=const{std::cell::RefCell::new(Vec::new())};
     }
@@ -305,7 +800,11 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
         fn reject(&self, code: i32) {
             panic!("replay unexpectedly rejected: {code}")
         }
-        fn insert(&self, text: Option<&str>, check: &dyn Fn() -> bool) -> Outcome {
+        fn insert(
+            &self,
+            text: Option<&crate::content::Selection>,
+            check: &dyn Fn() -> bool,
+        ) -> Outcome {
             assert!(text.is_none(), "never send the presentation summary");
             assert!(check() && check());
             self.0.set(self.0.get() + 1);
@@ -388,26 +887,14 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
         let last = observe(53, "Gamma", None, Some(2));
         (first, other, last)
     };
-    drop(db);
-    let select_group = |app: &Application, owner| {
-        use andthen_core::browse::navigation::{Mode, Section};
-        let library = &app.library;
-        library.local_dates(|_| Default::default(), |_, _| 20261221.);
-        library.visit(Section::Clipboard, Some(Uuid::from_bytes(owner)));
-        let page = library
-            .request_page(app.store().unwrap(), Mode::Refresh, false)
-            .unwrap()
-            .unwrap();
-        assert!(
-            library
-                .accept_page(page.recv_blocking().unwrap())
-                .unwrap()
-                .accepted
-        );
-        assert_eq!(library.chosen_ids(), Some(vec![owner]));
-    };
+    close_library(db);
     let owner;
-    {
+    let (deleted, retained, query, rich) = if newest {
+        (last, first, "gamma", 2)
+    } else {
+        (first, last, "alpha", 0)
+    };
+    let previous = {
         let live = Live::open(&root.0, true, 4096).unwrap();
         let _workspace = DesktopWorkspace::isolated(live.clone());
         let app = DesktopWorkspace::application().unwrap();
@@ -487,7 +974,7 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
             copied: || {},
             write: |_, _, _| panic!("a group must never fall through to the summary writer"),
             group: |app, intent, items| {
-                SENT.with_borrow_mut(|writes| writes.push(items.to_vec()));
+                SENT.with_borrow_mut(|writes| writes.push(items.items.to_vec()));
                 app.write_clipboard(intent, &Device, items)
             },
         });
@@ -554,7 +1041,7 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
                 .contains("2 copy events containing 6 positions")
         );
         discard_review(both);
-        let one = preview("alpha");
+        let one = preview(query);
         let review = ClipboardFrame::deletion(one, false).unwrap();
         assert!(review.details.contains("1 次复制事件中的全部 3 个成员位置"));
         assert!(
@@ -563,10 +1050,85 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
                 .details
                 .contains("1 copy event containing 3 positions.")
         );
+        let stage = |event, index: usize| {
+            let (_, frame) = crate::input::archive::load::display(session, &[entry(event)], true)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let token = frame.retain();
+            let input = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+            ClipboardFrame::retire(token);
+            let one = Selection::from(input.items()[index].clone());
+            let batch = app
+                .tasks
+                .reserve_clipboard(Uuid::new_v4(), Builtin::Copy, one)
+                .unwrap();
+            let t = batch.prepare(0).unwrap();
+            let items = app
+                .tasks
+                .reader()
+                .unwrap()
+                .native_items(t.materials())
+                .unwrap();
+            (t, items)
+        };
+        let (removed, original) = stage(deleted, rich);
+        let (kept, later) = stage(retained, rich);
+        assert_eq!(
+            removed.materials().items()[0].reference(),
+            kept.materials().items()[0].reference()
+        );
+        assert!(matches!(
+            original.as_slice(),
+            [Item::Text { rtf: Some(_), .. }]
+        ));
+        assert!(matches!(later.as_slice(), [Item::Text { rtf: None, .. }]));
+        let (removed_image, _) = stage(deleted, 1);
+        let (removed_duplicate, _) = stage(deleted, 2 - rich);
+        let (kept_image, _) = stage(retained, 1);
+        let sent = stage(deleted, rich)
+            .0
+            .dispatch_many(|_, _| ((), Outcome::Confirmed))
+            .unwrap()
+            .1;
+        let ids = [Uuid::from_bytes(owner)];
+        {
+            let _rollback = app.tasks.before_delete(&ids).unwrap();
+            assert!(!removed.materials().valid() && !kept.materials().valid());
+        }
+        assert!(removed.materials().valid() && kept.materials().valid());
+        let reservation = app.tasks.before_delete(&ids).unwrap();
         delete(one).unwrap();
+        drop(reservation);
+        assert!(
+            live.read(|db, _| db.history_event(deleted))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !live
+                .read(|db, _| db.history_event(retained))
+                .unwrap()
+                .is_empty()
+        );
+        for old in [removed, removed_image, removed_duplicate] {
+            assert!(
+                old.dispatch_many::<()>(|_, _| panic!("deleted event reached the device"))
+                    .is_err()
+            );
+        }
+        for current in [kept, kept_image] {
+            current
+                .dispatch_many(|_, _| ((), Outcome::Confirmed))
+                .unwrap()
+                .1
+                .settle()
+                .unwrap();
+        }
+        sent.settle().unwrap();
         assert!(
             rt.block_on(native::copy_entry(
-                native::Request::selected(entry(first), false),
+                native::Request::selected(entry(deleted), false),
                 || true
             ))
             .is_err()
@@ -574,16 +1136,18 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
         assert_eq!(WRITES.get(), 3);
         live.read(|db, _| db.rebuild_search(andthen_core::search::fields))
             .unwrap();
-    }
+        live
+    };
+    close_library(previous);
     let live = Live::open(&root.0, true, 4096).unwrap();
     live.read(|db, _| {
         let all = db.clipboard_snapshot("", "all", true)?.0;
         assert_eq!(all.len(), 2);
-        assert!(db.history_event(first)?.is_empty());
+        assert!(db.history_event(deleted)?.is_empty());
         assert_eq!(db.history_event(other)?.len(), 1);
-        assert_eq!(db.history_event(last)?.len(), 3);
-        assert_eq!(db.history_latest(Uuid::from_bytes(owner))?, Some(last));
-        assert!(db.clipboard_snapshot("alpha", "image", false)?.0.is_empty());
+        assert_eq!(db.history_event(retained)?.len(), 3);
+        assert_eq!(db.history_latest(Uuid::from_bytes(owner))?, Some(retained));
+        assert!(db.clipboard_snapshot(query, "image", false)?.0.is_empty());
         Ok(())
     })
     .unwrap();
@@ -602,8 +1166,8 @@ fn replay_reopened_history_by_occurrence_then_clear_only_the_matching_group() {
             Some(other)
         );
         assert_eq!(db.history_event(other)?.len(), 1);
-        assert!(db.history_event(first)?.is_empty());
-        assert!(db.history_event(last)?.is_empty());
+        assert!(db.history_event(deleted)?.is_empty());
+        assert!(db.history_event(retained)?.is_empty());
         Ok(())
     })
     .unwrap();

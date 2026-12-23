@@ -1,10 +1,14 @@
 //! Native Vision receives one verified, flattened image and its exclusion
 //! layer. The catalog owns the queue, pixels, cancellation and completion.
 use super::*;
-use crate::{images::publication, workspace::DesktopWorkspace};
+use crate::{
+    content::{ContentRef, Selected},
+    images::publication,
+    workspace::DesktopWorkspace,
+};
 use andthen_storage::live::Live;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::{cell::RefCell, rc::Rc};
@@ -72,8 +76,10 @@ pub type Cancel = Box<dyn FnOnce()>;
 pub type Reader = fn(Vec<u8>, Option<Arc<[u8]>>, Completion) -> Cancel;
 pub struct Subject {
     pub id: Uuid,
-    version: i64,
-    digest: String,
+    event: Option<Uuid>,
+    pub(crate) version: i64,
+    pub(crate) digest: String,
+    uses: Arc<[andthen_core::content::UseGrant]>,
     markup: Option<Arc<[u8]>>,
     known: Option<bool>,
 }
@@ -81,14 +87,29 @@ impl Subject {
     pub fn new(id: Uuid, version: i64, digest: &str, markup: Option<&[u8]>) -> Self {
         Self {
             id,
+            event: None,
+            uses: Arc::default(),
             version,
             digest: digest.into(),
             markup: markup.map(Arc::from),
             known: None,
         }
     }
+    pub(crate) fn history(
+        mut self,
+        event: Uuid,
+        uses: Arc<[andthen_core::content::UseGrant]>,
+    ) -> Self {
+        self.event = Some(event);
+        self.uses = uses;
+        self
+    }
+    pub fn index(self, read: Reader, english: bool) {
+        start(Arc::new(self), false, read, english, None);
+    }
     pub fn selected(id: Uuid) -> Option<Self> {
-        let card = DesktopWorkspace::library()?
+        let library = DesktopWorkspace::library()?;
+        let card = library
             .active_card()
             .filter(|c| c.key == *id.as_bytes() && c.picture)?;
         let mut subject = Self::new(
@@ -97,22 +118,32 @@ impl Subject {
             card.payload.image.as_deref()?,
             card.payload.markup.as_deref(),
         );
+        if card.kind == "clipboard" {
+            subject.event = Some(library.copy_id(&card)?);
+        }
         subject.known = card.payload.recognized;
         Some(subject)
     }
     pub fn current(&self) -> bool {
-        DesktopWorkspace::library()
-            .and_then(|lib| lib.active_card())
-            .is_some_and(|card| {
+        DesktopWorkspace::library().is_some_and(|library| {
+            library.active_card().is_some_and(|card| {
                 card.key == *self.id.as_bytes()
                     && card.version == self.version
                     && card.payload.image.as_deref() == Some(&self.digest)
-                    && card.payload.markup.as_deref() == self.markup.as_deref()
+                    && match self.event {
+                        // The selection owns the member's immutable seal. The
+                        // card only projects the most recent copy's seal.
+                        Some(event) => library.copy_id(&card) == Some(event),
+                        None => card.payload.markup.as_deref() == self.markup.as_deref(),
+                    }
             })
+        })
     }
     fn target(&self) -> Target<'_> {
         Target {
-            id: self.id.into_bytes().into(),
+            // Sharing a catalog row must not let a cancelled copy cancel
+            // another occurrence's queued scan, even for identical bytes.
+            id: self.event.unwrap_or(self.id).into_bytes().into(),
             version: self.version,
             image: self.digest.as_bytes(),
             markup: self.markup.as_deref(),
@@ -130,6 +161,7 @@ impl Subject {
         if !permission.valid() || cancel.load(Ordering::Acquire) {
             return Err(Failure::Cancelled);
         }
+        permission.bind(self)?;
         let view = publication::Target {
             id: self.id.to_string().to_uppercase(),
             version: self.version,
@@ -162,21 +194,70 @@ enum Done {
     Pixels(Vec<u8>),
     Stored(bool),
 }
-#[derive(Clone)]
-struct Permission(
-    crate::workspace::tasks::WriteSnapshot,
-    andthen_core::content::RecognitionGrant,
-);
+struct Permission {
+    write: crate::workspace::tasks::WriteSnapshot,
+    recognition: andthen_core::content::RecognitionGrant,
+    reader: crate::content::Reader,
+    input: OnceLock<Selected>,
+}
 impl Permission {
-    fn capture(app: &crate::workspace::Application) -> Self {
-        Self(app.tasks.history_access(), app.tasks.recognition_grant())
+    fn capture(app: &crate::workspace::Application) -> Option<Self> {
+        Some(Self {
+            write: app.tasks.history_access(),
+            recognition: app.tasks.recognition_grant(),
+            reader: app.tasks.reader().ok()?,
+            input: Default::default(),
+        })
+    }
+    // Bind before borrowing any pixels on the worker. The foreground keeps
+    // the same member alive through native dispatch and the writer lease.
+    fn bind(&self, subject: &Subject) -> Result<(), Failure> {
+        if self.input.get().is_none() {
+            let owner = ContentRef::new(subject.id, subject.version as u64)
+                .map_err(|_| Failure::Changed)?;
+            let input = if let Some(event) = subject.event {
+                self.reader.history(owner, Some(event))
+            } else {
+                self.reader.select(owner, None, None)
+            }
+            .map_err(|error| match error {
+                crate::workspace::tasks::Error::Storage(code) => Failure::from(code),
+                _ => Failure::Changed,
+            })?;
+            let mut item = input.single().cloned().ok_or(Failure::Changed)?;
+            for grant in subject.uses.iter() {
+                item = self
+                    .reader
+                    .content
+                    .preview_item(item, grant)
+                    .map_err(|_| Failure::Cancelled)?;
+            }
+            if item.asset().is_none_or(|a| a.digest != subject.digest) {
+                return Err(Failure::Changed);
+            }
+            if subject.event.is_some()
+                && !self.reader.live.read(|db, _| {
+                    Ok(db
+                        .read_revision(item.reference())?
+                        .is_some_and(|r| r.markup.as_deref() == subject.markup.as_deref()))
+                })?
+            {
+                return Err(Failure::Changed);
+            }
+            self.input.set(item).map_err(|_| Failure::Changed)?;
+        }
+        self.valid().then_some(()).ok_or(Failure::Cancelled)
     }
     fn valid(&self) -> bool {
-        self.0.valid() && self.1.valid()
+        self.write.valid()
+            && self.recognition.valid()
+            && self.input.get().is_none_or(|input| {
+                input.recognition_allowed() && input.allows(crate::content::Permission::Process)
+            })
     }
 }
 pub(super) struct Resource {
-    permission: Permission,
+    permission: Arc<Permission>,
     target: Arc<Subject>,
     callback: Option<Completion>,
     answer: Option<Outcome>,
@@ -214,13 +295,14 @@ pub fn start(
         }
         return;
     };
-    let permission = Permission::capture(&app);
-    if app.tasks.check_open().is_err() || !permission.valid() {
+    let Some(permission) =
+        Permission::capture(&app).filter(|p| app.tasks.check_open().is_ok() && p.valid())
+    else {
         if let Some(done) = callback {
             done(Err(Failure::Cancelled))
         }
         return;
-    }
+    };
     let queue = app.images(false);
     let id = subject.id.into_bytes().into();
     {
@@ -230,7 +312,7 @@ pub fn start(
         state.resources.insert(
             key,
             Resource {
-                permission,
+                permission: Arc::new(permission),
                 target: subject,
                 callback,
                 answer: None,
@@ -259,14 +341,17 @@ fn settle(queue: &Queue, id: ImageId, ticket: ImageId, outcome: Option<Outcome>)
             Reply::Error(message.as_bytes())
         }
     };
-    if let Some(unit) = state.resources.get_mut(&ticket) {
+    let owner = state.resources.get_mut(&ticket).map(|unit| {
         unit.abort.take();
         unit.answer = outcome;
-    }
+        unit.target.id.into_bytes()
+    });
     state.reply(id, ticket, reply);
     drop(state);
-    if let Some(lib) = DesktopWorkspace::library() {
-        lib.media_changed(id)
+    if let Some(owner) = owner
+        && let Some(lib) = DesktopWorkspace::library()
+    {
+        lib.media_changed(owner.into())
     }
     drain(queue)
 }
@@ -328,7 +413,7 @@ fn launch(queue: &Queue, cmd: Command) {
             item.permission.clone(),
         )
     };
-    let id = subject.id.into_bytes().into();
+    let id = subject.target().id;
     let signal = Rc::downgrade(queue);
     let run = DesktopWorkspace::store()
         .zip(crate::workspace::jobs::runtime())
@@ -474,7 +559,7 @@ mod tests {
         step();
         step();
         let app = DesktopWorkspace::application().unwrap();
-        let queued = Permission::capture(&app);
+        let queued = Permission::capture(&app).unwrap();
         app.tasks.set_library_writable(false).unwrap();
         app.tasks.set_library_writable(true).unwrap();
         assert!(
@@ -493,7 +578,7 @@ mod tests {
         READER.take().unwrap()(Ok("late".into()));
         assert!(jobs.is_empty());
         assert!(
-            matches!(subject.worker(Op::Inspect,&live,None,&AtomicBool::new(false),&Permission::capture(&app)),Ok(Done::Cached(s)) if s=="原文")
+            matches!(subject.worker(Op::Inspect,&live,None,&AtomicBool::new(false),&Permission::capture(&app).unwrap()),Ok(Done::Cached(s)) if s=="原文")
         );
 
         drop(app);

@@ -129,9 +129,10 @@ impl Panel {
                     }
                 }
                 State::Cancelled => self.issue = Some(label("已取消", "Cancelled").to_owned()),
-                State::Failed(error)
-                | State::CommittedUnavailable(error)
-                | State::PendingSave(error) => self.failed(error, cx),
+                State::CommittedUnavailable(receipt) => {
+                    self.failed(Error::CommittedUnavailable(receipt), cx)
+                }
+                State::Failed(error) | State::PendingSave(error) => self.failed(error, cx),
                 _ => self.failed(Error::Missing, cx),
             },
             Err(e) => self.failed(e, cx),

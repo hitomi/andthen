@@ -157,6 +157,18 @@ pub fn andthen_capture_loupe(p: Point, screen: Rect, controls: Rect, size: Point
     if w < 1. || h < 1. {
         return Rect::default();
     }
+    // Keep one side for the whole strip. Minimizing overlap per button
+    // would flip the lens when the cursor crosses the middle of the bar.
+    if controls.width > 0. && expanded(controls, 10.).contains(p) {
+        let above = controls.top() + margin;
+        // Below the strip, leave room for its tooltip as well.
+        let below = controls.y - h - 2. * margin;
+        for y in [above, below] {
+            if y >= screen.y && y + h <= screen.top() {
+                return Rect::new(p.x - w / 2., y, w, h).fit(screen);
+            }
+        }
+    }
     [
         (p.x + margin, p.y - 75. * scale),
         (p.x - margin - w, p.y - 75. * scale),
@@ -448,6 +460,26 @@ pub fn andthen_capture_toolbar(size: Point, bounds: Rect, selection: Rect) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loupe_tracks_across_the_strip_without_flipping_at_button_edges() {
+        let screen = Rect::new(-1080., -320., 1080., 1920.);
+        let size = Point::new(190., 175.);
+        for y in [screen.y + 8., 310., screen.top() - 62.] {
+            let bar = Rect::new(-940., y, 800., 44.);
+            let mut previous = None;
+            for x in -941..=-139 {
+                let point = Point::new(f64::from(x), y + 22.);
+                let lens = andthen_capture_loupe(point, screen, bar, size);
+                assert!(screen.encloses(lens) && lens.width == size.x);
+                assert!(lens.intersection(bar).is_none() && !lens.contains(point));
+                if let Some(prior) = previous {
+                    assert!(lens.origin().distance(prior) <= 1.);
+                }
+                previous = Some(lens.origin());
+            }
+        }
+    }
+
     #[test]
     fn once_a_drag_starts_returning_to_origin_does_not_capture_the_window() {
         let start = Point::new(1., 1.);

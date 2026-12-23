@@ -286,6 +286,7 @@ fn event_filters_bind_the_same_observation_and_deletion_forgets_source() {
                     Origin::Clipboard,
                     andthen_core::content::access::Intent::Observe,
                 ),
+                || false,
             )
             .unwrap();
         (receipt.receipt.outputs()[0], event)

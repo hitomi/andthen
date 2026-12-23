@@ -81,6 +81,12 @@ impl Quick {
         let id = r.id.clone();
         let cycling = self.data.mode == "cycle";
         let multiple = self.data.queue.is_some();
+        #[cfg(feature = "operation-probe")]
+        let container = if self.data.mode == "quick" {
+            crate::operations::probe::measure(container, 0, format!("paste-row-{i}"))
+        } else {
+            container
+        };
         let content = row()
             .id(("clipboard-entry", i))
             .size_full()
@@ -93,6 +99,23 @@ impl Quick {
             .when(!selected && !cycling, |d| {
                 d.hover(|d| d.bg(cx.theme().accent))
             })
+            // A hover must not clear an error or dismiss a retry button
+            // while the pointer is crossing the list to reach the footer.
+            .when(
+                !selected && self.data.mode == "quick" && self.data.error.is_empty(),
+                |d| {
+                    let id = id.clone();
+                    // Only a real pointer move selects a row. Repainting a stationary
+                    // pointer after keyboard navigation must not take selection back.
+                    d.on_mouse_move(move |event, _, _| {
+                        if event.pressed_button.is_none() {
+                            andthen_application::input::bubbles::surface::panel_event(
+                                t, "pick", &id,
+                            );
+                        }
+                    })
+                },
+            )
             .when_some(self.data.queue.as_ref(), |d, q| {
                 let index = q.iter().position(|item| item.id == r.id);
                 d.child(

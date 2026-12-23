@@ -6,8 +6,9 @@ use crate::platform::macos::library::player as device;
 #[cfg(windows)]
 use crate::platform::windows::video::library as device;
 use andthen_application::{
+    content::Selected,
     pages::Library,
-    recording::media::playback::{Access, Action, File, Head, Job, Lease, Player, Sample},
+    recording::media::playback::{Access, Action, File, Handoff, Job, Lease, Player},
     workspace::DesktopWorkspace,
 };
 pub(crate) use device::frame;
@@ -54,11 +55,29 @@ pub(crate) async fn review_video(
     device::review(job, cx).await?.ticket.file()
 }
 
-async fn pin_file(file: File, head: Head, cx: &mut AsyncApp) -> bool {
-    if let Ok(pin) = file.pin(head).await
+pub(crate) fn handoff(selected: &Selected) -> Option<Handoff> {
+    let owner = active()?;
+    let sample = owner.output.sample();
+    owner
+        .player
+        .borrow()
+        .handoff(selected, sample, owner.pause_on_mount())
+}
+
+async fn pin_file(file: File, owner: Option<&Rc<Session>>, cx: &mut AsyncApp) {
+    let (head, pause) = if let Some(owner) = owner {
+        let sample = owner.output.sample();
+        if sample.interrupted {
+            return warn(unavailable(), cx);
+        }
+        (sample.into(), Some(owner.pause_on_mount()))
+    } else {
+        (Default::default(), None)
+    };
+    if let Ok(pin) = file.pin(head, pause).await
         && pin.mounted().await.is_ok()
     {
-        return true;
+        return;
     }
     warn(
         label(
@@ -67,10 +86,17 @@ async fn pin_file(file: File, head: Head, cx: &mut AsyncApp) -> bool {
         ),
         cx,
     );
-    false
 }
 
 impl Session {
+    fn pause_on_mount(self: &Rc<Self>) -> Rc<dyn Fn()> {
+        let owner = Rc::downgrade(self);
+        Rc::new(move || {
+            if let Some(session) = owner.upgrade().filter(|s| s.current()) {
+                session.output.control(Action::Pause);
+            }
+        })
+    }
     fn current(&self) -> bool {
         ACTIVE.with_borrow(|a| a.as_ref().is_some_and(|s| std::ptr::eq(&**s, self)))
             && self.player.borrow().target.current()
@@ -179,12 +205,7 @@ impl Session {
                     match result {
                         Err(reason) => owner.failed(reason),
                         Ok(file) if destination == Access::Pin => {
-                            let sample = owner.output.sample();
-                            if sample.interrupted {
-                                warn(unavailable(), cx)
-                            } else if pin_file(file, head(sample), cx).await && owner.current() {
-                                owner.output.control(Action::Pause);
-                            }
+                            pin_file(file, Some(&owner), cx).await;
                         }
                         Ok(file) => device::deliver(destination, file, cx),
                     }
@@ -222,14 +243,6 @@ impl Session {
                 .await;
         }
         Ok(())
-    }
-}
-
-fn head(s: Sample) -> Head {
-    Head {
-        seconds: s.seconds,
-        muted: s.muted,
-        looping: s.looping,
     }
 }
 
@@ -310,7 +323,7 @@ pub(crate) fn perform(op: &str, id: Uuid, value: &str, cx: &mut AsyncApp) {
             }
             match result {
                 Ok(file) if pin => {
-                    pin_file(file, Head::default(), cx).await;
+                    pin_file(file, None, cx).await;
                 }
                 Ok(file) => device::deliver(Access::Reveal, file, cx),
                 Err(reason) => warn(reason, cx),
@@ -345,28 +358,7 @@ pub(crate) fn choose(cx: &mut AsyncApp) {
         }
         match result {
             Ok(file) => {
-                pin_file(file, Head::default(), cx).await;
-            }
-            Err(reason) => warn(reason, cx),
-        }
-    })
-    .detach();
-}
-
-pub(crate) fn pin_video(path: String, cx: &mut AsyncApp) {
-    let Some(store) = DesktopWorkspace::store() else {
-        return;
-    };
-    cx.spawn(async move |cx| {
-        let checked = device::review(Job::external(path, crate::english()), cx)
-            .await
-            .and_then(|r| r.ticket.file());
-        if !DesktopWorkspace::store().is_some_and(|current| Arc::ptr_eq(&current, &store)) {
-            return;
-        }
-        match checked {
-            Ok(file) => {
-                pin_file(file, Head::default(), cx).await;
+                pin_file(file, None, cx).await;
             }
             Err(reason) => warn(reason, cx),
         }

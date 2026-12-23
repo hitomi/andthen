@@ -49,10 +49,10 @@ pub(super) fn measure_actions(body: Div, choices: &[Choice]) -> Div {
 
 pub(super) fn measure_pair(body: Div, choose: String, share: String) -> Div {
     body.on_children_prepainted(move |bounds, window, _| {
-        if let Some(rect) = bounds.get(2) {
+        if let Some(rect) = bounds.first() {
             record(window, &choose, rect)
         }
-        if let Some(rect) = bounds.get(3) {
+        if let Some(rect) = bounds.get(1) {
             record(window, &share, rect)
         }
     })
@@ -80,7 +80,33 @@ pub(crate) async fn wait<T>(cx: &AsyncApp, stage: &str, mut value: impl FnMut() 
     }
 }
 
-async fn click(cx: &AsyncApp, window: AnyWindowHandle, key: &str) {
+thread_local! {
+    static TEXT_WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+// Substitute only the OS writer, after asynchronous application validation.
+pub(crate) fn write_text(text: &str) -> andthen_application::input::output::Write {
+    TEXT_WRITES.with_borrow_mut(|writes| writes.push(text.to_owned()));
+    andthen_application::input::output::Write::Published {
+        generation: {
+            static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(870);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        },
+        application: None,
+    }
+}
+
+async fn expect_copy(cx: &AsyncApp, window: AnyWindowHandle, expected: &str) {
+    assert!(TEXT_WRITES.take().is_empty());
+    click(cx, window, "assistant-copy").await;
+    wait(cx, "text clipboard publication", || {
+        TEXT_WRITES.with_borrow(|writes| (!writes.is_empty()).then_some(()))
+    })
+    .await;
+    assert_eq!(TEXT_WRITES.take(), [expected]);
+}
+
+pub(crate) async fn click(cx: &AsyncApp, window: AnyWindowHandle, key: &str) {
     clicks(cx, window, key, 1).await;
 }
 
@@ -89,14 +115,27 @@ async fn click(cx: &AsyncApp, window: AnyWindowHandle, key: &str) {
 async fn button_position(cx: &AsyncApp, window: AnyWindowHandle, key: &str) -> Point<Pixels> {
     let control = (window.window_id(), key.to_owned());
     wait(cx, key, || {
-        cx.update(|cx| {
+        let ready = cx.update(|cx| {
             window
                 .update(cx, |_, w, cx| {
                     w.refresh();
                     w.draw(cx).clear(cx);
+                    // A native resize follows layout asynchronously. The popup
+                    // card has equal padding on each side of the window.
+                    let center = BUTTONS.with_borrow_mut(|buttons| {
+                        buttons.remove(&(window.window_id(), "popup-card".into()))
+                    });
+                    let size = w.viewport_size();
+                    center.is_none_or(|(_, p)| {
+                        (size.height - p.y * 2.).abs() <= px(1.)
+                            && (size.width - p.x * 2.).abs() <= px(1.)
+                    })
                 })
-                .unwrap();
+                .unwrap()
         });
+        if !ready {
+            return None;
+        }
         BUTTONS.with_borrow(|buttons| buttons.get(&control).map(|(_, p)| *p))
     })
     .await
@@ -305,13 +344,12 @@ fn drag_reply(cx: &AsyncApp, window: AnyWindowHandle, start: Point<Pixels>, end:
 
 // Pointer distances are in points. Read back the actual highlighted source
 // range after every gesture, since fallback font metrics vary by display.
-
-pub(crate) async fn process_answer_fragment(cx: &AsyncApp) {
-    let window = cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()).unwrap());
+async fn select_answer_prefix(
+    cx: &AsyncApp,
+    window: AnyWindowHandle,
+    range: impl Fn() -> Option<std::ops::Range<usize>>,
+) {
     let start = button_position(cx, window, "reply-start").await;
-    let range =
-        || cx.update(|cx| shell::with_library(cx, |lib, _, cx| lib.reply_range(cx)).flatten());
-    // Use actual hit testing. Font metrics vary by device and scale factor.
     for width in (14..42).step_by(2) {
         drag_reply(
             cx,
@@ -327,6 +365,52 @@ pub(crate) async fn process_answer_fragment(cx: &AsyncApp) {
         }
     }
     assert_eq!(range(), Some(0..3));
+}
+
+pub(crate) async fn tip_answer_fragment(cx: &AsyncApp, token: u64) {
+    use crate::{assistant::Assistant, overlay, pin::managed};
+    use andthen_application::pins::registry::managed::SelectionRequest;
+    let app = DesktopWorkspace::application().unwrap();
+    assert!(app.pins.borrow().manager().is_empty());
+    let window = overlay::probe_window(token).unwrap();
+    let range = || {
+        cx.update(|cx| {
+            overlay::probe_view::<Assistant>(token, cx)?
+                .read(cx)
+                .reply_range(cx)
+        })
+    };
+    select_answer_prefix(cx, window, range).await;
+    expect_copy(cx, window, "don").await;
+    assert_eq!(range(), Some(0..3));
+    click(cx, window, "assistant-pin").await;
+    let (id, request) = wait(cx, "mounted AI fragment", || {
+        let [pin] = app.pins.borrow().manager().try_into().ok()?;
+        let request = SelectionRequest::new(&pin.id).ok()?;
+        Some((pin.id, request))
+    })
+    .await;
+    let selected = cx
+        .background_executor()
+        .spawn(async move { request.selection() })
+        .await
+        .unwrap();
+    assert_eq!(selected.single().unwrap().text(), Some("don"));
+    assert_eq!(app.pins.borrow().manager().len(), 1);
+    assert!(managed::manage(&id, "close", ""));
+    wait(cx, "AI fragment pin release", || {
+        (app.pins.borrow().manager().is_empty() && !managed::has_windows()).then_some(())
+    })
+    .await;
+    eprintln!("GPUI AI tip selected reply copy and pin passed");
+}
+
+pub(crate) async fn process_answer_fragment(cx: &AsyncApp) {
+    let window = cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()).unwrap());
+    select_answer_prefix(cx, window, || {
+        cx.update(|cx| shell::with_library(cx, |lib, _, cx| lib.reply_range(cx)).flatten())
+    })
+    .await;
     click(cx, window, "reply-process").await;
     let result = scenarios::target(cx, 1).await;
     let source = color::input(cx, result, 1).await;
@@ -633,7 +717,6 @@ async fn run(
     let history = color::exercise(cx, window, &board, script).await;
     let print = stencil::exercise(cx, window, &board, script).await;
     board.stop();
-    script_handoff(cx).await;
     cx.update(|cx| window.update(cx, |_, w, _| w.remove_window()).unwrap());
     (lineage, history, print)
 }
@@ -648,6 +731,62 @@ async fn after_library_close(cx: &AsyncApp) {
     cx.background_executor()
         .timer(Duration::from_millis(180))
         .await;
+}
+
+#[cfg(target_os = "macos")]
+async fn search_trial(cx: &AsyncApp, session: Session) {
+    let queue = crate::platform::macos::probe::install(session, cx);
+    let lib = DesktopWorkspace::library().unwrap();
+    lib.visit(Section::Library, None);
+    lib.reset_filter();
+    cx.update(|cx| shell::show("library", true, cx));
+    let window = wait(cx, "trial library", || {
+        cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()))
+    })
+    .await;
+    crate::platform::refresh_library();
+    wait(cx, "trial catalog", || {
+        (!lib.page_status().0 && !lib.frame()?.cards.is_empty()).then_some(())
+    })
+    .await;
+    // The search box dispatches the production command. Neither the row
+    // nor its version is known to the probe before the page is returned.
+    const QUERY: &str = "第二项";
+    cx.update(|cx| {
+        shell::with_library(cx, |view, w, cx| {
+            view.probe_search().update(cx, |input, cx| {
+                input.focus(w, cx);
+                input.select_all(w, cx);
+                input.replace_text_in_range(None, QUERY, w, cx);
+            });
+        })
+        .unwrap()
+    });
+    let page = wait(cx, "queued search", || {
+        let page = lib.frame()?;
+        (lib.query() == QUERY && !lib.page_status().0 && page.cards.len() > 1).then_some(page)
+    })
+    .await;
+    let i = usize::from(
+        lib.active_card()
+            .is_some_and(|c| c.key == page.cards[0].key),
+    );
+    let key = page.cards[i].key;
+    click(cx, window, &format!("library-card-{i}")).await;
+    wait(cx, "queued card selection", || {
+        (lib.active_card()?.key == key).then_some(())
+    })
+    .await;
+    click(cx, window, "hit-1").await;
+    let input = wait(cx, "matching version", || selection(cx, window)).await;
+    let chosen = input.single().unwrap();
+    assert_eq!(chosen.reference().id().into_bytes(), key);
+    assert!(chosen.text().unwrap().contains(QUERY));
+    click(cx, window, "close").await;
+    cx.update(|cx| window.update(cx, |_, w, _| w.remove_window()).unwrap());
+    after_library_close(cx).await;
+    drop(queue);
+    println!("GPUI library search, card and exact hit via native command queue passed");
 }
 
 pub fn exercise_operations(worker: std::path::PathBuf) {
@@ -704,9 +843,12 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
             let id = input.single().unwrap().reference().id();
             let (lineage, history, print) = run(cx, &root, id, script).await;
             after_library_close(cx).await;
-            chat.exercise(cx).await;
+            chat.exercise(cx, script).await;
             after_library_close(cx).await;
             let previous = session.application().store().unwrap();
+            #[cfg(target_os = "macos")]
+            search_trial(cx, session).await;
+            #[cfg(not(target_os = "macos"))]
             drop(session);
             // Hold the last owner until the client and all view leases retire.
             // A weak count can reach zero before SQLite finishes closing.
@@ -728,6 +870,12 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
             let reopened = history.reopen(cx, &root, worker, script).await;
             after_library_close(cx).await;
             print.reopen(cx, script).await;
+            #[cfg(target_os = "macos")]
+            {
+                after_library_close(cx).await;
+                search_trial(cx, reopened).await;
+            }
+            #[cfg(not(target_os = "macos"))]
             drop(reopened);
             wait(cx, "workspace cleanup", || fs::remove_dir_all(&root).ok()).await;
             println!("GPUI operation interaction passed");
@@ -848,7 +996,12 @@ pub(crate) async fn choose_ocr(cx: &AsyncApp, template: Uuid) {
     }
 }
 
-async fn script_handoff(cx: &AsyncApp) {
+pub(crate) async fn script_handoff(
+    cx: &AsyncApp,
+    script: Uuid,
+    template: Uuid,
+    offline: bool,
+) -> (u64, AnyWindowHandle) {
     use crate::{assistant::Assistant, overlay};
     use andthen_application::{content::Origin, editor::pad};
     let app = DesktopWorkspace::application().unwrap();
@@ -874,6 +1027,18 @@ async fn script_handoff(cx: &AsyncApp) {
     })
     .await;
     assert!(!result.1.is_empty());
+    if offline {
+        let root = app.store().unwrap().root().to_owned();
+        fs::rename(&root, root.with_file_name("unavailable")).unwrap();
+    } else {
+        app.tasks.fail_note_writes(true);
+    }
+    click(cx, window, "note-script").await;
+    wait(cx, "note failure before handoff", || {
+        (app.tasks.pending().len() == 1).then_some(())
+    })
+    .await;
+    expect_copy(cx, window, "[one tip]").await;
     overlay::discard_launch(true, || {
         crate::script::command(tip, "expand", &result.0, "{}")
     });
@@ -887,7 +1052,53 @@ async fn script_handoff(cx: &AsyncApp) {
     .await;
     assert!(pad::dispatch(tip, &result.0, "close", "").is_none());
     assert_eq!(frame(editor), Some(result));
-    overlay::close(editor);
+    let (_, expanded) = overlay::probe_script(true).unwrap();
+    let fragment = async || {
+        click(cx, expanded, "process-script").await;
+        let panel = scenarios::target(cx, 1).await;
+        scenarios::fragment(cx, panel, 1..4).await;
+        assert_eq!(
+            selection(cx, panel).unwrap().single().unwrap().text(),
+            Some("one")
+        );
+        panel
+    };
+    let panel = fragment().await;
+    let op = andthen_application::operations::OperationId::Script(script);
+    scenarios::args(cx, panel, &op.key(), "!").await;
+    outputs(cx, panel, &["one!"]).await;
+    color::close_result(cx, panel).await;
+    assert_eq!(app.tasks.pending().len(), 1);
+    let panel = fragment().await;
+    click(
+        cx,
+        panel,
+        &andthen_application::operations::OperationId::Template(template).key(),
+    )
+    .await;
+    (editor, panel)
+}
+
+pub(crate) async fn finish_script_handoff(cx: &AsyncApp, editor: u64, result: AnyWindowHandle) {
+    use andthen_application::editor::pad;
+    let app = DesktopWorkspace::application().unwrap();
+    let [pending] = app.tasks.pending()[..] else {
+        panic!("the original note must still be pending")
+    };
+    app.tasks.fail_note_writes(false);
+    let _retry = app.tasks.retry(pending).unwrap();
+    wait(cx, "only the failed note is retried", || {
+        cx.update(|cx| {
+            let view = crate::overlay::probe_view::<crate::assistant::Assistant>(editor, cx)?;
+            (app.tasks.pending().is_empty() && view.read(cx).probe_note_saved()).then_some(())
+        })
+    })
+    .await;
+    assert!(app.tasks.retry(pending).is_err());
+    if window::current().is_some() {
+        color::close_result(cx, result).await;
+    }
+    crate::overlay::close(editor);
     wait(cx, "script release", || (!pad::has_windows()).then_some(())).await;
-    eprintln!("GPUI script handoff passed");
+    eprintln!("GPUI script handoff with pending note passed");
 }

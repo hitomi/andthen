@@ -16,8 +16,47 @@ use andthen_core::{
         selection::andthen_capture_loupe,
     },
 };
-use gpui::RenderImage;
+use gpui::{Hsla, RenderImage, rgb};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Format {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+}
+
+impl Format {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Hex => Self::Rgb,
+            Self::Rgb => Self::Hsl,
+            Self::Hsl => Self::Hex,
+        }
+    }
+
+    pub(super) fn label(self, color: u32) -> String {
+        match self {
+            Self::Hex => format!("#{color:06X}"),
+            Self::Rgb => {
+                let [_, r, g, b] = color.to_be_bytes();
+                format!("rgb({r}, {g}, {b})")
+            }
+            Self::Hsl => {
+                let c = Hsla::from(rgb(color));
+                let hue = (c.h * 360.).round() as u32 % 360;
+                format!("hsl({hue}, {:.0}%, {:.0}%)", c.s * 100., c.l * 100.)
+            }
+        }
+    }
+}
+
+// Cursor coordinates include the top row. Bias exact device-pixel boundaries
+// into the cell below/right, including fractional Windows desktop coordinates.
+pub(super) fn cursor(p: Point) -> Point {
+    Point::new(p.x + 1e-7, p.y - 1e-7)
+}
 
 #[derive(Default)]
 struct Lens {
@@ -37,32 +76,37 @@ pub(in crate::capture) fn end(id: u64) {
 
 pub(in crate::capture) fn hide(id: u64) {
     let token = LENSES.with_borrow_mut(|m| m.get_mut(&id).map(|v| std::mem::take(&mut v.token)));
-    if let Some(token) = token {
+    if let Some(token) = token.filter(|&token| token != 0) {
         finish(token, None)
     }
 }
 
 fn magnify(id: u64, frame: Rect, pixels: Vec<u32>) {
-    let next = LENSES.with_borrow_mut(|lenses| {
-        let lens = lenses.get_mut(&id)?;
-        let mut fresh = false;
+    let format = screens::format(id);
+    let (token, moved, changed) = LENSES.with_borrow_mut(|lenses| {
+        let lens = lenses.entry(id).or_default();
         STAGES.with_borrow_mut(|stages| {
             if let Some(s) = stages.get_mut(&lens.token) {
-                s.content = Content::Loupe(pixels);
+                let moved = s.frame != frame;
+                let changed = !matches!(&s.content, Content::Loupe(old, mode)
+                    if *old == pixels && *mode == format);
+                if changed {
+                    s.content = Content::Loupe(pixels, format);
+                }
                 s.frame = frame;
+                (lens.token, moved, changed)
             } else {
-                fresh = true;
                 lens.token = overlay::reserve();
-                stages.insert(lens.token, Stage::new(frame, Content::Loupe(pixels), false));
+                let stage = Stage::new(frame, Content::Loupe(pixels, format), false);
+                stages.insert(lens.token, stage);
+                (lens.token, false, true)
             }
-        });
-        Some((lens.token, fresh))
+        })
     });
-    let Some((token, fresh)) = next else { return };
-    if !fresh {
+    if moved {
         present(token, false)
     }
-    if !refresh(token) {
+    if changed && !refresh(token) {
         finish(token, None)
     }
 }
@@ -121,19 +165,30 @@ fn inspect(id: u64, p: Point, pressed: bool, delayed: Option<Point>) {
     let Some((palette, scene, editor)) = owner(id) else {
         return;
     };
-    if !scene.read().picking() {
+    let picking = scene.read().picking();
+    if !picking && (pressed || editor.is_some() || !screens::following(id)) {
+        hide(id);
         return;
     }
-    let prepared = LENSES.with_borrow_mut(|m| m.entry(id).or_default().image.clone());
+    let prepared = LENSES.with_borrow(|m| m.get(&id)?.image.clone());
     // A desktop click before the annotated texture arrives must never read
     // through a mask into the frozen display. Store the original screen point.
-    if editor.is_none() && prepared.is_none() && canvas::current(&scene).is_some() {
+    if picking && editor.is_none() && prepared.is_none() && canvas::current(&scene).is_some() {
+        hide(id);
         if pressed {
             LENSES.with_borrow_mut(|m| m.entry(id).or_default().pending = Some(p));
         }
         return;
     }
+    let p = if editor.is_some() {
+        p
+    } else {
+        cursor(delayed.unwrap_or(p))
+    };
+    let mut layer = None;
+    let ratio;
     let (image, pixel, bounds) = if let Some(window) = editor {
+        ratio = window.dpi_ratio();
         let origin = window.screen_rect(Rect::default());
         let pixel = delayed
             .unwrap_or_else(|| viewport::sample(id, Point::new(p.x - origin.x, p.y - origin.y)));
@@ -157,10 +212,29 @@ fn inspect(id: u64, p: Point, pressed: bool, delayed: Option<Point>) {
                 .map(|s| s.0),
         )
     } else {
-        let p = delayed.unwrap_or(p);
         let Some((surface, screen)) = screens::under(id, p) else {
             return missing(id, pressed);
         };
+        let Some((base, marks, panel)) = STAGES.with_borrow(|m| {
+            let s = m.get(&surface)?;
+            let Content::Display {
+                marks,
+                scale,
+                selection,
+            } = &s.content
+            else {
+                return None;
+            };
+            let align =
+                |r| andthen_core::graphics::desktop::andthen_capture_align(screen, *scale, r);
+            let marks = marks
+                .as_ref()
+                .map(|(area, texture)| (align(*area), texture.clone(), align(selection.target)));
+            Some((s.base.upgrade(), marks, s.window.clone()?))
+        }) else {
+            return missing(id, pressed);
+        };
+        ratio = panel.dpi_ratio();
         let (image, area) = if let Some(image) = prepared {
             let live = scene.read();
             let size = image.size(0);
@@ -175,43 +249,109 @@ fn inspect(id: u64, p: Point, pressed: bool, delayed: Option<Point>) {
                 )
                 .0
             };
-            (image, area)
+            // The picker export only covers the crop. While hovering outside
+            // it (including on the strip), keep the frozen desktop visible
+            // and composite the edited pixels that reach into the lens.
+            if !pressed && !live.historical() && !live.selection().contains(p) {
+                let Some(base) = base else { return hide(id) };
+                layer = Some((area, image, live.selection()));
+                (base, screen)
+            } else {
+                (image, area)
+            }
         } else {
-            let Some(image) = STAGES.with_borrow(|m| m.get(&surface)?.base.upgrade()) else {
+            let Some(image) = base else {
                 return missing(id, pressed);
             };
+            if !picking {
+                if let Some((frame, texture, clip)) = marks {
+                    let Some(texture) = texture.upgrade() else {
+                        return hide(id);
+                    };
+                    layer = Some((frame, texture, clip));
+                } else if scene.read().selection().intersection(screen).is_some()
+                    && canvas::current(&scene).is_some_and(|c| c.art.annotated())
+                {
+                    // A replacement selection has not painted its masks yet.
+                    return hide(id);
+                }
+            }
             (image, screen)
         };
-        let size = image.size(0);
-        let pixel = andthen_capture_pixel(
-            Raster {
-                frame: area,
-                scale: 1.,
-                width: size.width.0 as f64,
-                height: size.height.0 as f64,
-            },
-            p,
-        );
+        let pixel = andthen_capture_pixel(grid(&image, area), p);
         (image, pixel, Some(screen))
     };
     let Some(rgb) = sample(&image, pixel) else {
         return missing(id, pressed);
     };
     if pressed {
-        commit(palette, &scene, rgb);
+        commit(palette, &scene, screens::format(id).label(rgb));
     } else if let Some(screen) = bounds {
         let frame = andthen_capture_loupe(
             p,
             screen,
             host::frame(palette).unwrap_or_default(),
-            Point::new(131., 175.),
+            Point::new(190. * ratio, 175. * ratio),
         );
         if frame.width <= 0. {
             return hide(id);
         }
-        magnify(id, frame, tile(&image, pixel));
+        let mut pixels = tile(&image, pixel);
+        if let Some((area, texture, clip)) = layer {
+            overlay_marks(
+                &mut pixels,
+                grid(&image, screen),
+                pixel,
+                &texture,
+                area,
+                clip,
+            );
+        }
+        magnify(id, frame, pixels);
     } else {
         hide(id)
+    }
+}
+
+fn grid(image: &RenderImage, frame: Rect) -> Raster {
+    let size = image.size(0);
+    Raster {
+        frame,
+        scale: 1.,
+        width: size.width.0.into(),
+        height: size.height.0.into(),
+    }
+}
+
+// A first stroke may be a transparent sub-tile. Committed artwork is the
+// full composite. Match the screen's selection clip in both cases.
+fn overlay_marks(
+    pixels: &mut [u32],
+    base: Raster,
+    center: Point,
+    layer: &RenderImage,
+    area: Rect,
+    selection: Rect,
+) {
+    let marks = grid(layer, area);
+    let dx = base.frame.width / base.width;
+    let dy = base.frame.height / base.height;
+    for (i, color) in pixels.iter_mut().enumerate() {
+        let point = Point::new(
+            base.frame.x + (center.x + (i % 11) as f64 - 4.5) * dx,
+            base.frame.top() - (center.y + (i / 11) as f64 - 4.5) * dy,
+        );
+        if !base.frame.contains(point) || !selection.contains(point) {
+            continue;
+        }
+        if let Some([b, g, r, a]) = bgra(layer, andthen_capture_pixel(marks, point)) {
+            let blend = |src: u8, dst: u8| {
+                let a = u16::from(a);
+                ((u16::from(src) * a + u16::from(dst) * (255 - a) + 127) / 255) as u8
+            };
+            let [_, red, green, blue] = color.to_be_bytes();
+            *color = u32::from_be_bytes([0, blend(r, red), blend(g, green), blend(b, blue)]);
+        }
     }
 }
 
@@ -226,21 +366,20 @@ fn tile(image: &RenderImage, center: Point) -> Vec<u32> {
 }
 
 fn sample(image: &RenderImage, p: Point) -> Option<u32> {
+    let [b, g, r, a] = bgra(image, p)?;
+    (a != 0).then(|| u32::from_be_bytes([0, r, g, b]))
+}
+
+fn bgra(image: &RenderImage, p: Point) -> Option<[u8; 4]> {
     let size = image.size(0);
     if !(0. ..size.width.0 as f64).contains(&p.x) || !(0. ..size.height.0 as f64).contains(&p.y) {
         return None;
     }
     let offset = (p.y as usize * usize::from(size.width) + p.x as usize) * 4;
-    let [b, g, r, a] = image
-        .as_bytes(0)?
-        .get(offset..offset + 4)?
-        .try_into()
-        .ok()?;
-    (a != 0).then(|| u32::from_be_bytes([0, r, g, b]))
+    image.as_bytes(0)?.get(offset..offset + 4)?.try_into().ok()
 }
 
-fn commit(palette: u64, scene: &Lease, color: u32) {
-    let text = format!("#{color:06X}");
+fn commit(palette: u64, scene: &Lease, text: String) {
     let intent = scene.read().edit().map(|edit| edit.read_intent());
     use andthen_application::delivery::Outcome;
     let outcome = DesktopWorkspace::application().map(|app| {
@@ -312,6 +451,49 @@ mod tests {
         assert_eq!(view[72], 0x00ff00);
         assert_eq!(sample(&image, Point::new(1., 0.)), None);
         assert_eq!(sample(&image, Point::new(-0.1, 1.)), None);
+    }
+
+    #[test]
+    fn cursor_follows_top_down_rows_and_respects_the_edge_of_each_display() {
+        let area = Rect::new(-200., -100., 1.6, 1.6);
+        let grid = grid(&texture(), area);
+        let pixel = |x, y| andthen_capture_pixel(grid, cursor(Point::new(x, y)));
+        assert_eq!(pixel(-200., -98.4), Point::new(0., 0.));
+        assert_eq!(pixel(-199.2, -99.2), Point::new(1., 1.));
+        assert_eq!(pixel(-198.4, -99.2), Point::new(-1., -1.));
+        assert_eq!(pixel(-200., -100.), Point::new(-1., -1.));
+    }
+
+    #[test]
+    fn lens_includes_composited_marks_and_clips_them_to_the_selection() {
+        let base = Raster {
+            frame: Rect::new(-2., -1., 4., 2.),
+            width: 8.,
+            height: 4.,
+            scale: 2.,
+        };
+        let mut cells = vec![0xffffff; 121];
+        overlay_marks(
+            &mut cells,
+            base,
+            Point::new(2., 1.),
+            &texture(),
+            Rect::new(-1., -0.5, 1., 1.),
+            Rect::new(-1., -0.5, 0.5, 1.),
+        );
+        assert_eq!(cells[60], 0x9098a1); // 50% straight-alpha BGRA over white
+        assert_eq!(cells[71], 0xff0000);
+        assert_eq!(cells[72], 0xffffff);
+        assert_eq!(cells[59], 0xffffff);
+    }
+
+    #[test]
+    fn color_format_cycles_from_hex_through_rgb_and_hsl() {
+        let first = Format::default();
+        assert_eq!(first.label(0x00ff00), "#00FF00");
+        assert_eq!(first.next().label(0x00ff00), "rgb(0, 255, 0)");
+        assert_eq!(first.next().next().label(0x00ff00), "hsl(120, 100%, 50%)");
+        assert_eq!(first.next().next().next().label(0x00ff00), "#00FF00");
     }
 
     #[test]

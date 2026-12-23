@@ -651,7 +651,30 @@ impl Reader {
     pub(crate) fn preview(
         &self,
         observation: crate::input::monitor::NativeSnapshot,
-        grant: andthen_core::content::RecognitionGrant,
+        grants: Arc<[andthen_core::content::UseGrant]>,
+    ) -> Result<Selection, Error> {
+        self.preview_at(
+            observation,
+            &grants,
+            Occurrence {
+                id: Uuid::new_v4(),
+                reference: reference(),
+                app: None,
+                url: None,
+                timestamp_ms: (crate::input::archive::now() * 1000.).round() as i64,
+            },
+            0,
+        )
+    }
+
+    /// A quick-look page can be a single member of a larger observation.
+    /// Attach the event and original index before issuing workspace authority.
+    pub(crate) fn preview_at(
+        &self,
+        observation: crate::input::monitor::NativeSnapshot,
+        grants: &[andthen_core::content::UseGrant],
+        event: Occurrence,
+        first: usize,
     ) -> Result<Selection, Error> {
         use crate::input::monitor::NativeSnapshot as Snapshot;
         let policy = Policy {
@@ -665,71 +688,72 @@ impl Reader {
             Snapshot::Group(m) => m,
             m => vec![m],
         };
-        if members.is_empty() || members.len() > 4096 {
+        if members.is_empty() || members.len() > 4096 || members.len() != grants.len() {
             return Err(Error::Invalid);
         }
         let mut positions = Vec::with_capacity(members.len());
         let mut budget = processors::Budget::default();
-        for m in members {
-            let mut acquisition = self.begin(Origin::Clipboard, Intent::Preview, policy)?;
+        let mut acquisition = self.begin(Origin::Clipboard, Intent::Preview, policy)?;
+        let permit = acquisition
+            .permit
+            .take()
+            .ok_or(Error::Stale)?
+            .grant(policy)
+            .map_err(|_| Error::Denied)?;
+        if permit.retention() != Retention::Session {
+            return Err(Error::Denied);
+        }
+        let origin = permit.origin();
+        let retention = permit.retention();
+        for (i, (m, grant)) in members.into_iter().zip(grants).enumerate() {
+            let mut event = event.clone();
+            if i != 0 {
+                event.reference = reference();
+            }
             let selected = match m {
                 Snapshot::Group(_) => return Err(Error::Invalid),
                 Snapshot::Image { data, masks, .. } => {
                     budget.image(data.len())?;
-                    acquisition.image(policy, data.as_slice().into(), masks.map(Into::into))?
+                    let seal =
+                        media::checked_seal(&data, masks.as_deref())?.filter(|s| !s.is_empty());
+                    Revision::session_image(event.reference, origin, data.as_slice().into(), seal)?
+                        .select()
+                        .with_event(event)?
                 }
                 Snapshot::Files { paths, .. } => {
                     let files = paths
                         .into_iter()
                         .map(|p| andthen_storage::content::freeze_file(p.into()))
-                        .collect::<Vec<_>>();
-                    acquisition.accept(policy, Material::Files(&files), None, None, 0)?
+                        .collect();
+                    Revision::files(event.reference, origin, retention, files)?
+                        .select()
+                        .with_event(event)?
                 }
                 Snapshot::Text { text, rtf, html } => {
                     budget.text(text.len())?;
-                    let mut formats = plist::Dictionary::new();
-                    for (key, data) in [("public.rtf", rtf), ("public.html", html)] {
-                        if let Some(bytes) = data {
-                            budget.text(bytes.len())?;
-                            formats.insert(key.into(), plist::Value::Data(bytes));
-                        }
+                    for bytes in [&rtf, &html].into_iter().flatten() {
+                        budget.text(bytes.len())?;
                     }
-                    if formats.is_empty() {
-                        acquisition.text(policy, &text, None, None, 0)?
+                    if let Some(rich) =
+                        Snapshot::rich_formats(rtf, html).map_err(|_| Error::Invalid)?
+                    {
+                        Revision::rich_text(event, origin, retention, text, rich.into())?.select()
                     } else {
-                        let mut rich = Vec::new();
-                        plist::Value::Dictionary(formats)
-                            .to_writer_binary(&mut rich)
-                            .map_err(|_| Error::Invalid)?;
-                        let grant = acquisition
-                            .permit
-                            .take()
-                            .ok_or(Error::Stale)?
-                            .grant(policy)
-                            .map_err(|_| Error::Denied)?;
-                        if !grant.accepts(Kind::Text) || grant.retention() != Retention::Session {
-                            return Err(Error::Denied);
-                        }
-                        let event = Occurrence {
-                            id: Uuid::new_v4(),
-                            reference: reference(),
-                            app: None,
-                            url: None,
-                            timestamp_ms: 0,
-                        };
-                        self.content.accept(Selection::one(Revision::rich_text(
-                            event,
-                            Origin::Clipboard,
-                            Retention::Session,
-                            text,
-                            rich.into(),
-                        )?))?
+                        Revision::text(event.reference, origin, retention, text)
+                            .select()
+                            .with_event(event)?
                     }
                 }
             };
-            for item in selected.items() {
-                positions.push(self.content.preview_item(item.clone(), &grant)?);
+            if !permit.accepts(selected.kind()) {
+                return Err(Error::Denied);
             }
+            let item = selected.with_member(first.checked_add(i).ok_or(Error::Invalid)?)?;
+            let input = acquisition.accept_session(item)?;
+            positions.push(
+                self.content
+                    .preview_item(input.single().ok_or(Error::Invalid)?.clone(), grant)?,
+            );
         }
         self.check()?;
         Selection::new(positions).map_err(Into::into)

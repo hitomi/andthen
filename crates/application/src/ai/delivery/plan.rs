@@ -137,7 +137,11 @@ impl Input {
                         )
                         .ok()?;
                         let input = reader.content.accept(Selection::one(revision)).ok()?;
-                        (position, input.single()?.clone())
+                        let mut item = input.single()?.clone();
+                        if let Some(grant) = &image.fields.uses {
+                            item = reader.content.preview_item(item, grant).ok()?;
+                        }
+                        (position, item)
                     }
                     _ => return None,
                 };
@@ -483,6 +487,11 @@ impl Session {
                 },
                 Step::Read => {
                     clipboard = reader.take()?()?;
+                    input.clipboard_uses = clipboard.uses.take();
+                    if !input.authorized(&usage) {
+                        error = Some(failed());
+                        return None;
+                    }
                     return Some(Size::default());
                 }
                 Step::Placeholder | Step::Expand => {

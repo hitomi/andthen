@@ -2,7 +2,10 @@
 //! deletion proof and any pending queue. OS capabilities are leased by ID.
 //! No menu state or clipboard descriptor is round-tripped through the host.
 use super::*;
-use crate::input::{archive::index, history::browser, paste};
+use crate::{
+    content::Selection,
+    input::{archive::index, history::browser, paste},
+};
 use andthen_core::input::{
     CYCLE, PEEK,
     clipboard::{
@@ -31,6 +34,8 @@ pub struct Projection {
     pub review: Option<u64>,
 }
 pub trait Screens {
+    /// The frozen toolbar frame whose processing view or pending receiver is key.
+    fn processing_focus(&self) -> Option<u64>;
     fn observe(&self, mode: i32, queued: bool, reset: bool);
     fn present(&self, anchor: Rect, count: usize, state: Projection) -> u64;
     fn refresh(&self, id: u64, state: Projection);
@@ -47,7 +52,7 @@ pub trait Screens {
 pub trait LocalEditor {
     fn bind(&self, window: i64);
     fn current(&self) -> bool;
-    fn insert(&self, text: &str, gate: &dyn Fn() -> bool) -> bool;
+    fn insert(&self, input: &Selection, gate: &dyn Fn() -> bool) -> bool;
 }
 pub struct Editor {
     pub name: String,
@@ -83,12 +88,18 @@ impl Target {
     fn insert(
         &self,
         driver: &Driver,
-        text: Option<&str>,
+        text: Option<&Selection>,
         gate: &dyn Fn() -> bool,
     ) -> crate::delivery::Outcome {
         use crate::delivery::Outcome;
         if let Some(editor) = &self.editor {
-            if text.is_some_and(|body| !body.is_empty() && editor.insert(body, gate)) {
+            if text.is_some_and(|input| {
+                input
+                    .single()
+                    .and_then(|item| item.text())
+                    .is_some_and(|body| !body.is_empty())
+                    && editor.insert(input, gate)
+            }) {
                 Outcome::Confirmed
             } else {
                 Outcome::Failed
@@ -120,6 +131,9 @@ pub(super) struct Surface {
     window: Cell<i64>,
     handles: Cell<u64>,
     target: RefCell<Option<Rc<Target>>>,
+    // One foreground notification after collapsing the processing panel.
+    // This identifies a toolbar frame and process, never an insertion target.
+    pub(super) resumed: Cell<Option<(u64, i32)>>,
     denied: RefCell<Option<Rc<Target>>>,
     review: RefCell<Option<index::Review>>,
     retry: Cell<Option<(Uuid, Entry)>>,
@@ -129,6 +143,9 @@ pub(super) struct Surface {
     progress: Cell<u64>,
 }
 impl Surface {
+    pub(super) fn owns(&self, token: u64) -> bool {
+        token != 0 && self.panel.get() == token
+    }
     pub(super) fn owner(&self) -> Option<i32> {
         self.target.borrow().as_ref().map(|t| t.pid)
     }
@@ -198,6 +215,7 @@ impl Driver {
         let s = &self.surface;
         s.mode.set(0);
         s.target.take();
+        s.resumed.take();
         s.denied.take();
         s.clear_error(0);
         s.review.take();
@@ -287,6 +305,13 @@ impl Driver {
     fn check_target(&self) {
         let s = &self.surface;
         let mode = s.mode.get();
+        // A processing view can keep the frozen input, never the right to
+        // insert into a field that has lost focus. Queues have their own lease.
+        if self.processing_focus() {
+            s.target.take();
+            self.check_progress();
+            return;
+        }
         if let Some(t) = s.target() {
             let status = t.sample(self, Op::Inspect).unwrap_or_default();
             let matches = mode != SELECTION || self.selection_current();
@@ -536,7 +561,6 @@ impl Driver {
                     }
                 }
             }
-            "paste" | "batch" => self.confirm(op == "batch", None),
             "plainRetry" => {
                 if let Some((key, entry)) = s.retry.get()
                     && Uuid::parse_str(id) == Ok(key)
@@ -600,7 +624,7 @@ pub fn accessibility_changed() {
 }
 
 pub fn ready(token: u64, window: i64) {
-    if let Some(d) = driver().filter(|d| d.surface.panel.get() == token) {
+    if let Some(d) = driver().filter(|d| d.surface.owns(token)) {
         d.surface.window.set(window);
         if let Some(target) = d.surface.target() {
             if let Some(editor) = &target.editor {
@@ -612,20 +636,9 @@ pub fn ready(token: u64, window: i64) {
     }
 }
 pub fn panel_event(token: u64, op: &str, id: &str) {
-    if let Some(d) = driver().filter(|d| d.surface.panel.get() == token) {
-        d.command(op, id);
+    if let Some((_, deliver)) = command(token, op, id, "") {
+        deliver();
     }
-}
-
-/// Navigation can change the active row while the host waits for modifiers
-/// to be released. Enter only authorizes the frame and entry it confirmed.
-pub fn deferred_paste(token: u64) -> Option<impl FnOnce()> {
-    let selected = browser::active()?;
-    Some(move || {
-        if browser::active() == Some(selected) {
-            panel_event(token, "paste", "");
-        }
-    })
 }
 
 pub fn progress_event(token: u64, op: &str) {
@@ -634,28 +647,75 @@ pub fn progress_event(token: u64, op: &str) {
     }
 }
 
-pub fn command(token: u64, op: &str, id: &str, value: &str) {
-    if driver().is_none_or(|d| {
-        d.surface.panel.get() != token
-            || d.surface.sending.get() && !matches!(op, "close" | "finishPreview")
-    }) || peek_action(op, id)
-    {
+/// Accept the gesture before yielding to the host. A paste may need to wait
+/// for modifier release. Its destination, highlighted frame and exact entry
+/// must still match then, in addition to the row, queue or retry ID checks.
+pub fn command(
+    token: u64,
+    op: &str,
+    id: &str,
+    value: &str,
+) -> Option<(bool, impl FnOnce() + use<>)> {
+    let d = driver().filter(|d| d.surface.owns(token))?;
+    let s = &d.surface;
+    let paste = matches!(
+        op,
+        "enter" | "confirm" | "paste" | "batch" | "plainRetry" | "pasteThrough"
+    );
+    let origin = if paste {
+        if s.blocked() || s.queued() {
+            return None;
+        }
+        Some((
+            s.target()?.handle,
+            browser::active(),
+            s.transfer.get().ticket,
+        ))
+    } else {
+        None
+    };
+    let (op, id, value) = (op.to_owned(), id.to_owned(), value.to_owned());
+    Some((paste, move || {
+        let s = &d.surface;
+        if bind(&d).is_none()
+            || !s.owns(token)
+            || s.sending.get() && !matches!(op.as_str(), "close" | "finishPreview")
+        {
+            return;
+        }
+        if let Some((target, selected, ticket)) = origin
+            && (s.reviewing()
+                || s.queued()
+                || s.transfer.get().ticket != ticket
+                || s.target().is_none_or(|t| t.handle != target)
+                || browser::active() != selected)
+        {
+            return;
+        }
+        match op.as_str() {
+            "enter" => d.confirm(false, None),
+            "sync" | "escapeReview" | "pasteThrough" => d.command(&op, &id),
+            _ => perform(&d, &op, &id, &value),
+        }
+    }))
+}
+
+fn perform(d: &Rc<Driver>, op: &str, id: &str, value: &str) {
+    if peek_action(op, id) {
         return;
     }
     use browser::Effect;
     match browser::command(op, id, value) {
         Some(Effect::Ignore) => (),
-        Some(Effect::Refresh) => panel_event(token, "sync", ""),
+        Some(Effect::Refresh) => d.command("sync", ""),
         Some(Effect::History) => {
             expand_history();
         }
-        Some(Effect::Paste) => panel_event(token, "paste", ""),
-        Some(Effect::Batch) => panel_event(token, "batch", ""),
-        Some(Effect::Remove) => panel_event(token, "remove", ""),
-        Some(Effect::Clear(all)) => {
-            panel_event(token, "clear", if all { "all" } else { "matches" })
-        }
+        Some(Effect::Paste) => d.confirm(false, None),
+        Some(Effect::Batch) => d.confirm(true, None),
+        Some(Effect::Remove) => d.command("remove", ""),
+        Some(Effect::Clear(all)) => d.command("clear", if all { "all" } else { "matches" }),
         Some(Effect::Native) if history_image(op, id) => (),
-        Some(Effect::Native) | None => panel_event(token, op, id),
+        Some(Effect::Native) | None => d.command(op, id),
     }
 }

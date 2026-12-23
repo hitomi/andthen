@@ -107,12 +107,15 @@ pub enum UsePurpose {
     Save,
 }
 impl UsePurpose {
-    pub fn permission(self) -> Permission {
+    /// A pin keeps its own recovery copy and an AI call keeps its own turn.
+    /// Their retention grant is required even when the source is temporary.
+    pub fn permitted(self, allows: impl Fn(Permission) -> bool) -> bool {
         match self {
-            Self::Save | Self::Deliver(Delivery::Export) => Permission::Save,
-            Self::Ai => Permission::Model,
-            Self::Deliver(Delivery::Copy | Delivery::Paste) => Permission::Clipboard,
-            _ => Permission::Process,
+            Self::Save | Self::Deliver(Delivery::Export) => allows(Permission::Save),
+            Self::Ai => allows(Permission::Model) && allows(Permission::Save),
+            Self::Deliver(Delivery::Pin) => allows(Permission::Process) && allows(Permission::Save),
+            Self::Deliver(Delivery::Copy | Delivery::Paste) => allows(Permission::Clipboard),
+            _ => allows(Permission::Process),
         }
     }
 }

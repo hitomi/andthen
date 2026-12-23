@@ -85,14 +85,39 @@ impl Operation {
             return text && matches!(self.purpose(), crate::operation::UsePurpose::Script);
         };
         let matches = |values: &HashMap<String, String>| {
-            intelligence::template_usage(body, self.parameters(), text, images, ocr, values)
-                .is_ok_and(|usage| {
-                    usage.allowed(text, images, ocr.then_some(true))
-                        && (!usage.contains("text") || text)
-                        && (!usage.contains("image") || images > 0)
-                })
+            self.preview_option(text, images, ocr, values, None).is_ok()
         };
         matches(&HashMap::new()) || other_branch(body, self.parameters(), None, matches)
+    }
+
+    /// Inspect a single branch with the information available before acquisition.
+    pub fn preview_option(
+        &self,
+        text: bool,
+        images: usize,
+        ocr: bool,
+        values: &HashMap<String, String>,
+        max_images: Option<usize>,
+    ) -> Result<(), Reason> {
+        let Some(body) = self.template_body() else {
+            return Ok(());
+        };
+        let usage =
+            intelligence::template_usage(body, self.parameters(), text, images, ocr, values)
+                .map_err(|_| Reason::InvalidDefinition)?;
+        if usage.contains("ocr") && !ocr {
+            return Err(Reason::Ocr);
+        }
+        if !usage.allowed(text, images, ocr.then_some(true))
+            || (usage.contains("text") && !text)
+            || (usage.contains("image") && images == 0)
+        {
+            return Err(Reason::TemplateInput);
+        }
+        if usage.contains("image") && max_images.is_some_and(|max| images > max) {
+            return Err(Reason::ImageLimit);
+        }
+        Ok(())
     }
 
     pub(crate) fn ai_plan(

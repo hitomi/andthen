@@ -45,13 +45,49 @@ pub struct Publication {
 #[derive(Clone)]
 pub(super) struct Proof {
     issuer: u64,
-    recognition: RecognitionGrant,
+    uses: UseGrant,
     publication: Option<(Uuid, usize)>,
     recordable: bool,
     state: Option<Arc<AtomicU8>>,
     view: Option<(Arc<AtomicU64>, u64)>,
+}
+
+/// Live restrictions that follow a copied representation. Holding them
+/// retains neither the material nor its view, event or publication.
+#[derive(Clone)]
+pub struct UseGrant {
+    recognition: RecognitionGrant,
     sources: Vec<Arc<AtomicBool>>,
     restrictions: Vec<(Permission, Arc<AtomicBool>)>,
+}
+
+impl From<RecognitionGrant> for UseGrant {
+    fn from(recognition: RecognitionGrant) -> Self {
+        Self {
+            recognition,
+            sources: Vec::new(),
+            restrictions: Vec::new(),
+        }
+    }
+}
+
+impl UseGrant {
+    pub fn recognition(&self) -> &RecognitionGrant {
+        &self.recognition
+    }
+    pub fn can_recognize(&self) -> bool {
+        self.recognition.valid() && self.allows(Permission::Process)
+    }
+    fn active(&self) -> bool {
+        self.sources.iter().all(|flag| flag.load(Ordering::Acquire))
+    }
+    pub fn allows(&self, purpose: Permission) -> bool {
+        self.active()
+            && self
+                .restrictions
+                .iter()
+                .all(|(kind, flag)| *kind != purpose || flag.load(Ordering::Acquire))
+    }
 }
 
 impl Authority {
@@ -71,18 +107,26 @@ impl Authority {
         }
         Ok(())
     }
-    pub fn restrict_recognition(
+    pub fn restrict_uses(
         &self,
         mut item: Selected,
-        original: &RecognitionGrant,
+        original: &UseGrant,
     ) -> Result<Selected, Error> {
         let proof = item.proof.as_mut().ok_or(Error::Identity)?;
-        if proof.issuer != self.0 || !Arc::ptr_eq(&self.1, &original.epoch) {
+        if proof.issuer != self.0
+            || !Arc::ptr_eq(&self.1, &original.recognition.epoch)
+            || !original.active()
+        {
             return Err(Error::Identity);
         }
-        if !original.valid() {
-            proof.recognition = original.clone()
+        if !original.recognition.valid() {
+            proof.uses.recognition = original.recognition.clone()
         }
+        proof.uses.sources.extend_from_slice(&original.sources);
+        proof
+            .uses
+            .restrictions
+            .extend_from_slice(&original.restrictions);
         Ok(item)
     }
 
@@ -99,6 +143,7 @@ impl Authority {
         item.proof
             .as_mut()
             .ok_or(Error::Identity)?
+            .uses
             .sources
             .push(active);
         Ok(item)
@@ -118,6 +163,7 @@ impl Authority {
         item.proof
             .as_mut()
             .ok_or(Error::Identity)?
+            .uses
             .restrictions
             .push((purpose, active));
         Ok(item)
@@ -133,18 +179,16 @@ impl Authority {
         }
         item.proof = Some(Proof {
             issuer: self.0,
-            recognition: self.recognition(),
+            uses: self.recognition().into(),
             recordable: publication.as_ref().is_some_and(|p| p.recordable),
             publication: publication.as_ref().map(|p| (p.key, p.position)),
             state: publication.map(|p| p.state),
             view: None,
-            sources: Vec::new(),
-            restrictions: Vec::new(),
         });
         Ok(item)
     }
 
-    /// Persistent readers of the same exact version share one revocation
+    /// Persistent readers of the same version, occurrence and member share one revocation
     /// state, independently of the publication key of any temporary alias.
     pub fn issue_version(&self, item: Selected, state: Arc<AtomicU8>) -> Result<Selected, Error> {
         if item.reference().version().is_none() {
@@ -183,26 +227,21 @@ impl Selected {
     /// A persisted job may not replace these live grants with library access
     /// after restart, even if the grants were valid at staging time.
     pub fn requires_grant(&self, purpose: Permission) -> bool {
-        self.proof.as_ref().is_some_and(|proof| {
+        self.use_grant().is_some_and(|proof| {
             !proof.sources.is_empty() || proof.restrictions.iter().any(|(kind, _)| *kind == purpose)
         })
     }
     pub fn allows(&self, purpose: Permission) -> bool {
-        self.valid()
-            && self.proof.as_ref().is_none_or(|proof| {
-                proof
-                    .restrictions
-                    .iter()
-                    .all(|(kind, active)| *kind != purpose || active.load(Ordering::Acquire))
-            })
+        self.live_version() && self.use_grant().is_none_or(|grant| grant.allows(purpose))
+    }
+    pub fn use_grant(&self) -> Option<&UseGrant> {
+        self.proof.as_ref().map(|proof| &proof.uses)
     }
     pub fn recognition_allowed(&self) -> bool {
-        self.proof
-            .as_ref()
-            .is_none_or(|proof| proof.recognition.valid())
+        self.recognition_grant().is_none_or(RecognitionGrant::valid)
     }
     pub fn recognition_grant(&self) -> Option<&RecognitionGrant> {
-        self.proof.as_ref().map(|proof| &proof.recognition)
+        self.use_grant().map(UseGrant::recognition)
     }
 
     pub(super) fn issuer(&self) -> Option<u64> {
@@ -228,15 +267,14 @@ impl Selected {
             .is_some_and(|state| state.load(Ordering::Acquire) == 2)
     }
     pub fn valid(&self) -> bool {
+        self.live_version() && self.use_grant().is_none_or(UseGrant::active)
+    }
+    fn live_version(&self) -> bool {
         self.proof.as_ref().is_none_or(|proof| {
             proof
                 .state
                 .as_ref()
                 .is_none_or(|state| state.load(Ordering::Acquire) == 0)
-                && proof
-                    .sources
-                    .iter()
-                    .all(|active| active.load(Ordering::Acquire))
         })
     }
     pub fn publication(&self) -> Option<(Uuid, usize)> {

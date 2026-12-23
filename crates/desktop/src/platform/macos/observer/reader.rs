@@ -78,14 +78,8 @@ impl Reader for System {
     fn read(&self) -> Result<NativeRead, Error> {
         read(&NSPasteboard::generalPasteboard())
     }
-    fn recognize(
-        &self,
-        pixels: std::sync::Arc<[u8]>,
-        masks: Option<std::sync::Arc<[u8]>>,
-        frame: Option<std::sync::Arc<andthen_application::input::ClipboardFrame>>,
-        qr: bool,
-    ) -> bool {
-        crate::recognition::clipboard(pixels, masks, frame, qr)
+    fn recognize(&self, image: andthen_application::capture::recognition::Still, qr: bool) -> bool {
+        crate::recognition::clipboard(image, qr)
     }
     fn vision(&self) -> Option<andthen_application::images::vision::Reader> {
         Some(library::read_image)

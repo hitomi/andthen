@@ -99,17 +99,27 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
         return;
     }
     let qr = op == "qr";
+    let load = (!frame.ephemeral).then(|| ClipboardFrame::picture_job(token));
+    let grant = frame.transient.as_ref().and_then(Transient::grant);
+    if load.is_none() && !grant.as_ref().is_some_and(|grant| grant.can_recognize()) {
+        driver.alert(-602);
+        return;
+    };
     driver.state.picture.set(token);
     let d = driver.clone();
     if !jobs::task(async move {
-        let frozen = frame.clone();
         let loaded = runtime
             .spawn_blocking(move || {
-                if frozen.ephemeral {
-                    return composite(snapshot.ok_or(-602)?);
+                if let Some(load) = load {
+                    return load?();
                 }
-                let (bytes, masks) = frozen.load_picture()?;
-                Ok((bytes.into(), masks.map(Arc::from)))
+                let (bytes, masks) = composite(snapshot.ok_or(-602)?)?;
+                Ok(crate::capture::recognition::Still::clipboard(
+                    bytes,
+                    masks,
+                    None,
+                    grant.ok_or(-602)?,
+                ))
             })
             .await
             .unwrap_or(Err(-602));
@@ -120,29 +130,18 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
         if !source.current(&d, token, &frame) {
             return Ok(());
         }
-        let (bytes, masks) = match loaded {
-            Ok(v) if frame.ephemeral || frame.pixels_current() => v,
-            other => {
-                d.alert(other.err().unwrap_or(-14));
+        let image = match loaded {
+            Ok(v) => v,
+            Err(code) => {
+                d.alert(code);
                 return Ok(());
             }
         };
-        if !qr
-            && (DesktopWorkspace::application()
-                .is_none_or(|app| !app.tasks.recognition_grant().valid())
-                || (frame.ephemeral
-                    && frame
-                        .transient
-                        .as_ref()
-                        .and_then(Transient::recognition)
-                        .is_none_or(|grant| !grant.valid())))
-        {
+        if !image.current() {
             d.alert(-602);
             return Ok(());
         }
-        let opened = d
-            .board
-            .recognize(bytes, masks, (!frame.ephemeral).then(|| frame.clone()), qr);
+        let opened = d.board.recognize(image, qr);
         if source.current(&d, token, &frame) {
             if opened {
                 d.close();

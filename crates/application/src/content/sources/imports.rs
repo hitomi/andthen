@@ -9,11 +9,43 @@ thread_local! {
 
 use andthen_storage::content::{CommitFact, Receipt};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Committed {
     scope: Uuid,
     key: Uuid,
+    pub(crate) removed: bool,
     rights: Option<Arc<SourceRights>>,
+    // Retain the issued leases, never the writer, processor or its inputs.
+    pub(crate) ready: Option<Results>,
+}
+impl std::fmt::Debug for Committed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Committed")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+impl Committed {
+    pub(crate) fn revoked(&self) -> bool {
+        self.rights.as_ref().is_some_and(|rights| !rights.active())
+    }
+    pub fn can_reread(&self) -> bool {
+        !self.revoked()
+            && !self.removed
+            && self
+                .ready
+                .as_ref()
+                .is_none_or(|results| !results.items().iter().any(Selected::deleted))
+    }
+    pub(crate) fn batch(scope: Uuid, key: Uuid, ready: Results, error: Error) -> Self {
+        Self {
+            scope,
+            key,
+            removed: error == Error::Deleted,
+            ready: Some(ready),
+            rights: None,
+        }
+    }
 }
 impl PartialEq for Committed {
     fn eq(&self, other: &Self) -> bool {
@@ -49,19 +81,42 @@ impl Imports {
 }
 
 impl Reader {
-    pub fn reread(&self, receipt: &Committed) -> Result<Selection, Error> {
+    fn read_receipt(&self, receipt: &Committed) -> Result<Receipt, Error> {
         self.check()?;
         if receipt.scope != self.scope {
             return Err(Error::Retired);
         }
-        if receipt.rights.as_ref().is_some_and(|r| !r.active()) {
+        if receipt.revoked() {
             return Err(Error::Denied);
         }
         #[cfg(test)]
         if FAIL_NEXT_READ.take() {
             return Err(Error::Missing);
         }
-        let record = self.live.receipt(receipt.key)?.ok_or(Error::Missing)?;
+        // Only issued for a confirmed commit. Deleting a committed position
+        // removes the complete receipt, while offline I/O returns an error.
+        self.live.receipt(receipt.key)?.ok_or(Error::Deleted)
+    }
+
+    pub(crate) fn reread_results(&self, receipt: &Committed) -> Result<Results, Error> {
+        let record = self.read_receipt(receipt)?;
+        if receipt.ready.is_none() || record.event().is_some() {
+            return Err(Error::Invalid);
+        }
+        self.content.stored(&self.live, record.outputs())
+    }
+
+    pub fn reread(&self, receipt: &Committed) -> Result<Selection, Error> {
+        // Both the initial read and a later retry carry proof of commit.
+        // Loss of source authority can never turn this into a failed write.
+        self.read_import(receipt).map_err(|err| match err {
+            Error::Retired | Error::Deleted => err,
+            _ => Error::CommittedUnavailable(receipt.clone()),
+        })
+    }
+
+    fn read_import(&self, receipt: &Committed) -> Result<Selection, Error> {
+        let record = self.read_receipt(receipt)?;
         let [reference] = record.outputs() else {
             return Err(Error::Stale);
         };
@@ -146,7 +201,9 @@ impl Reader {
         let committed = || Committed {
             scope: self.scope,
             key,
+            removed: false,
             rights: rights.clone(),
+            ready: None,
         };
         let outcome = (|| {
             match self.live.commit_fact(key)? {
@@ -190,10 +247,7 @@ impl Reader {
             }
         }
         match outcome {
-            Ok(Some(committed)) => self
-                .reread(&committed)
-                .map(Some)
-                .map_err(|_| Error::CommittedUnavailable(committed)),
+            Ok(Some(committed)) => self.reread(&committed).map(Some),
             Ok(None) if abandon => Ok(None),
             Ok(None) => Err(Error::Stale),
             Err(Error::Denied) => Err(Error::Denied),

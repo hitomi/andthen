@@ -1,6 +1,6 @@
 //! Check before reading live input and again before accepting its result.
 //! Retention applies only to this output in the active library, never its inputs.
-use super::{Origin, Permission, Retention};
+use super::{Origin, Permission, Representation, Retention};
 use crate::input::shortcuts::andthen_input_allowed;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -177,6 +177,16 @@ impl Permit {
     }
 }
 
+/// Explicit OCR selections are independent text. Matching still requires the
+/// user to select OCR before any text action may read it from an image.
+pub const SAVABLE: &[Representation] = &[
+    Representation::PlainText,
+    Representation::RenderedImage,
+    Representation::Files,
+    Representation::Video,
+    Representation::OcrText,
+];
+
 impl Access {
     pub fn publish(inputs: &super::Selection, purpose: Purpose) -> Result<Grant, Denied> {
         if !inputs.valid() {
@@ -195,15 +205,10 @@ impl Access {
         }
         let retention = match purpose {
             Purpose::SaveSelected
-                if inputs.items().iter().all(|item| {
-                    matches!(
-                        item.representation(),
-                        super::Representation::PlainText
-                            | super::Representation::RenderedImage
-                            | super::Representation::Files
-                            | super::Representation::Video
-                    )
-                }) =>
+                if inputs
+                    .items()
+                    .iter()
+                    .all(|item| SAVABLE.contains(&item.representation())) =>
             {
                 Retention::Library
             }

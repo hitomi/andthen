@@ -25,7 +25,7 @@ impl Pad {
         if self.expanded {
             return 608.;
         }
-        let answer = d.output.as_deref().unwrap_or_default();
+        let answer = d.output().unwrap_or_default();
         let issue = &self.editor.issue;
         let fields = if self.fields(d, false) {
             d.entry.fields().len()
@@ -53,7 +53,7 @@ impl Pad {
             problem: !issue.is_empty(),
             inline_answer: issue.is_empty() && inline(answer),
             answer: !answer.is_empty(),
-            output: d.output.is_some(),
+            output: d.produced.is_some(),
             busy: d.running(),
             shortened: answer.len() > PREVIEW_LIMIT,
         })

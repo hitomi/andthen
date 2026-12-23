@@ -8,6 +8,7 @@ mod view;
 mod window;
 use gpui_component::input::TextareaState;
 use tracking::Watch;
+pub(crate) use view::reason;
 pub(crate) use window::{open_selection, retire};
 
 #[cfg(feature = "editor-probe")]
@@ -30,6 +31,15 @@ use gpui::{prelude::*, *};
 use std::{collections::HashMap, rc::Rc};
 use uuid::Uuid;
 
+pub(crate) const CARD_WIDTH: f32 = 482.;
+
+pub(crate) fn error_message(error: Error) -> String {
+    match error {
+        Error::Rejected(Status::Forbidden(why) | Status::Unavailable(why)) => reason(why).into(),
+        _ => error.message(crate::english()),
+    }
+}
+
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for Panel {}
 
@@ -38,6 +48,7 @@ enum Edit {
     Up,
     Duplicate,
     Remove,
+    ReviewVideo,
     Representation(andthen_application::content::Representation),
     Role(andthen_application::content::Role),
 }
@@ -90,6 +101,13 @@ impl Materials {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Host {
+    Dialog,
+    Popup { token: u64 },
+    Results,
+}
+
 pub(crate) struct Panel {
     tasks: Rc<Tasks>,
     focus: FocusHandle,
@@ -100,7 +118,8 @@ pub(crate) struct Panel {
     running: Option<Rc<Watch>>,
     choosing_folder: bool,
     reading: Option<Entity<TextareaState>>,
-    shared: bool,
+    previews: view::Previews,
+    host: Host,
     receiving: Option<window::Request>,
     transferring: std::rc::Weak<()>,
     transferred: Option<Rc<dyn Fn()>>,
@@ -114,7 +133,13 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
-    pub(crate) fn new(tasks: Rc<Tasks>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        tasks: Rc<Tasks>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        host: Host,
+    ) -> Self {
+        cx.on_release(|panel, cx| panel.previews.clear(cx)).detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -127,7 +152,8 @@ impl Panel {
             running: None,
             choosing_folder: false,
             reading: None,
-            shared: false,
+            previews: Default::default(),
+            host,
             receiving: None,
             transferring: Default::default(),
             transferred: None,
@@ -188,7 +214,7 @@ impl Panel {
                         let (choice, args) = match projection.shortcut(
                             value.as_deref(),
                             input,
-                            panel.transferred.is_some(),
+                            matches!(panel.host, Host::Popup { .. }),
                             || panel.source_current(),
                         ) {
                             Some(Launch::Action(choice, args)) => (*choice, args),
@@ -251,10 +277,12 @@ impl Panel {
     }
 
     fn failed(&mut self, error: Error, cx: &mut Context<Self>) {
-        if let Error::CommittedUnavailable(ref receipt) = error {
+        if let Error::CommittedUnavailable(ref receipt) = error
+            && receipt.can_reread()
+        {
             self.page = Page::Reread(receipt.clone());
         }
-        self.issue = Some(error.message(crate::english()));
+        self.issue = Some(error_message(error));
         cx.notify();
     }
 
@@ -269,14 +297,10 @@ impl Panel {
             return;
         };
         let receipt = receipt.clone();
-        let read = self.tasks.reader().map(|reader| {
-            move || {
-                reader.reread(&receipt).map_err(|e| match e {
-                    Error::Retired | Error::Stale | Error::Denied => e,
-                    _ => Error::CommittedUnavailable(receipt),
-                })
-            }
-        });
+        let read = self
+            .tasks
+            .reader()
+            .map(|reader| move || reader.reread(&receipt));
         self.changed(cx);
         self.open(read, current, None, window, cx);
     }
@@ -332,6 +356,38 @@ impl Panel {
                 input.watch = watch;
                 self.push(Page::Content(input), cx)
             }
+            Err(error) => self.failed(error, cx),
+        }
+    }
+
+    // External windows open a distinct page. Joining it to the previous
+    // selection requires an explicit gesture, never a transfer callback.
+    fn previous_selection(&self) -> Option<&Selection> {
+        let Page::Content(previous) = self.back.last()? else {
+            return None;
+        };
+        previous
+            .selected
+            .as_ref()
+            .filter(|input| self.tasks.owns(input))
+    }
+
+    fn combine(&mut self, revision: u64, cx: &mut Context<Self>) {
+        if self.revision != revision || self.busy() || !self.source_current() {
+            return;
+        }
+        let (
+            Some(previous),
+            Page::Content(Materials {
+                selected: Some(input),
+                ..
+            }),
+        ) = (self.previous_selection(), &self.page)
+        else {
+            return self.failed(Error::Stale, cx);
+        };
+        match Materials::open(&self.tasks, &[previous.clone(), input.clone()]) {
+            Ok(content) => self.push(Page::Content(content), cx),
             Err(error) => self.failed(error, cx),
         }
     }
@@ -400,6 +456,40 @@ impl Panel {
             return self.failed(Error::Stale, cx);
         }
         match action {
+            Edit::ReviewVideo => {
+                positions[index].representation =
+                    Some(andthen_application::content::Representation::Video);
+                let review = match self.tasks.review_video(&positions, index) {
+                    Ok(review) => review,
+                    Err(error) => return self.failed(error, cx),
+                };
+                self.push(Page::Reading, cx);
+                let revision = self.revision;
+                self.job = Some(cx.spawn(async move |weak, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { review() })
+                        .await;
+                    let _ = weak.update(cx, |panel, cx| {
+                        if panel.revision != revision || !matches!(panel.page, Page::Reading) {
+                            return;
+                        }
+                        let Some(previous) = panel.back.pop() else {
+                            return;
+                        };
+                        panel.page = previous;
+                        panel.changed(cx);
+                        if !panel.source_current() {
+                            return panel.failed(Error::Stale, cx);
+                        }
+                        match result {
+                            Ok(input) => panel.chosen(input, cx),
+                            Err(error) => panel.failed(error, cx),
+                        }
+                    });
+                }));
+                return;
+            }
             Edit::Representation(representation) => {
                 positions[index].representation = Some(representation)
             }

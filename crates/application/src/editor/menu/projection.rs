@@ -81,6 +81,8 @@ pub(crate) fn option_label(value: &str, translate: bool) -> &str {
 pub struct OptionLabel {
     pub label: String,
     pub selected: bool,
+    #[serde(skip)]
+    pub unavailable: Option<crate::operations::Reason>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -104,6 +106,17 @@ enum Surface {
     Capture,
     Tips,
     Scripts,
+}
+
+impl Surface {
+    fn fields(self) -> (bool, usize, bool) {
+        let text = matches!(self, Self::Text | Self::OcrText);
+        let ocr = matches!(
+            self,
+            Self::OcrText | Self::Capture | Self::Image { ocr: true }
+        );
+        (text, usize::from(!text), ocr)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -149,22 +162,14 @@ impl Menu {
             Surface::Tips => (self.items.iter().filter(|i| i.tip).take(2).collect(), 0),
             Surface::Scripts => (self.items.iter().filter(|i| i.script).collect(), 0),
             surface => {
-                let text = matches!(surface, Surface::Text | Surface::OcrText);
-                let ocr = matches!(
-                    surface,
-                    Surface::OcrText | Surface::Capture | Surface::Image { ocr: true }
-                );
+                let (text, images, ocr) = surface.fields();
                 let rows: Vec<_> = self.ordered().collect();
                 let candidates = rows
                     .iter()
                     .map(|item| actions::Candidate {
                         id: *item.id.as_bytes(),
                         script: item.script,
-                        enabled: item.definition.operation.preview_fields(
-                            text,
-                            usize::from(!text),
-                            ocr,
-                        ),
+                        enabled: item.definition.operation.preview_fields(text, images, ocr),
                         original: item.stock,
                     })
                     .collect::<Vec<_>>();
@@ -324,7 +329,9 @@ impl Projection {
         let app = DesktopWorkspace::application()?;
         if let Some(value) = value {
             let (script, selected) = self.selected(value)?;
-            let choice = selected.resolve(&app, script, input)?;
+            // Keep refusal reasons for the panel. The live invocation checks
+            // the selected branch, including the current model and input.
+            let choice = selected.candidate(&app, script, input)?;
             return Some(Launch::Action(
                 Box::new(choice),
                 selected.overrides.unwrap_or_default(),
@@ -436,7 +443,7 @@ impl Projection {
                 let mut detail = format!("{title} · {role}");
                 if !item.script {
                     let target = match &item.destination {
-                        Some(Some(name)) => name.as_str(),
+                        Some(Some((name, _))) => name.as_str(),
                         Some(None) if english => "Assigned model unavailable",
                         Some(None) => "指定的模型不可用",
                         None if english => "No model selected",
@@ -449,6 +456,12 @@ impl Projection {
                 let mut choices = vec![];
                 if let Some(field) = item.option() {
                     let translate = english && language_selector(field);
+                    let (text, images, ocr) = self.surface.fields();
+                    let limit = item
+                        .destination
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .map(|m| m.1);
                     parameter = if translate {
                         "Target language".into()
                     } else {
@@ -460,6 +473,20 @@ impl Projection {
                         .map(|value| OptionLabel {
                             label: option_label(value, translate).to_owned(),
                             selected: field.default_value == *value,
+                            unavailable: if !item.script && limit.is_none() {
+                                Some(crate::operations::Reason::Model)
+                            } else {
+                                item.definition
+                                    .operation
+                                    .preview_option(
+                                        text,
+                                        images,
+                                        ocr,
+                                        &HashMap::from([(field.key.clone(), value.clone())]),
+                                        limit,
+                                    )
+                                    .err()
+                            },
                         })
                         .collect();
                 }
@@ -537,6 +564,81 @@ fn retire_menu(lease: u64) {
 mod tests {
     use super::*;
     use andthen_storage::live::Live;
+
+    #[test]
+    fn image_shortcuts_keep_the_ocr_option_when_model_cannot_receive_pixels() {
+        use crate::operations::{Definition, Reason};
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let editor = Session::open(Live::open(&root, false, 4096).unwrap());
+        let mut menu = editor.menu().unwrap();
+        let item = menu
+            .items
+            .iter_mut()
+            .find(|item| item.option().is_some() && !item.script)
+            .unwrap();
+        item.name = "Branches".into();
+        item.stock = false;
+        item.destination = Some(Some(("Text only".into(), 0)));
+        let field = &mut item.parameters[0];
+        field.key = "mode".into();
+        field.default_source = None;
+        field.options = vec!["pixels".into(), "ocr".into()];
+        field.default_value = "pixels".into();
+        item.definition = Arc::new(Definition::template(
+            item.id,
+            item.name.clone(),
+            1,
+            "{% if param.mode == 'ocr' %}{{ocr}}{% else %}{{image}}{% endif %}".into(),
+            item.parameters.clone(),
+            true,
+        ));
+        let menu = Rc::new(menu);
+        let lease = 903;
+        MENUS.with_borrow_mut(|all| all.insert(lease, menu));
+        for surface in [Surface::Image { ocr: true }, Surface::Capture] {
+            let projection = Projection {
+                lease,
+                surface,
+                suggestion: None,
+            };
+            let button = projection
+                .buttons(true)
+                .into_iter()
+                .find(|b| b.title == "Branches")
+                .unwrap();
+            assert_eq!(button.choices[0].unavailable, Some(Reason::ImageLimit));
+            assert_eq!(button.choices[1].unavailable, None);
+        }
+        for destination in [None, Some(None)] {
+            MENUS.with_borrow_mut(|all| {
+                let menu = Rc::get_mut(all.get_mut(&lease).unwrap()).unwrap();
+                menu.items
+                    .iter_mut()
+                    .find(|item| item.name == "Branches")
+                    .unwrap()
+                    .destination = destination;
+            });
+            let projection = Projection {
+                lease,
+                surface: Surface::Image { ocr: true },
+                suggestion: None,
+            };
+            let button = projection
+                .buttons(true)
+                .into_iter()
+                .find(|b| b.title == "Branches")
+                .unwrap();
+            assert!(
+                button
+                    .choices
+                    .iter()
+                    .all(|option| option.unavailable == Some(Reason::Model))
+            );
+        }
+        retire_menu(lease);
+        drop(editor);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn visible_entries_resolve_only_the_exact_raw_option_and_expire_with_the_lease() {

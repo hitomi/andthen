@@ -22,12 +22,12 @@ pub(super) fn notice(_cx: &mut AsyncApp, error: ReadError) {
     workspace::feedback(text.into());
 }
 
-actions!(andthen_windows, [PasteText, OpenClipboardItem]);
+actions!(andthen_windows, [OpenClipboardItem]);
 
 pub(super) fn start(cx: &mut App) -> impl Fn(Result<Sequence, ReadError>) + use<> {
     let (requests, receiver) = async_channel::bounded(2);
     cx.bind_keys([
-        KeyBinding::new("ctrl-shift-v", PasteText, None),
+        KeyBinding::new("ctrl-shift-v", qr::PastePlainText, None),
         KeyBinding::new("ctrl-shift-q", OpenClipboardItem, None),
     ]);
     let submit = move |sequence, token| {
@@ -45,7 +45,7 @@ pub(super) fn start(cx: &mut App) -> impl Fn(Result<Sequence, ReadError>) + use<
         }
     };
     let paste = submit.clone();
-    cx.on_action(move |_: &PasteText, cx| {
+    cx.on_action(move |_: &qr::PastePlainText, cx| {
         if let Some(token) = PASTE.get()
             && COMPOSER.get() == cx.active_window()
         {
@@ -68,27 +68,23 @@ pub(super) fn start(cx: &mut App) -> impl Fn(Result<Sequence, ReadError>) + use<
             let revision = QR_REVISION.get();
             let result = async {
                 let seq = sequence?;
+                let app = DesktopWorkspace::application().ok_or(ReadError::Unavailable)?;
                 if let Some(token) = paste_token {
-                    let ClipboardContent::Text(text) = cx
-                        .background_executor()
-                        .spawn(async move { System.read(seq, ContentKind::PlainText) })
-                        .await?
-                    else {
-                        return Err(ReadError::Unsupported);
+                    let read = async {
+                        cx.background_executor()
+                            .spawn(async move { System.read(seq, ContentKind::PlainText) })
+                            .await
                     };
-                    if System.sequence()? != seq {
-                        return Err(ReadError::Changed);
-                    }
+                    let input = app.qr_clipboard(seq, read, || System.sequence()).await?;
                     if current() && owner == COMPOSER.get() && revision == QR_REVISION.get() {
                         cx.update(|cx| {
                             if owner == cx.active_window() && qr::paste_token(cx) == Some(token) {
-                                qr::paste(token, &text, cx);
+                                qr::paste_selection(token, &input, cx);
                             }
                         });
                     }
                     return Ok(());
                 }
-                let app = DesktopWorkspace::application().ok_or(ReadError::Unavailable)?;
                 let read = cx
                     .background_executor()
                     .spawn(async move { clipboard::explicit(seq) });
@@ -96,9 +92,12 @@ pub(super) fn start(cx: &mut App) -> impl Fn(Result<Sequence, ReadError>) + use<
                     .open_clipboard_item(seq, read, || System.sequence())
                     .await?
                 {
-                    ClipboardItem::Qr(text) => {
-                        if owner == COMPOSER.get() && revision == QR_REVISION.get() {
-                            cx.update(|cx| qr::open(text, cx));
+                    ClipboardItem::Qr(input) => {
+                        if owner == COMPOSER.get()
+                            && revision == QR_REVISION.get()
+                            && !cx.update(|cx| qr::open_selection(input, cx))
+                        {
+                            return Err(ReadError::Changed);
                         }
                     }
                     ClipboardItem::Pin(mounted) => {

@@ -271,6 +271,10 @@ pub struct Choice {
     ai_model: Option<Uuid>,
 }
 impl Choice {
+    pub fn purpose(&self) -> UsePurpose {
+        self.definition.operation.purpose()
+    }
+
     pub fn can_configure(&self) -> bool {
         matches!(self.offer.status, Status::Ready | Status::Parameters(_))
     }
@@ -341,7 +345,7 @@ impl Binding {
     }
     pub(crate) fn authorized_slot(&self, index: usize) -> Result<&Selected, Error> {
         let item = self.materials.items().get(index).ok_or(Error::Invalid)?;
-        if !item.allows(self.operation().purpose().permission()) {
+        if !self.operation().purpose().permitted(|p| item.allows(p)) {
             return Err(Error::Stale);
         }
         Ok(item)

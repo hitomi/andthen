@@ -121,6 +121,7 @@ mod tests {
                 HistoryInfo::default(),
                 &[member],
                 grant,
+                || false,
             )
             .map(|result| crate::content::key(result.entry))
         };

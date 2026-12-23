@@ -108,7 +108,10 @@ impl LocalEditor for Field {
         };
         same && ranges.isEqualToArray(&self.ranges.borrow())
     }
-    fn insert(&self, text: &str, gate: &dyn Fn() -> bool) -> bool {
+    fn insert(&self, input: &Selection, gate: &dyn Fn() -> bool) -> bool {
+        let Some(text) = input.single().and_then(|item| item.text()) else {
+            return false;
+        };
         let (Some(w), Some(view)) = (self.window.load(), self.editor.load()) else {
             return false;
         };

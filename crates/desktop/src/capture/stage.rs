@@ -76,9 +76,9 @@ enum Content {
     Display {
         scale: f64,
         selection: Selection,
-        marks: Rect,
+        marks: Option<(Rect, std::sync::Weak<gpui::RenderImage>)>,
     },
-    Loupe(Vec<u32>),
+    Loupe(Vec<u32>, picker::Format),
     Thumbnail {
         photo: Rc<andthen_application::capture::delivery::window::Window>,
         target: Rect,
@@ -129,7 +129,7 @@ impl Stage {
                 State {
                     mode: "screen".into(),
                     target: aligned(selection.target),
-                    marks: aligned(*marks),
+                    marks: marks.as_ref().and_then(|(area, _)| aligned(*area)),
                     avoid: super::host::frame(selection.palette).and_then(aligned),
                     animated: selection.animated,
                     live: selection.live,
@@ -150,10 +150,10 @@ impl Stage {
                 target: origin.and_then(|_| local(self.frame, *target)),
                 ..Default::default()
             },
-            Content::Loupe(pixels) => State {
+            Content::Loupe(pixels, format) => State {
                 mode: "loupe".into(),
                 pixels: pixels.clone(),
-                color: format!("#{:06X}", pixels[60]),
+                color: format.label(pixels[60]),
                 ..Default::default()
             },
             Content::Input(draft) => draft.projection(),
@@ -166,7 +166,7 @@ impl Stage {
                 Content::Thumbnail {
                     origin: Some(_),
                     ..
-                } | Content::Loupe(_)
+                } | Content::Loupe(..)
             )
     }
 }
@@ -193,27 +193,22 @@ pub(crate) fn display_frame(token: u64) -> Option<Rect> {
 }
 
 pub(crate) fn ready(token: u64, w: &Window) -> bool {
-    let Some((level, key, shadow, screen)) = STAGES.with_borrow(|m| {
+    let Some((level, key, screen)) = STAGES.with_borrow(|m| {
         let s = m.get(&token)?;
         let level = match &s.content {
             Content::Display { .. } => DESKTOP_LEVEL,
-            Content::Loupe(_) => 29,
+            Content::Loupe(..) => 29,
             Content::Thumbnail { .. } => 101,
             Content::Input(field) => field.parent.as_ref().map_or(DESKTOP_LEVEL, Panel::level) + 1,
         };
-        Some((
-            level,
-            s.key,
-            matches!(s.content, Content::Loupe(_)),
-            matches!(s.content, Content::Display { .. }),
-        ))
+        Some((level, s.key, matches!(s.content, Content::Display { .. })))
     }) else {
         return false;
     };
     let Some(panel) = Panel::attach(w, level - 3) else {
         return false;
     };
-    panel.capture(key, shadow, screen);
+    panel.capture(key, screen);
     if !STAGES.with_borrow_mut(|m| {
         let Some(s) = m.get_mut(&token) else {
             return false;
@@ -284,7 +279,7 @@ pub(in crate::capture) async fn exercise_strip_order(
         Content::Display {
             scale: bar.scale(),
             selection: Selection::default(),
-            marks: Rect::default(),
+            marks: None,
         },
         true,
     )
@@ -343,7 +338,7 @@ pub(in crate::capture) async fn exercise_display_bounds(cx: &gpui::AsyncApp) {
                 Content::Display {
                     scale: display.scale,
                     selection: Selection::default(),
-                    marks: Rect::default(),
+                    marks: None,
                 },
                 index == active,
             )
@@ -444,14 +439,14 @@ fn select(token: u64, next: Selection) -> bool {
     changed && refresh(token)
 }
 
-fn tile(token: u64, frame: Rect) {
+fn tile(token: u64, layer: Option<(Rect, &std::sync::Arc<gpui::RenderImage>)>) {
     STAGES.with_borrow_mut(|m| {
         if let Some(Stage {
             content: Content::Display { marks, .. },
             ..
         }) = m.get_mut(&token)
         {
-            *marks = frame;
+            *marks = layer.map(|(frame, image)| (frame, std::sync::Arc::downgrade(image)));
         }
     });
 }
@@ -487,7 +482,7 @@ fn retire(token: u64, pinned: Rect, motion: bool) {
             target: pinned,
             ..Default::default()
         };
-        *marks = Rect::default();
+        *marks = None;
         s.retiring = true;
         true
     });

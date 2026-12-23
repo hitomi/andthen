@@ -78,13 +78,28 @@ fn message(code: i32) -> String {
         ),
         -614 => tr("暂无剪贴板历史", "No clipboard history yet"),
         -615 => tr(
-            "剪贴板已被其他内容替换，未粘贴。",
-            "Clipboard content changed. Nothing was pasted.",
+            "复制成功，剪贴板状态已变，未发送粘贴。",
+            "Copied. The clipboard changed before paste could be sent.",
         ),
-        -616 => tr("已复制，请手动粘贴。", "Copied. Paste manually."),
+        -616 => tr(
+            "复制成功，未发送粘贴。请手动粘贴。",
+            "Copied. Paste was not sent. Paste manually.",
+        ),
         -617 => tr(
             "操作结果未知，请先检查目标内容。",
             "Outcome unknown. Check the destination first.",
+        ),
+        -618 => tr(
+            "复制成功，粘贴结果未知。请先检查目标内容。",
+            "Copied. Paste outcome unknown. Check the destination first.",
+        ),
+        -619 => tr(
+            "复制成功，记录已变更或删除，未发送粘贴。",
+            "Copied. The item changed or was removed before paste could be sent.",
+        ),
+        -620 => tr(
+            "复制成功，原件已无法读取，未发送粘贴。",
+            "Copied. The original became unavailable before paste could be sent.",
         ),
         _ => tr(
             "无法读取剪贴板历史，请重试。",
@@ -174,6 +189,13 @@ fn bounds(mode: i32, anchor: Rect, count: usize) -> Option<Rect> {
 }
 
 impl Screens for Windows {
+    fn processing_focus(&self) -> Option<u64> {
+        #[cfg(windows)]
+        let foreground = crate::platform::pin_panel::foreground();
+        #[cfg(target_os = "macos")]
+        let foreground = crate::platform::input_foreground()?;
+        active::processing_focus(foreground)
+    }
     fn observe(&self, mode: i32, queued: bool, reset: bool) {
         (self.observe)(mode, queued, reset)
     }
@@ -200,6 +222,9 @@ impl Screens for Windows {
         }
     }
     fn focus(&self, id: u64, visible: bool) {
+        if !visible {
+            active::close_preview(id);
+        }
         if let Some(panel) =
             LIVE.with_borrow(|m| m.palette.as_ref().filter(|s| s.id == id)?.panel.clone())
         {
@@ -215,6 +240,7 @@ impl Screens for Windows {
             })
         {
             panel.place(rect);
+            super::preview::reposition(id, &panel);
         }
     }
     fn progress(&self, anchor: Rect, blocked: bool, permission: bool, error: i32) -> u64 {
@@ -321,37 +347,115 @@ pub(crate) fn history_changed() {
     }
 }
 
-pub(super) fn key(
+#[cfg(any(windows, test))]
+pub(crate) fn search_bindings() -> impl IntoIterator<Item = gpui::KeyBinding> {
+    // Input actions run before raw key listeners. Only yield the menu's
+    // navigation keys, leaving normal editing (including Ctrl+V) intact.
+    ["enter", "escape", "up", "down", "ctrl-f"].map(|stroke| {
+        gpui::KeyBinding::new(stroke, gpui::NoAction, Some("ClipboardPalette > Input"))
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn keyboard(
+    root: gpui::Div,
+    view: gpui::Entity<super::Quick>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    use gpui::InteractiveElement;
+    let s = view.read(cx);
+    if s.processing.is_some() || s.field.read(cx).is_composing() {
+        return root;
+    }
+    let mode = match s.data.mode.as_str() {
+        "quick" => 1,
+        "history" => 2,
+        "cycle" => 3,
+        "peek" => 4,
+        _ => return root,
+    };
+    // Focus initially belongs to the overlay, then to its search field.
+    // Both dispatch through this root, even before activation is reported.
+    root.key_context("ClipboardPalette")
+        .capture_key_down(move |down, _, cx| {
+            let s = view.read(cx);
+            let event = windows_key(down, mode, s.field.read(cx).is_composing());
+            if key(s.token, event, windows_shortcut(&down.keystroke)) {
+                cx.stop_propagation();
+            }
+        })
+}
+
+#[cfg(any(windows, test))]
+fn windows_key(down: &gpui::KeyDownEvent, mode: i32, marked: bool) -> andthen_core::input::Event {
+    use andthen_core::input::{self, Event};
+    let stroke = &down.keystroke;
+    let key = match stroke.key.as_str() {
+        "escape" => input::ESCAPE,
+        "enter" => input::ENTER,
+        "up" => input::UP,
+        "down" => input::DOWN,
+        "left" => input::LEFT,
+        "right" => input::RIGHT,
+        "f" => input::FIND,
+        "v" => input::PASTE,
+        _ => 0,
+    };
+    Event {
+        mode,
+        key,
+        marked,
+        repeating: down.is_held,
+        modified: stroke.modifiers.modified(),
+        command_only: stroke.modifiers == gpui::Modifiers::control(),
+        ..Event::default()
+    }
+}
+
+#[cfg(windows)]
+fn windows_shortcut(stroke: &gpui::Keystroke) -> andthen_application::preferences::tools::Shortcut {
+    use andthen_application::preferences::{
+        hotkeys::windows::{ALT, CTRL, SHIFT},
+        tools::Shortcut,
+    };
+    let m = stroke.modifiers;
+    let modifiers =
+        (u32::from(m.control) * CTRL) | (u32::from(m.alt) * ALT) | (u32::from(m.shift) * SHIFT);
+    let code = if stroke.key.len() == 1 {
+        u32::from(stroke.key.as_bytes()[0].to_ascii_uppercase())
+    } else {
+        0
+    };
+    Shortcut { code, modifiers }
+}
+
+pub(crate) fn key(
     token: u64,
     event: andthen_core::input::Event,
     binding: andthen_application::preferences::tools::Shortcut,
 ) -> bool {
     use andthen_core::input::{ESCAPE, Route};
-    if !current(token) {
+    // macOS observes events before the focused GPUI field. The embedded
+    // processing panel owns its own text editing, navigation and Escape.
+    if !LIVE.with_borrow(|m| {
+        m.palette
+            .as_ref()
+            .is_some_and(|s| s.id == token && s.processing.is_none())
+    }) {
         return false;
     }
-    if event.key == ESCAPE && active::close_menu() {
+    if event.key == ESCAPE && !event.marked && (event.repeating || active::close_menu()) {
         return true;
     }
-    let op = match andthen_application::input::bubbles::palette_key(event, binding) {
+    match andthen_application::input::bubbles::palette_key(token, event, binding) {
         Route::Pass => return false,
         Route::Consume => return true,
-        Route::CancelRemoval => "escapeReview",
-        Route::Close => "close",
-        Route::Confirm => "paste",
-        Route::PasteThrough => "pasteThrough",
-        _ => "sync",
-    };
-
-    #[cfg(target_os = "macos")]
-    surface::panel_event(token, op, "");
-    #[cfg(windows)]
-    if op == "paste" {
-        if let Some(confirm) = surface::deferred_paste(token) {
-            dispatch(token, op, move |_| confirm());
-        }
-    } else {
-        dispatch(token, op, move |op| surface::panel_event(token, op, ""));
+        Route::Confirm => command(token, "enter", "", ""),
+        Route::PasteThrough => command(token, "pasteThrough", "", ""),
+        // Cancel before a queued paste or a modifier-release callback can run.
+        Route::Close => surface::panel_event(token, "close", ""),
+        Route::CancelRemoval => surface::panel_event(token, "escapeReview", ""),
+        _ => surface::panel_event(token, "sync", ""),
     }
     true
 }
@@ -380,20 +484,12 @@ pub(super) fn ready(token: u64, number: i64, mode: i32) {
     surface::ready(token, number);
 }
 pub(super) fn command(token: u64, op: &str, id: &str, value: &str) {
-    let (id, value) = (id.to_owned(), value.to_owned());
-    dispatch(token, op, move |op| {
-        surface::command(token, op, &id, &value)
-    });
-}
-
-fn dispatch(token: u64, op: &str, deliver: impl FnOnce(&str) + 'static) {
-    let op = op.to_owned();
+    let Some((_paste, deliver)) = surface::command(token, op, id, value) else {
+        return;
+    };
     andthen_application::workspace::jobs::task(async move {
         #[cfg(windows)]
-        if matches!(
-            op.as_str(),
-            "paste" | "pasteThrough" | "batch" | "confirm" | "plainRetry"
-        ) {
+        if _paste {
             for _ in 0..24 {
                 if !current(token) || crate::platform::pin_panel::modifiers() == 0 {
                     break;
@@ -402,7 +498,7 @@ fn dispatch(token: u64, op: &str, deliver: impl FnOnce(&str) + 'static) {
             }
         }
         if current(token) {
-            deliver(&op);
+            deliver();
         }
         Ok(())
     });
@@ -476,6 +572,58 @@ pub(super) fn attach_peek(state: &mut super::State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_palette_search_yields_navigation_and_keeps_text_paste() {
+        use gpui::{KeyBinding, KeyContext, Keymap, Keystroke};
+        use gpui_component::input;
+        let mut map = Keymap::new(vec![
+            KeyBinding::new(
+                "enter",
+                input::Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                Some("Input"),
+            ),
+            KeyBinding::new("escape", input::Escape, Some("Input")),
+            KeyBinding::new("down", input::MoveDown, Some("Input")),
+            KeyBinding::new("ctrl-v", input::Paste, Some("Input")),
+        ]);
+        map.add_bindings(search_bindings());
+        let bound = |parent, key| {
+            let contexts = [parent, "Input"].map(|s| KeyContext::parse(s).unwrap());
+            !map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts)
+                .0
+                .is_empty()
+        };
+        for key in ["enter", "escape", "down"] {
+            assert!(!bound("ClipboardPalette", key));
+            assert!(bound("Settings", key));
+        }
+        assert!(bound("ClipboardPalette", "ctrl-v"));
+    }
+
+    #[test]
+    fn windows_preserves_repeat_and_composition_before_routing_menu_keys() {
+        use andthen_core::input::{Route, andthen_input_route};
+        let route = |key: &'static str, is_held, marked| {
+            let down = gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            };
+            andthen_input_route(windows_key(&down, 1, marked))
+        };
+        assert_eq!(route("enter", false, false), Route::Confirm);
+        assert_eq!(route("ctrl-v", false, false), Route::PasteThrough);
+        for key in ["enter", "escape", "ctrl-f", "ctrl-v"] {
+            assert_eq!(route(key, true, false), Route::Consume);
+            assert_eq!(route(key, false, true), Route::Pass);
+        }
+        assert_eq!(route("down", true, false), Route::Next);
+        assert_eq!(route("ctrl-shift-v", false, false), Route::Pass);
+    }
 
     #[test]
     fn history_keeps_the_retry_identity_without_authorizing_a_blocked_paste() {

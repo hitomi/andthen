@@ -103,11 +103,7 @@ pub(super) fn part(item: &NSPasteboardItem, multiple: bool) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-pub(crate) fn clipboard_text() -> Option<String> {
-    read_text(None).ok()
-}
-
-pub(super) fn read_text(expected: Option<Sequence>) -> Result<String, ReadError> {
+pub(super) fn read_text(expected: Sequence) -> Result<String, ReadError> {
     MainThreadMarker::new().ok_or(ReadError::Unavailable)?;
     autoreleasepool(|_| {
         let board = NSPasteboard::generalPasteboard();
@@ -116,7 +112,7 @@ pub(super) fn read_text(expected: Option<Sequence>) -> Result<String, ReadError>
             if board.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny {
                 return Err(ReadError::Unavailable);
             }
-            if expected.is_some_and(|s| s.0 != count as u64) || board.changeCount() != count {
+            if expected.0 != count as u64 || board.changeCount() != count {
                 return Err(ReadError::Changed);
             }
             Ok(())
@@ -144,7 +140,7 @@ pub(super) fn read_text(expected: Option<Sequence>) -> Result<String, ReadError>
         let item = items.firstObject().ok_or(ReadError::Unsupported)?;
         let text = part(&item, false).ok_or(ReadError::Unsupported)?;
         check()?;
-        if expected.is_some() && text.len() > 4 * 1024 * 1024 {
+        if text.len() > 4 * 1024 * 1024 {
             return Err(ReadError::TooLarge);
         }
         if text.is_empty() {

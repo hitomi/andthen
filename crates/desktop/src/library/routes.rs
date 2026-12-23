@@ -546,16 +546,8 @@ fn transfer<P: Presentation>(
         match ready.finish(en) {
             Ok((Intent::Export, data)) => P::save(data, owner.1, cx).await,
             Ok((Intent::Scan, data)) => {
-                if let Some(digest) = data.image.as_deref() {
-                    let subject = andthen_application::images::vision::Subject::new(
-                        data.id,
-                        data.version,
-                        digest,
-                        data.revision.as_deref(),
-                    );
-                    if crate::recognition::library_codes(subject, data.composite, data.markup) {
-                        return;
-                    }
+                if crate::recognition::library_codes(data) {
+                    return;
                 }
                 notice(
                     label(

@@ -293,15 +293,10 @@ fn scenario(stop: Stop) {
         } else {
             None
         };
-        fs::remove_dir(third).unwrap();
+        fs::remove_dir(&third).unwrap();
         if matches!(stop, All | RevokeAll | Receipt) {
             // Cancel at the final catalog boundary after both media writes.
-            let checks = Cell::new(0);
-            let result = db.resume_publication(key, || {
-                let step = checks.get();
-                checks.set(step + 1);
-                step == 3 && stop != Receipt
-            });
+            let result = db.resume_publication(key, || stop != Receipt && third.is_file());
             if stop == Receipt {
                 // Drop the durable receipt without notifying the workspace.
                 drop(result.unwrap());

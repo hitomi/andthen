@@ -9,6 +9,7 @@ use crate::{
     workspace::jobs,
 };
 use andthen_core::{Point, Rect};
+use andthen_storage::content::TransformSource;
 use std::rc::Rc;
 
 pub struct Edit {
@@ -110,7 +111,7 @@ impl Edit {
                     session.0.evaluate(
                         None,
                         Some(vec![processors::Produced::Image {
-                            input: processors::PixelSource::Transform(0),
+                            input: processors::PixelSource::Transform(TransformSource::Single(0)),
                             pixels: pixels.into(),
                             seal,
                         }]),

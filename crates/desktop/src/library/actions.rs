@@ -4,8 +4,12 @@ use crate::assistant::{
     definitions::{ArgumentHost, Definition, DefinitionEditor, DefinitionHost, populate},
 };
 
-use andthen_application::editor::{Action, View};
+use andthen_application::{
+    editor::{Action, View},
+    workspace::DesktopWorkspace,
+};
 use andthen_core::ParameterKind;
+use gpui_component::ElementExt;
 
 fn insert_text(editor: &Entity<TextareaState>, text: &str, w: &mut Window, cx: &mut App) {
     if editor.read(cx).is_composing() {
@@ -29,7 +33,7 @@ pub(super) struct ActionsSnapshot {
     name: String,
     body: String,
     input: String,
-    output: String,
+    output: Option<String>,
     script_state: Option<String>,
     can_restore: bool,
     issue: String,
@@ -106,6 +110,7 @@ pub(super) struct Actions {
     name: Entity<InputState>,
     body: Entity<TextareaState>,
     input: Entity<TextareaState>,
+    output: Entity<TextareaState>,
     scroll: ScrollHandle,
     reveal: bool,
     trial: bool,
@@ -154,6 +159,7 @@ impl Actions {
             name,
             body,
             input,
+            output: cx.new(|cx| TextareaState::new(w, cx).soft_wrap(true)),
             scroll: ScrollHandle::new(),
             reveal: false,
             trial: false,
@@ -207,6 +213,12 @@ impl Actions {
             if changed || (!editor.focus_handle(cx).is_focused(w) && old != new) {
                 editor.update(cx, |f, cx| f.set_value(new.clone(), w, cx));
             }
+        }
+        if changed || data.script_state != self.data.script_state || data.output != self.data.output
+        {
+            self.output.update(cx, |field, cx| {
+                field.set_value(data.output.clone().unwrap_or_default(), w, cx);
+            });
         }
         if changed && !data.saved && !data.id.is_empty() {
             w.focus(&self.name.focus_handle(cx), cx);
@@ -496,6 +508,36 @@ impl Actions {
             )
     }
 
+    fn trial_output(&self, cx: &App) -> Div {
+        let pane = div().flex_1().h_full().min_w_0().text_size(px(12.));
+        let message = match self.data.output.as_deref() {
+            Some("") => Some(label("（空字符串）", "(Empty string)")),
+            Some(_) => None,
+            None if self.data.running => Some(label("运行中…", "Running…")),
+            None => Some(label("运行结果", "Output")),
+        };
+        if let Some(text) = message {
+            return pane.text_color(cx.theme().muted_foreground).child(text);
+        }
+        let field = self.output.clone();
+        let id = self.data.id.clone();
+        let revision = self.data.script_state.clone().unwrap_or_default();
+        pane.capture_action(move |_: &gpui_component::input::Copy, w, cx| {
+            let (id, revision) = (id.clone(), revision.clone());
+            crate::platform::copy_field_fragment(&field, false, w, cx, move |_, range| {
+                DesktopWorkspace::editor()?.script_output(&id, &revision, Some(range))
+            })
+        })
+        .child(
+            Textarea::new(&self.output)
+                .readonly(true)
+                .appearance(false)
+                .bordered(false)
+                .size_full()
+                .aria_label(label("试运行结果", "Test result")),
+        )
+    }
+
     fn template_examples(&self) -> impl IntoElement {
         let editor = self.body.clone();
         let has_mode = self.data.definitions.iter().any(|p| p.key == "mode");
@@ -739,26 +781,55 @@ impl Actions {
                     tool(op, icon, title)
                 };
                 button.on_click(cx.listener(move |s, _, w, cx| {
-                    if op == "action.copy" {
-                        if s.data.id == id
-                            && !s.input.read(cx).is_composing()
-                            && let Some(selection) =
-                                andthen_application::workspace::DesktopWorkspace::editor()
-                                    .and_then(|editor| editor.script_output(&id, &revision))
-                        {
-                            crate::platform::copy_selected_text(&selection, w, cx);
-                        }
+                    if s.data.id != id
+                        || s.data.script_state.as_deref() != Some(revision.as_str())
+                        || s.input.read(cx).is_composing()
+                    {
                         return;
                     }
-                    if matches!(op, "action.restore" | "action.use") {
-                        if s.data.id != id || s.input.read(cx).is_composing() {
-                            return;
-                        }
+                    if matches!(op, "action.restore" | "action.use")
+                        && s.input.focus_handle(cx).is_focused(w)
+                    {
                         // Release the input before replacing it. apply() keeps
                         // focused editor text intact during normal typing.
-                        if s.input.focus_handle(cx).is_focused(w) {
-                            w.focus(&s.focus, cx);
+                        w.focus(&s.focus, cx);
+                    }
+                    if matches!(op, "action.process" | "action.copy" | "action.use") {
+                        let field = s.output.read(cx);
+                        if s.data.output.as_deref() != Some(field.value().as_ref()) {
+                            return;
                         }
+                        let Ok(range) = crate::script::selected_range(field) else {
+                            return;
+                        };
+                        if op == "action.use" {
+                            send(op, &id, &serde_json::json!([revision, range]).to_string());
+                            return;
+                        }
+                        let selected = if op == "action.process" { range } else { None };
+                        let Some(input) = DesktopWorkspace::editor()
+                            .and_then(|e| e.script_output(&id, &revision, selected))
+                        else {
+                            return;
+                        };
+                        if op == "action.copy" {
+                            crate::platform::copy_selected_text(&input, w, cx);
+                        } else {
+                            let (id, revision) = (id.clone(), revision.clone());
+                            cx.defer(move |cx| {
+                                crate::operations::open_selection(
+                                    input,
+                                    move || {
+                                        DesktopWorkspace::editor()
+                                            .and_then(|e| e.script_output(&id, &revision, None))
+                                            .is_some()
+                                    },
+                                    || {},
+                                    cx,
+                                )
+                            });
+                        }
+                        return;
                     }
                     send(op, &id, &revision)
                 }))
@@ -815,38 +886,37 @@ impl Actions {
                     .bg(style::canvas(cx))
                     .rounded(px(9.))
                     .p(px(8.))
+                    .child(self.trial_output(cx))
                     .child(
                         div()
-                            .id("output")
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .overflow_y_scrollbar()
-                            .when(d.output.is_empty(), |v| {
-                                v.text_color(muted).child(if d.running {
-                                    label("运行中…", "Running…")
-                                } else {
-                                    label("运行结果", "Output")
-                                })
-                            })
-                            .when(!d.output.is_empty(), |v| v.child(d.output.clone())),
-                    )
-                    .child(
-                        bound(
-                            "action.use",
-                            IconName::ArrowUp,
-                            label("用结果替换输入", "Use output as input"),
-                        )
-                        .disabled(d.output.is_empty()),
-                    )
-                    .child(
-                        bound(
-                            "action.copy",
-                            IconName::Copy,
-                            label("复制结果", "Copy output"),
-                        )
-                        .disabled(d.output.is_empty()),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                bound(
+                                    "action.process",
+                                    IconName::Ellipsis,
+                                    label("继续处理", "More actions"),
+                                )
+                                .disabled(d.output.is_none()),
+                            )
+                            .child(
+                                bound(
+                                    "action.use",
+                                    IconName::ArrowUp,
+                                    label("用结果替换输入", "Use output as input"),
+                                )
+                                .disabled(d.output.is_none()),
+                            )
+                            .child(
+                                bound(
+                                    "action.copy",
+                                    IconName::Copy,
+                                    label("复制结果", "Copy output"),
+                                )
+                                .disabled(d.output.as_ref().is_none_or(String::is_empty)),
+                            )
+                            .keep_text_selection("trial-output-selection"),
                     ),
             );
         } else {

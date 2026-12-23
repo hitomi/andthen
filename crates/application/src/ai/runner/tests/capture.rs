@@ -524,7 +524,7 @@ fn ocr_popup_sends_only_the_selected_utf8_fragment_without_saving_a_capture() {
     const AFTER: &str = "乙privatesuffix";
     fixture(address, |base, inbox, system| {
         let queue = jobs::bind();
-        let ticket = recognition::begin(901, false, false, |_| {});
+        let ticket = recognition::begin(901, false, false, None, |_| {});
         assert_ne!(ticket, 0);
         let source = format!("{BEFORE}{SELECTED}{AFTER}");
         assert!(recognition::finish_ocr(901, ticket, &source, ""));
@@ -664,4 +664,38 @@ fn ocr_popup_sends_only_the_selected_utf8_fragment_without_saving_a_capture() {
     for value in ["privateprefix", "privatesuffix", "data:image/", "image_url"] {
         assert!(!wire.contains(value));
     }
+}
+
+#[test]
+fn retry_unregistered_capture_does_not_read_a_new_clipboard() {
+    fixture("http://127.0.0.1:1/v1".into(), |_, _, system| {
+        let queue = jobs::bind();
+        let (mut runner, _, _) = launch(system, &masked(), shortcut("Clipboard image", None));
+        assert!(runner.start(|| Some(Clipboard {
+            text: Some("frozen".to_string()),
+            ..Default::default()
+        })));
+        assert!(runner.view().busy);
+        assert!(runner.command("stop", "", || panic!()));
+        assert!(runner.view().retry);
+        assert!(runner.command("retry", "", || panic!("a retry must not reread")));
+        assert!(runner.view().busy);
+        assert_eq!(
+            runner
+                .draft_retry
+                .as_ref()
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("frozen")
+        );
+        assert!(runner.command("stop", "", || panic!()));
+        assert!(runner.close());
+        directory::abandon(2);
+        drop(queue);
+        jobs::shutdown();
+    });
 }

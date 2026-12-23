@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+operation-probe = []
+
 [dependencies]
 time = "0.3"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

@@ -20,7 +20,7 @@ pub struct MenuItem {
     pub(super) definition: Arc<crate::operations::Definition>,
     pub tip: bool,
     #[serde(skip)]
-    destination: Option<Option<String>>,
+    destination: Option<Option<(String, usize)>>,
 }
 
 #[derive(Serialize)]
@@ -44,8 +44,28 @@ impl Selection {
         app: &crate::workspace::Application,
         script: bool,
         input: &crate::content::Selection,
+    ) -> Result<crate::operations::Choice, crate::workspace::tasks::Error> {
+        use crate::{operations::Status, workspace::tasks::Error};
+        let choice = self.candidate(app, script, input).ok_or(Error::Stale)?;
+        if !choice.can_configure() {
+            return Err(Error::Rejected(choice.offer.status));
+        }
+        if let Some(values) = &self.overrides {
+            let status = app.tasks.preflight_choice(&choice, values);
+            if status != Status::Ready {
+                return Err(Error::Rejected(status));
+            }
+        }
+        Ok(choice)
+    }
+
+    fn candidate(
+        &self,
+        app: &crate::workspace::Application,
+        script: bool,
+        input: &crate::content::Selection,
     ) -> Option<crate::operations::Choice> {
-        use crate::operations::{OperationId, Status};
+        use crate::operations::OperationId;
         app.editor().invocation(script, self)?;
         let id = if script {
             OperationId::Script(self.id)
@@ -53,18 +73,9 @@ impl Selection {
             OperationId::Template(self.id)
         };
         let revision = u64::from_str_radix(self.revision.get(..16)?, 16).ok()?;
-        let choice = app.tasks.menu(input).into_iter().find(|choice| {
+        app.tasks.menu(input).into_iter().find(|choice| {
             choice.offer.id == id && choice.offer.revision == revision && choice.applies_to(input)
-        })?;
-        if !choice.can_configure()
-            || self
-                .overrides
-                .as_ref()
-                .is_some_and(|values| app.tasks.preflight_choice(&choice, values) != Status::Ready)
-        {
-            return None;
-        }
-        Some(choice)
+        })
     }
 }
 
@@ -129,9 +140,12 @@ impl directory::Directory {
         let mut menu = self.project(&data.templates, &data.language)?;
         for (item, entry) in menu.items.iter_mut().zip(&data.templates) {
             if let Body::Prompt { model, .. } = entry.body {
-                item.destination = model
-                    .or(data.default)
-                    .map(|id| data.targets.iter().find(|m| m.0 == id).map(|m| m.1.clone()));
+                item.destination = model.or(data.default).map(|id| {
+                    data.targets
+                        .iter()
+                        .find(|m| m.0 == id)
+                        .map(|m| (m.1.clone(), m.2.max(0) as usize))
+                });
             }
         }
         Some(menu)

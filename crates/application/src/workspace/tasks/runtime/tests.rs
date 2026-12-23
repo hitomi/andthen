@@ -57,6 +57,47 @@ fn note(tasks: &Tasks) -> Run {
     .test_job()
     .unwrap()
 }
+
+#[test]
+fn late_observer_recovers_the_committed_batch_without_reexecuting() {
+    let root = Sandbox::new();
+    let app = root.open(false);
+    let tasks = &app.tasks;
+    let queue = jobs::bind();
+    let run = note(tasks);
+    let id = run.id();
+    let observer = tasks.subscribe(id).unwrap();
+    tasks.content.fail_readback.store(true, Ordering::Release);
+    tasks.finish(run.execute_builtin()).unwrap();
+    let snapshot = observer.snapshot().unwrap();
+    assert_eq!(snapshot.persistence, Persistence::Stored);
+    let ready = snapshot.ready.unwrap();
+    let frozen = ready.select(&[0]).unwrap();
+    let (key, _) = frozen.single().unwrap().publication().unwrap();
+    let live = tasks.live.get().unwrap();
+    let original = live.receipt(key).unwrap().unwrap().outputs()[0];
+    assert_eq!(frozen.single().unwrap().text(), Some("draft"));
+    assert!(matches!(snapshot.state, State::CommittedUnavailable(_)));
+    assert!(tasks.retry_save(id).is_err() && tasks.pending().is_empty());
+    assert!(tasks.rerun(id, Uuid::new_v4(), &caps()).is_err());
+    observer.reread().unwrap();
+    jobs::drive(queue.try_recv().unwrap()).unwrap();
+    assert!(matches!(
+        observer.snapshot().unwrap().state,
+        State::CommittedUnavailable(_)
+    ));
+    tasks.content.fail_readback.store(false, Ordering::Release);
+    observer.reread().unwrap();
+    jobs::drive(queue.try_recv().unwrap()).unwrap();
+    let State::Complete(saved) = observer.snapshot().unwrap().state else {
+        panic!()
+    };
+    assert_eq!(saved.single().unwrap().reference(), original);
+    assert_eq!(frozen.single().unwrap().retention(), Retention::Session);
+    assert!(observer.reread().is_err());
+    assert!(queue.is_empty());
+    jobs::shutdown();
+}
 fn stored(tasks: &Tasks, text: &str) -> Selection {
     let policy = access::Policy {
         same_library: true,
@@ -918,6 +959,14 @@ fn workspace_loan_limit_counts_each_borrow_and_returns_capacity_after_release() 
     let borrow = || run.content.borrow(&run.live, &proof, 0);
     let mut leases = (0..256).map(|_| borrow().unwrap()).collect::<Vec<_>>();
     assert_eq!(tasks.content.loaned_bytes(), 256 * MIB);
+    let reader = tasks.reader().unwrap();
+    let preview = reader
+        .temporary_image(sample_png(32), None, Origin::Screenshot)
+        .unwrap();
+    assert!(matches!(
+        reader.thumbnail(&preview),
+        Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)))
+    ));
     assert!(matches!(
         borrow(),
         Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)))
@@ -929,6 +978,7 @@ fn workspace_loan_limit_counts_each_borrow_and_returns_capacity_after_release() 
     assert_eq!(tasks.content.loaned_bytes(), MIB);
     assert_eq!(last.item().text().unwrap().len(), MIB);
     drop(last);
+    assert!(reader.thumbnail(&preview).is_ok());
     assert_eq!(tasks.content.loaned_bytes(), 0);
     let id = run.id();
     assert!(tasks.cancel(id));
@@ -1082,6 +1132,7 @@ fn retaining_an_image_keeps_recognition_exclusions_without_its_editable_source()
 
 #[test]
 fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites() {
+    use crate::content::Permission;
     use crate::input::incoming::Imported;
     use crate::{
         input::{
@@ -1163,11 +1214,38 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     assert!(!use_later.valid());
     assert!(!tasks.owns(&use_later));
     board.reenter.set(true);
-    assert!(
-        app.begin_import(&grant, Uuid::new_v4())
-            .and_then(|r| r.with_copy(&board))
-            .is_err()
+    let interrupted = app
+        .begin_import(&grant, Uuid::new_v4())
+        .and_then(|r| r.with_copy(&board))
+        .unwrap()
+        .read(|| Ok(Imported::Text("interrupted copy".into())))
+        .unwrap();
+    assert!(matches!(interrupted.copy(&app, &board), Err(Error::Stale)));
+    assert_eq!(
+        interrupted
+            .selection(&app)
+            .unwrap()
+            .single()
+            .unwrap()
+            .text(),
+        Some("interrupted copy")
     );
+    let independent = app.authorize_import(Uuid::new_v4()).unwrap();
+    let received = app
+        .begin_import(&independent, Uuid::new_v4())
+        .and_then(|r| r.with_copy(&board))
+        .unwrap()
+        .read(|| {
+            independent.revoke_use(crate::content::Permission::Clipboard);
+            Ok(Imported::Text("still available".into()))
+        })
+        .unwrap();
+    assert!(matches!(received.copy(&app, &board), Err(Error::Denied)));
+    let retained = received.selection(&app).unwrap();
+    assert_eq!(retained.single().unwrap().text(), Some("still available"));
+    assert!(retained.allows(crate::content::Permission::Save));
+    assert!(retained.allows(crate::content::Permission::Process));
+    assert!(board.writes.borrow().is_empty());
     let first = app
         .begin_import(&grant, event)
         .and_then(|r| r.with_copy(&board))
@@ -1193,6 +1271,16 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
         first.copy(&app, &board),
         Ok(Write::Published { generation: 1, .. })
     ));
+    let read_back = |generation| {
+        let mut items = [board.writes.borrow().last().unwrap().clone()];
+        let access = app
+            .verify_clipboard_read(generation, &board.positions.borrow(), &mut items)
+            .unwrap();
+        let [item] = items;
+        tasks.reader().unwrap().preview(item, access).unwrap()
+    };
+    let text = read_back(1);
+    assert!(text.allows(Permission::Model));
     assert!(matches!(
         app.begin_import(&grant, event)
             .and_then(|r| r.with_copy(&board)),
@@ -1261,15 +1349,31 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     let selected = received.selection(&app).unwrap();
     let rendered = tasks.reader().unwrap().rendered(&selected).unwrap();
     assert_eq!(rendered.markup.as_deref(), Some(seal.as_ref()));
+    grant.revoke_use(Permission::Save);
+    grant.revoke_use(Permission::Model);
+    assert!(!text.allows(Permission::Save) && !text.allows(Permission::Model));
+    assert!(text.allows(Permission::Clipboard));
+    tasks.set_recognition_allowed(false).unwrap();
+    tasks.set_recognition_allowed(true).unwrap();
+    assert!(!selected.single().unwrap().recognition_allowed());
     assert!(matches!(
         received.copy(&app, &board),
         Ok(Write::Published { generation: 12, .. })
     ));
+    let preview = read_back(12);
+    assert!(!preview.allows(Permission::Save) && !preview.allows(Permission::Model));
+    assert!(preview.allows(Permission::Clipboard));
+    assert!(preview.allows(Permission::Process));
+    assert!(!preview.single().unwrap().recognition_allowed());
+    grant.revoke_use(Permission::Process);
+    assert!(!preview.allows(Permission::Process));
+    assert!(preview.allows(Permission::Clipboard));
     drop(start());
     let pending = start();
     let before = start().read(photo).unwrap();
     let before_revoke = before.selection(&app).unwrap();
     grant.revoke();
+    assert!(!preview.valid());
     assert!(!before_revoke.valid());
     assert!(pending.read(|| panic!("revoked read")).is_err());
     assert!(before.copy(&app, &board).is_err());
@@ -1302,8 +1406,10 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
         matches!(&writes[1],NativeSnapshot::Image{data,masks,..} if data.as_slice()==pixels.as_ref() && masks.is_none())
     );
     let mut reread = [writes[1].clone()];
-    app.verify_clipboard_read(12, &board.positions.borrow(), &mut reread)
+    let original_grant = app
+        .verify_clipboard_read(12, &board.positions.borrow(), &mut reread)
         .unwrap();
+    assert!(!original_grant[0].recognition().valid());
     assert!(
         matches!(&reread[0],NativeSnapshot::Image{masks,..} if masks.as_deref()==Some(seal.as_ref()))
     );
@@ -1775,6 +1881,11 @@ fn resolve_pending_batch(resolution: BatchResolution) {
         other.snapshot().unwrap().state,
         State::CommittedUnavailable(_)
     ));
+    assert_eq!(other.reread(), Err(Error::Deleted));
+    assert!(matches!(
+        tasks.open_results(&temporary),
+        Err(Error::Deleted)
+    ));
     assert!(temporary.select(&[0]).is_err());
     assert!(tasks.pick(&rows[2..]).is_err());
     assert!(!persistent.valid() && !a.valid() && !selection.valid());
@@ -1847,6 +1958,7 @@ fn paste_records_the_board_and_external_send_independently() {
         report.settle().unwrap();
         let receipt = watch.snapshot().unwrap().deliveries[0];
         assert_eq!(receipt.outcome, insert.unwrap_or(written));
+        assert_eq!(receipt.clipboard_confirmed, written == Outcome::Confirmed);
         let steps = app
             .store()
             .unwrap()
@@ -1860,6 +1972,124 @@ fn paste_records_the_board_and_external_send_independently() {
             expected.clear();
         }
         assert_eq!(steps, expected);
+    }
+}
+
+#[test]
+fn paste_repairs_only_the_original_steps_and_reopens_without_a_second_device_permit() {
+    let caps = Capabilities {
+        paste_target: true,
+        ..caps()
+    };
+    for (reserved, sent) in [
+        (false, None),
+        (true, None),
+        (true, Some(Outcome::Sent)),
+        (true, Some(Outcome::Unknown)),
+    ] {
+        let root = Sandbox::new();
+        let intent = Uuid::new_v4();
+        let mut writes = 0;
+        let mut inserts = 0;
+        let expected = sent.unwrap_or(Outcome::Failed);
+        {
+            let app = root.open(false);
+            let tasks = &app.tasks;
+            let live = app.store().unwrap();
+            let input = stored(tasks, "synthetic paste");
+            let choice = tasks
+                .available(&input, &caps)
+                .into_iter()
+                .find(|c| c.offer.id == OperationId::Builtin(Builtin::Paste))
+                .unwrap();
+            let batch = tasks.begin_delivery(intent, &choice, input, &caps).unwrap();
+            let watch = tasks.subscribe(batch.id()).unwrap();
+            let transfer = batch.prepare(0).unwrap();
+            let paste = || {
+                transfer.paste(
+                    || {
+                        writes += 1;
+                        if reserved && sent.is_none() {
+                            // Commit the reservation but withhold its permit. A
+                            // repeated request for the same attempt must fail.
+                            live.begin_insertion(intent, 0, 1).unwrap();
+                        }
+                        Outcome::Confirmed
+                    },
+                    || {
+                        inserts += 1;
+                        sent.expect("unconfirmed reservation admitted an insertion")
+                    },
+                )
+            };
+            let report = if reserved {
+                paste()
+            } else {
+                root.offline(paste)
+            }
+            .unwrap();
+            assert!(root.offline(|| report.settle()).is_err());
+            let receipt = watch.snapshot().unwrap().deliveries[0];
+            assert!(receipt.clipboard_confirmed && receipt.pending_record);
+            assert_eq!(receipt.outcome, expected);
+            assert_eq!(
+                live.read(|db, _| db.delivery_steps(intent, 0, 1)).unwrap(),
+                if reserved {
+                    vec![Some(Outcome::Confirmed), None]
+                } else {
+                    vec![None]
+                }
+            );
+            let [repair] = tasks.pending()[..] else {
+                panic!()
+            };
+            assert!(repair.is_receipt() && tasks.blocks_close());
+            if sent.is_none() {
+                assert!(repair.label(false).contains("复制成功，未发送粘贴"));
+            }
+            assert!(tasks.retry_delivery(repair, &caps).is_err());
+            assert!(tasks.retry(repair).unwrap().is_none());
+            settle_async(tasks);
+            assert!(tasks.retry(repair).is_err());
+            let repaired = watch.snapshot().unwrap().deliveries[0];
+            assert_eq!(
+                repaired,
+                delivery::Receipt {
+                    pending_record: false,
+                    ..receipt
+                }
+            );
+            assert!(!tasks.blocks_close());
+        }
+        let app = root.open(true);
+        let tasks = &app.tasks;
+        let queue = jobs::bind();
+        tasks.restore_deliveries(true);
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        jobs::shutdown();
+        assert_eq!(
+            app.store()
+                .unwrap()
+                .read(|db, _| db.delivery_steps(intent, 0, 1))
+                .unwrap(),
+            [Some(Outcome::Confirmed), Some(expected)]
+        );
+        if expected == Outcome::Sent {
+            assert!(tasks.pending().is_empty());
+        } else {
+            let [item] = tasks.pending()[..] else {
+                panic!()
+            };
+            assert!(item.label(false).contains("复制成功"));
+            assert_eq!(item.is_unknown(), expected == Outcome::Unknown);
+            assert!(!item.can_retry());
+            assert!(tasks.retry_delivery(item, &caps).is_err());
+            assert!(tasks.retry(item).is_err());
+            tasks.abandon(item).unwrap();
+            settle_async(tasks);
+            assert!(tasks.pending().is_empty());
+        }
+        assert_eq!((writes, inserts), (1, usize::from(sent.is_some())));
     }
 }
 
@@ -2091,6 +2321,7 @@ fn asynchronous_import_can_revoke_one_purpose_and_stop_an_uncommitted_durable_re
 }
 
 mod mixed;
+mod recognition;
 
 #[test]
 fn committed_import_read_failure_preserves_the_source_scope_and_each_denied_use() {
@@ -2129,7 +2360,12 @@ fn committed_import_read_failure_preserves_the_source_scope_and_each_denied_use(
     assert_eq!(reread.single().unwrap().event(), Some(event));
     cancel.cancel();
     assert!(!reread.valid());
-    assert!(matches!(reader.reread(&receipt), Err(Error::Denied)));
+    assert!(!receipt.can_reread());
+    let Err(err @ Error::CommittedUnavailable(_)) = reader.reread(&receipt) else {
+        panic!("revocation cannot erase the commit or return the material");
+    };
+    assert!(err.message(false).contains("已保存，来源授权已失效"));
+    assert!(err.message(true).contains("Saved, but the source"));
     assert_eq!(reader.search(&Default::default(), 10, 0).unwrap().total, 2);
     assert!(app.tasks.pending().is_empty());
 }

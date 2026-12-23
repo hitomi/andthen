@@ -131,6 +131,10 @@ import ScreenCaptureKit
                 config.height = Int(target.height)
                 config.captureResolution = .best
                 config.showsCursor = false
+                // captureImage also consults the single-window flag when
+                // compositing windows into a filtered display screenshot.
+                config.ignoreShadowsDisplay = false
+                config.ignoreShadowsSingleWindow = false
                 group.addTask {
                     try check(deadline)
                     return (index, try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config))

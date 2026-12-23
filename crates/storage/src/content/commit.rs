@@ -25,6 +25,11 @@ pub enum TurnRecovery {
     Deleted,
 }
 
+pub struct DeletionTargets {
+    pub records: Vec<Uuid>,
+    pub positions: Vec<(Uuid, usize)>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub(super) publication: Uuid,
@@ -321,21 +326,31 @@ impl Live {
             }
         })
     }
-    pub fn deletion_positions(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, usize)>> {
+    /// Include every history member, even after recovery with no publication
+    /// receipt. Read the durable aliases in the same snapshot.
+    pub fn deletion_targets(&self, ids: &[Uuid]) -> Result<DeletionTargets> {
         self.check()?;
         let ids = serde_json::to_string(&ids.iter().copied().map(key).collect::<Vec<_>>())
             .map_err(|_| INVALID_ARGUMENT)?;
         self.read(|catalog,_|{
-            let mut targets=vec![];
+            let mut records = Vec::new();
+            let mut positions = Vec::new();
             catalog.0.query(c"WITH requested(item) AS (SELECT value FROM json_each(?)),
-              targets(item) AS (SELECT item FROM requested UNION SELECT answer FROM chat_turns WHERE conversation IN requested
-               UNION SELECT o.item FROM events e JOIN occurrences o ON e.id=o.id WHERE e.item IN requested)
-              SELECT publication,position FROM committed_versions WHERE item IN targets
+              targets(item) AS (SELECT item FROM requested
+                UNION SELECT answer FROM chat_turns WHERE conversation IN requested AND answer IS NOT NULL
+                UNION SELECT o.item FROM events e JOIN occurrences o ON e.id=o.id WHERE e.item IN requested)
+              SELECT item,-1 FROM targets
+              UNION SELECT publication,position FROM committed_versions WHERE item IN targets
               UNION SELECT final_key,0 FROM chat_turns WHERE conversation IN requested AND finished IS NULL",
               &[Text(&ids)],|r|{
-                targets.push((parse_uuid(r.bytes(0)?)?,r.integer(1) as usize));Ok(())
+                let id = parse_uuid(r.bytes(0)?)?;
+                match r.integer(1) {
+                    -1 => records.push(id),
+                    n => positions.push((id,n.try_into().map_err(|_| INVALID_ARGUMENT)?)),
+                }
+                Ok(())
               })?;
-            Ok(targets)
+            Ok(DeletionTargets {records, positions})
         })
     }
     pub fn publication_positions(&self, r: ContentRef) -> Result<Vec<(Uuid, usize)>> {

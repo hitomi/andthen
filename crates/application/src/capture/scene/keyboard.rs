@@ -1,7 +1,9 @@
 //! Read the shared machine profile at dispatch. A scene freezes pin visibility
 //! only once, while shortcut edits take effect on the next key event.
 use crate::{
-    preferences::tools::{Capture, REFRESH_CAPTURE, TOGGLE_DISPLAY, edit_code},
+    preferences::tools::{
+        CYCLE_COLOR_FORMAT, Capture, REFRESH_CAPTURE, TOGGLE_DISPLAY, TOGGLE_LOUPE, edit_code,
+    },
     workspace::DesktopWorkspace,
 };
 use andthen_core::graphics::{
@@ -39,6 +41,8 @@ fn resolve(capture: &Capture, context: Context, mut key: Key) -> Decision {
         Some("上次选区") => (3, markup::SELECT),
         Some(TOGGLE_DISPLAY) => (4, markup::SELECT),
         Some(REFRESH_CAPTURE) => (5, markup::SELECT),
+        Some(TOGGLE_LOUPE) => (6, markup::SELECT),
+        Some(CYCLE_COLOR_FORMAT) => (7, markup::SELECT),
         _ => (0, markup::SELECT),
     };
     key.binding = binding;
@@ -65,7 +69,7 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn display_and_refresh_follow_bindings_only_in_a_frozen_capture() {
+    fn screen_shortcuts_follow_bindings_only_in_a_frozen_capture() {
         let mut capture = Capture::default();
         let aiming = Context {
             can_repeat_region: true,
@@ -90,9 +94,14 @@ mod tests {
         for (code, action) in [
             (b'\t', Command::ToggleDisplay),
             (keyboard::F5, Command::RefreshCapture),
+            (b'Z', Command::ToggleLoupe),
+            (b'C', Command::CycleColorFormat),
         ] {
             assert_eq!(press(&capture, aiming, code, false), action as u8);
             assert_eq!(press(&capture, aiming, code, true), Command::Consume as u8);
+            if action != Command::ToggleDisplay {
+                assert_eq!(press(&capture, selected, code, false), action as u8);
+            }
             for ctx in [
                 Context {
                     editor: true,
@@ -108,10 +117,21 @@ mod tests {
             }
         }
         assert_eq!(press(&capture, selected, b'\t', false), Command::Pass as u8);
-        assert_eq!(
-            press(&capture, selected, keyboard::F5, false),
-            Command::RefreshCapture as u8
-        );
+        for (code, primary, shift, expected) in [
+            (b'Z', true, false, Command::Undo),
+            (b'Z', true, true, Command::Redo),
+            (b'C', true, true, Command::CopyScreen),
+            (b'C', true, false, Command::Pass),
+            (b'C', false, true, Command::Pass),
+        ] {
+            let key = Key {
+                code,
+                primary,
+                shift,
+                ..Default::default()
+            };
+            assert_eq!(resolve(&capture, selected, key).command, expected as u8);
+        }
         capture.keys.remove(TOGGLE_DISPLAY);
         capture.keys.insert(REFRESH_CAPTURE.into(), "Tab".into());
         assert_eq!(
@@ -173,6 +193,11 @@ mod tests {
             assert_eq!(select(b'B', true).command, Command::Pass as u8);
             assert_eq!(select(b'I', false).command, Command::Pick as u8);
             assert_eq!(select(b'F', false).command, Command::Pass as u8);
+            profile.panel_edit("edit", TOGGLE_LOUPE, "X", true);
+            profile.panel_edit("edit", CYCLE_COLOR_FORMAT, "", true);
+            assert_eq!(select(b'Z', false).command, Command::Pass as u8);
+            assert_eq!(select(b'X', false).command, Command::ToggleLoupe as u8);
+            assert_eq!(select(b'C', false).command, Command::Pass as u8);
             let previous = resolve_key(
                 Context {
                     can_repeat_region: true,

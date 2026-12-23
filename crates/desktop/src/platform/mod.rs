@@ -119,13 +119,19 @@ fn copy_selected_text_then(
         return;
     };
     let selection = selection.clone();
-    let intent = copy_intent();
+    #[cfg(feature = "operation-probe")]
+    let publish = |_: &mut gpui::Window, text: &str| crate::operations::probe::write_text(text);
+    #[cfg(not(feature = "operation-probe"))]
+    let publish = {
+        let intent = copy_intent();
+        move |w: &mut gpui::Window, text: &str| publish_output_checked(w, text, intent)
+    };
     let window = w.window_handle();
     cx.spawn(async move |cx| {
         let receipt = app
             .copy_selected_text(&selection, |text| {
                 window
-                    .update(cx, |_, w, _| publish_output_checked(w, text, intent))
+                    .update(cx, |_, w, _| publish(w, text))
                     .unwrap_or(andthen_application::input::output::Write::Failed)
             })
             .await;
@@ -155,37 +161,50 @@ pub(crate) fn show_copy(
     use crate::library::label;
     use andthen_application::input::output::Receipt;
     use gpui_component::{WindowExt, notification::Notification};
-    let notice = match result {
+    // A notification inside a one-line bubble covers the next action.
+    let transient = crate::overlay::transient(w.window_handle().window_id());
+    let failure = match result {
         Some(Receipt::Recording(done)) => {
             let window = w.window_handle();
             cx.spawn(async move |cx| {
                 if done.recv().await == Ok(true) {
                     cx.update(crate::library::refresh);
                 } else {
-                    let _ = window.update(cx, |_, w, cx| {
-                        w.push_notification(
-                            Notification::error(label(
-                                "已复制，但未能保存剪贴板历史。",
-                                "Copied, but could not save clipboard history.",
-                            )),
-                            cx,
-                        )
-                    });
+                    let message = label(
+                        "已复制，但未能保存剪贴板历史。",
+                        "Copied, but could not save clipboard history.",
+                    );
+                    if transient {
+                        cx.update(|cx| crate::feedback::show(message.into(), cx));
+                    } else {
+                        let _ = window.update(cx, |_, w, cx| {
+                            w.push_notification(Notification::error(message), cx)
+                        });
+                    }
                 }
             })
             .detach();
-            Notification::success(label("已复制", "Copied"))
+            None
         }
-        Some(Receipt::Copied) => Notification::success(label("已复制", "Copied")),
-        Some(Receipt::Unknown) => Notification::error(label(
+        Some(Receipt::Copied) => None,
+        Some(Receipt::Unknown) => Some(label(
             "复制结果未知，请先检查剪贴板。未自动重试。",
             "Copy outcome unknown. Check the clipboard. No automatic retry.",
         )),
-        Some(Receipt::Unsupported) => Notification::error(label(
+        Some(Receipt::Unsupported) => Some(label(
             "文本含有无法复制的空字符。",
             "Cannot copy text containing null characters.",
         )),
-        _ => Notification::error(label("无法写入剪贴板。", "Could not write to clipboard.")),
+        _ => Some(label("无法写入剪贴板。", "Could not write to clipboard.")),
+    };
+    let text = failure.unwrap_or_else(|| label("已复制", "Copied"));
+    if transient {
+        return crate::feedback::show(text.into(), cx);
+    }
+    let notice = if failure.is_some() {
+        Notification::error(text)
+    } else {
+        Notification::success(text)
     };
     w.push_notification(notice, cx);
 }
@@ -216,7 +235,7 @@ pub(crate) use self::read_image as read_material;
 pub(crate) fn write_materials(
     app: &andthen_application::workspace::Application,
     intent: andthen_application::input::output::CopyIntent,
-    items: &[andthen_application::input::monitor::NativeSnapshot],
+    items: andthen_application::input::output::ClipboardWrite<'_>,
 ) -> andthen_application::input::output::Write {
     #[cfg(target_os = "macos")]
     let board = macos::clipboard::NativeBoard;

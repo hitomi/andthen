@@ -30,7 +30,7 @@ impl Destination for Receiver {
     fn local(&self) -> bool {
         false
     }
-    fn insert(&self, text: Option<&str>, check: &dyn Fn() -> bool) -> Fact {
+    fn insert(&self, text: Option<&Selection>, check: &dyn Fn() -> bool) -> Fact {
         if self.replace {
             SEQ.set(SEQ.get() + 1);
         }
@@ -300,7 +300,7 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
                 NativeSnapshot::Image {
                     data, masks: None, ..
                 },
-            ] = items
+            ] = items.items
             else {
                 panic!("expected one QR image")
             };
@@ -366,6 +366,9 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         Permission,
         SameGeneration,
         PartialWrite,
+        LostReservationReply,
+        OfflineAfterCopy,
+        StaleAfterCopy,
         UnknownSend,
         Local,
     }
@@ -385,6 +388,7 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         sent: Cell<usize>,
         problem: Cell<i32>,
         gates: Cell<usize>,
+        item: Uuid,
     }
     impl Host for Endpoint {
         fn call(&self, op: Operation, _: Cursor) -> i32 {
@@ -410,9 +414,9 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         fn reject(&self, code: i32) {
             self.problem.set(code)
         }
-        fn insert(&self, text: Option<&str>, check: &dyn Fn() -> bool) -> Fact {
+        fn insert(&self, text: Option<&Selection>, check: &dyn Fn() -> bool) -> Fact {
             self.gates.set(self.gates.get() + 1);
-            assert_eq!(text, Some("one"));
+            assert_eq!(text.and_then(|source| source.single()?.text()), Some("one"));
             assert_eq!(
                 steps(),
                 if self.local() {
@@ -422,6 +426,13 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
                 }
             );
             assert!(check());
+            let _hold = (FAULT.get() == Fault::StaleAfterCopy).then(|| {
+                DesktopWorkspace::application()
+                    .unwrap()
+                    .tasks
+                    .before_delete(&[self.item])
+                    .unwrap()
+            });
             match FAULT.get() {
                 Fault::Changed => SEQ.set(SEQ.get() + 1),
                 Fault::NewIntent => {
@@ -448,10 +459,20 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         .get_or_init(|| Rc::new(crate::preferences::Profile::open(&root.join("prefs"))))
         .remember(true);
     let monitor = app.clipboard(8);
+    let path = root.join("file.png");
+    std::fs::write(&path, b"file").unwrap();
     let entry = |text: &str| {
         let id = Uuid::new_v4();
         let owner = Content {
             text,
+            details: crate::input::archive::Details {
+                files: if text == "file" {
+                    vec![path.to_string_lossy().into_owned()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
             ..Default::default()
         }
         .save(&live, id.to_string().to_ascii_uppercase(), 100.)
@@ -467,10 +488,11 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
     };
     let one = entry("one");
     let two = entry("two");
+    let file = entry("file");
     install(Board {
         group: |_, _, _| panic!(),
         generation: || SEQ.get(),
-        readable: |_| true,
+        readable: |_| FAULT.get() != Fault::OfflineAfterCopy || BOARDS.get() == 0,
         copied: || {},
         png: |_| panic!(),
         bitmap: None,
@@ -483,6 +505,14 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
             if FAULT.get() == Fault::PartialWrite {
                 return Write::Unknown(SEQ.get());
             }
+            if FAULT.get() == Fault::LostReservationReply {
+                // The registration reached disk, but the caller never
+                // acquired the one-shot permit for this attempt.
+                DesktopWorkspace::store()
+                    .unwrap()
+                    .begin_insertion(INTENT.get(), 0, 1)
+                    .unwrap();
+            }
             Write::Published {
                 generation: SEQ.get(),
                 application: Some("test".into()),
@@ -492,8 +522,26 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
     use Fault::*;
     for (fault, boards, sent, expected) in [
         (LostTarget, 0, 0, vec![Some(Fact::Failed)]),
+        (
+            OfflineAfterCopy,
+            1,
+            0,
+            vec![Some(Fact::Confirmed), Some(Fact::Failed)],
+        ),
+        (
+            StaleAfterCopy,
+            1,
+            0,
+            vec![Some(Fact::Confirmed), Some(Fact::Failed)],
+        ),
         (PartialWrite, 1, 0, vec![Some(Fact::Unknown)]),
         (SameGeneration, 1, 0, vec![Some(Fact::Unknown)]),
+        (
+            LostReservationReply,
+            1,
+            0,
+            vec![Some(Fact::Confirmed), Some(Fact::Failed)],
+        ),
         (
             Permission,
             1,
@@ -528,8 +576,12 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
     ] {
         BOARDS.set(0);
         FAULT.set(fault);
+        let one = if fault == OfflineAfterCopy { file } else { one };
         let queue = Session::freeze(&[one, two]).unwrap();
-        let endpoint = Endpoint::default();
+        let endpoint = Endpoint {
+            item: Uuid::from_bytes(one.id),
+            ..Default::default()
+        };
         let request = Request::selected(one, endpoint.local());
         INTENT.set(request.delivery_id);
         let prepared = crate::workspace::jobs::runtime()
@@ -546,8 +598,16 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
             Some(if advanced { two } else { one }),
             "{fault:?}"
         );
-        if matches!(fault, PartialWrite | SameGeneration | UnknownSend) {
-            assert_eq!(endpoint.problem.get(), UNKNOWN);
+        match fault {
+            PartialWrite | SameGeneration => assert_eq!(endpoint.problem.get(), UNKNOWN),
+            UnknownSend => assert_eq!(endpoint.problem.get(), UNKNOWN_INSERTION),
+            OfflineAfterCopy => assert_eq!(endpoint.problem.get(), COPIED_OFFLINE),
+            StaleAfterCopy => assert_eq!(endpoint.problem.get(), COPIED_STALE),
+            LostReservationReply | Permission => {
+                assert_eq!(endpoint.gates.get(), 0);
+                assert_eq!(endpoint.problem.get(), Outcome::CopyOnly as i32);
+            }
+            _ => {}
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while steps().contains(&Option::None) && Instant::now() < deadline {

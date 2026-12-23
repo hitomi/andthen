@@ -231,6 +231,54 @@ mod tests {
     }
 
     #[test]
+    fn background_history_refresh_keeps_the_current_page_but_retry_and_changed_events_replace_it() {
+        let root = std::env::temp_dir().join(crate::library::new_record_id());
+        let db = Live::open(&root, false, 4096).unwrap();
+        let desktop = DesktopWorkspace::isolated(db.clone());
+        let session = DesktopWorkspace::worker_token().unwrap();
+        let item = Content {
+            text: "same",
+            ..Default::default()
+        };
+        let id = Uuid::parse_str(&item.publish(&db).unwrap())
+            .unwrap()
+            .into_bytes();
+        let mut browser = Browser::new(session);
+        browser.history(Some(id), None, false, false).unwrap();
+        for _ in 0..load::EVENT_PAGE {
+            item.publish(&db).unwrap();
+        }
+        browser.refresh(true).unwrap();
+        let key = browser.preview_key().unwrap();
+        browser.perform("olderEvents", &key, "");
+        let frame = browser.detail().unwrap().token;
+        assert_eq!(
+            ClipboardFrame::get(frame).unwrap().event_offset,
+            load::EVENT_PAGE
+        );
+        Content {
+            text: "unrelated",
+            ..Default::default()
+        }
+        .publish(&db)
+        .unwrap();
+        browser.refresh(true).unwrap();
+        assert_eq!(browser.detail().unwrap().token, frame);
+        assert!(ClipboardFrame::is_current(frame));
+        assert_eq!(browser.perform("retryImage", &key, ""), Effect::Ignore);
+        let key = browser.preview_key().unwrap();
+        assert_eq!(browser.perform("retryImage", &key, ""), Effect::Refresh);
+        assert!(!ClipboardFrame::is_current(frame));
+        let frame = browser.detail().unwrap().token;
+        item.publish(&db).unwrap();
+        browser.refresh(true).unwrap();
+        assert_ne!(browser.detail().unwrap().token, frame);
+        assert!(!ClipboardFrame::is_current(frame));
+        drop((browser, desktop, db));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn freeze_retains_actual_queue_and_rejects_stale_plain_retry_or_overlapping_delivery() {
         let root = std::env::temp_dir().join(crate::library::new_record_id());
         let db = Live::open(&root, false, 4096).unwrap();

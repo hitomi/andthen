@@ -16,7 +16,6 @@ pub(crate) use media::{
     choose_capture, choose_watermark, read as read_image, recognize_image, seal_image, thumbnail,
 };
 pub(crate) mod player;
-pub(super) use player::pin_video;
 pub(crate) use player::verify_pin_movie;
 pub(super) fn choose_video(cx: &mut gpui::AsyncApp) {
     player::choose(cx);

@@ -1,17 +1,17 @@
 //! One desktop lifetime shared across displays. Each display gets its own
 //! pixel destination, but they always see the same gesture and selection.
-use super::{Content, STAGES, Selection, Stage};
+use super::{Content, STAGES, Selection, Stage, picker};
 use crate::capture::{canvas, host, paint};
 use crate::platform::pin_panel;
 use andthen_application::capture::scene::{Lease, Retake};
 use andthen_application::{
     capture::scene::{
         pointer,
-        route::{Event, FLAGS, KEY, Native, RELEASE, RESCAN, RIGHT},
+        route::{Event, FLAGS, HOVER, KEY, Native, RELEASE, RESCAN, RIGHT},
     },
     markup::Artwork,
 };
-use andthen_core::Rect;
+use andthen_core::{Rect, graphics::keyboard::Command};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::{
@@ -29,6 +29,8 @@ struct Screens {
     palette: u64,
     notice: Rc<host::notice::Desktop>,
     pins: Cell<bool>,
+    loupe: Cell<bool>,
+    format: Cell<picker::Format>,
     paused: Cell<bool>,
     tracking: RefCell<Option<gpui::Task<()>>>,
     screen_copy: RefCell<Option<gpui::Task<()>>>,
@@ -71,7 +73,7 @@ fn create(lease: &Lease) -> u64 {
                 Content::Display {
                     scale: raster.scale,
                     selection: Default::default(),
-                    marks: Rect::default(),
+                    marks: None,
                 },
                 index == active,
             )
@@ -88,6 +90,8 @@ fn create(lease: &Lease) -> u64 {
         palette: host::strip(lease),
         notice: Default::default(),
         pins: Cell::new(lease.read().pins()),
+        loupe: Cell::new(true),
+        format: Cell::default(),
         paused: Cell::new(true),
         tracking: RefCell::default(),
         screen_copy: RefCell::default(),
@@ -103,14 +107,28 @@ fn create(lease: &Lease) -> u64 {
 // Toggling pin visibility can change the frozen pixels under a stationary
 // cursor. Re-sample after GPUI consumes that display's new base texture.
 pub(super) fn inspecting(token: u64) -> Option<u64> {
-    let p = pin_panel::mouse();
+    let p = picker::cursor(pin_panel::mouse());
     DESKTOPS.with_borrow(|m| {
         m.iter().find_map(|(&id, d)| {
             let index = d.tokens.iter().position(|t| *t == token)?;
             let scene = d.scene.read();
-            (scene.picking() && !d.paused.get() && scene.rasters().get(index)?.frame.contains(p))
-                .then_some(id)
+            (!d.paused.get() && scene.rasters().get(index)?.frame.contains(p)).then_some(id)
         })
+    })
+}
+
+pub(super) fn format(id: u64) -> picker::Format {
+    lookup(id).map(|d| d.format.get()).unwrap_or_default()
+}
+
+pub(super) fn following(id: u64) -> bool {
+    lookup(id).is_some_and(|d| {
+        let scene = d.scene.read();
+        d.loupe.get()
+            && !d.paused.get()
+            && !scene.live()
+            && !scene.historical()
+            && !scene.refreshing()
     })
 }
 
@@ -285,7 +303,15 @@ fn refresh(desktop: &Screens, canvas: Option<&Artwork>) -> bool {
         }
     }
     desktop.layout(canvas);
-    desktop.project(false, false)
+    if !desktop.project(false, false) {
+        return false;
+    }
+    // Losing the live window or removing the last mark can restore the base
+    // without a pointer event. An obsolete paint job won't refresh it for us.
+    if !canvas.is_some_and(Artwork::previewing) {
+        picker::track(desktop.tokens[0], pin_panel::mouse(), false);
+    }
+    true
 }
 
 // Use the live compositor, including our own panels. The normal capture path
@@ -462,9 +488,21 @@ pub(super) fn dispatch(
         editor,
     );
     if !editor && event.phase == KEY {
-        if update.native.command == andthen_core::graphics::keyboard::Command::RefreshCapture as u8
+        let command = update.native.command;
+        if let Some(d) = &surface
+            && (command == Command::ToggleLoupe as u8 || command == Command::CycleColorFormat as u8)
         {
+            if command == Command::ToggleLoupe as u8 {
+                d.loupe.set(!d.loupe.get());
+            } else {
+                d.format.set(d.format.get().next());
+            }
+            picker::track(desktop, event.point, false);
+            return update.native;
+        }
+        if command == Command::RefreshCapture as u8 {
             if let Some(job) = Retake::begin(scene) {
+                picker::hide(desktop);
                 scene.dismiss_readout();
                 host::prepare_retake(palette);
                 host::notice::clear(scene);
@@ -543,14 +581,14 @@ pub(super) fn dispatch(
         };
     }
     if update.native.action == pointer::Action::Sample {
-        super::picker::track(if editor { palette } else { desktop }, event.point, true);
+        picker::track(if editor { palette } else { desktop }, event.point, true);
         return Native {
             consume: true,
             ..Native::default()
         };
     }
-    if event.phase == andthen_application::capture::scene::route::HOVER && scene.read().picking() {
-        super::picker::track(if editor { palette } else { desktop }, event.point, false);
+    if editor && event.phase == HOVER && scene.read().picking() {
+        picker::track(palette, event.point, false);
     }
     if !editor
         && event.phase == KEY
@@ -616,6 +654,11 @@ pub(super) fn dispatch(
     if update.hide_bar {
         host::conceal_strip(palette);
     }
+    if !editor
+        && (update.native.sync || matches!(event.phase, pointer::MOVE_TO | pointer::UP | HOVER))
+    {
+        picker::track(desktop, event.point, false);
+    }
     if let Some(art) = canvas.as_ref() {
         host::label_event(palette, art, panel.as_ref(), &mut update.native);
     }
@@ -634,6 +677,7 @@ fn set_paused(id: u64, paused: bool) {
         desktop.paused.set(paused);
         desktop.update_mode();
         if paused {
+            picker::hide(id);
             desktop.screen_copy.borrow_mut().take();
             desktop.notice.clear();
             host::conceal_strip(desktop.palette);
@@ -811,12 +855,12 @@ impl Screens {
                 let frame = project_tile(area, size, tile);
                 if frame.intersection(r.frame).is_some() {
                     crate::raster::put(token, 1, texture.clone());
-                    super::tile(token, frame);
+                    super::tile(token, Some((frame, texture)));
                     continue;
                 }
             }
             crate::raster::take(token, 1);
-            super::tile(token, Rect::default())
+            super::tile(token, None)
         }
     }
 }
@@ -857,6 +901,7 @@ fn queue_paint(d: &Rc<Screens>, c: &Rc<canvas::EditorSession>) {
                 for &token in &d.tokens {
                     super::refresh(token);
                 }
+                picker::track(d.tokens[0], pin_panel::mouse(), false);
             } else {
                 paint_error(&d.scene)
             }

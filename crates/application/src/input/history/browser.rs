@@ -339,7 +339,9 @@ impl Browser {
         } else {
             Position::Start
         };
+        let previous = self.preview.take().filter(|_| preserve);
         self.materialize(position)?;
+        self.preview = previous;
         self.reconcile(preserve, false)?;
         self.cache_captions();
         Ok(())
@@ -373,7 +375,17 @@ impl Browser {
             Action::First => self.selected = self.cards.first().map(|c| c.entry.id),
             _ => {}
         }
-        self.load_preview()?;
+        // Only a preserving refresh may reuse the old detail. Explicit
+        // commands such as retrying an offline image need a fresh token.
+        let previous = self
+            .preview
+            .take()
+            .filter(|card| preserve && self.selected == Some(card.entry.id));
+        let offset = previous
+            .as_ref()
+            .and_then(|card| ClipboardFrame::get(card.token))
+            .map_or(0, |frame| frame.event_offset);
+        self.load_timeline(offset, previous)?;
         Ok(true)
     }
     pub fn reload(&mut self, deleted: &[Id]) -> Result<bool> {
@@ -420,9 +432,9 @@ impl Browser {
         self.detail().map(|card| self.plan(card))
     }
     fn load_preview(&mut self) -> Result<()> {
-        self.load_timeline(0)
+        self.load_timeline(0, None)
     }
-    fn load_timeline(&mut self, offset: usize) -> Result<()> {
+    fn load_timeline(&mut self, offset: usize, previous: Option<Card>) -> Result<()> {
         self.preview = None;
         self.book.bind(None);
         if self.mode != HISTORY {
@@ -433,6 +445,16 @@ impl Browser {
         };
         let entry = self.plan(&self.cards[i]);
         let (actual, frame) = load::timeline(self.session, entry, offset)?;
+        if offset != 0 && offset >= frame.event_total {
+            return self.load_preview();
+        }
+        if let Some(card) =
+            previous.filter(|card| card.entry == actual && frame.unchanged_preview(card.token))
+        {
+            frame.focus_preview(&mut self.book, card.token);
+            self.preview = Some(card);
+            return Ok(());
+        }
         let token = frame.bind_preview(&mut self.book);
         self.preview = Some(Card {
             entry: actual,

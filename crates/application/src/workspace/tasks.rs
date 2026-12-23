@@ -38,6 +38,7 @@ pub enum Error {
     Stale,
     Duplicate,
     Missing,
+    Deleted,
     Invalid,
     LargeFile,
     OutputLimit(usize),
@@ -75,6 +76,17 @@ impl Error {
                 "导入尚未结清，可重试原任务。",
                 "Import pending. Retry the existing task.",
             ),
+            Self::Deleted => (
+                "内容已保存，之后已被删除。",
+                "The saved content was deleted.",
+            ),
+            Self::CommittedUnavailable(receipt) if receipt.revoked() => (
+                "内容已保存，来源授权已失效。",
+                "Saved, but the source is no longer authorized.",
+            ),
+            Self::CommittedUnavailable(receipt) if !receipt.can_reread() => {
+                return Self::Deleted.message(english);
+            }
             Self::CommittedUnavailable(_) => (
                 "内容已保存，暂时无法读取。",
                 "Saved, but the content is unavailable.",
@@ -117,7 +129,7 @@ pub enum State {
     HandedOff,
     Complete(Results),
     /// Durable, but at least one result can no longer be opened.
-    CommittedUnavailable(Error),
+    CommittedUnavailable(Committed),
     Failed(Error),
     Cancelled,
 }
@@ -185,6 +197,7 @@ pub struct Tasks {
     pub(crate) content: content::Content,
     pub(crate) devices: Cell<Option<Devices>>,
     pub(crate) editor: Cell<Option<media::EditorPort>>,
+    pub(crate) player: Cell<Option<crate::recording::media::playback::ActivePlayer>>,
     pub(crate) worker: RefCell<Option<crate::script::Runner>>,
     pub(crate) directory: RefCell<Vec<Arc<Definition>>>,
     pub(crate) executions: RefCell<HashMap<ExecutionId, Entry>>,
@@ -216,6 +229,9 @@ impl Tasks {
         // storage error leaves the local gate closed rather than reopening it.
         self.writes.0.store(next, Ordering::Release);
         if !allowed {
+            // A pin creates a recoverable copy. Retire queued mounts before
+            // the library can be re-enabled, without cancelling other effects.
+            self.deliveries.borrow().revoke(|_, op| op == Delivery::Pin);
             self.live.get().ok_or(Error::Retired)?.revoke_writes()?;
         }
         Ok(())
@@ -309,7 +325,10 @@ impl Tasks {
         let (choice, values) = {
             let entries = self.executions.borrow();
             let entry = entries.get(&id).ok_or(Error::Missing)?;
-            if matches!(entry.state, State::Running | State::PendingSave(_)) {
+            if matches!(
+                entry.state,
+                State::Running | State::PendingSave(_) | State::CommittedUnavailable(_)
+            ) {
                 return Err(Error::Stale);
             }
             let runtime::Activity::Operation { choice, values } = &entry.activity else {

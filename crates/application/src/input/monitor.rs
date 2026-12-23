@@ -10,7 +10,7 @@ use andthen_core::input::{
     clipboard::{self as board, Effect, Observation, Observer, andthen_board_attribution},
     poll,
 };
-pub use passive::{Board, Capture, Frontmost, Header};
+pub use passive::{Board, Frontmost, Header};
 use std::cell::{Cell, RefCell};
 
 pub struct Monitor {
@@ -94,7 +94,7 @@ impl Monitor {
             state: Cell::new(Observer::new(count)),
             owner: RefCell::default(),
             source: RefCell::default(),
-            protection: RefCell::new(Some(super::output::Proof::unknown(count))),
+            protection: RefCell::new(Some(super::output::Proof::initial(count))),
             writing: Cell::default(),
             copy: RefCell::default(),
             polling: Cell::default(),

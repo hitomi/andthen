@@ -147,7 +147,7 @@ impl Application {
         verify()?;
         selection
             .resolve(self, entry.script, &input)
-            .ok_or(Failure::Stale)?;
+            .map_err(|_| Failure::Stale)?;
         let arguments = selection.overrides;
         let opened = if entry.script {
             pad::open(

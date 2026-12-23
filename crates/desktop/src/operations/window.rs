@@ -1,6 +1,7 @@
 //! One result window per workspace. A transfer retains the source until
 //! both the projected material and the new controls have painted.
 use super::*;
+use crate::quick::active;
 use andthen_application::workspace::DesktopWorkspace;
 use gpui_component::Root;
 use std::cell::{Cell, RefCell};
@@ -31,15 +32,32 @@ impl Request {
             && match &self.source {
                 Source::External { current, .. } => current(),
                 Source::Panel(panel, revision, ticket) => panel.upgrade().is_some_and(|panel| {
+                    let id = panel.entity_id();
                     let panel = panel.read(cx);
                     panel.revision == *revision
                         && panel.transferring.ptr_eq(&Rc::downgrade(ticket))
+                        && !matches!(panel.host, Host::Popup { token } if !active::processing(token, id))
                         && panel.source_current()
                 }),
             }
     }
 
-    fn prepare(self, panel: &Panel, cx: &mut Context<Panel>) -> Result<(Materials, Self), Error> {
+    fn toolbar(&self, cx: &App) -> Option<(u64, EntityId, &Rc<()>)> {
+        let Source::Panel(source, _, ticket) = &self.source else {
+            return None;
+        };
+        let Host::Popup { token } = source.upgrade()?.read(cx).host else {
+            return None;
+        };
+        active::processing_toolbar(token).then_some((token, source.entity_id(), ticket))
+    }
+
+    fn prepare(
+        self,
+        panel: &Panel,
+        window: &Window,
+        cx: &mut Context<Panel>,
+    ) -> Result<(Materials, Self), Error> {
         if panel.busy()
             || panel.form.is_some()
             || !Rc::ptr_eq(&self.owner, &panel.tasks)
@@ -65,18 +83,21 @@ impl Request {
         {
             content.watch = Some(Watch::new(panel.tasks.subscribe(id)?, cx));
         }
+        if let Some((token, source, ticket)) = self.toolbar(cx)
+            && !active::receiving(token, source, ticket, window)
+        {
+            return Err(Error::Stale);
+        }
         Ok((content, self))
     }
 }
 
 impl Panel {
     fn receive(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(windows)]
-        if let Source::Panel(source, _, ticket) = &request.source {
-            crate::quick::active::receiving(source, ticket, window, cx);
-        }
-        match request.prepare(self, cx) {
+        match request.prepare(self, window, cx) {
             Ok((content, mount)) => {
+                #[cfg(target_os = "macos")]
+                let handoff = mount.toolbar(cx).is_some();
                 self.receiving = Some(mount);
                 if matches!(self.page, Page::Reading) {
                     self.page = Page::Content(content);
@@ -86,6 +107,24 @@ impl Panel {
                 }
                 window.focus(&self.focus, cx);
                 window.activate_window();
+                // GPUI queues makeKeyAndOrderFront. Activate the app after that
+                // call, with the receiver already bound to this exact request.
+                #[cfg(target_os = "macos")]
+                if handoff {
+                    let revision = self.revision;
+                    cx.spawn(async move |weak, cx| {
+                        if weak
+                            .read_with(cx, |panel, cx| {
+                                panel.revision == revision
+                                    && panel.receiving.as_ref().is_some_and(|r| r.current(cx))
+                            })
+                            .unwrap_or(false)
+                        {
+                            cx.update(|cx| cx.activate(true));
+                        }
+                    })
+                    .detach();
+                }
             }
             Err(e) if matches!(self.page, Page::Reading) => {
                 window.remove_window();
@@ -118,15 +157,21 @@ impl Panel {
             Ok(()) => {
                 match mount.source {
                     Source::External { accepted, .. } => cx.defer(move |_| accepted()),
-                    Source::Panel(source, revision, ticket) => {
+                    Source::Panel(ref source, _, _) => {
                         if let Some(source) = source.upgrade()
-                            && source.read(cx).revision == revision
                             && let Some(done) = source.read(cx).transferred.clone()
                         {
-                            cx.defer(move |_| {
-                                // Keep the focus handoff valid through the source's final check.
-                                done();
-                                drop(ticket);
+                            let target = cx.weak_entity();
+                            window.defer(cx, move |window, cx| {
+                                // Recheck both endpoints while the ticket is still live.
+                                if let Some(target) = target.upgrade()
+                                    && target.read(cx).revision == revision
+                                    && window.is_visible()
+                                    && window.is_window_active()
+                                    && mount.current(cx)
+                                {
+                                    done();
+                                }
                             });
                         }
                     }
@@ -146,7 +191,7 @@ impl Panel {
     }
 
     pub(super) fn share(&mut self, revision: u64, row: Option<Uuid>, cx: &mut Context<Self>) {
-        if self.shared
+        if self.host == Host::Results
             || self.busy()
             || self.revision != revision
             || self.transferring.upgrade().is_some()
@@ -228,9 +273,16 @@ fn open(request: Request, cx: &mut App) {
     if OPENING.replace(true) {
         return;
     }
-    cx.activate(true);
+    // Native creation normally activates the window before GPUI builds its
+    // root. A toolbar transfer must bind the receiver first, even on reuse.
+    let show = request.toolbar(cx).is_none();
+    if show {
+        cx.activate(true);
+    }
     let task = cx.open_window(
         WindowOptions {
+            show,
+            focus: show,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(560.), px(660.)),
@@ -242,8 +294,7 @@ fn open(request: Request, cx: &mut App) {
         move |window, cx| {
             crate::chrome::install(window, cx);
             let panel = cx.new(|cx| {
-                let mut panel = Panel::new(request.owner.clone(), window, cx);
-                panel.shared = true;
+                let mut panel = Panel::new(request.owner.clone(), window, cx, Host::Results);
                 cx.subscribe_in(&cx.entity(), window, |_, _, _: &Closed, window, _| {
                     window.remove_window()
                 })

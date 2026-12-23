@@ -2,21 +2,28 @@
 //! A recovery write can be retried without access to another mount ticket.
 use super::*;
 use crate::{
+    pages::delivery::LibraryPin,
     pins::registry::managed::Payload,
     recording::media::playback::{File, Head},
     workspace::{DesktopWorkspace, jobs},
 };
 use std::rc::Rc;
 
-// Keep the reviewed decoder identity and playhead for a failed mount's
-// explicit retry. Only the delivery owner may carry this across attempts.
-pub(super) struct PinContext {
+// A retry repeats the requested kind of pin. Keep only the authorizing
+// gesture and re-read the backing material for every attempt.
+#[derive(Clone)]
+pub(super) enum PinContext {
+    Anchored(andthen_core::Rect),
+    Library(Arc<LibraryPin>),
+    Video(Arc<Reviewed>, Option<Rc<dyn Fn()>>),
+}
+pub(super) struct Reviewed {
     file: File,
     head: Head,
     source: Option<Uuid>,
     preview: Option<u64>,
 }
-impl PinContext {
+impl Reviewed {
     fn current(&self) -> bool {
         self.file.on_page()
             && self
@@ -76,14 +83,14 @@ impl Tasks {
         selection: Selection,
         anchor: Option<andthen_core::Rect>,
     ) -> Result<Subscription, Error> {
-        self.start_pin(selection, anchor, None, None)
+        self.start_pin(selection, anchor.map(PinContext::Anchored))
     }
     pub(crate) fn pin_library(
         self: &Rc<Self>,
         selection: Selection,
-        details: Option<crate::pages::delivery::LibraryPin>,
+        details: Option<LibraryPin>,
     ) -> Result<Subscription, Error> {
-        self.start_pin(selection, None, details, None)
+        self.start_pin(selection, details.map(|d| PinContext::Library(Arc::new(d))))
     }
     pub(crate) fn pin_reviewed(
         self: &Rc<Self>,
@@ -92,8 +99,9 @@ impl Tasks {
         head: Head,
         source: Option<Uuid>,
         preview: Option<u64>,
+        pause: Option<Rc<dyn Fn()>>,
     ) -> Result<Subscription, Error> {
-        let context = Arc::new(PinContext {
+        let context = Arc::new(Reviewed {
             file,
             head,
             source,
@@ -108,14 +116,12 @@ impl Tasks {
             .clone()
             .restrict(Representation::Video)?;
         let selection = Selection::bound(vec![selected], vec![selection.source_position(0)])?;
-        self.start_pin(selection, None, None, Some(context))
+        self.start_pin(selection, Some(PinContext::Video(context, pause)))
     }
     fn start_pin(
         self: &Rc<Self>,
         selection: Selection,
-        anchor: Option<andthen_core::Rect>,
-        details: Option<crate::pages::delivery::LibraryPin>,
-        context: Option<Arc<PinContext>>,
+        context: Option<PinContext>,
     ) -> Result<Subscription, Error> {
         let source = self.bind(selection)?;
         let choice = self
@@ -125,18 +131,31 @@ impl Tasks {
             .ok_or(Error::Missing)?;
         let batch = self.begin_delivery(Uuid::new_v4(), &choice, source, &self.capabilities())?;
         let subscription = self.subscribe(batch.id())?;
-        self.mount_batch(batch, anchor, details, context)?;
+        self.mount_batch(batch, context)?;
         Ok(subscription)
     }
-    pub(crate) fn pin_batch(self: &Rc<Self>, batch: Batch) -> Result<(), Error> {
-        self.mount_batch(batch, None, None, None)
+    pub(crate) fn pin_batch(self: &Rc<Self>, batch: Batch, input: &Selection) -> Result<(), Error> {
+        // Sample once at the original gesture. The pause callback retains
+        // only a weak reference to that particular decoder.
+        let context = input
+            .single()
+            .filter(|s| s.representation() == Representation::Video)
+            .and_then(|item| self.player.get()?(item))
+            .map(|player| {
+                let reviewed = Reviewed {
+                    source: player.file.source_id(),
+                    file: player.file,
+                    head: player.head,
+                    preview: None,
+                };
+                PinContext::Video(Arc::new(reviewed), Some(player.pause))
+            });
+        self.mount_batch(batch, context)
     }
-    fn mount_batch(
+    pub(super) fn mount_batch(
         self: &Rc<Self>,
         batch: Batch,
-        anchor: Option<andthen_core::Rect>,
-        details: Option<crate::pages::delivery::LibraryPin>,
-        context: Option<Arc<PinContext>>,
+        context: Option<PinContext>,
     ) -> Result<(), Error> {
         enum Mount {
             Selection(Payload, Option<Uuid>),
@@ -147,14 +166,21 @@ impl Tasks {
             return Err(Error::Invalid);
         }
         let (context, first_attempt) = {
-            let plan = batch.plans[0].borrow();
-            let (ticket, _) = plan.as_ref().ok_or(Error::Stale)?;
+            let mut plan = batch.plans[0].borrow_mut();
+            let (ticket, _) = plan.as_mut().ok_or(Error::Stale)?;
             let mut ledger = self.deliveries.borrow_mut();
             let item = ledger.items.get_mut(&ticket.key).ok_or(Error::Stale)?;
             if ticket.attempt == 1 && context.is_some() {
                 item.mount = context;
             }
+            ticket.requires_mount = item.mount.is_some();
             (item.mount.clone(), ticket.attempt == 1)
+        };
+        let (anchor, details, context, pause) = match context {
+            Some(PinContext::Anchored(rect)) => (Some(rect), None, None, None),
+            Some(PinContext::Library(details)) => (None, Some(details), None, None),
+            Some(PinContext::Video(file, pause)) => (None, None, Some(file), pause),
+            None => (None, None, None, None),
         };
         let reader = self.reader()?;
         let video = self.devices.get().and_then(|d| d.video);
@@ -201,6 +227,11 @@ impl Tasks {
                     _ => Ok(transfer.abandon()),
                 };
                 if let Ok(report) = report {
+                    if report.outcome == Outcome::Confirmed
+                        && let Some(pause) = pause
+                    {
+                        pause();
+                    }
                     let _ = rt.spawn_blocking(move || report.settle()).await;
                 }
             }

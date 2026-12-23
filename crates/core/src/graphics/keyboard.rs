@@ -62,6 +62,8 @@ pub enum Command {
     NudgeRight,
     NudgeUp,
     NudgeDown,
+    ToggleLoupe,
+    CycleColorFormat,
 }
 
 /// Repeats also count when an earlier pixel movement is still being rendered.
@@ -106,7 +108,20 @@ pub fn command(ctx: Context, key: Key) -> Command {
     if !ctx.editor && key.primary && key.shift && !key.other && key.code == b'C' {
         return once(CopyScreen);
     }
-    if ctx.busy || ctx.picker || ctx.dragging {
+    if ctx.busy {
+        return Pass;
+    }
+    let frozen = !ctx.editor && !ctx.capture_blocked && (ctx.can_repeat_region || ctx.canvas);
+    // Updating the readout leaves an in-progress selection or stroke intact.
+    // The explicit eyedropper always needs its loupe, but can switch formats.
+    if frozen && plain {
+        match key.binding {
+            6 if !ctx.picker => return once(ToggleLoupe),
+            7 => return once(CycleColorFormat),
+            _ => {}
+        }
+    }
+    if ctx.picker || ctx.dragging {
         return Pass;
     }
     if ctx.canvas && key.primary && !key.other && key.code == b'Z' {
@@ -115,7 +130,7 @@ pub fn command(ctx: Context, key: Key) -> Command {
     if !plain {
         return Pass;
     }
-    if !ctx.editor && !ctx.capture_blocked {
+    if frozen {
         if ctx.canvas
             && let Some(action) = nudge(key)
         {
@@ -129,7 +144,7 @@ pub fn command(ctx: Context, key: Key) -> Command {
                 return once(Confirm);
             }
         }
-        if key.binding == 5 && (ctx.can_repeat_region || ctx.canvas) {
+        if key.binding == 5 {
             return once(RefreshCapture);
         }
     }

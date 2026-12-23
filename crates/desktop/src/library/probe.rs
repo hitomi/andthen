@@ -39,20 +39,20 @@ pub(crate) fn update(
         };
         let Some(input) = cx
             .background_executor()
-            .spawn(async move { reader.load() })
+            .spawn(async move { reader() })
             .await
         else {
             return;
         };
-        if !weak.upgrade().is_some_and(|lib| lib.probe_active(token)) {
+        let Some(probe) = input.recognize(crate::recognition::probe_pixels) else {
             return;
-        }
-        if crate::recognition::probe_pixels(input.pixels(), input.markup()).await == Some(true)
-            && cx
+        };
+        if probe.await == Some(true)
+            && let Some(input) = cx
                 .background_executor()
-                .spawn(async move { input.validate() })
+                .spawn(async move { input.validate().then_some(input) })
                 .await
-            && weak.upgrade().is_some_and(|lib| lib.mark_code(token))
+            && weak.upgrade().is_some_and(|lib| lib.mark_code(input))
         {
             refresh(cx)
         }

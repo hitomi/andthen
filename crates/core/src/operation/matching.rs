@@ -63,9 +63,7 @@ impl Operation {
         selection: &Selection,
         caps: &Capabilities,
     ) -> Result<Vec<Offer>, Status> {
-        if !selection.allows(self.purpose.permission())
-            || (self.purpose == UsePurpose::Ai && !selection.allows(Permission::Save))
-        {
+        if !self.purpose.permitted(|p| selection.allows(p)) {
             return Err(Forbidden(Reason::Stale));
         }
         Ok(selection
@@ -124,9 +122,7 @@ impl Operation {
         if !self.valid() {
             return Err(Forbidden(Reason::InvalidDefinition));
         }
-        if !selection.allows(self.purpose.permission())
-            || (self.purpose == UsePurpose::Ai && !selection.allows(Permission::Save))
-        {
+        if !self.purpose.permitted(|p| selection.allows(p)) {
             return Err(Forbidden(Reason::Stale));
         }
         let items = selection.items();
@@ -294,7 +290,9 @@ impl Operation {
             }
             UsePurpose::Script if !caps.scripts => return Err(Forbidden(Reason::Scripts)),
             UsePurpose::Ai if !caps.ai => return Err(Forbidden(Reason::Ai)),
-            UsePurpose::Ai | UsePurpose::Save if !caps.library => {
+            UsePurpose::Ai | UsePurpose::Save | UsePurpose::Deliver(Delivery::Pin)
+                if !caps.library =>
+            {
                 return Err(Unavailable(Reason::Library));
             }
             UsePurpose::Script | UsePurpose::Transform

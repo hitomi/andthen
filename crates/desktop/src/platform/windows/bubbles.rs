@@ -12,7 +12,6 @@ use crate::{
 };
 use andthen_application::{
     input::{
-        ClipboardFrame,
         bubbles::{self, Activity, Facts, Op, Post, ReadError, Reader, Reading, TargetPort},
         monitor::{Header, NativeSnapshot},
         output::{ClipboardDevice, CopyIntent, Layout, NativeWrite, Write},
@@ -225,12 +224,7 @@ pub(super) fn start() -> bool {
                     palette::history_changed();
                 }
                 if let Ok(Some(item)) = scan {
-                    super::recognize_image(
-                        item.id,
-                        item.version,
-                        &item.image,
-                        item.markup.as_deref(),
-                    );
+                    item.index(super::read_image, crate::english());
                 }
             }
             Commit::Failed(_) => workspace::feedback(
@@ -305,10 +299,6 @@ struct Native {
 }
 
 impl TargetPort for Native {
-    fn processing_focus(&self, frame: u64) -> bool {
-        active::processing_focus(pin_panel::foreground()) == Some(frame)
-    }
-
     fn target(&self, op: Op, ticket: u64, generation: i64) -> Option<Reading> {
         let lease = match op {
             Op::CopyTarget | Op::Acquire | Op::Shortcut | Op::Selection => {
@@ -453,29 +443,12 @@ impl Reader for Native {
             },
         )
     }
-    fn recognize(
-        &self,
-        composite: Arc<[u8]>,
-        markup: Option<Arc<[u8]>>,
-        frame: Option<Arc<ClipboardFrame>>,
-        qr: bool,
-    ) -> bool {
-        crate::recognition::clipboard(composite, markup, frame, qr)
+    fn recognize(&self, image: andthen_application::capture::recognition::Still, qr: bool) -> bool {
+        crate::recognition::clipboard(image, qr)
     }
     fn vision(&self) -> Option<andthen_application::images::vision::Reader> {
         Some(scan::read)
     }
-}
-
-pub(crate) fn pin_clipboard_video(paths: &[String]) -> bool {
-    let Some(mut cx) = scan::context() else {
-        return false;
-    };
-    if !clipboard::movie(paths) {
-        return false;
-    }
-    crate::playback::pin_video(paths[0].clone(), &mut cx);
-    true
 }
 
 fn under_pointer() -> i64 {
@@ -650,6 +623,8 @@ pub(super) fn install(cx: &AsyncApp) {
                 gestures.focus_changed();
                 if pid != std::process::id() {
                     super::tips::outside(owner);
+                }
+                if pid != std::process::id() || matches!(MODE.get().0, 5 | 6) {
                     bubbles::activated(pid as i32, std::process::id() as i32);
                 }
             }

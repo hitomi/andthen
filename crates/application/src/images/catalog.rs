@@ -1,5 +1,5 @@
-//! Per-library OCR jobs share a verified image revision. Only a queued
-//! job owns the digest and masks. Inspector reads borrow the immutable card.
+//! Per-library OCR jobs share a verified image revision within an occurrence.
+//! Only a queued job owns the digest and masks. Inspector reads borrow the card.
 pub mod vision;
 use andthen_core::graphics::recognition::{Attempt, Decision, ImageId, Scheduler};
 use std::collections::{HashMap, VecDeque};
@@ -117,9 +117,10 @@ impl Catalog {
     pub(crate) fn inspection(
         &self,
         card: &crate::pages::Card,
+        event: Option<uuid::Uuid>,
     ) -> Option<(&'static str, Option<String>)> {
         let status = self.status(Target {
-            id: card.key.into(),
+            id: event.map_or(card.key, |id| id.into_bytes()).into(),
             version: card.version,
             image: card.payload.image.as_deref()?.as_bytes(),
             markup: card.payload.markup.as_deref(),

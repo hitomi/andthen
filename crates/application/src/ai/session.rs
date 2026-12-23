@@ -28,11 +28,12 @@ pub(crate) struct LibraryInput {
     pub shortcut: Option<(Uuid, Uuid, u64)>,
     pub selection: Option<crate::content::Selection>,
     pub text: Option<String>,
+    pub text_uses: Option<andthen_core::content::UseGrant>,
     pub app: Option<String>,
     pub url: Option<String>,
     pub ocr: Option<String>,
-    /// Only a live, sealed capture or pin has a reader for this revision.
-    pub recognition: Option<andthen_core::content::RecognitionGrant>,
+    /// A sealed document can supply a reader until its attachment list changes.
+    pub live_reader: bool,
     pub origin: Origin,
     pub temporary: bool,
     pub source: Link,
@@ -42,7 +43,9 @@ pub(crate) struct LibraryInput {
 
 impl LibraryInput {
     pub(super) fn can_recognize(&self) -> bool {
-        self.recognition.as_ref().is_some_and(|grant| grant.valid())
+        self.live_reader
+            && matches!(self.rows.as_slice(), [one]
+            if one.fields.uses.as_ref().is_some_and(|grant| grant.can_recognize()))
     }
 
     pub(super) fn apply(&self, input: &mut super::delivery::Input) {
@@ -60,9 +63,9 @@ impl LibraryInput {
         .to_owned();
         input.source.clone_from(&self.source);
         input.ocr.clone_from(&self.ocr);
-        input.recognition.clone_from(&self.recognition);
         if self.text.is_some() || input.text.is_none() {
             input.text.clone_from(&self.text);
+            input.text_uses.clone_from(&self.text_uses);
             input.app.clone_from(&self.app);
             input.url.clone_from(&self.url);
         } else if !self.rows.is_empty() {
@@ -90,7 +93,7 @@ impl LibraryInput {
     }
 
     pub(super) fn changed_images(&mut self) {
-        self.recognition = None;
+        self.live_reader = false;
         let single = match self.rows.as_slice() {
             [row] => Some(row),
             _ => None,

@@ -254,7 +254,11 @@ impl native::Destination for TransferJob<'_> {
     fn local(&self) -> bool {
         self.queue.target.editor.is_some()
     }
-    fn insert(&self, text: Option<&str>, check: &dyn Fn() -> bool) -> crate::delivery::Outcome {
+    fn insert(
+        &self,
+        text: Option<&Selection>,
+        check: &dyn Fn() -> bool,
+    ) -> crate::delivery::Outcome {
         self.queue
             .target
             .insert(self.d, text, &|| self.authorized() && check())

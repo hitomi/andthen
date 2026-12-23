@@ -562,7 +562,7 @@ impl Panel {
         }
     }
 
-    pub(crate) fn capture(&self, key: bool, _shadow: bool, screen: bool) {
+    pub(crate) fn capture(&self, key: bool, screen: bool) {
         self.input_panel(key || screen);
     }
     pub(crate) fn mount(&self, child: &Self) {

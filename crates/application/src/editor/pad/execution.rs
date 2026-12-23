@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     operations::OperationId, operations::Trial, workspace::tasks::Error,
-    workspace::tasks::ExecutionId, workspace::tasks::Pending, workspace::tasks::State,
-    workspace::tasks::Subscription, workspace::tasks::Tasks,
+    workspace::tasks::ExecutionId, workspace::tasks::State, workspace::tasks::Subscription,
+    workspace::tasks::Tasks,
 };
 
 pub(in crate::editor) struct Execution {
@@ -28,18 +28,9 @@ impl Execution {
 pub(super) struct Note {
     subscription: Subscription,
     revision: Uuid,
+    range: Option<Range<usize>>,
     sequence: Option<u64>,
 }
-impl Note {
-    fn action(&self, tasks: &Tasks) -> Result<Pending, Error> {
-        tasks
-            .pending()
-            .into_iter()
-            .find(|p| p.execution() == Some(self.subscription.id()))
-            .ok_or(Error::Stale)
-    }
-}
-
 pub struct Watch {
     pub(in crate::editor) id: ExecutionId,
     pub(in crate::editor) wakeups: async_channel::Receiver<()>,
@@ -91,12 +82,11 @@ impl Editor {
         execution.sequence = Some(snapshot.sequence);
         let english = self.catalog.english;
         self.issue.clear();
-        if let Some(results) = snapshot.ready {
-            draft.output = results
-                .single()
-                .and_then(|item| item.text())
-                .map(str::to_owned);
-            if draft.output.is_some() {
+        // Saving and rereading settle the job. They cannot promote the
+        // selection already shown in this draft or reset a marked range.
+        let displayed = draft.produced.is_some();
+        if !displayed && let Some(results) = snapshot.ready {
+            if results.single().and_then(|item| item.text()).is_some() {
                 draft.produced = results.select(&[0]).ok();
             } else {
                 self.issue = Error::Invalid.message(english);
@@ -113,7 +103,12 @@ impl Editor {
                 self.issue = crate::workspace::tasks::Error::Invalid.message(english)
             }
             State::Cancelled => self.issue = crate::script::Error::Stopped.message(english),
-            State::CommittedUnavailable(error) | State::Failed(error) => {
+            State::CommittedUnavailable(receipt) => {
+                self.issue = Error::CommittedUnavailable(receipt).message(english);
+                // Keep this subscription for a read of the original publication.
+                return true;
+            }
+            State::Failed(error) => {
                 self.issue = error.message(english);
                 if !execution.trial {
                     // A deliberate retry references this completed execution.
@@ -123,7 +118,9 @@ impl Editor {
             }
         }
         draft.execution.take();
-        draft.revision = Uuid::new_v4();
+        if !displayed {
+            draft.revision = Uuid::new_v4();
+        }
         true
     }
 
@@ -272,47 +269,75 @@ impl Pad {
                     .any(|v| v.retention() == crate::content::Retention::Library)
                 {
                     self.note_saved = true;
-                    self.saved_result = Some(note.revision);
+                    self.saved_result = Some((note.revision, note.range.clone()));
                 }
             }
-            State::Failed(e) | State::CommittedUnavailable(e) => {
-                self.editor.issue = e.message(self.editor.catalog.english);
-                if matches!(snapshot.state, State::CommittedUnavailable(_)) {
-                    self.saved_result = Some(note.revision);
+            State::CommittedUnavailable(receipt) => {
+                self.editor.issue = Error::CommittedUnavailable(receipt.clone())
+                    .message(self.editor.catalog.english);
+                self.saved_result = Some((note.revision, note.range.clone()));
+                if receipt.can_reread() {
+                    return true;
                 }
             }
+            State::Failed(e) => self.editor.issue = e.message(self.editor.catalog.english),
             _ => (),
         }
         self.note = None;
         true
     }
 
+    fn publication(&self) -> Option<&Subscription> {
+        if let Some(note) = &self.note {
+            return Some(&note.subscription);
+        }
+        Some(&self.editor.draft.as_ref()?.execution.as_ref()?.subscription)
+    }
+
+    pub(super) fn unread(&self) -> Option<&Subscription> {
+        let item = self.publication()?;
+        matches!(
+            self.session.as_ref()?.tasks.observe(item.id()),
+            Some(State::CommittedUnavailable(receipt)) if receipt.can_reread()
+        )
+        .then_some(item)
+    }
+
     pub(super) fn pending_save(&self) -> bool {
-        self.note.as_ref().is_some_and(|n| {
+        self.publication().is_some_and(|p| {
             self.session
                 .as_ref()
-                .is_some_and(|s| n.action(&s.tasks).is_ok())
+                .is_some_and(|s| matches!(s.tasks.observe(p.id()), Some(State::PendingSave(_))))
         })
     }
 
-    pub(super) fn discard_save(&mut self) -> Option<()> {
+    pub(super) fn save_ticket(&self) -> Option<crate::workspace::tasks::Pending> {
         let tasks = &self.session.as_ref()?.tasks;
-        let item = self.note.as_ref()?.action(tasks).ok()?;
-        tasks.abandon(item).ok()?;
-        self.note = None;
-        self.editor.issue.clear();
-        Some(())
+        let id = self.publication()?.id();
+        tasks
+            .pending()
+            .into_iter()
+            .find(|p| p.execution() == Some(id))
     }
 
-    pub(super) fn retry_save(&mut self) {
-        let (Some(note), Some(session)) = (&self.note, &self.session) else {
-            return;
+    pub(super) fn resume_save(
+        &mut self,
+        discard: Option<crate::workspace::tasks::Pending>,
+    ) -> Option<()> {
+        let tasks = &self.session.as_ref()?.tasks;
+        let pending = self.save_ticket()?;
+        let result = if let Some(approved) = discard {
+            if pending != approved {
+                return None;
+            }
+            tasks.abandon(approved)
+        } else {
+            tasks.retry(pending).map(drop)
         };
-        let tasks = &session.tasks;
-        match note.action(tasks).and_then(|pending| tasks.retry(pending)) {
-            Ok(_) => self.editor.issue.clear(),
-            Err(error) => self.editor.issue = error.message(self.editor.catalog.english),
-        }
+        self.editor.issue = result.err().map_or_else(String::new, |error| {
+            error.message(self.editor.catalog.english)
+        });
+        Some(())
     }
 
     pub(super) fn retry(&mut self) {
@@ -347,20 +372,17 @@ impl Pad {
         }
     }
 
-    pub(super) fn result_selection(&self) -> Option<Selection> {
-        let draft = self.editor.draft.as_ref()?;
-        if draft.stale(&self.editor.catalog) {
-            return None;
-        }
-        draft.produced.clone()
-    }
-
-    pub(super) fn save_note(&mut self) -> Option<()> {
+    pub(super) fn save_note(&mut self, selection: Selection) -> Option<()> {
         let revision = self.editor.draft.as_ref()?.revision;
-        if self.note.is_some() || self.saved_result == Some(revision) {
+        let range = selection.single()?.range();
+        if self.note.is_some()
+            || self
+                .saved_result
+                .as_ref()
+                .is_some_and(|(saved, part)| *saved == revision && part == &range)
+        {
             return None;
         }
-        let selection = self.result_selection()?;
         let tasks = &self.session.as_ref()?.tasks;
         let result = tasks.save_note(selection);
         match result {
@@ -371,6 +393,7 @@ impl Pad {
                 });
                 self.note = Some(Note {
                     revision,
+                    range,
                     subscription,
                     sequence: None,
                 });
@@ -381,9 +404,12 @@ impl Pad {
         Some(())
     }
 
-    pub(super) fn apply_output(&mut self, revision: &str) -> Option<()> {
-        let selection = self.result_selection()?;
-        self.editor.output("use", revision);
+    pub(super) fn apply_output(
+        &mut self,
+        revision: &str,
+        range: Option<Range<usize>>,
+    ) -> Option<()> {
+        let selection = self.editor.use_result(revision, range)?;
         self.original.get_or_insert(self.input.clone()?);
         self.input = Some(selection);
         self.full_input = false;

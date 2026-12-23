@@ -75,8 +75,16 @@ pub fn changed(mode: i32) {
 pub fn activated(pid: i32, our_pid: i32) {
     let Some(d) = driver() else { return };
     d.state.cancel_probe();
-    let owner = d.surface.owner().unwrap_or(our_pid);
-    if bind(&d).is_some() && owner != pid {
+    let owner = d.surface.owner();
+    let frame = d.state.frame.get();
+    let resumed = d.surface.resumed.take() == Some((frame, pid))
+        && pid != our_pid
+        && ClipboardFrame::is_current(frame);
+    if d.state.frame.get() != frame {
+        return;
+    }
+    let local = pid == our_pid && (d.processing_focus() || (owner.is_none() && frame == 0));
+    if bind(&d).is_some() && owner != Some(pid) && !local && !resumed {
         d.close();
     }
     if bind(&d).is_some() {
@@ -140,9 +148,16 @@ pub fn release_cycle(modifiers: u32) {
 }
 /// The native event adapter reports physical keys and text composition only.
 /// The current browser owns the selection, removal and search states.
-pub fn palette_key(mut event: Event, held: Shortcut) -> Route {
-    if driver().is_some_and(|d| d.surface.sending.get()) {
-        return if event.key == andthen_core::input::ESCAPE && !event.marked {
+pub fn palette_key(token: u64, mut event: Event, held: Shortcut) -> Route {
+    let Some(d) = driver().filter(|d| d.surface.owns(token) && d.surface.mode.get() == event.mode)
+    else {
+        return Route::Pass;
+    };
+    if event.marked {
+        return Route::Pass;
+    }
+    if d.surface.sending.get() {
+        return if event.key == andthen_core::input::ESCAPE && !event.repeating {
             Route::Close
         } else {
             Route::Consume
@@ -156,9 +171,7 @@ pub fn palette_key(mut event: Event, held: Shortcut) -> Route {
         }
         return route;
     }
-    event.matches_cycle = driver()
-        .and_then(|d| d.state.cycle.get())
-        .is_none_or(|k| k == held);
+    event.matches_cycle = d.state.cycle.get().is_none_or(|k| k == held);
     crate::input::history::browser::key(event)
 }
 

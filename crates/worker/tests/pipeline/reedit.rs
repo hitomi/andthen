@@ -229,6 +229,107 @@ fn register_crop(pipeline: &Tasks) {
 }
 
 #[test]
+fn crop_by_text_preserves_both_parents_but_independent_crop_only_uses_the_picture() {
+    let root = Library::fresh();
+    let (instruction, picture, outputs) = {
+        let app = root.open(false);
+        let pipeline = &app.tasks;
+        pipeline
+            .register_transform(
+                Definition::ordered(
+                    "cropByOffset",
+                    1,
+                    ("按偏移裁剪", "Crop by offset"),
+                    &[
+                        (Role::Primary, Representation::PlainText),
+                        (Role::Attachment, Representation::RenderedImage),
+                    ],
+                    &[Kind::Image; 3],
+                    |inputs, _| {
+                        let x = inputs[0].text()?.parse().map_err(|_| Error::Invalid)?;
+                        let image = inputs[1].image()?;
+                        let crop = Transform::default().crop(x, 0, 160, 128);
+                        Ok(vec![
+                            image.transform_with_inputs(crop)?,
+                            image.crop(32, 0, 160, 128)?,
+                            image.transform_with_inputs(crop.grayscale())?,
+                        ])
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let reader = pipeline.reader().unwrap();
+        let offset = reader
+            .import_utf8(Intent::Confirm, allowed(), || Ok(b"16".to_vec()), allowed)
+            .unwrap();
+        let image = reader
+            .begin(Origin::Import, Intent::Confirm, allowed())
+            .unwrap()
+            .image(
+                allowed(),
+                qr::Artwork::encode("base", 256).unwrap().into_png(),
+                Some(MASK.into()),
+            )
+            .unwrap();
+        let inputs = Selection::new(vec![
+            offset.single().unwrap().clone(),
+            image.single().unwrap().clone().with_role(Role::Attachment),
+        ])
+        .unwrap();
+        let call = invoke(pipeline, &inputs, OperationId::Native("cropByOffset"));
+        let State::Complete(results) = drive(&call) else {
+            panic!("crop did not publish")
+        };
+        let outputs = [0, 1, 2].map(|i| reference(&results.select(&[i]).unwrap()));
+        (reference(&offset), reference(&image), outputs)
+    };
+    let [by_text, independent, gray] = outputs;
+    {
+        let app = root.open(true);
+        let reader = app.tasks.reader().unwrap();
+        for (saved, expected_x) in [(by_text, 48.), (independent, 32.), (gray, 48.)] {
+            let frame = reader
+                .rendered(&reader.select(saved, None, None).unwrap())
+                .unwrap();
+            let masks = markup::recognition_masks(frame.markup.as_deref(), 160, 128).unwrap();
+            assert_eq!(masks.len(), 1);
+            assert_eq!((masks[0].x, masks[0].width), (expected_x, 64.));
+        }
+        let store = app.store().unwrap();
+        store
+            .read(|db, _| {
+                assert_eq!(db.inputs(by_text)?, [instruction, picture]);
+                assert_eq!(db.inputs(independent)?, [picture]);
+                assert_eq!(db.inputs(gray)?, [instruction, picture]);
+                assert_eq!(db.outputs(instruction)?, [by_text, gray]);
+                assert_eq!(db.outputs(picture)?, outputs);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .publish_record(false, |repo| {
+                repo.remove(&[instruction.id().to_string().to_ascii_uppercase()])
+            })
+            .unwrap();
+    }
+    let app = root.open(true);
+    app.store()
+        .unwrap()
+        .read(|db, _| {
+            for (position, output) in outputs.into_iter().enumerate() {
+                let inputs = db.input_details(output)?;
+                assert_eq!(inputs.len(), 1);
+                assert_eq!(inputs[0].reference, picture);
+                assert_eq!((inputs[0].position, inputs[0].source_position), (1, 1));
+                assert_eq!(inputs[0].output_position, position);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn screenshot_crops_to_gray_runs_worker_and_reedits_only_the_new_code() {
     let root = Library::fresh();
     let app = root.open(false);

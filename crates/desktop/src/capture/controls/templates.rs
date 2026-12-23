@@ -170,11 +170,13 @@ impl Bar {
                     } else {
                         I::Sparkles
                     };
-                    row(
-                        Button::new(("choice", i)).ghost().icon(icon),
-                        option.label.clone(),
-                    )
-                    .on_click(ai.click(token, index, Some(i)))
+                    let caption = option.unavailable.map_or_else(
+                        || option.label.clone(),
+                        |why| format!("{} · {}", option.label, crate::operations::reason(why)),
+                    );
+                    row(Button::new(("choice", i)).ghost().icon(icon), caption)
+                        .disabled(self.busy || option.unavailable.is_some())
+                        .on_click(ai.click(token, index, Some(i)))
                 }))
         } else {
             items

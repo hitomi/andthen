@@ -26,6 +26,8 @@ use std::{
     time::Duration,
 };
 
+gpui::actions!(andthen, [PastePlainText]);
+
 fn label(zh: &'static str, en: &'static str) -> &'static str {
     if crate::english() { en } else { zh }
 }
@@ -67,10 +69,10 @@ fn with_composer<T>(
         .ok()
 }
 
-pub fn open(text: String, cx: &mut App) {
+pub fn open(cx: &mut App) {
     open_input(
         Input {
-            text,
+            text: String::new(),
             source: None,
             mount: None,
         },
@@ -91,7 +93,7 @@ fn present(input: Selection, mount: Option<andthen_application::qr::Mount>, cx: 
     let Some(app) = DesktopWorkspace::application() else {
         return false;
     };
-    if !app.tasks.owns(&input) {
+    if !app.tasks.owns(&input) || !input.allows(andthen_application::content::Permission::Process) {
         return false;
     }
     let Some(text) = input.single().and_then(|item| item.text()) else {
@@ -172,17 +174,16 @@ pub fn paste_token(cx: &mut App) -> Option<u64> {
 #[cfg(target_os = "macos")]
 pub fn complete_paste(
     expected: u64,
-    result: Result<platform::input::ClipboardContent, platform::input::ReadError>,
+    result: Result<Selection, platform::input::ReadError>,
     cx: &mut App,
 ) {
-    use platform::input::{ClipboardContent, ReadError};
+    use platform::input::ReadError;
     if paste_token(cx) != Some(expected) {
         return;
     }
     let msg = match result {
-        Ok(ClipboardContent::Png(_)) => return,
-        Ok(ClipboardContent::Text(text)) => {
-            paste(expected, &text, cx);
+        Ok(input) => {
+            paste_selection(expected, &input, cx);
             return;
         }
         Err(ReadError::Unavailable) => return, // The host owns permission guidance.
@@ -200,17 +201,36 @@ pub fn complete_paste(
     });
 }
 
-pub fn paste(expected: u64, text: &str, cx: &mut App) -> bool {
+pub fn paste_selection(expected: u64, input: &Selection, cx: &mut App) -> bool {
     with_composer(cx, |view, w, cx| {
         view.sync_input(w, cx);
-        // Platform code checks the actual OS key window. GPUI activation
-        // notifications can still be pending after the native picker closes.
-        if view.paste_id != Some(expected) || text.is_empty() {
+        let Some(app) = DesktopWorkspace::application() else {
+            return false;
+        };
+        if view.paste_id != Some(expected) {
             return false;
         }
+        let Some(text) = input.single().and_then(|s| s.text()) else {
+            return false;
+        };
+        let draft = app.tasks.qr_insert(
+            original(&view.sources, &view.input.text),
+            &view.input.text,
+            view.input.selections[0].0.clone(),
+            input,
+        );
+        let source = match draft {
+            Ok(source) => source,
+            Err(error) => {
+                w.push_notification(Notification::warning(error.message(crate::english())), cx);
+                return false;
+            }
+        };
         view.editor
             .update(cx, |edit, cx| edit.replace(text.to_owned(), w, cx));
-        view.sync_input(w, cx);
+        view.input = InputSnapshot::read(&view.editor, w, cx);
+        view.sources.push(source);
+        view.refresh(w, cx);
         true
     })
     .unwrap_or(false)
@@ -236,11 +256,20 @@ impl InputSnapshot {
     }
 }
 
+// GPUI owns undo/redo and IME cancellation. Keep the provenance of each
+// supplied draft until set_value clears that editor’s undo history.
+fn original<'a>(sources: &'a [Selection], draft: &str) -> Option<&'a Selection> {
+    sources
+        .iter()
+        .rev()
+        .find(|input| input.single().and_then(|item| item.text()) == Some(draft))
+}
+
 struct Generator {
     mount: Option<andthen_application::qr::Mount>,
     editor: Entity<TextareaState>,
     input: InputSnapshot,
-    source: Option<Selection>,
+    sources: Vec<Selection>,
     edit: std::rc::Rc<()>,
     paste_id: Option<u64>,
     revision: u64,
@@ -283,7 +312,7 @@ impl Generator {
         let input = InputSnapshot::read(&editor, w, cx);
         let mut view = Self {
             editor,
-            source: text.source,
+            sources: text.source.into_iter().collect(),
             mount: text.mount,
             input,
             edit: std::rc::Rc::default(),
@@ -307,7 +336,7 @@ impl Generator {
             edit.focus(w, cx);
         });
         self.input = InputSnapshot::read(&self.editor, w, cx);
-        self.source = text.source;
+        self.sources = text.source.into_iter().collect();
         self.mount = text.mount;
         self.side = 512;
         self.refresh(w, cx);
@@ -317,9 +346,6 @@ impl Generator {
         let next = InputSnapshot::read(&self.editor, w, cx);
         if next == self.input {
             return;
-        }
-        if next.text != self.input.text {
-            self.source = None;
         }
         let redraw = next.text != self.input.text || next.composing != self.input.composing;
         self.input = next;
@@ -332,12 +358,14 @@ impl Generator {
     }
 
     fn material(&self, tasks: &andthen_application::workspace::tasks::Tasks) -> Selection {
-        self.source.clone().unwrap_or_else(|| {
-            tasks.temporary(
-                self.input.text.as_ref(),
-                andthen_application::content::Origin::Authored,
-            )
-        })
+        original(&self.sources, &self.input.text)
+            .cloned()
+            .unwrap_or_else(|| {
+                tasks.temporary(
+                    self.input.text.as_ref(),
+                    andthen_application::content::Origin::Authored,
+                )
+            })
     }
 
     fn copy_input(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -885,6 +913,12 @@ impl Render for Generator {
                 cx.listener(|view, _: &input::Copy, w, cx| view.copy_input(false, w, cx)),
             )
             .capture_action(cx.listener(|view, _: &input::Cut, w, cx| view.copy_input(true, w, cx)))
+            .capture_action(cx.listener(|view, _: &input::Paste, w, cx| {
+                if view.editor.focus_handle(cx).is_focused(w) {
+                    cx.stop_propagation();
+                    w.dispatch_action(Box::new(PastePlainText), cx);
+                }
+            }))
             .capture_action(cx.listener(move |view, enter: &input::Enter, w, cx| {
                 if enter.secondary {
                     cx.stop_propagation();
@@ -933,5 +967,34 @@ impl Render for Generator {
                     .child(div().h(px(1.)).bg(cx.theme().border))
                     .child(self.actions(cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::original;
+    use andthen_application::{content::Origin, workspace::tasks::Tasks};
+
+    #[test]
+    fn restoring_unchanged_text_restores_its_original_selection() {
+        let tasks = Tasks::default();
+        let input = tasks.temporary("测试", Origin::Clipboard);
+        let second = tasks.temporary("second", Origin::Clipboard);
+        let appended = tasks
+            .qr_insert(Some(&input), "测试", 6..6, &second)
+            .unwrap();
+        let replaced = tasks
+            .qr_insert(Some(&appended), "测试second", 0..12, &second)
+            .unwrap();
+        let sources = [input.clone(), appended.clone(), replaced];
+        assert!(original(&sources, "测试a").is_none());
+        assert!(
+            original(&sources, "测试second")
+                .unwrap()
+                .same_instance(&appended)
+        );
+        assert!(original(&sources, "测试").unwrap().same_instance(&input));
+        assert!(original(&sources, "second").unwrap().same_instance(&second));
+        assert!(original(&[], "测试").is_none());
     }
 }

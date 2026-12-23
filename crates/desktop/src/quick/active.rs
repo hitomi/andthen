@@ -25,6 +25,7 @@ fn window_number(panel: &Panel) -> Option<i64> {
 #[derive(Clone, Copy)]
 pub(super) enum Content {
     Palette(i32),
+    Preview(u64),
     Progress,
     Toolbar(u64),
     Menu(u64),
@@ -34,7 +35,7 @@ pub(super) struct Surface {
     pub(super) id: u64,
     owner: Option<(AnyWindowHandle, WeakEntity<Quick>)>,
     expansion_anchor: Option<Rect>,
-    #[cfg(windows)]
+    pub(super) processing: Option<EntityId>,
     receiving: Option<Receiver>,
     pub(super) progress: Option<andthen_application::input::paste::Progress>,
     #[cfg(target_os = "macos")]
@@ -43,9 +44,15 @@ pub(super) struct Surface {
     pub(super) bounds: Rect,
     pub(super) panel: Option<Panel>,
 }
+impl Surface {
+    pub(super) fn preview_for(&self, owner: u64) -> bool {
+        matches!(self.content, Content::Preview(id) if id == owner)
+    }
+}
 #[derive(Default)]
 pub(super) struct Windows {
     pub(super) palette: Option<Surface>,
+    pub(super) preview: Option<Surface>,
     pub(super) progress: Option<Surface>,
     toolbar: Option<Surface>,
     menu: Option<Surface>,
@@ -59,6 +66,7 @@ impl Windows {
             &self.menu,
             &self.hint,
             &self.palette,
+            &self.preview,
             &self.progress,
         ]
         .into_iter()
@@ -69,6 +77,7 @@ impl Windows {
         match c {
             Content::Toolbar(_) => &mut self.toolbar,
             Content::Palette(_) => &mut self.palette,
+            Content::Preview(_) => &mut self.preview,
             Content::Progress => &mut self.progress,
             Content::Menu(_) => &mut self.menu,
             Content::Hint(_) => &mut self.hint,
@@ -78,8 +87,14 @@ impl Windows {
 
 pub(super) fn hide(window: Option<Surface>) {
     if let Some(s) = window {
+        if matches!(s.content, Content::Palette(_)) {
+            close_preview(s.id);
+        }
         overlay::close(s.id);
     }
+}
+pub(super) fn close_preview(owner: u64) {
+    hide(LIVE.with_borrow_mut(|m| m.preview.take_if(|s| s.preview_for(owner))));
 }
 pub(crate) fn cancel_hint() {
     hide(LIVE.with_borrow_mut(|m| m.hint.take()));
@@ -92,53 +107,64 @@ pub(super) fn close_menu() -> bool {
 }
 // The results window takes focus before its first frame can acknowledge
 // the transfer. Only this request can keep its source alive during that gap.
-#[cfg(any(windows, test))]
 struct Receiver {
     window: isize,
     request: std::rc::Weak<()>,
 }
 
-#[cfg(any(windows, test))]
 impl Receiver {
     fn focused(&self, foreground: isize) -> bool {
         foreground != 0 && self.window == foreground && self.request.upgrade().is_some()
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn receiving(
-    source: &WeakEntity<crate::operations::Panel>,
-    request: &std::rc::Rc<()>,
-    destination: &Window,
-    cx: &App,
-) {
-    let Some(window) = platform::hwnd(destination) else {
-        return;
-    };
-    LIVE.with_borrow_mut(|m| {
-        if let Some(toolbar) = m.toolbar.as_mut()
-            && toolbar.expansion_anchor.is_some()
-            && let Some((_, owner)) = &toolbar.owner
-            && let Some(owner) = owner.upgrade()
-            && let Some(panel) = &owner.read(cx).processing
-            && panel.downgrade() == *source
-        {
-            toolbar.receiving = Some(Receiver {
-                window: window as isize,
-                request: std::rc::Rc::downgrade(request),
-            });
-        }
-    });
+pub(crate) fn processing(token: u64, source: EntityId) -> bool {
+    LIVE.with_borrow(|m| m.find(token).is_some_and(|s| s.processing == Some(source)))
 }
 
-#[cfg(windows)]
+pub(crate) fn processing_toolbar(token: u64) -> bool {
+    LIVE.with_borrow(|m| {
+        m.toolbar
+            .as_ref()
+            .is_some_and(|s| s.id == token && s.processing.is_some())
+    })
+}
+
+pub(crate) fn receiving(
+    token: u64,
+    source: EntityId,
+    request: &std::rc::Rc<()>,
+    destination: &Window,
+) -> bool {
+    #[cfg(windows)]
+    let window = platform::hwnd(destination).map(|hwnd| hwnd as isize);
+    #[cfg(target_os = "macos")]
+    let window = platform::input_window_number(destination);
+    let Some(window) = window.filter(|n| *n != 0) else {
+        return false;
+    };
+    LIVE.with_borrow_mut(|m| {
+        let Some(toolbar) = m.toolbar.as_mut() else {
+            return false;
+        };
+        if toolbar.id != token || toolbar.processing != Some(source) {
+            return false;
+        }
+        toolbar.receiving = Some(Receiver {
+            window,
+            request: std::rc::Rc::downgrade(request),
+        });
+        true
+    })
+}
+
 pub(crate) fn processing_focus(foreground: isize) -> Option<u64> {
     LIVE.with_borrow(|m| {
         let toolbar = m.toolbar.as_ref()?;
         let Content::Toolbar(frame) = toolbar.content else {
             return None;
         };
-        toolbar.expansion_anchor?;
+        toolbar.processing?;
         if toolbar
             .receiving
             .as_ref()
@@ -169,7 +195,7 @@ pub(super) fn mount(content: Content, bounds: Rect, state: State) -> Option<u64>
             id,
             owner: None,
             expansion_anchor: None,
-            #[cfg(windows)]
+            processing: None,
             receiving: None,
             content,
             bounds,
@@ -213,6 +239,16 @@ pub(crate) fn probe_copy_window(group: bool) -> Option<(u64, AnyWindowHandle)> {
 }
 
 #[cfg(feature = "operation-probe")]
+pub(crate) fn probe_preview(cx: &App) -> Option<(AnyWindowHandle, Arc<Image>)> {
+    let (handle, view) = LIVE.with_borrow(|live| {
+        let preview = live.preview.as_ref()?;
+        preview.panel.as_ref()?.screen_id()?;
+        preview.owner.clone()
+    })?;
+    Some((handle, view.upgrade()?.read(cx).image.clone()?))
+}
+
+#[cfg(feature = "operation-probe")]
 pub(crate) fn operation_panel(
     window: AnyWindowHandle,
     cx: &App,
@@ -226,10 +262,12 @@ pub(crate) fn operation_panel(
             .1
             .upgrade()
     })?;
-    view.read(cx).processing.clone()
+    view.read(cx)
+        .processing
+        .as_ref()
+        .map(|(panel, _)| panel.clone())
 }
 
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy)]
 pub(super) struct Popup {
     anchor: Rect,
@@ -237,7 +275,6 @@ pub(super) struct Popup {
     ratio: f64,
 }
 
-#[cfg(any(windows, test))]
 impl Popup {
     pub(super) const PADDING: f32 = 12.;
     pub(super) const MAX_HEIGHT: f32 = 620. + 2. * Self::PADDING;
@@ -253,7 +290,7 @@ impl Popup {
     }
 
     fn frame(self, height: f32) -> Rect {
-        let width = f64::from(482. + 2. * Self::PADDING) * self.ratio;
+        let width = f64::from(crate::operations::CARD_WIDTH + 2. * Self::PADDING) * self.ratio;
         let height = f64::from(height.ceil()) * self.ratio;
         andthen_input_fit(
             Rect::new(
@@ -265,10 +302,7 @@ impl Popup {
             self.area,
         )
     }
-}
 
-#[cfg(windows)]
-impl Popup {
     fn new(panel: &Panel, anchor: Rect) -> Option<Self> {
         Some(Self {
             anchor,
@@ -286,57 +320,62 @@ impl Popup {
     }
 
     pub(super) fn fit(self, token: u64, card_height: f32, cx: &mut App) {
-        let Some(panel) = LIVE.with_borrow(|m| m.find(token)?.panel.clone()) else {
+        let Some((panel, owner)) = LIVE.with_borrow(|m| {
+            let surface = m.find(token)?;
+            Some((surface.panel.clone()?, surface.processing?))
+        }) else {
             return;
         };
         let frame = self.measured_frame(card_height);
         if frame == panel.frame() {
             return;
         }
-        cx.defer(move |_| {
-            if LIVE.with_borrow(|m| m.find(token)?.expansion_anchor) == Some(self.anchor) {
+        // AppKit can synchronously call GPUI's resize handler from place().
+        // Run after the current borrow ends, like the initial panel placement.
+        cx.spawn(async move |_| {
+            if processing(token, owner) {
                 panel.place(frame);
             }
-        });
+        })
+        .detach();
     }
 }
 
-pub(super) fn expand(token: u64, expanded: bool, cx: &mut App) {
+pub(super) fn expand(token: u64, processing: Option<EntityId>, cx: &mut App) {
+    let expanded = processing.is_some();
     let anchor = expanded.then(mouse);
     LIVE.with_borrow_mut(|m| {
         if let Some(content) = m.find(token).map(|s| s.content)
             && let Some(s) = m.slot(content)
         {
-            #[cfg(windows)]
-            if !expanded {
-                s.receiving = None;
-            }
+            s.processing = processing;
+            s.receiving = None;
             s.expansion_anchor = anchor;
         }
     });
     cx.spawn(async move |_| {
-        let Some((panel, bounds, key)) = LIVE.with_borrow(|m| {
+        let Some((panel, bounds, content)) = LIVE.with_borrow(|m| {
             let s = m.find(token)?;
-            (s.expansion_anchor == anchor).then_some((
-                s.panel.clone()?,
-                s.bounds,
-                matches!(s.content, Content::Palette(_)),
-            ))
+            (s.processing == processing).then_some((s.panel.clone()?, s.bounds, s.content))
         }) else {
             return;
         };
-        let frame = if let Some(_point) = anchor {
-            #[cfg(windows)]
-            let popup = Popup::new(&panel, _point).map(|layout| layout.frame(420.));
-            #[cfg(target_os = "macos")]
-            let popup = floating((560., 660.), bounds);
-            popup.unwrap_or(bounds)
-        } else {
-            bounds
-        };
+        let frame = anchor
+            .and_then(|point| Popup::new(&panel, point))
+            .map_or(bounds, |layout| layout.frame(420.));
+        let key = matches!(content, Content::Palette(_));
         panel.input_panel(key || expanded);
         panel.place(frame);
         panel.show(true, 1., false, key || expanded);
+        #[cfg(windows)]
+        if !expanded
+            && let Content::Toolbar(frame) = content
+            && let Some(number) = window_number(&panel)
+            && number != 0
+            && platform::pin_panel::foreground() as i64 == number
+        {
+            bubbles::resume_toolbar(frame, number);
+        }
     })
     .detach();
 }
@@ -362,7 +401,7 @@ pub(crate) fn ready(token: u64, w: &Window, cx: &mut App) -> bool {
     });
     // Frame changes may synchronously re-enter AppKit. Defer until GPUI has
     // released the window borrow, and verify ownership again before showing.
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Some((panel, bounds)) = LIVE.with_borrow(|m| {
             let s = m.find(token)?;
             Some((s.panel.clone()?, s.bounds))
@@ -370,10 +409,13 @@ pub(crate) fn ready(token: u64, w: &Window, cx: &mut App) -> bool {
             panel.place(bounds);
             let key = matches!(content, Content::Palette(_));
             panel.input_panel(key);
-            panel.show(true, 1., false, key);
+            panel.show(true, 1., matches!(content, Content::Preview(_)), key);
             if let Content::Palette(mode) = content {
                 if let Some(number) = window_number(&panel) {
                     palette::ready(token, number, mode);
+                    if let Some(view) = owner(token).and_then(|(_, view)| view.upgrade()) {
+                        cx.update(|cx| view.read(cx).sync_preview());
+                    }
                 } else {
                     palette::command(token, "close", "", "");
                 }
@@ -392,6 +434,7 @@ pub(crate) fn closed(token: u64) {
     if let Some(content @ (Content::Palette(_) | Content::Progress)) =
         old.as_ref().map(|s| s.content)
     {
+        close_preview(token);
         close_menu();
         andthen_application::workspace::jobs::task(async move {
             use bubbles::surface;
@@ -580,6 +623,7 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
         return;
     };
     let frame = match content {
+        Content::Preview(_) => return,
         Content::Hint(generation) => {
             if op == "peek" {
                 cancel_hint();

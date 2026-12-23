@@ -4,7 +4,10 @@
 mod field;
 use super::{PASTE_APP, composer, popup::native};
 use crate::panels::PasteOwner as Owner;
-use andthen_application::input::bubbles::surface::{Editor, LocalEditor};
+use andthen_application::{
+    content::Selection,
+    input::bubbles::surface::{Editor, LocalEditor},
+};
 use gpui::{App, Window, WindowId};
 use objc2::{MainThreadMarker, rc::Weak};
 use objc2_app_kit::{NSApplication, NSRunningApplication, NSWindow};
@@ -142,7 +145,7 @@ impl LocalEditor for Lease {
             && with_app(|cx| owner.capture(composer::target(window.windowNumber()), cx))
                 == Some(token)
     }
-    fn insert(&self, text: &str, gate: &dyn Fn() -> bool) -> bool {
+    fn insert(&self, input: &Selection, gate: &dyn Fn() -> bool) -> bool {
         if !self.current() {
             return false;
         }
@@ -169,7 +172,7 @@ impl LocalEditor for Lease {
                 || capture(cx) != Some(token)
                 || !gate()
                 || !active()
-                || !owner.insert(token, text, cx)
+                || !owner.insert(token, input, cx)
             {
                 return None;
             }

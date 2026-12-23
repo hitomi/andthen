@@ -114,7 +114,7 @@ impl Bound {
     fn run(self: &Rc<Self>, item: &Item, w: &mut Window, cx: &mut App) -> bool {
         use andthen_application::input::output::Receipt;
         use gpui_component::{WindowExt, notification::Notification};
-        if item.op == "run" {
+        if item.op == "run" && !item.script {
             self.process(Some(item.value.clone()), cx);
             return true;
         }
@@ -141,17 +141,26 @@ impl Bound {
                 .detach();
                 return true;
             }
-            QuickEffect::Opening(mounted) => {
+            QuickEffect::Opening(opening) => {
                 let source = Rc::downgrade(self);
                 let id = item.id.clone();
-                cx.spawn(async move |_| {
-                    let accepted = mounted.recv().await.is_ok();
-                    if let Some(current) = source.upgrade() {
-                        if accepted && current.command.current() {
-                            send(current.owner, "finishPreview", &id, "");
-                        } else {
-                            current.consumed.set(false);
-                        }
+                cx.defer(|_| {
+                    active::close_menu();
+                });
+                cx.spawn(async move |cx| {
+                    let accepted = opening.await;
+                    let Some(current) = source.upgrade() else {
+                        return;
+                    };
+                    if !current.command.current() {
+                        current.consumed.set(false);
+                    } else if let Err(error) = accepted {
+                        current.consumed.set(false);
+                        cx.update(|cx| {
+                            crate::feedback::show(crate::operations::error_message(error), cx)
+                        });
+                    } else {
+                        send(current.owner, "finishPreview", &id, "");
                     }
                 })
                 .detach();
@@ -228,15 +237,64 @@ impl Bound {
                     false
                 }
             }
-            QuickEffect::Qr(input) => {
-                let Some(opening) = crate::qr::receive(input, cx) else {
+            QuickEffect::CopyPaths(read) => {
+                use andthen_application::{input::output::Write, workspace::DesktopWorkspace};
+                let Some((window, _)) = active::owner(self.owner) else {
                     self.consumed.set(false);
                     return true;
                 };
                 let source = Rc::downgrade(self);
                 let id = item.id.clone();
-                cx.spawn(async move |_| {
-                    let accepted = opening.accepted().await;
+                let intent = crate::platform::copy_intent();
+                cx.spawn(async move |cx| {
+                    let input = cx.background_executor().spawn(async move { read() }).await;
+                    let current = || source.upgrade().filter(|c| c.command.current());
+                    let receipt = match (input, DesktopWorkspace::application()) {
+                        (Ok(input), Some(app)) if current().is_some() => {
+                            app.copy_selected_text(&input, |text| {
+                                if current().is_none() {
+                                    return Write::Failed;
+                                }
+                                window
+                                    .update(cx, |_, w, _| {
+                                        crate::platform::publish_output_checked(w, text, intent)
+                                    })
+                                    .unwrap_or(Write::Failed)
+                            })
+                            .await
+                        }
+                        _ => Receipt::Failed,
+                    };
+                    let Some(owner) = current() else { return };
+                    let wrote = matches!(receipt, Receipt::Recording(_) | Receipt::Copied);
+                    let _ = window.update(cx, |_, w, cx| {
+                        crate::platform::show_copy(Some(receipt), w, cx)
+                    });
+                    if wrote {
+                        send(owner.owner, "finishPreview", &id, "");
+                    } else {
+                        owner.consumed.set(false);
+                    }
+                })
+                .detach();
+                return true;
+            }
+            QuickEffect::Qr(read) => {
+                let source = Rc::downgrade(self);
+                let id = item.id.clone();
+                cx.spawn(async move |cx| {
+                    let input = cx.background_executor().spawn(async move { read() }).await;
+                    let Some(current) = source.upgrade().filter(|c| c.command.current()) else {
+                        return;
+                    };
+                    let opening = input
+                        .ok()
+                        .and_then(|input| cx.update(|cx| crate::qr::receive(input, cx)));
+                    drop(current);
+                    let accepted = match opening {
+                        Some(opening) => opening.accepted().await,
+                        None => false,
+                    };
                     if let Some(current) = source.upgrade() {
                         if accepted && current.command.current() {
                             send(current.owner, "finishPreview", &id, "");
@@ -252,8 +310,8 @@ impl Bound {
                 let source = Rc::downgrade(self);
                 let id = item.id.clone();
                 cx.spawn(async move |cx| {
-                    let saved = ack.receipt().await.is_ok();
-                    if saved {
+                    let saved = ack.receipt().await;
+                    if saved.is_ok() {
                         cx.update(|cx| {
                             crate::feedback::show(
                                 tr("已保存为笔记。", "Saved as a note.").to_string(),
@@ -265,20 +323,13 @@ impl Bound {
                         if !current.command.current() {
                             return;
                         }
-                        if saved {
-                            send(current.owner, "finishPreview", &id, "")
-                        } else {
+                        if let Err(error) = saved {
                             current.consumed.set(false);
                             cx.update(|cx| {
-                                crate::feedback::show(
-                                    tr(
-                                        "未能保存笔记。可在此重试。",
-                                        "Couldn’t save the note. Retry here.",
-                                    )
-                                    .into(),
-                                    cx,
-                                )
+                                crate::feedback::show(error.message(crate::english()), cx)
                             });
+                        } else {
+                            send(current.owner, "finishPreview", &id, "")
                         }
                     }
                 })
@@ -325,6 +376,7 @@ struct Item {
     id: String,
     value: String,
     checked: bool,
+    disabled: bool,
     options: Vec<Item>,
     script: bool,
     image: bool,
@@ -345,6 +397,9 @@ impl Item {
         }
     }
     fn execute(&self, t: u64, w: &mut Window, cx: &mut App) {
+        if self.disabled {
+            return;
+        }
         if self.options.is_empty() {
             if let Some(target) = &self.target {
                 let Some(current) = target.upgrade() else {
@@ -364,10 +419,12 @@ impl Item {
             .id(("choice", i))
             .h(px(32.))
             .px(px(8.))
-            .cursor_pointer()
+            .when(!self.disabled, |d| {
+                d.cursor_pointer().hover(|d| d.bg(cx.theme().accent))
+            })
+            .when(self.disabled, |d| d.text_color(cx.theme().muted_foreground))
             .rounded(px(8.))
             .when(self.op == "clear", |d| d.text_color(cx.theme().danger))
-            .hover(|d| d.bg(cx.theme().accent))
             .child(Icon::new(self.icon()).size(px(15.)))
             .child(div().flex_1().truncate().child(self.title.clone()))
             .when(!self.options.is_empty(), |d| {
@@ -441,10 +498,15 @@ fn option(c: &Choice, i: usize, id: &str) -> Item {
         .choices
         .iter()
         .enumerate()
-        .map(|(n, c)| {
-            let mut e = Item::new("run", &c.label, id);
+        .map(|(n, choice)| {
+            let mut e = Item::new("run", &choice.label, id);
             e.value = format!("{i}:{n}");
-            e.checked = c.selected;
+            e.script = c.script;
+            e.checked = choice.selected;
+            if let Some(why) = choice.unavailable {
+                e.disabled = true;
+                e.title = format!("{} · {}", choice.label, crate::operations::reason(why));
+            }
             e
         })
         .collect();
@@ -515,10 +577,17 @@ impl Quick {
         let token = self.token;
         let id = preview.id.clone();
         let shortcut = value.map(|value| (owner.command.menu(), Some(value)));
+        let focus = w.focused(cx);
         let panel = cx.new(|cx| {
-            let mut p = Panel::new(app.tasks.clone(), w, cx);
+            let mut p = Panel::new(
+                app.tasks.clone(),
+                w,
+                cx,
+                crate::operations::Host::Popup { token },
+            );
+            let panel_id = cx.entity_id();
             p.on_transferred(move || {
-                if ClipboardFrame::is_current(frame) {
+                if active::processing(token, panel_id) && ClipboardFrame::is_current(frame) {
                     send(token, "finishPreview", &id, "");
                 }
             });
@@ -531,16 +600,18 @@ impl Quick {
             );
             p
         });
-        cx.subscribe_in(&panel, w, |this, panel, _: &Closed, _, cx| {
-            if this.processing.as_ref() == Some(panel) {
-                this.processing = None;
-                active::expand(this.token, false, cx);
-                cx.notify();
+        cx.subscribe_in(&panel, w, |this, panel, _: &Closed, w, cx| {
+            if this
+                .processing
+                .as_ref()
+                .is_some_and(|(current, _)| current == panel)
+            {
+                this.close_processing(w, cx);
             }
         })
         .detach();
-        self.processing = Some(panel);
-        active::expand(token, true, cx);
+        active::expand(token, Some(panel.entity_id()), cx);
+        self.processing = Some((panel, focus));
         cx.notify();
     }
 

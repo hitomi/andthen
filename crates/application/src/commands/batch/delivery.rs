@@ -76,7 +76,7 @@ pub(super) fn follow(
         (None, None)
     } else {
         let (script, selected) = menu.selected(choice)?;
-        selected.resolve(&app, script, &content)?;
+        selected.resolve(&app, script, &content).ok()?;
         let arguments = selected.overrides;
         if script {
             let request = pad::Request {

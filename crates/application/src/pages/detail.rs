@@ -255,7 +255,10 @@ impl Library {
                 if !std::ptr::eq(self, app.library.as_ref()) {
                     return None;
                 }
-                app.images(false).try_borrow().ok()?.inspection(&card)
+                app.images(false)
+                    .try_borrow()
+                    .ok()?
+                    .inspection(&card, self.copy_id(&card))
             })
         } else {
             None

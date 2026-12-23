@@ -46,8 +46,10 @@ const DELETED: u8 = 2;
 pub(crate) struct Content {
     issuer: Authority,
     pub(crate) imports: sources::imports::Imports,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "operation-probe"))]
     pub(crate) fail_notes: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_readback: Arc<std::sync::atomic::AtomicBool>,
     // This counts active ordinary handlers and actual material lent to them,
     // never uncommitted results owned by the user or a pending save.
     handlers: Arc<AtomicUsize>,
@@ -56,10 +58,14 @@ pub(crate) struct Content {
     versions: Arc<Mutex<Versions>>,
 }
 
+// A version can be shared by distinct clipboard events. A deletion may
+// revoke one member while leaving the same bytes available through another.
+type VersionKey = (ContentRef, Option<(Uuid, usize)>);
+
 #[derive(Default)]
 struct Versions {
     // These keys never keep any material, occurrence or OCR result alive.
-    issued: HashMap<ContentRef, Weak<AtomicU8>>,
+    issued: HashMap<VersionKey, Weak<AtomicU8>>,
     // Zero means the last transaction has returned but its outcome has not
     // yet been checked. New reads stay blocked through reconciliation.
     holds: HashMap<Uuid, usize>,
@@ -222,6 +228,9 @@ impl Tasks {
 
     pub fn open_results(&self, results: &Results) -> Result<View, Error> {
         self.check_open()?;
+        if results.items().iter().any(Selected::deleted) {
+            return Err(Error::Deleted);
+        }
         if !results
             .items()
             .iter()
@@ -294,9 +303,9 @@ impl Content {
     pub(crate) fn preview_item(
         &self,
         item: Selected,
-        grant: &andthen_core::content::RecognitionGrant,
+        grant: &andthen_core::content::UseGrant,
     ) -> Result<Selected, Error> {
-        Ok(self.issuer.restrict_recognition(item, grant)?)
+        Ok(self.issuer.restrict_uses(item, grant)?)
     }
 
     pub(crate) fn owns(&self, input: &Selection) -> bool {
@@ -390,22 +399,35 @@ impl Content {
 
     /// Reserve a version before any storage read. A concurrent deletion can
     /// now suspend a reader even if that reader has not finished decoding.
-    fn version_state(&self, reference: ContentRef) -> Result<Arc<AtomicU8>, Error> {
+    fn version_state(&self, key: VersionKey) -> Result<Arc<AtomicU8>, Error> {
+        let reference = key.0;
         let mut versions = self.versions.lock().map_err(|_| Error::Retired)?;
         if versions.holds.contains_key(&reference.id())
             || versions.deleted.contains(&reference.id())
         {
             return Err(Error::Stale);
         }
-        if let Some(state) = versions.issued.get(&reference).and_then(Weak::upgrade) {
+        if let Some(state) = versions.issued.get(&key).and_then(Weak::upgrade) {
             return Ok(state);
         }
         if versions.issued.len() == versions.issued.capacity() {
             versions.issued.retain(|_, v| v.strong_count() != 0);
         }
         let state = Arc::new(AtomicU8::new(AVAILABLE));
-        versions.issued.insert(reference, Arc::downgrade(&state));
+        versions.issued.insert(key, Arc::downgrade(&state));
         Ok(state)
+    }
+
+    /// Synchronous commands already hold the displayed value. Reuse its
+    /// deletion state without reloading the material or probing its files.
+    pub(crate) fn member_available(
+        &self,
+        reference: ContentRef,
+        event: Uuid,
+        index: usize,
+    ) -> bool {
+        self.version_state((reference, Some((event, index))))
+            .is_ok_and(|state| state.load(Ordering::Acquire) == AVAILABLE)
     }
 
     pub(crate) fn suspend_records(&self, ids: &[Uuid]) -> Result<(), Error> {
@@ -413,7 +435,7 @@ impl Content {
         for &id in ids {
             *versions.holds.entry(id).or_default() += 1;
         }
-        for (reference, handle) in &versions.issued {
+        for ((reference, _), handle) in &versions.issued {
             if versions.holds.contains_key(&reference.id())
                 && let Some(state) = handle.upgrade()
             {
@@ -442,7 +464,7 @@ impl Content {
     }
 
     /// Called on the Tasks owner thread. No lock crosses a storage read.
-    /// Test exact version existence, not currentness or OCR freshness. A
+    /// Check exact event membership or version existence, not currentness. A
     /// rolled back delete must preserve a previously frozen version.
     pub(crate) fn reconcile_records(&self, live: &Live) -> Result<(), Error> {
         let (ids, refs) = {
@@ -458,7 +480,7 @@ impl Content {
             let refs = versions
                 .issued
                 .keys()
-                .filter(|r| ids.contains(&r.id()))
+                .filter(|(r, _)| ids.contains(&r.id()))
                 .copied()
                 .collect::<Vec<_>>();
             (ids, refs)
@@ -471,19 +493,23 @@ impl Content {
                 }
             }
             let mut missing = HashSet::new();
-            for &reference in &refs {
-                if deleted.contains(&reference.id()) || db.read_revision(reference)?.is_none() {
-                    missing.insert(reference);
+            for &key @ (reference, member) in &refs {
+                let exists = match member {
+                    Some((event, index)) => db.member(reference, event, index)?.is_some(),
+                    None => db.read_revision(reference)?.is_some(),
+                };
+                if !exists {
+                    missing.insert(key);
                 }
             }
             Ok((deleted, missing))
         })?;
         let mut versions = self.versions.lock().map_err(|_| Error::Retired)?;
-        for reference in refs {
-            if versions.holds.get(&reference.id()) == Some(&0)
-                && let Some(state) = versions.issued.get(&reference).and_then(Weak::upgrade)
+        for key in refs {
+            if versions.holds.get(&key.0.id()) == Some(&0)
+                && let Some(state) = versions.issued.get(&key).and_then(Weak::upgrade)
             {
-                let next = if missing.contains(&reference) {
+                let next = if missing.contains(&key) {
                     DELETED
                 } else {
                     AVAILABLE
@@ -514,7 +540,7 @@ impl Content {
         if item.retention() != Retention::Library || item.issued() {
             return Err(Error::Denied);
         }
-        let state = self.version_state(item.reference())?;
+        let state = self.version_state((item.reference(), item.event().zip(item.member())))?;
         Ok(Selection::from(self.issue_version(item, state)?))
     }
 
@@ -525,11 +551,16 @@ impl Content {
         event: Option<Uuid>,
         member: Option<usize>,
     ) -> Result<Selected, Error> {
-        let state = self.version_state(reference)?;
+        let state =
+            self.version_state((reference, event.map(|id| (id, member.unwrap_or_default()))))?;
         let item = sources::stored(live, reference, event, member)?;
         self.issue_version(item, state)
     }
     pub(crate) fn stored(&self, live: &Live, refs: &[ContentRef]) -> Result<Results, Error> {
+        #[cfg(test)]
+        if self.fail_readback.load(Ordering::Acquire) {
+            return Err(Error::Storage(-10));
+        }
         if refs.is_empty() {
             return Ok(Results::default());
         }

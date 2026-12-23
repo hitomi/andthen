@@ -23,7 +23,7 @@ use crate::{
 use andthen_core::Rect;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     rc::{Rc, Weak},
     sync::Arc,
@@ -34,7 +34,6 @@ pub use still::Still;
 /// recognition. Updating the card after OCR may replace its display object.
 pub struct LibraryImage {
     subject: Arc<vision::Subject>,
-    event: Option<uuid::Uuid>,
     grant: andthen_core::content::RecognitionGrant,
 }
 
@@ -43,19 +42,12 @@ impl LibraryImage {
         let app = DesktopWorkspace::application()?;
         Some(Self {
             subject: Arc::new(vision::Subject::selected(id)?),
-            event: app.library.copy_id(app.library.active_card()?.as_ref()),
             grant: app.tasks.recognition_grant(),
         })
     }
 
     pub fn current(&self) -> bool {
-        self.grant.valid()
-            && self.subject.current()
-            && DesktopWorkspace::library().is_some_and(|library| {
-                library
-                    .active_card()
-                    .is_some_and(|card| library.copy_id(&card) == self.event)
-            })
+        self.grant.valid() && self.subject.current()
     }
 
     pub fn recognize(
@@ -109,8 +101,8 @@ impl LibraryImage {
 
 pub struct Code {
     selection: Selection,
-    save: RefCell<Option<crate::notes::Save>>,
-    pinning: Cell<bool>,
+    saves: RefCell<HashMap<Option<Range<usize>>, crate::notes::Save>>,
+    pinning: RefCell<HashSet<Option<Range<usize>>>>,
     pub text: Arc<str>,
     pub bounds: Option<Rect>,
     pub link: bool,
@@ -126,23 +118,24 @@ impl Code {
         .flatten();
         Self {
             selection,
-            save: RefCell::default(),
-            pinning: Cell::new(false),
+            saves: RefCell::default(),
+            pinning: RefCell::default(),
             text: text.into(),
             bounds: visible,
             link,
         }
     }
-    fn save_note(&self, owner: &Application) -> Delivery {
-        // Keep the original observer while this observation is visible.
-        // A second click after a failed publish must use its existing key.
-        let previous = self.save.borrow().clone();
-        match crate::notes::Save::submit(owner, previous.as_ref(), || Ok(self.selection.clone())) {
+    fn save_note(&self, owner: &Application, selection: Selection) -> Delivery {
+        // This observation is immutable. Returning to its original byte range
+        // must retry the same publication even after saving a different range.
+        let range = selection.single().and_then(|item| item.range());
+        let previous = self.saves.borrow().get(&range).cloned();
+        match crate::notes::Save::submit(owner, previous.as_ref(), || Ok(selection)) {
             Ok(save) => {
                 if previous.is_some_and(|prior| prior.same_observer(&save)) {
                     return Delivery::Ignore;
                 }
-                self.save.replace(Some(save.clone()));
+                self.saves.borrow_mut().insert(range, save.clone());
                 Delivery::Saving(save)
             }
             Err(Error::Duplicate) => Delivery::Ignore,
@@ -206,6 +199,7 @@ pub struct Frame {
 #[derive(Default)]
 struct Readout {
     owner: Weak<Application>,
+    grant: Option<andthen_core::content::UseGrant>,
     ticket: u64,
     attempt: u32,
     frame: Rc<Frame>,
@@ -222,6 +216,12 @@ pub fn frame(token: u64) -> Option<Rc<Frame>> {
 }
 
 impl Readout {
+    fn authorized(&self) -> bool {
+        self.grant
+            .as_ref()
+            .is_none_or(|grant| grant.can_recognize())
+    }
+
     fn next(&mut self, qr: bool) -> u64 {
         self.pending.clear();
         self.ticket = self.ticket.wrapping_add(1).max(1);
@@ -234,7 +234,11 @@ impl Readout {
         self.ticket
     }
     fn retry(&mut self, id: &str) -> Option<(u64, u32)> {
-        if self.frame.id != id || !self.frame.qr || self.frame.busy || !self.frame.codes.is_empty()
+        if !self.authorized()
+            || self.frame.id != id
+            || !self.frame.qr
+            || self.frame.busy
+            || !self.frame.codes.is_empty()
         {
             return None;
         }
@@ -243,6 +247,7 @@ impl Readout {
     }
     fn add(&mut self, ticket: u64, text: &str, bounds: Rect, link: bool) {
         if self.frame.busy
+            && self.authorized()
             && self.ticket == ticket
             && !text.is_empty()
             && (self.frame.qr || self.pending.is_empty())
@@ -250,9 +255,18 @@ impl Readout {
             let Some(owner) = self.owner.upgrade() else {
                 return;
             };
-            let selection = owner
+            let mut selection = owner
                 .tasks
                 .temporary(text, crate::content::Origin::Operation);
+            if let Some(grant) = &self.grant {
+                let Some(item) = selection.single() else {
+                    return;
+                };
+                let Ok(item) = owner.tasks.content.preview_item(item.clone(), grant) else {
+                    return;
+                };
+                selection = item.into();
+            }
             self.pending
                 .push(Code::new(text, selection, bounds, self.frame.qr && link))
         }
@@ -265,7 +279,7 @@ impl Readout {
         copied: bool,
         message: &str,
     ) -> bool {
-        if !self.frame.busy || self.ticket != ticket {
+        if !self.authorized() || !self.frame.busy || self.ticket != ticket {
             return false;
         }
         let menu = match self.pending.as_slice() {
@@ -372,7 +386,7 @@ impl Frame {
             let (script, choice) = self.menu.selected(value).ok_or(Failure::Stale)?;
             choice
                 .resolve(app, script, &selection)
-                .ok_or(Failure::Stale)?;
+                .map_err(|_| Failure::Stale)?;
             arguments = choice.overrides;
             if script {
                 let request = pad::Request {
@@ -443,6 +457,9 @@ pub fn perform(
     // popup may replace this one synchronously as the current command runs.
     let Some((frame, owner)) = ACTIVE.with_borrow(|all| {
         let slot = all.get(&token)?;
+        if !slot.authorized() {
+            return None;
+        }
         Some((slot.frame.clone(), slot.owner.upgrade()?))
     }) else {
         return Ignore;
@@ -489,70 +506,81 @@ pub fn perform(
         }
         _ => (),
     }
-    if matches!(op, "chooseAI" | "run" | "manage" | "process") {
-        let Some(selection) = frame.selected_input(id) else {
+    // Only the explicit original-text and original-URL commands address
+    // a whole observation. All other actions require the visible range.
+    if matches!(op, "copy" | "open") {
+        let Some(code) = frame.code(id) else {
             return Ignore;
         };
-        if op == "manage" {
-            return Manage;
+        if op == "open" {
+            return if code.link {
+                Open(code.text.clone())
+            } else {
+                Ignore
+            };
         }
-        if op == "process" {
-            return Process(selection);
+        if code
+            .selection
+            .single()
+            .is_some_and(|item| item.reference().version().is_some())
+        {
+            return CopyStored(code.selection.clone());
         }
-        let parent = Rc::downgrade(&frame);
-        let target = id.to_owned();
-        let current = move || {
-            parent.upgrade().is_some_and(|original| {
-                self::frame(token).is_some_and(|live| {
-                    Rc::ptr_eq(&live, &original) && live.selected_input(&target).is_some()
-                })
-            })
-        };
-        return frame
-            .follow(
-                &owner,
-                selection,
-                (op == "run").then_some(value),
-                anchor,
-                english,
-                current,
-            )
-            .map_or_else(Failed, Opening);
+        let done = owner.copy_readout(&code.selection, write).outcome();
+        if done == Outcome::Confirmed && !frame.qr {
+            frame.copied.set(true);
+        }
+        return Copy(done);
     }
-    let Some(code) = frame.code(id) else {
+    let Some(selection) = frame.selected_input(id) else {
         return Ignore;
     };
+    let index = frame.selected.get();
+    let code = &frame.codes[index];
     match op {
-        "copy" => {
-            if code
-                .selection
-                .single()
-                .is_some_and(|item| item.reference().version().is_some())
-            {
-                return CopyStored(code.selection.clone());
-            }
-            let done = owner.copy_readout(&code.selection, write).outcome();
-            if done == Outcome::Confirmed && !frame.qr {
-                frame.copied.set(true);
-            }
-            Copy(done)
+        "manage" => Manage,
+        "process" => Process(selection),
+        "chooseAI" | "run" => {
+            let parent = Rc::downgrade(&frame);
+            let target = id.to_owned();
+            let current = move || {
+                parent.upgrade().is_some_and(|original| {
+                    self::frame(token).is_some_and(|live| {
+                        Rc::ptr_eq(&live, &original) && live.selected_input(&target).is_some()
+                    })
+                })
+            };
+            frame
+                .follow(
+                    &owner,
+                    selection,
+                    (op == "run").then_some(value),
+                    anchor,
+                    english,
+                    current,
+                )
+                .map_or_else(Failed, Opening)
         }
-        "open" if code.link => Open(code.text.clone()),
+        "note" => code.save_note(&owner, selection),
         "pin" => {
-            if code.pinning.replace(true) {
+            let range = selection.single().and_then(|item| item.range());
+            if !code.pinning.borrow_mut().insert(range.clone()) {
                 return Ignore;
             }
             let (sender, receipt) = async_channel::bounded(1);
             let pending = Rc::downgrade(&frame);
-            let index = frame.selected.get();
+            let pending_range = range.clone();
             let accepted = owner
                 .tasks
-                .pin_at(code.selection.clone(), Some(anchor))
+                .pin_at(selection, Some(anchor))
                 .is_ok_and(|watch| {
                     crate::workspace::jobs::task(async move {
                         let mounted = watch.mounted().await.is_ok();
                         if let Some(frame) = pending.upgrade() {
-                            frame.codes[index].pinning.set(false);
+                            frame.codes[index]
+                                .pinning
+                                .borrow_mut()
+                                .remove(&pending_range);
                         }
                         let _ = sender.try_send(mounted);
                         Ok(())
@@ -561,22 +589,31 @@ pub fn perform(
             if accepted {
                 Pinning(receipt)
             } else {
-                code.pinning.set(false);
+                code.pinning.borrow_mut().remove(&range);
                 Failed(Failure::Platform)
             }
         }
-        "note" => code.save_note(&owner),
         _ => Ignore,
     }
 }
 
-pub fn begin(token: u64, qr: bool, automatic: bool, dismiss: fn(u64)) -> u64 {
+pub fn begin(
+    token: u64,
+    qr: bool,
+    automatic: bool,
+    still: Option<&Still>,
+    dismiss: fn(u64),
+) -> u64 {
     let Some(app) = DesktopWorkspace::application() else {
         return 0;
     };
+    if still.is_some_and(|image| !image.current()) {
+        return 0;
+    }
     ACTIVE.with_borrow_mut(|all| {
         let slot = all.entry(token).or_default();
         slot.owner = Rc::downgrade(&app);
+        slot.grant = still.and_then(Still::grant).cloned();
         slot.attempt = 0;
         slot.automatic = automatic && !qr;
         slot.dismiss = Some(dismiss);
@@ -757,7 +794,7 @@ mod tests {
         let queue = jobs::bind();
         let recognize = |token, read| {
             let target = Rc::new(LibraryImage::selected(id).unwrap());
-            let ticket = begin(token, false, false, |_| {});
+            let ticket = begin(token, false, false, None, |_| {});
             target.recognize(false, read, false, move |outcome| {
                 let Ok(Some(input)) = outcome else {
                     panic!("missing library OCR")
@@ -815,8 +852,8 @@ mod tests {
             .unwrap();
         let (script, choice) = cached.menu.selected(&ocr.to_string()).unwrap();
         assert!(!script);
-        assert!(choice.resolve(&app, script, &input).is_some());
-        let independent = begin(124, false, false, |_| {});
+        assert!(choice.resolve(&app, script, &input).is_ok());
+        let independent = begin(124, false, false, None, |_| {});
         assert!(finish_ocr(124, independent, TEXT, ""));
         let separate = frame(124).unwrap();
         assert!(
@@ -829,7 +866,7 @@ mod tests {
         assert!(
             choice
                 .resolve(&app, script, &separate.codes[0].selection)
-                .is_none()
+                .is_err()
         );
         close(124);
         let value = input.single().unwrap().clone().fragment(3..6).unwrap();
@@ -869,7 +906,7 @@ mod tests {
     fn automatic_capture_claim_is_single_use_and_shutdown_revokes_native_readers() {
         let (_root, _desktop) = workspace();
         thread_local! {static CLOSED:Cell<u32>=const{Cell::new(0)};}
-        let launched = begin(112, false, true, |key| {
+        let launched = begin(112, false, true, None, |key| {
             assert!(frame(key).is_none());
             CLOSED.set(CLOSED.get() + 1);
         });
@@ -918,7 +955,7 @@ mod tests {
         let db = app.store().unwrap();
         let jobs = jobs::bind();
         let initial = db.revision();
-        let ticket = begin(121, false, true, |_| {});
+        let ticket = begin(121, false, true, None, |_| {});
         assert!(finish_ocr(121, ticket, "甲\0乙🌱", ""));
         let value = frame(121).unwrap();
         let fragment = value.copy_fragment(0, "甲␀乙🌱", 3..9).unwrap();
@@ -950,10 +987,10 @@ mod tests {
         assert_eq!(db.revision(), initial);
         let writes = Cell::new(0);
         let command = |action: &str| {
-            let id = if action == "capture" {
-                value.id.clone()
-            } else {
-                format!("{}/0", value.id)
+            let id = match action {
+                "capture" => value.id.clone(),
+                "note" => changed.clone(),
+                _ => format!("{}/0", value.id),
             };
             perform(121, action, &id, "", Rect::default(), true, |s| {
                 assert_eq!(s, "甲\0乙🌱");
@@ -994,7 +1031,7 @@ mod tests {
     fn no_copy_on_empty_observation_or_missing_qr_payload() {
         let (_root, _desktop) = workspace();
         for qr in [false, true] {
-            let ticket = begin(117, qr, true, |_| {});
+            let ticket = begin(117, qr, true, None, |_| {});
             if !qr {
                 ACTIVE.with_borrow_mut(|r| {
                     r.get_mut(&117)

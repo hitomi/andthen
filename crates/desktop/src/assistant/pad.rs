@@ -41,14 +41,16 @@ impl Snapshot {
         self.code = state.code;
         self.inline = state.inline;
         self.shortened = state.shortened;
-        self.retry = !state.unsaved
+        self.reread = state.reread;
+        self.retry = !state.reread
+            && !state.unsaved
             && !state.busy
             && state.output.is_none()
             && !self.issue.is_empty()
             && state.fields.is_empty();
         if let Some(output) = state.output {
             self.output = state.revision.clone();
-            self.actionable = !state.busy && !output.is_empty();
+            self.actionable = true;
             self.answer = output;
         }
         self.script_state = Some(state.revision);

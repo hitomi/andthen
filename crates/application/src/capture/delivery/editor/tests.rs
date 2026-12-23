@@ -102,7 +102,8 @@ fn services() -> Services {
         },
         copy: |_, intent, items| {
             assert!(intent.accepts(Some(crate::platform::Sequence(14))));
-            let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] = items else {
+            let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] = items.items
+            else {
                 panic!()
             };
             assert_eq!(data.as_slice(), masked());
@@ -623,7 +624,8 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
                 original().into(),
                 None,
                 move |_, frames| {
-                    let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = frames else {
+                    let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = frames.items
+                    else {
                         panic!()
                     };
                     assert_eq!(data.as_slice(), original());
@@ -922,7 +924,8 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
                 assert_eq!(job.reuses_frame(), retry);
                 let mut ports = services();
                 ports.copy = |_, _, items| {
-                    let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] = items
+                    let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] =
+                        items.items
                     else {
                         panic!()
                     };

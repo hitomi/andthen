@@ -356,7 +356,7 @@ const PRESENT_ERROR: i32 = -10_003;
 type CopyImage = fn(
     &crate::workspace::Application,
     CopyIntent,
-    &[crate::input::monitor::NativeSnapshot],
+    crate::input::output::ClipboardWrite<'_>,
 ) -> crate::input::output::Write;
 
 /// Each capability is invoked on the foreground except for the synchronous

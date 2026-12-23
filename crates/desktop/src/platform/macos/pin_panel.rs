@@ -169,12 +169,14 @@ impl Panel {
         // constrains the frame below the menu bar, shifting screen content.
         self.0.setStyleMask(NSWindowStyleMask::NonactivatingPanel);
     }
-    pub(crate) fn capture(&self, key: bool, shadow: bool, screen: bool) {
+    pub(crate) fn capture(&self, key: bool, screen: bool) {
         if screen {
             self.borderless();
         }
         self.input_panel(key);
-        self.0.setHasShadow(shadow);
+        // These transparent canvases have no native chrome. In particular,
+        // AppKit must not outline the loupe's transparent bounding box.
+        self.0.setHasShadow(false);
         self.0
             .setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
         if screen {
@@ -186,6 +188,18 @@ impl Panel {
                     | Behavior::IgnoresCycle,
             );
         }
+    }
+    #[cfg(feature = "editor-probe")]
+    pub(crate) fn has_shadow(&self) -> bool {
+        self.0.hasShadow()
+    }
+    #[cfg(feature = "editor-probe")]
+    pub(crate) fn is_main(&self) -> bool {
+        self.0.isMainWindow()
+    }
+    #[cfg(feature = "editor-probe")]
+    pub(crate) fn is_key(&self) -> bool {
+        self.0.isKeyWindow()
     }
     pub(crate) fn precise(&self, r: Rect) {
         let frame = NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height));
@@ -231,6 +245,11 @@ impl Panel {
         let a = rect(self.0.screen()?.visibleFrame());
         Some(Rect::new(a.x + 6., a.y + 6., a.width - 12., a.height - 12.))
     }
+    // Both the screen work area and GPUI layout use AppKit points.
+    // The Retina backing scale is only needed for rasterization.
+    pub(crate) fn dpi_ratio(&self) -> f64 {
+        1.
+    }
     pub(crate) fn scale(&self) -> f64 {
         self.0.backingScaleFactor()
     }
@@ -254,11 +273,28 @@ impl Panel {
             self.0.setAlphaValue(opacity)
         }
         if visible {
+            // GPUI's popup class can become main even for a nonactivating
+            // NSPanel. The display needs keys, but the document should stay main.
+            let document = (editing
+                && !self.0.isKeyWindow()
+                && self.0.collectionBehavior().contains(Behavior::Stationary))
+            .then(|| {
+                objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new()?)
+                    .mainWindow()
+            })
+            .flatten()
+            .filter(|w| w.isVisible() && w.downcast_ref::<NSPanel>().is_none());
             if !self.0.isVisible() {
                 self.0.orderFrontRegardless()
             }
             if editing && !self.0.isKeyWindow() {
                 self.0.makeKeyWindow()
+            }
+            if let Some(document) = document
+                && self.0.isMainWindow()
+                && document.isVisible()
+            {
+                document.makeMainWindow();
             }
         } else if self.0.isVisible() {
             self.0.orderOut(None)

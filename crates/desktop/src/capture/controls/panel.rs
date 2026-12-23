@@ -195,6 +195,13 @@ impl Surface {
     fn editor(&self) -> bool {
         self.kind != Kind::Strip
     }
+    fn source_panel(&self, source: u64) -> Option<Panel> {
+        if let Some(popup) = self.popup.as_ref().filter(|p| p.id == source) {
+            popup.window.clone()
+        } else {
+            self.window.clone()
+        }
+    }
     fn new(scene: Lease, kind: Kind) -> Self {
         Self {
             transient: Default::default(),
@@ -228,6 +235,36 @@ fn root(token: u64) -> Option<u64> {
             .find_map(|(id, s)| s.popup.as_ref().filter(|p| p.id == token).map(|_| *id))
     })
 }
+
+// The strip and its popups receive their own moves. Only inspect the
+// underlying frame here; a toolbar event must never enter a canvas gesture.
+pub(in crate::capture) fn track_loupe(
+    source: u64,
+    position: gpui::Point<gpui::Pixels>,
+    w: &gpui::Window,
+) {
+    let Some(id) = root(source) else { return };
+    let Some((scene, panel)) = SURFACES.with_borrow(|m| {
+        let s = m
+            .get(&id)
+            .filter(|s| !s.editor() && s.shown && !s.suspended)?;
+        Some((s.scene.clone(), s.source_panel(source)?))
+    }) else {
+        return;
+    };
+    let Some(desktop) = stage::picker_id(&scene) else {
+        return;
+    };
+    let ratio = panel.dpi_ratio();
+    let x = f32::from(position.x) as f64 * ratio;
+    let y = f32::from(w.viewport_size().height - position.y) as f64 * ratio;
+    stage::picker::track(
+        desktop,
+        panel.screen_rect(Rect::new(x, y, 0., 0.)).origin(),
+        false,
+    );
+}
+
 pub(in crate::capture) fn picker_editor(
     id: u64,
 ) -> Option<(andthen_application::capture::scene::Lease, Panel)> {

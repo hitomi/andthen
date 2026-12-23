@@ -186,25 +186,13 @@ impl Driver {
             self.native.release(ticket);
             return;
         }
-        if !source.image
-            && source.items.len() == 1
-            && UI.get().is_some_and(|ui| (ui.pin_video)(&source.items))
-        {
-            self.native.release(ticket);
-            return;
-        }
-        if !source.image && source.text.is_none() {
+        let video = source.items.len() == 1 && UI.get().is_some_and(|ui| (ui.movie)(&source.items));
+        if !video && !source.image && source.text.is_none() {
             self.native.release(ticket);
             self.alert(6);
             return;
         }
-        let Some((_, grant)) = self
-            .state
-            .recognition
-            .borrow()
-            .clone()
-            .filter(|v| v.0 == ticket)
-        else {
+        let Some((_, grant)) = self.state.grants.borrow().clone().filter(|v| v.0 == ticket) else {
             self.native.release(ticket);
             self.alert(6);
             return;
@@ -220,7 +208,19 @@ impl Driver {
                     d.protect(ticket, &mut material).await?;
                 }
                 let input = app.preview_verified(material, grant).await.ok()?;
-                if !d.live(ticket) || d.board.generation() != Some(source.generation) {
+                // The file gets the same frozen identity, per-use rights and
+                // final sequence check as a picture or a text selection.
+                let input = if video {
+                    input
+                        .single()?
+                        .clone()
+                        .restrict(crate::content::Representation::Video)
+                        .ok()?
+                        .into()
+                } else {
+                    input
+                };
+                if d.board.generation() != Some(source.generation) || !d.live(ticket) {
                     return None;
                 }
                 app.pin_selection(input).ok()?.mounted().await.ok()

@@ -60,6 +60,7 @@ pub(crate) async fn snapshot_ui(point: Point, cx: &gpui::AsyncApp) -> Option<Dis
             let _: () = msg_send![&*config, setWidth: width];
             let _: () = msg_send![&*config, setHeight: height];
             let _: () = msg_send![&*config, setShowsCursor: true];
+            let _: () = msg_send![&*config, setIgnoreShadows: false];
             let _: () = msg_send![&*config, setDynamicRange: 0isize];
             let _: () = msg_send![
                 class!(SCScreenshotManager),

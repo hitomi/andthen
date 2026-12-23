@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(test)]
 use crate::images::publication::Render;
+#[cfg(test)]
 use crate::input::archive::{Content, Details};
 use crate::input::monitor::Recognition;
 
@@ -60,52 +61,38 @@ impl Library {
     #[cfg(test)]
     fn publish(&self, input: ClipboardContent) -> Result<Saved> {
         use crate::input::monitor::NativeSnapshot;
-        self.publish_snapshot(match input {
-            ClipboardContent::Text(text) => NativeSnapshot::plain(text),
-            ClipboardContent::Png(bytes) => NativeSnapshot::Image {
-                data: bytes.into(),
-                masks: None,
-                preview: |_| None,
+        self.publish_snapshot(
+            match input {
+                ClipboardContent::Text(text) => NativeSnapshot::plain(text),
+                ClipboardContent::Png(bytes) => NativeSnapshot::Image {
+                    data: bytes.into(),
+                    masks: None,
+                    preview: |_| None,
+                },
             },
-        })
+            Default::default(),
+            crate::workspace::tasks::WriteAccess::default().snapshot(),
+            Default::default(),
+        )
     }
 
     pub(super) fn publish_snapshot(
         &self,
         input: crate::input::monitor::NativeSnapshot,
+        origin: (Option<String>, Option<String>),
+        access: crate::workspace::tasks::WriteSnapshot,
+        uses: std::sync::Arc<[andthen_core::content::UseGrant]>,
     ) -> Result<Saved> {
-        use crate::input::monitor::NativeSnapshot;
-        let (bytes, masks) = match input {
-            NativeSnapshot::Text { text, .. } if !text.is_empty() => {
-                return Content {
-                    text: &text,
-                    ..Default::default()
-                }
-                .publish(&self.live)
-                .map(|id| Saved { id, scan: None })
-                .map_err(Into::into);
-            }
-            NativeSnapshot::Image { data, masks, .. } => (data, masks),
-            _ => return Err(Error::Invalid),
-        };
-        let (dimensions, thumbnail) = preview(&decode(&bytes)?)?;
-        let id = Content {
-            image: Some(&bytes),
-            masks: masks.as_deref(),
-            thumbnail: Some(&thumbnail),
-            details: Details {
-                dimensions: Some(dimensions),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-        .publish(&self.live)?;
-        Ok(Saved {
-            scan: crate::input::archive::pending_recognition(&self.live, &id)
+        let image = matches!(input, crate::input::monitor::NativeSnapshot::Image { .. });
+        let (id, event) = input.publish_explicit(&self.live, origin, access, uses.clone())?;
+        let scan = if image {
+            crate::input::archive::pending_recognition(&self.live, &id, event, uses)
                 .ok()
-                .flatten(),
-            id,
-        })
+                .flatten()
+        } else {
+            None
+        };
+        Ok(Saved { id, scan })
     }
 }
 
@@ -127,7 +114,7 @@ mod tests {
             .write(|db| {
                 db.edit_metadata(&published.id, |body| {
                     let mut doc: serde_json::Value = serde_json::from_slice(body).unwrap();
-                    assert_eq!(doc["imageID"], target.image);
+                    assert_eq!(doc["imageID"], target.digest);
                     assert_eq!(doc["version"], target.version);
                     doc["ocr"] = "已识别".into();
                     Ok(serde_json::to_vec(&doc).unwrap())

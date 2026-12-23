@@ -2,6 +2,7 @@
 //! retain an approved render by its input position, never by a caller-supplied
 //! digest, file path, original layer or database identifier.
 use super::*;
+use andthen_storage::content::TransformSource;
 use media::transform::{Allocation, Encoded, IMAGE_LIMIT, OUTPUT_LIMIT, Pool, TEXT_LIMIT};
 
 /// Read-only material with its original choice and declared role. The
@@ -94,10 +95,20 @@ impl ImageOperand {
     }
 
     pub fn transform(&self, transform: Transform) -> Result<Product, Error> {
+        self.derive(transform, TransformSource::Single(self.use_index))
+    }
+
+    /// Use when other operands determine this transform. The entire ordered
+    /// input contributes to the result, but only this image supplies pixels.
+    pub fn transform_with_inputs(&self, transform: Transform) -> Result<Product, Error> {
+        self.derive(transform, TransformSource::AllInputs(self.use_index))
+    }
+
+    fn derive(&self, transform: Transform, source: TransformSource) -> Result<Product, Error> {
         let derived = transform.render(&self.pool, &self.pixels, self.exclusions())?;
         Ok(Product::Image(SafeImage {
             pool: self.pool.clone(),
-            use_index: Some(self.use_index),
+            source: Some(source),
             encoded: derived.encoded,
             seal: derived.seal,
             _seal: derived._seal,
@@ -118,7 +129,7 @@ impl ImageOperand {
 /// A new composite and its verified protection travel as one value.
 pub struct SafeImage {
     pool: Arc<Pool>,
-    use_index: Option<usize>,
+    source: Option<TransformSource>,
     encoded: Encoded,
     seal: Option<Arc<[u8]>>,
     _seal: Option<Allocation>,
@@ -141,7 +152,7 @@ impl Context<'_> {
         })?;
         Ok(Product::Image(SafeImage {
             pool: pool.clone(),
-            use_index: None,
+            source: None,
             encoded,
             seal: None,
             _seal: None,
@@ -222,7 +233,7 @@ pub enum Product {
 
 pub(crate) enum PixelSource {
     Reuse(usize),
-    Transform(usize),
+    Transform(TransformSource),
     New,
 }
 pub(crate) enum Produced {
@@ -358,13 +369,14 @@ pub(crate) fn execute(
                 if !Arc::ptr_eq(&image.pool, &pool) {
                     return Err(Error::Stale);
                 }
-                let input = match image.use_index {
-                    Some(index) => {
-                        let source = operands.get(index).ok_or(Error::Invalid)?.image()?;
-                        if source.use_index != index {
+                let input = match image.source {
+                    Some(source) => {
+                        let index = source.pixel_use();
+                        let operand = operands.get(index).ok_or(Error::Invalid)?.image()?;
+                        if operand.use_index != index {
                             return Err(Error::Invalid);
                         }
-                        PixelSource::Transform(index)
+                        PixelSource::Transform(source)
                     }
                     None if generator.is_some() && image.seal.is_none() => PixelSource::New,
                     None => return Err(Error::Denied),

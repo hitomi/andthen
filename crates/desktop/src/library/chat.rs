@@ -33,6 +33,28 @@ pub(crate) fn reply_view(answer: &Entity<TextViewState>) -> TextView {
         .link(|_, _| None)
 }
 
+/// An empty selection means the entire answer. A selection without a
+/// source mapping must never silently expand to the entire answer.
+pub(crate) fn answer_range(
+    answer: &Entity<TextViewState>,
+    cx: &mut App,
+) -> Result<Option<std::ops::Range<usize>>, ()> {
+    let editor = answer.read(cx);
+    let range = editor.selected_source_range();
+    if range.is_none() && !editor.selected_text().is_empty() {
+        crate::feedback::show(
+            label(
+                "无法定位所选原文，请重新选择。",
+                "Select the original text again.",
+            )
+            .into(),
+            cx,
+        );
+        return Err(());
+    }
+    Ok(range)
+}
+
 /// A Markdown view's built-in Copy action bypasses the application writer.
 /// Capture it only in this reply subtree and require an exact source range.
 pub(crate) fn answer_view(
@@ -785,19 +807,9 @@ impl Chat {
                     let Some(app) = DesktopWorkspace::application() else {
                         return;
                     };
-                    let editor = text.read(cx);
-                    let range = editor.selected_source_range();
-                    if range.is_none() && !editor.selected_text().is_empty() {
-                        crate::feedback::show(
-                            label(
-                                "无法定位所选原文，请重新选择。",
-                                "Select the original text again.",
-                            )
-                            .into(),
-                            cx,
-                        );
+                    let Ok(range) = answer_range(&text, cx) else {
                         return;
-                    }
+                    };
                     let Some(input) = chat::selection(epoch, &id, &key, &displayed, range) else {
                         return;
                     };

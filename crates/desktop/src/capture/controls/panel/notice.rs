@@ -124,12 +124,9 @@ pub(in crate::capture::controls) fn hover(
         if s.scene.read().refreshing() {
             return;
         }
-        let panel = if source == id {
-            s.window.clone()
-        } else {
-            s.popup.as_ref().and_then(|p| p.window.clone())
+        let Some(panel) = s.source_panel(source) else {
+            return;
         };
-        let Some(panel) = panel else { return };
         let x = f32::from(window.mouse_position().x) as f64;
         let title = title.clone();
         let hovered = button.clone();

@@ -342,7 +342,7 @@ mod tests {
         };
         let receipt = jobs::runtime()
             .unwrap()
-            .block_on(checked.pin(head))
+            .block_on(checked.pin(head, None))
             .unwrap();
         assert!(matches!(receipt.snapshot().unwrap().state, State::Running));
         pump();

@@ -2,7 +2,10 @@
 //! another attempt. Neither destinations nor source text belong in this log.
 use super::*;
 use crate::live::Live;
-use andthen_core::{content::Selected, operation::Delivery};
+use andthen_core::{
+    content::Selected,
+    operation::{Delivery, UsePurpose},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -20,6 +23,11 @@ pub struct Pending {
     pub op: Delivery,
     pub materials: Vec<Material>,
     pub outcome: Outcome,
+    /// For a two-step paste, the outcome describes the insertion only.
+    pub clipboard_confirmed: bool,
+    /// A receipt can outlive the source grant. Never reconstruct that grant
+    /// by opening the durable version as an independent library selection.
+    pub requires_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +66,7 @@ impl Live {
             attempt,
             op,
             &Selection::from(source.clone()),
+            false,
         )? {
             Ok(())
         } else {
@@ -74,12 +83,32 @@ impl Live {
         attempt: u32,
         op: Delivery,
         selection: &Selection,
+        requires_mount: bool,
     ) -> Result<bool> {
         let sources = selection.items();
         if intent.is_nil() || attempt == 0 || sources.is_empty() || sources.len() > 4096 {
             return Err(INVALID_ARGUMENT);
         }
         self.check()?;
+        let purpose = UsePurpose::Deliver(op);
+        if !purpose.permitted(|p| selection.allows(p)) {
+            return Err(VOLUME_STALE);
+        }
+        // Scope the retry to what was authorized at admission. A live
+        // grant never goes to disk; the open-instance id only prevents a
+        // later connection from resubmitting the same effect.
+        let name = operation(op);
+        // A linked note, local editing layers or a decoder handoff also
+        // depend on a live gesture. Never reopen these as a plain pin.
+        let scoped = if requires_mount
+            || !purpose.permitted(|p| sources.iter().all(|s| !s.requires_grant(p)))
+        {
+            format!("{name}@{}", self.generation())
+        } else if sources.iter().any(|s| s.origin() == Origin::Import) {
+            format!("{name}@library")
+        } else {
+            name.to_owned()
+        };
         self.write(|db| db.0.transaction(||{
             let mut aliases=Vec::with_capacity(sources.len());
             for source in sources {
@@ -115,7 +144,7 @@ impl Live {
                 aliases.push((r,Some((publication,pos))));
             }
             let id=key(intent);
-            let args=[Text(&id),Integer(i64::from(item_index)),Text(operation(op)),Integer(i64::from(attempt))];
+            let args=[Text(&id),Integer(i64::from(item_index)),Text(&scoped),Integer(i64::from(attempt))];
             let sql=if attempt==1 {
                 c"INSERT INTO deliveries(intent,position,operation,attempt) VALUES(?,?,?,?) ON CONFLICT DO NOTHING"
             } else {
@@ -176,13 +205,62 @@ impl Live {
                     c"UPDATE delivery_steps SET outcome='confirmed'
                 WHERE intent=?1 AND position=?2 AND attempt=?3 AND step=0 AND outcome IS NULL
                 AND EXISTS(SELECT 1 FROM deliveries WHERE intent=?1 AND position=?2 AND attempt=?3
-                   AND operation='paste' AND outcome IS NULL AND acknowledged=0)",
-                    &args,
+                   AND operation IN ('paste','paste@library',?4) AND outcome IS NULL AND acknowledged=0)",
+                    &[args[0],args[1],args[2],Text(&format!("paste@{}", self.generation()))],
                 )?;
                 if db.0.changes() != 1 {
                     return Err(VOLUME_STALE);
                 }
                 db.0.run(c"INSERT INTO delivery_steps VALUES(?1,?2,?3,1,NULL)", &args)
+            })
+        })
+    }
+    /// The clipboard was published, but no paste was sent. The insertion
+    /// reservation may have rolled back or committed without a reply. Settle
+    /// both facts atomically without ever issuing another insertion permit.
+    pub fn finish_unsent_paste(&self, intent: Uuid, item_index: u32, attempt: u32) -> Result<()> {
+        self.check()?;
+        self.write(|db| {
+            db.0.transaction(|| {
+                let args = [
+                    Text(&key(intent)),
+                    Integer(i64::from(item_index)),
+                    Integer(i64::from(attempt)),
+                ];
+                db.0.run(
+                    c"UPDATE deliveries SET outcome='failed'
+                      WHERE intent=?1 AND position=?2 AND attempt=?3
+                        AND operation IN ('paste','paste@library',?4)
+                        AND (outcome IS NULL OR outcome='failed')",
+                    &[
+                        args[0],
+                        args[1],
+                        args[2],
+                        Text(&format!("paste@{}", self.generation())),
+                    ],
+                )?;
+                if db.0.changes() != 1 {
+                    return Err(VOLUME_STALE);
+                }
+                db.0.run(
+                    c"UPDATE delivery_steps SET outcome='confirmed'
+                      WHERE intent=?1 AND position=?2 AND attempt=?3 AND step=0
+                        AND (outcome IS NULL OR outcome='confirmed')",
+                    &args,
+                )?;
+                if db.0.changes() != 1 {
+                    return Err(VOLUME_STALE);
+                }
+                db.0.run(
+                    c"INSERT INTO delivery_steps VALUES(?1,?2,?3,1,'failed')
+                      ON CONFLICT DO UPDATE SET outcome='failed'
+                      WHERE outcome IS NULL OR outcome='failed'",
+                    &args,
+                )?;
+                if db.0.changes() != 1 {
+                    return Err(VOLUME_STALE);
+                }
+                Ok(())
             })
         })
     }
@@ -269,21 +347,38 @@ impl Catalog<'_> {
     }
     pub fn pending_deliveries(&self) -> Result<Vec<Pending>> {
         let mut pending = Vec::new();
-        self.0.query(c"SELECT intent,position,attempt,operation,outcome FROM deliveries
+        self.0.query(c"SELECT intent,position,attempt,operation,outcome,
+            EXISTS(SELECT 1 FROM delivery_steps s WHERE s.intent=d.intent AND s.position=d.position
+                   AND s.attempt=d.attempt AND s.step=0 AND s.outcome='confirmed')
+            FROM deliveries d
             WHERE acknowledged=0 AND (outcome IS NULL OR outcome IN ('unknown','failed'))
             ORDER BY intent,position", &[], |row| {
-                let op=match row.bytes(3)?{
-                    b"copy"=>Delivery::Copy,b"paste"=>Delivery::Paste,b"export"=>Delivery::Export,b"pin"=>Delivery::Pin,
-                    _=>return Err(INVALID_ARGUMENT),
+                let mut name = row.bytes(3)?.splitn(2, |byte| *byte == b'@');
+                let op = match name.next().ok_or(INVALID_ARGUMENT)? {
+                    b"copy" => Delivery::Copy,
+                    b"paste" => Delivery::Paste,
+                    b"export" => Delivery::Export,
+                    b"pin" => Delivery::Pin,
+                    _ => return Err(INVALID_ARGUMENT),
                 };
+                let scope = name.next();
+                let mut requires_source = match scope {
+                    None | Some(b"library") => false,
+                    Some(value) => { parse_uuid(value)?; true }
+                };
+                let unscoped = scope.is_none();
                 let intent=parse_uuid(row.bytes(0)?)?;
                 let mut materials=Vec::new();
                 let mut unresolved=false;
-                self.0.query(c"SELECT item,version,occurrence,member,role,representation,start,end,start IS NOT NULL,ordinal,source_position,ocr_revision FROM delivery_materials
+                self.0.query(c"SELECT item,version,occurrence,member,role,representation,start,end,start IS NOT NULL,ordinal,source_position,ocr_revision,
+                    EXISTS(SELECT 1 FROM content c WHERE c.item=delivery_materials.item AND c.origin='import') FROM delivery_materials
                     WHERE intent=? AND position=? ORDER BY ordinal",&[Text(&key(intent)),Integer(row.integer(1))], |material|{
                     if material.bytes(0)?.is_empty(){unresolved=true;return Ok(())}
                     if unresolved{return Ok(())}
                     if material.integer(9)!=materials.len() as i64{return Err(VOLUME_STALE)}
+                    // Unscoped imports predate durable evidence distinguishing
+                    // a live source from an independent library selection.
+                    requires_source |= unscoped && material.integer(12)!=0;
                     let event=material.bytes(2)?;
                     let event=if event.is_empty(){None}else{Some(parse_uuid(event)?)};
                     materials.push(Material{
@@ -298,7 +393,8 @@ impl Catalog<'_> {
                 if unresolved{return Ok(())}
                 if materials.is_empty(){return Err(VOLUME_STALE)}
                 pending.push(Pending{intent,item_index:u32::try_from(row.integer(1)).map_err(|_|INVALID_ARGUMENT)?,
-                    attempt:u32::try_from(row.integer(2)).map_err(|_|INVALID_ARGUMENT)?,op,materials,
+                    attempt:u32::try_from(row.integer(2)).map_err(|_|INVALID_ARGUMENT)?,op,materials,requires_source,
+                    clipboard_confirmed:op==Delivery::Paste && row.integer(5)!=0,
                     outcome:if row.bytes(4)?==b"failed"{Outcome::Failed}else{Outcome::Unknown}});
                 Ok(())
             })?;

@@ -31,6 +31,9 @@ pub struct Receipt {
     pub operation: Delivery,
     pub attempt: u32,
     pub outcome: Outcome,
+    /// A paste has already published the clipboard. Its outcome now refers
+    /// to the insertion, even if reserving that step failed.
+    pub clipboard_confirmed: bool,
     pub pending_record: bool,
 }
 
@@ -50,7 +53,9 @@ impl Progress {
         self.settled.values().copied().collect()
     }
     pub(crate) fn all_failed(&self) -> bool {
-        self.settled.values().all(|r| r.outcome == Outcome::Failed)
+        self.settled
+            .values()
+            .all(|r| !r.clipboard_confirmed && r.outcome == Outcome::Failed)
     }
     pub(crate) fn discard(&mut self, index: u32) -> bool {
         self.settled
@@ -69,13 +74,13 @@ pub(crate) struct Key {
 enum Source {
     Selected(Selection),
     Reference(Stored),
-    Released(Representation),
+    Released,
 }
 impl Source {
     fn resolve(&self, reader: &Reader) -> Result<Selection, Error> {
         match self {
             Self::Selected(s) => Ok(s.clone()),
-            Self::Released(_) => Err(Error::Stale),
+            Self::Released => Err(Error::Stale),
             Self::Reference(data) => {
                 let mut positions = HashMap::<usize, Selected>::new();
                 let items = data
@@ -125,11 +130,11 @@ impl Source {
             }
         }
     }
-    fn representation(&self) -> Representation {
+    fn permits(&self, op: Delivery) -> bool {
         match self {
-            Self::Selected(s) => s.items()[0].representation(),
-            Self::Reference(data) => data.materials[0].representation,
-            Self::Released(rep) => *rep,
+            Self::Selected(s) => UsePurpose::Deliver(op).permitted(|p| s.allows(p)),
+            Self::Reference(data) => !data.requires_source,
+            Self::Released => false,
         }
     }
 }
@@ -143,12 +148,13 @@ pub(crate) enum Phase {
 }
 struct Item {
     id: ExecutionId,
-    mount: Option<Arc<mounts::PinContext>>,
+    mount: Option<mounts::PinContext>,
     retryable: bool,
     dispatch: Option<Arc<AtomicBool>>,
     source: Source,
     op: Delivery,
     durable: bool,
+    clipboard_confirmed: bool,
     // The last attempt admitted to the durable ledger, even when preparation
     // of a later retry failed before touching the device.
     attempt: u32,
@@ -173,6 +179,7 @@ pub(crate) struct Update {
     token: Uuid,
     attempt: u32,
     resolution: Resolution,
+    clipboard_confirmed: bool,
     journal: Option<bool>,
 }
 
@@ -190,10 +197,10 @@ impl Ledger {
     }
     /// Cancellation and dispatch compete for the same single-use permission.
     /// A retry gets its own permission even if the original view has closed.
-    pub(crate) fn revoke(&self, execution: Option<ExecutionId>) -> bool {
+    pub(crate) fn revoke(&self, matches: impl Fn(ExecutionId, Delivery) -> bool) -> bool {
         let mut cancelled = false;
         for item in self.items.values() {
-            if execution.is_none_or(|id| item.id == id)
+            if matches(item.id, item.op)
                 && let Some(permit) = &item.dispatch
             {
                 cancelled |= permit.swap(false, Ordering::AcqRel);
@@ -222,6 +229,7 @@ impl Ledger {
             token,
             attempt,
             resolution,
+            clipboard_confirmed,
             journal,
         } = update;
         let item = self.items.get_mut(&key)?;
@@ -248,12 +256,14 @@ impl Ledger {
                     operation: op,
                     attempt,
                     outcome: Outcome::Failed,
+                    clipboard_confirmed,
                     pending_record: false,
                 },
             ));
         }
         if let Some(durable) = journal {
             item.durable = durable;
+            item.clipboard_confirmed = clipboard_confirmed;
         }
         let id = item.id;
         let outcome = match resolution {
@@ -286,15 +296,16 @@ impl Ledger {
         };
         // There is no legal device retry for unknown or successful effects.
         // Retain only metadata while recording or awaiting acknowledgement.
-        if outcome != Outcome::Failed {
+        if outcome != Outcome::Failed || clipboard_confirmed {
             item.mount = None;
-            item.source = Source::Released(item.source.representation());
+            item.source = Source::Released;
         }
         let receipt = Receipt {
             index: key.index,
             operation: item.op,
             attempt,
             outcome,
+            clipboard_confirmed,
             pending_record: matches!(item.phase, Phase::Record(_)),
         };
         if matches!(
@@ -304,22 +315,6 @@ impl Ledger {
             self.items.remove(&key);
         }
         Some((id, receipt))
-    }
-    pub(crate) fn pending(
-        &self,
-    ) -> impl Iterator<Item = (Key, Uuid, Phase, Delivery, Representation)> + '_ {
-        self.items
-            .iter()
-            .filter(|(_, item)| item.phase != Phase::Active)
-            .map(|(key, item)| {
-                (
-                    *key,
-                    item.token,
-                    item.phase,
-                    item.op,
-                    item.source.representation(),
-                )
-            })
     }
     fn install(&mut self, records: Vec<Stored>) {
         for record in records {
@@ -334,6 +329,7 @@ impl Ledger {
                 dispatch: None,
                 op: record.op,
                 durable: true,
+                clipboard_confirmed: record.clipboard_confirmed,
                 attempt: record.attempt,
                 phase: if record.outcome == Outcome::Failed {
                     Phase::Retry
@@ -341,7 +337,14 @@ impl Ledger {
                     Phase::Unknown
                 },
                 token: Uuid::new_v4(),
-                source: Source::Reference(record),
+                source: if record.outcome == Outcome::Failed
+                    && !record.clipboard_confirmed
+                    && !record.requires_source
+                {
+                    Source::Reference(record)
+                } else {
+                    Source::Released
+                },
             });
         }
     }
@@ -357,6 +360,21 @@ impl Return {
     fn set(&mut self, resolution: Resolution) {
         self.update.as_mut().expect("unsettled ticket").resolution = resolution;
     }
+    fn record(
+        &mut self,
+        live: &andthen_storage::live::Live,
+        outcome: Outcome,
+    ) -> Result<(), Error> {
+        let update = self.update.as_ref().ok_or(Error::Stale)?;
+        let Key { intent, index } = update.key;
+        if update.clipboard_confirmed && outcome == Outcome::Failed {
+            live.finish_unsent_paste(intent, index, update.attempt)?;
+        } else {
+            live.finish_delivery(intent, index, update.attempt, outcome)?;
+        }
+        self.set(Resolution::Recorded(outcome));
+        Ok(())
+    }
 }
 impl Drop for Return {
     fn drop(&mut self) {
@@ -367,6 +385,7 @@ impl Drop for Return {
 }
 struct Ticket {
     reader: Reader,
+    requires_mount: bool,
     key: Key,
     attempt: u32,
     op: Delivery,
@@ -470,6 +489,7 @@ impl Batch {
                 ticket.attempt,
                 ticket.op,
                 &material,
+                ticket.requires_mount,
             )?;
         }
         ticket.back.update.as_mut().ok_or(Error::Stale)?.journal = Some(ticket.durable);
@@ -571,17 +591,29 @@ impl Transfer {
             return Ok(self.report(written));
         }
         let ticket = &mut self.ticket;
-        if ticket.durable {
-            ticket.reader.live.begin_insertion(
-                ticket.key.intent,
-                ticket.key.index,
-                ticket.attempt,
-            )?;
+        // Until the insertion is actually attempted its failure is known.
+        // A lost reservation reply cannot invalidate the clipboard receipt.
+        ticket
+            .back
+            .update
+            .as_mut()
+            .ok_or(Error::Stale)?
+            .clipboard_confirmed = true;
+        ticket.fallback(Outcome::Failed);
+        if ticket.durable
+            && ticket
+                .reader
+                .live
+                .begin_insertion(ticket.key.intent, ticket.key.index, ticket.attempt)
+                .is_err()
+        {
+            return Ok(self.report(Outcome::Failed));
         }
         let outcome =
             if ticket.reader.check().is_err() || !self.material.allows(Permission::Clipboard) {
                 Outcome::Failed
             } else {
+                ticket.fallback(Outcome::Unknown);
                 insert()
             };
         Ok(self.report(outcome))
@@ -589,8 +621,7 @@ impl Transfer {
 
     fn begin_effect(&mut self) -> Result<(), Error> {
         self.ticket.reader.check()?;
-        let permission = andthen_core::operation::UsePurpose::Deliver(self.ticket.op).permission();
-        if !self.material.allows(permission) {
+        if !UsePurpose::Deliver(self.ticket.op).permitted(|p| self.material.allows(p)) {
             return Err(Error::Stale);
         }
         if !self.ticket.dispatch.swap(false, Ordering::AcqRel) {
@@ -630,12 +661,7 @@ impl Report {
     pub fn settle(mut self) -> Result<(), Error> {
         let ticket = &mut self.ticket;
         if ticket.durable {
-            ticket.reader.live.finish_delivery(
-                ticket.key.intent,
-                ticket.key.index,
-                ticket.attempt,
-                self.outcome,
-            )?;
+            return ticket.back.record(&ticket.reader.live, self.outcome);
         }
         ticket.back.set(Resolution::Recorded(self.outcome));
         Ok(())
@@ -710,6 +736,7 @@ impl Tasks {
                 source: Source::Selected(selected),
                 op,
                 durable,
+                clipboard_confirmed: false,
                 attempt: 0,
                 phase: Phase::Active,
                 token: Uuid::new_v4(),
@@ -744,11 +771,13 @@ impl Tasks {
                 token: item.token,
                 attempt,
                 resolution: Resolution::Unprepared,
+                clipboard_confirmed: false,
                 journal: None,
             }),
         };
         let ticket = Ticket {
             reader,
+            requires_mount: item.mount.is_some(),
             key,
             attempt,
             op: item.op,
@@ -761,13 +790,14 @@ impl Tasks {
     }
     pub fn retry_delivery(&self, pending: Pending, caps: &Capabilities) -> Result<Batch, Error> {
         self.check_open()?;
+        let caps = &self.writes.snapshot().effective(caps);
         let (key, token) = pending.delivery(self)?;
         let reader = self.reader()?;
         let mut ledger = self.deliveries.borrow_mut();
         let item = ledger
             .items
             .get_mut(&key)
-            .filter(|i| i.token == token && i.phase == Phase::Retry)
+            .filter(|i| i.token == token && i.phase == Phase::Retry && i.source.permits(i.op))
             .ok_or(Error::Stale)?;
         if let Source::Selected(source) = &item.source {
             for selected in source.items() {
@@ -823,18 +853,15 @@ impl Tasks {
                 token: item.token,
                 attempt,
                 resolution: Resolution::Revert(phase),
+                clipboard_confirmed: item.clipboard_confirmed,
                 journal: None,
             }),
         };
         drop(ledger);
         runtime.spawn_blocking(move || {
             if let Some(outcome) = outcome {
-                if live
-                    .finish_delivery(key.intent, key.index, attempt, outcome)
-                    .is_ok()
-                {
-                    back.set(Resolution::Recorded(outcome));
-                }
+                // A failed repair returns the original pending phase.
+                let _ = back.record(&live, outcome);
             } else if live
                 .acknowledge_delivery(key.intent, key.index, attempt)
                 .is_ok()

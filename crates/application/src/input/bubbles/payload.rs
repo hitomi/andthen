@@ -23,13 +23,7 @@ pub trait Reader {
     fn header(&self) -> Option<Header>;
     fn position(&self) -> Rect;
     fn read(&self) -> Result<NativeRead, ReadError>;
-    fn recognize(
-        &self,
-        _composite: std::sync::Arc<[u8]>,
-        _markup: Option<std::sync::Arc<[u8]>>,
-        _frame: Option<std::sync::Arc<ClipboardFrame>>,
-        _qr: bool,
-    ) -> bool {
+    fn recognize(&self, _image: crate::capture::recognition::Still, _qr: bool) -> bool {
         false
     }
     fn vision(&self) -> Option<crate::images::vision::Reader> {
@@ -102,7 +96,7 @@ impl Driver {
             if !self.live(ticket) {
                 return Err(0);
             }
-            self.state.recognition.replace(Some((ticket, grant)));
+            self.state.grants.replace(Some((ticket, grant)));
             let mut source = Reading {
                 generation,
                 ..Default::default()

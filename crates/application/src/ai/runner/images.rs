@@ -117,6 +117,7 @@ impl Runner {
     }
 
     pub(super) fn published(&mut self) {
+        self.draft_retry = None;
         self.uploads.clear();
         self.document.take();
         let journal = self.session.journal.borrow();

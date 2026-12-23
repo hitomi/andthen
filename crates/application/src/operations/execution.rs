@@ -52,8 +52,9 @@ impl Run {
             return Err(Error::Stale);
         }
         if !binding
-            .selection()
-            .allows(binding.operation().purpose().permission())
+            .operation()
+            .purpose()
+            .permitted(|p| binding.selection().allows(p))
         {
             return Err(Error::Denied);
         }
@@ -126,7 +127,10 @@ impl Run {
                 }
             };
             self.content.frozen(&self.live, selection)?;
-            if !selection.allows(binding.operation().purpose().permission())
+            if !binding
+                .operation()
+                .purpose()
+                .permitted(|p| selection.allows(p))
                 || (grant.retention() == Retention::Library
                     && !selection.allows(andthen_core::content::Permission::Save))
             {

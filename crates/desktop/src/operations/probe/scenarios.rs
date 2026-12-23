@@ -110,12 +110,13 @@ pub(super) async fn exercise(
         FileDropEvent::Pending { position },
         FileDropEvent::Submit { position },
     ] {
-        cx.background_executor()
-            .timer(Duration::from_millis(65))
-            .await;
         cx.update(|cx| {
             library
                 .update(cx, |_, w, cx| {
+                    // File drops hit the most recently painted tree. Rebuild
+                    // it after closing the dialog and between drag events.
+                    w.refresh();
+                    w.draw(cx).clear(cx);
                     w.dispatch_event(PlatformInput::FileDrop(event), cx);
                     w.refresh();
                 })
@@ -200,6 +201,7 @@ pub(super) async fn exercise(
     click(cx, quick, "process-quick").await;
     assert_ne!(quick.window_id(), result.window_id());
     let signature = rich_menu(cx, quick).await;
+    assert!(panel(cx, quick, |p| Some(p.back.is_empty())).unwrap());
     #[cfg(unix)]
     {
         use std::sync::atomic::Ordering;
@@ -253,6 +255,25 @@ pub(super) async fn exercise(
     click(cx, quick, "result-1").await;
     click(cx, quick, unknown).await;
     outputs(cx, quick, &["beta!"]).await;
+    // This is a real, user-selected operation. Its result has a previous
+    // page and must shrink the original toolbar window to the card.
+    let _ = button_position(cx, quick, "back").await;
+    let size = wait(cx, "compact quick result", || {
+        cx.update(|cx| {
+            quick
+                .update(cx, |_, w, _| {
+                    let size = w.viewport_size();
+                    (size.width > px(470.)
+                        && size.width < px(520.)
+                        && size.height > px(120.)
+                        && size.height < px(320.))
+                    .then_some(size)
+                })
+                .unwrap()
+        })
+    })
+    .await;
+    eprintln!("GPUI compact result {size:?}");
     click(cx, quick, "result-0").await;
     click(cx, quick, "builtin.saveNote").await;
     outputs(cx, quick, &["beta!"]).await;
@@ -273,7 +294,7 @@ pub(super) async fn exercise(
     invalidate_position(cx, library, result).await;
     click(cx, result, "close").await;
     click(cx, library, "close").await;
-    compare_history(cx, library, board, &signature).await;
+    compare_history(cx, library, board, &signature, root).await;
 
     // Populate the real gallery before copying the picture so the first
     // visible row can actually scroll out of the window.
@@ -429,7 +450,87 @@ pub(super) async fn exercise(
     println!(
         "H6 GPUI preview {bytes} bytes, last borrow released. Card {encoded} encoded bytes, {decoded} decoded, {offscreen} offscreen, zero card and bitmap handles after page change"
     );
+    paste_preview(cx).await;
     lineage
+}
+
+// The most recent two clipboard entries are the protected picture and rich
+// text. Exercise the same keyboard route as the platform's palette listener.
+async fn paste_preview(cx: &AsyncApp) {
+    use crate::quick::{active, palette};
+    use andthen_application::input::{ClipboardFrame, bubbles, history::browser};
+    use andthen_core::input::{DOWN, ESCAPE, Event, UP};
+
+    assert!(bubbles::shortcut("paste", None));
+    let (token, menu) = wait(cx, "quick paste menu", || active::probe_copy_window(true)).await;
+    let selected = || ClipboardFrame::get(browser::current()?.active?.frame?);
+    let press = |key| {
+        assert!(palette::key(
+            token,
+            Event {
+                mode: 1,
+                key,
+                ..Default::default()
+            },
+            Default::default()
+        ));
+    };
+    let preview = || {
+        cx.update(|cx| {
+            let (window, image) = active::probe_preview(cx)?;
+            let bounds = menu
+                .update(cx, |_, w, _| {
+                    (w.is_visible() && w.is_window_active()).then(|| w.bounds())
+                })
+                .ok()??;
+            window
+                .update(cx, |_, w, cx| {
+                    if !w.is_visible() || w.is_window_active() || w.bounds().intersects(&bounds) {
+                        return None;
+                    }
+                    assert!(w.viewport_size().width > px(100.));
+                    assert!(selected()?.thumbnail.as_ref() == Some(&image.bytes));
+                    image.get_render_image(w, cx)?;
+                    Some(window)
+                })
+                .ok()?
+        })
+    };
+    let closed = |window: AnyWindowHandle| cx.update(|cx| window.update(cx, |_, _, _| ()).is_err());
+    let hover = |position| {
+        cx.update(|cx| {
+            menu.update(cx, |_, w, cx| {
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap()
+        });
+    };
+    let first = wait(cx, "passive quick paste preview", preview).await;
+    press(DOWN);
+    assert_eq!(selected().unwrap().text, "alpha※beta");
+    wait(cx, "hide preview for text", || closed(first).then_some(())).await;
+    hover(button_position(cx, menu, "paste-row-0").await);
+    let hovered = wait(cx, "hover image to preview", preview).await;
+    hover(button_position(cx, menu, "paste-row-1").await);
+    wait(cx, "hover text to dismiss preview", || {
+        closed(hovered).then_some(())
+    })
+    .await;
+    assert_eq!(selected().unwrap().text, "alpha※beta");
+    press(UP);
+    let second = wait(cx, "restored quick paste preview", preview).await;
+    press(ESCAPE);
+    wait(cx, "close quick paste and its preview", || {
+        (closed(menu) && closed(second)).then_some(())
+    })
+    .await;
+    eprintln!("GPUI quick paste image preview passed");
 }
 
 // Compare the actual projected commands, forms, reasons and bindings. A
@@ -479,15 +580,101 @@ async fn compare_history(
     window: AnyWindowHandle,
     board: &devices::Board,
     expected: &Menu,
+    _root: &Path,
 ) {
-    use andthen_application::input::bubbles;
+    use crate::{assistant::Assistant, overlay};
+    use andthen_application::{
+        content::{Permission, Retention},
+        editor::pad,
+    };
     let second = board.copy(cx, devices::rich()).await;
-    click(cx, second, "quick-strip-0").await;
-    outputs(cx, second, &["[alpha※beta]"]).await;
-    click(cx, second, "close").await;
-    assert!(bubbles::shortcut("closeInput", None));
-    wait(cx, "closed second copy", || {
+    clicks(cx, second, "quick-strip-0", 2).await;
+    let (owner, tip, document, revision) = wait(cx, "quick script result", || {
+        let (owner, tip) = overlay::probe_script(false)?;
+        cx.update(|cx| {
+            let view = overlay::probe_view::<Assistant>(owner, cx)?;
+            let (document, revision, text) = view.read(cx).probe_script();
+            (text == "[alpha※beta]").then(|| (owner, tip, document.to_owned(), revision.to_owned()))
+        })
+    })
+    .await;
+    assert_ne!(tip, second);
+    assert!(overlay::probe_script(true).is_none() && window::current().is_none());
+    wait(cx, "quick toolbar retired after script mount", || {
         cx.update(|cx| second.update(cx, |_, _, _| ()).is_err().then_some(()))
+    })
+    .await;
+    // Inspect the exact materials that the copy and pin buttons would submit,
+    // without touching the desktop clipboard or creating a persistent pin.
+    let Some((_, pad::Effect::Copy(output))) = pad::dispatch(owner, &document, "copy", &revision)
+    else {
+        panic!("missing quick script output");
+    };
+    assert_eq!(output.single().unwrap().text(), Some("[alpha※beta]"));
+    assert_eq!(output.retention(), Retention::Session);
+    assert!(output.allows(Permission::Clipboard) && output.allows(Permission::Process));
+    assert!(matches!(pad::dispatch(owner, &document, "pin", &revision),
+        Some((_, pad::Effect::Pin(pin))) if pin.same_instance(&output)));
+    #[cfg(unix)]
+    {
+        let tasks = DesktopWorkspace::application().unwrap().tasks.clone();
+        assert!(tasks.pending().is_empty());
+        fs::rename(_root.join("library"), _root.join("script-offline")).unwrap();
+        click(cx, tip, "note-script").await;
+        wait(cx, "pending save in the original tip", || {
+            (tasks.pending().len() == 1).then_some(())
+        })
+        .await;
+        assert!(matches!(pad::dispatch(owner, &document, "copy", &revision),
+            Some((_, pad::Effect::Copy(copy))) if copy.same_instance(&output)));
+        expect_copy(cx, tip, "[alpha※beta]").await;
+        click(cx, tip, "process-script").await;
+        let active = target(cx, 1).await;
+        assert!(selection(cx, active).unwrap().same_inputs(&output));
+        fragment(cx, active, 1..6).await;
+        click(cx, active, "native.removeEmptyLines").await;
+        outputs(cx, active, &["alpha"]).await;
+        color::close_result(cx, active).await;
+        assert_eq!(tasks.pending().len(), 1);
+        fs::rename(_root.join("script-offline"), _root.join("library")).unwrap();
+        click(cx, tip, "retry-saving").await;
+        wait(cx, "note saved from the original tip", || {
+            cx.update(|cx| {
+                let view = overlay::probe_view::<Assistant>(owner, cx)?;
+                let tip = view.read(cx);
+                let (_, current, answer) = tip.probe_script();
+                (tasks.pending().is_empty()
+                    && tip.probe_note_saved()
+                    && current == revision
+                    && answer == "[alpha※beta]")
+                    .then_some(())
+            })
+        })
+        .await;
+    }
+    click(cx, tip, "process-script").await;
+    let result = target(cx, 1).await;
+    let selected = selection(cx, result).unwrap();
+    assert!(selected.same_inputs(&output));
+    for permission in [
+        Permission::Process,
+        Permission::Clipboard,
+        Permission::Model,
+        Permission::Save,
+    ] {
+        assert_eq!(selected.allows(permission), output.allows(permission));
+    }
+    click(cx, tip, "close-script").await;
+    wait(cx, "quick script released", || {
+        (!pad::has_windows()).then_some(())
+    })
+    .await;
+    assert!(pad::dispatch(owner, &document, "copy", &revision).is_none());
+    click(cx, result, "native.removeEmptyLines").await;
+    outputs(cx, result, &["[alpha※beta]"]).await;
+    click(cx, result, "close").await;
+    wait(cx, "quick script follow-up closed", || {
+        window::current().is_none().then_some(())
     })
     .await;
     let library = DesktopWorkspace::library().unwrap();

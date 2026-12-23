@@ -323,10 +323,7 @@ fn present(request: presenter::Request) -> bool {
 }
 
 fn clipboard() -> Option<Clipboard> {
-    Some(Clipboard {
-        text: Some(platform::clipboard_text()?),
-        app: None,
-    })
+    DesktopWorkspace::application()?.ai_clipboard(&platform::System)
 }
 
 /// Called only after GPUI has painted a specific editor or tip.
@@ -588,29 +585,6 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
         "chat.images" if value == "add" => {
             if !session.selecting.replace(true) {
                 post(Event::Images(token));
-            }
-        }
-        "pin" => {
-            let Some(v) = view(token) else {
-                return;
-            };
-            if v.actionable
-                && !value.is_empty()
-                && value == v.output
-                && let Some(turn) = v.frame.turns.last().filter(|t| t.id == value)
-                && let Some(app) = DesktopWorkspace::application()
-                && let Some(input) = andthen_application::ai::chat::selection(
-                    v.frame.epoch,
-                    &v.frame.id,
-                    value,
-                    &turn.answer,
-                    None,
-                )
-                && let Err(error) = app.pin_from_view(input, crate::english())
-            {
-                andthen_application::workspace::jobs::task(async move {
-                    Err(error.message(crate::english()))
-                });
             }
         }
         "editor" | "expand" => {

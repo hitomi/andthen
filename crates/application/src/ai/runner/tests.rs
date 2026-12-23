@@ -52,6 +52,7 @@ fn configured_store(root: &std::path::Path, address: String) -> Arc<Live> {
         .collect::<Vec<_>>();
     for (id, name, body) in [
         (81, "OCR only", "{{ocr}}"),
+        (86, "Clipboard image", "{{clipboard}} {{image}}"),
         (82, "Dual", "{{image}} {{ocr}}"),
         (83, "Image source", "{{image}} {{app}} {{url}}"),
         (84, "OCR fallback", "{{ ocr or image }}"),
@@ -358,7 +359,8 @@ fn windows_start_once_only_for_an_explicit_ready_prompt() {
         assert!(!new.start(|| panic!()) && new.view().frame.can_paste);
         assert!(new.command("chat.paste", "", || Some(Clipboard {
             text: Some("新内容".into()),
-            app: None
+            app: None,
+            uses: None,
         })));
         assert!(!new.view().frame.can_paste);
 

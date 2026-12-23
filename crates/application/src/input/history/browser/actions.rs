@@ -200,11 +200,18 @@ impl Browser {
     }
     fn apply(&mut self, op: &str, id: &str, value: &str) -> Result<Effect> {
         use Effect::*;
-        if matches!(
-            op,
-            "close" | "access" | "plainRetry" | "finishPreview" | "manage"
-        ) || self.removing
-        {
+        // A mount receipt can arrive after the user selects another card
+        // or opens removal review in the same window.
+        if op == "finishPreview" {
+            return Ok(
+                if !self.removing && self.preview_key().as_deref() == Some(id) {
+                    Native
+                } else {
+                    Ignore
+                },
+            );
+        }
+        if matches!(op, "close" | "access" | "plainRetry" | "manage") || self.removing {
             return Ok(Native);
         }
         match op {
@@ -277,7 +284,7 @@ impl Browser {
                             frame.event_offset.saturating_sub(load::EVENT_PAGE)
                         };
                         if offset < frame.event_total {
-                            self.load_timeline(offset)?;
+                            self.load_timeline(offset, None)?;
                         }
                         Ok(Refresh)
                     }

@@ -46,6 +46,8 @@ pub struct Runner {
     uploads: Vec<Arc<[u8]>>,
     previews: Vec<Picture>,
     pending: Option<images::Loading>,
+    // A failed first registration has no archived prompt to replay yet.
+    draft_retry: Option<(Requested, Option<Clipboard>)>,
 }
 
 pub struct View {
@@ -122,6 +124,7 @@ impl Runner {
         session.managed.set(true);
         let mut runner = Self {
             pending: None,
+            draft_retry: None,
             session,
             book,
             store,
@@ -294,7 +297,17 @@ impl Runner {
                 return v;
             }
         }
-        v.retry = !busy && self.captures() && v.frame.draft && !v.issue.is_empty();
+        // A rejected initial registration has no turn ID to retry. Keep the
+        // exact draft usable, but never resend an unresolved journal entry.
+        v.retry = !busy
+            && !unsaved
+            && v.frame.draft
+            && !v.issue.is_empty()
+            && s.recovery().is_none()
+            && self.draft_retry.as_ref().map_or_else(
+                || self.captures(),
+                |(request, _)| self.current_request(*request),
+            );
         if let Some(last) = v.frame.turns.last() {
             let flags = andthen_tip_actions(TipInput {
                 busy,
@@ -349,9 +362,25 @@ impl Runner {
     }
 
     fn save(&mut self) {
+        let draft = self.session.journal.borrow().is_none();
         if self.session.save(&self.store).is_ok() {
-            self.state.unsaved = false;
-            self.state.refresh = true;
+            self.saved(draft);
+        }
+    }
+
+    fn saved(&mut self, was_draft: bool) {
+        self.state.unsaved = false;
+        self.state.refresh = true;
+        if self.session.journal.borrow().is_none() {
+            self.state
+                .fail("请求未发送，可以重试。", "Nothing was sent. You can retry.");
+        } else {
+            self.state.error.clear();
+            if was_draft {
+                // A lost receipt was reconciled to an existing turn. The draft
+                // and its attachments now belong to the archived conversation.
+                self.published();
+            }
         }
     }
 
@@ -437,7 +466,38 @@ impl Runner {
             input.uploads.clone_from(&self.uploads);
         }
         let model = input.model;
-        let plan = match s.admit(&self.book, input, false, read) {
+        let remember = self.state.tip && s.journal.borrow().is_none();
+        let mut clipboard = None;
+        let admission = s.admit(&self.book, input, false, || {
+            let snapshot = read()?;
+            if remember {
+                clipboard = Some(snapshot.clone());
+            }
+            Some(snapshot)
+        });
+        // Reading the system clipboard can pump platform events. Never send
+        // an admitted snapshot into a replacement session or a changed model.
+        if !self.live()
+            || self.book.revision() != revision
+            || model != s.target.get()
+            || editing != s.editor.borrow().as_ref().map(|e| e.revision)
+        {
+            self.state.changed();
+            return;
+        }
+        if remember {
+            self.draft_retry = editing.map(|editor| {
+                (
+                    Requested {
+                        settings: revision,
+                        editor,
+                        model,
+                    },
+                    clipboard,
+                )
+            });
+        }
+        let plan = match admission {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 self.state
@@ -449,16 +509,6 @@ impl Runner {
                 return;
             }
         };
-        // Reading the system clipboard can pump platform events. Never send
-        // an admitted snapshot into a replacement session or a changed model.
-        if !self.live()
-            || self.book.revision() != revision
-            || model != s.target.get()
-            || editing != s.editor.borrow().as_ref().map(|e| e.revision)
-        {
-            self.state.changed();
-            return;
-        }
         if !s.submit(plan, self.platform(), now(), &mut self.state) {
             self.state.fail(
                 "无法启动请求，请重试。",
@@ -510,9 +560,7 @@ impl Runner {
                     return false;
                 }
                 self.book.settled(Uuid::from_bytes(self.session.id.bytes));
-                self.state.unsaved = false;
-                self.state.error.clear();
-                self.state.refresh = true;
+                self.saved(draft);
             }
             "chat.retry" if idle && !self.state.unsaved => {
                 let command = s.draft.borrow_mut().command(
@@ -538,8 +586,13 @@ impl Runner {
                 if !v.retry || (!value.is_empty() && v.output != value) {
                     return false;
                 }
-                if draft && self.captures() {
-                    self.submit(None, read);
+                if draft {
+                    if let Some((_, snapshot)) = self.draft_retry.clone() {
+                        self.submit(None, move || snapshot);
+                    } else {
+                        // OCR can fail before the first admission or clipboard read.
+                        self.submit(None, read);
+                    }
                     return true;
                 }
                 let Ok(id) = v.output.parse() else {
@@ -571,10 +624,7 @@ impl Runner {
             "chat.paste" if idle && draft => {
                 if let Some(clip) = read()
                     && self.live()
-                    && clip
-                        .text
-                        .as_deref()
-                        .is_some_and(|t| composer::install(s, 1, t, clip.app.as_deref()))
+                    && composer::install(s, composer::Supplement::Paste(clip))
                 {
                     self.state.error.clear();
                 } else {

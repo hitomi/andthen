@@ -198,7 +198,7 @@ impl Lease {
 mod transport;
 pub use transport::{Adjust, Transport};
 mod player;
-pub use player::{Access, Action, Player, Sample};
+pub use player::{Access, Action, ActivePlayer, Handoff, Player, Sample};
 pub(in crate::recording) mod review;
 pub use review::{Decode, File, FrameReader, Head, Job, Result, Ticket, extract_frame, timeout};
 pub(crate) use review::{file_ref, frame};

@@ -1,12 +1,47 @@
 //! The library owns only the source lease and the lifetime of its view.
 use super::*;
-use crate::operations::{Closed, Panel};
+use crate::operations::{Closed, Host, Panel};
 use andthen_application::{
     pages::delivery::ActiveSource, workspace::DesktopWorkspace, workspace::tasks::Error,
 };
 use std::ops::Range;
 
 pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
+    receive(cx, move |cx, app| {
+        let reader = app.tasks.reader();
+        let files = dropped.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(label("导入并保存 UTF-8 文本", "Import and save UTF-8 text").into()),
+            })
+        });
+        async move {
+            let reader = reader?;
+            let path = match files {
+                Some(files) => match files.await {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.remove(0),
+                    Ok(Ok(None)) => return Ok(None),
+                    _ => return Err(Error::UnreadableFile),
+                },
+                None => dropped.ok_or(Error::UnreadableFile)?,
+            };
+            Ok(Some(move || reader.import_confirmed_text_file(path)))
+        }
+    });
+}
+
+/// Acquire a source on its owning window, then read it off the UI thread.
+/// Only this boundary owns the picker, refresh, and handoff to the panel.
+pub(super) fn receive<F, Read>(
+    cx: &mut App,
+    prepare: impl FnOnce(&mut App, std::rc::Rc<andthen_application::workspace::Application>) -> F,
+) where
+    F: Future<Output = Result<Option<Read>, Error>> + 'static,
+    Read: FnOnce() -> Result<andthen_application::content::Selection, Error> + Send + 'static,
+{
+    use andthen_application::content::Retention;
     let Some(binding) = routes::Binding::active() else {
         return;
     };
@@ -16,49 +51,25 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
     let Some(picker) = app.library.reserve_import_picker() else {
         return;
     };
-    let Ok(reader) = app.tasks.reader() else {
-        return;
-    };
-    let files = dropped.is_none().then(|| {
-        cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(label("导入并保存 UTF-8 文本", "Import and save UTF-8 text").into()),
-        })
-    });
+    let prepared = prepare(cx, app.clone());
     cx.spawn(async move |cx| {
-        let path = match files {
-            Some(files) => match files.await {
-                Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.remove(0),
-                Ok(Ok(None)) => return,
-                _ => {
-                    return routes::notice(
-                        Error::UnreadableFile.message(crate::english()),
-                        false,
-                        cx,
-                    );
-                }
-            },
-            None => dropped.unwrap(),
+        let result = match prepared.await {
+            _ if !binding.current() => return,
+            Ok(None) => return,
+            Err(e) => Err(e),
+            Ok(Some(read)) => cx.background_executor().spawn(async move { read() }).await,
         };
-        if !binding.current() {
-            return;
-        }
-        let result = cx
-            .background_executor()
-            .spawn(async move { reader.import_confirmed_text_file(path) })
-            .await;
         drop(picker);
         if !binding.attached() {
             return;
         }
-        if result.is_ok()
-            || matches!(
-                result,
-                Err(Error::CommittedUnavailable(_) | Error::ImportPending(_))
-            )
-        {
+        let stored = result.as_ref().is_ok_and(|input| {
+            input
+                .items()
+                .iter()
+                .any(|item| item.retention() == Retention::Library)
+        }) || matches!(result, Err(Error::CommittedUnavailable(_)));
+        if stored || matches!(result, Err(Error::ImportPending(_) | Error::Deleted)) {
             cx.update(super::refresh);
         }
         if !binding.current() {
@@ -73,7 +84,7 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
                             return false;
                         }
                         let panel = cx.new(|cx| {
-                            let mut panel = Panel::new(app.tasks.clone(), window, cx);
+                            let mut panel = Panel::new(app.tasks.clone(), window, cx, Host::Dialog);
                             panel.open(
                                 Ok(move || input),
                                 move || binding.current(),
@@ -88,18 +99,27 @@ pub(super) fn import_text(dropped: Option<std::path::PathBuf>, cx: &mut App) {
                     })
                     .unwrap_or(false)
                 });
-                if unread && displayed {
-                    return;
+                if !displayed && !stored {
+                    routes::notice(
+                        label(
+                            "请先关闭正在处理的内容，再接收新内容。",
+                            "Close the current action before receiving new content.",
+                        ),
+                        false,
+                        cx,
+                    );
+                } else if !displayed {
+                    routes::notice(
+                        label(
+                            "已保存到资料库，当前处理内容未改变。",
+                            "Saved to the library. The current input is unchanged.",
+                        ),
+                        true,
+                        cx,
+                    );
+                } else if stored && !unread {
+                    routes::notice(label("已保存到资料库。", "Saved to the library."), true, cx);
                 }
-                let message = if displayed {
-                    label("文本已保存。", "Text saved.")
-                } else {
-                    label(
-                        "新文本已保存到资料库，当前处理内容未改变。",
-                        "Text saved to the library. The current input is unchanged.",
-                    )
-                };
-                routes::notice(message, true, cx);
             }
             Err(error) => routes::notice(error.message(crate::english()), false, cx),
         }
@@ -220,7 +240,7 @@ impl Library {
             (source, read)
         });
         let panel = cx.new(|cx| {
-            let mut panel = Panel::new(app.tasks.clone(), window, cx);
+            let mut panel = Panel::new(app.tasks.clone(), window, cx, Host::Dialog);
             if let Some((source, read)) = input {
                 panel.open(read, move || source.is_current(), shortcut, window, cx);
             }

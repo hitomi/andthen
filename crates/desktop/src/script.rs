@@ -2,6 +2,8 @@
 //! survive expansion while owner identities reject events from the old tip.
 use crate::overlay;
 use andthen_application::editor::pad::{self, Effect};
+use gpui_component::input::TextareaState;
+use std::ops::Range;
 
 pub(crate) fn install(_cx: &mut gpui::App) {
     pad::attach(pad::Host {
@@ -38,6 +40,51 @@ pub(crate) fn command(owner: u64, op: &str, id: &str, value: &str) {
     let Some((token, effect)) = pad::dispatch(owner, id, op, value) else {
         return;
     };
+    apply(owner, token, effect)
+}
+
+/// Never widen multiple selections into the entire output.
+pub(crate) fn selected_range(field: &TextareaState) -> Result<Option<Range<usize>>, ()> {
+    match field.selections().as_slice() {
+        [] => Ok(None),
+        [(range, _)] => Ok((!range.is_empty()).then(|| range.clone())),
+        _ => Err(()),
+    }
+}
+
+pub(crate) fn output(
+    owner: u64,
+    op: &str,
+    id: &str,
+    value: &str,
+    fragment: Option<(&str, Range<usize>)>,
+    cx: &mut gpui::App,
+) {
+    let action = if op == "process" { "copy" } else { op };
+    let Some((token, effect)) = pad::dispatch_output(owner, id, action, value, fragment) else {
+        return;
+    };
+    match effect {
+        Effect::Qr(selection) => {
+            crate::qr::open_selection(selection, cx);
+        }
+        Effect::Copy(selection) => {
+            let id = id.to_owned();
+            let revision = value.to_owned();
+            cx.defer(move |cx| {
+                crate::operations::open_selection(
+                    selection,
+                    move || pad::dispatch(owner, &id, "copy", &revision).is_some(),
+                    || {},
+                    cx,
+                )
+            })
+        }
+        other => apply(owner, token, other),
+    }
+}
+
+fn apply(owner: u64, token: u64, effect: Effect) {
     if matches!(effect, Effect::Persisted | Effect::SavedClose) {
         crate::platform::services_changed();
     }
@@ -52,14 +99,6 @@ pub(crate) fn command(owner: u64, op: &str, id: &str, value: &str) {
         }
         // Both gestures use their originating GPUI window in the action handler.
         Effect::Qr(_) | Effect::Copy(_) => {}
-        Effect::Pin(input) => {
-            if let Some(app) = andthen_application::workspace::DesktopWorkspace::application()
-                && let Err(e) = app.pin_from_view(input, crate::english())
-            {
-                andthen_application::workspace::jobs::task(async move {
-                    Err(e.message(crate::english()))
-                });
-            }
-        }
+        Effect::Pin(input) => crate::assistant::pin(input),
     }
 }

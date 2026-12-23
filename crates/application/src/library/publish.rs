@@ -48,6 +48,7 @@ impl Slot {
 
 pub(crate) struct Save {
     pub key: Uuid,
+    scope: Uuid,
     execution: Uuid,
     operation: String,
     definition: u64,
@@ -56,6 +57,17 @@ pub(crate) struct Save {
     pub ready: Results,
     time: f64,
     frame_seconds: Option<f64>,
+}
+
+#[cfg(feature = "operation-probe")]
+impl crate::workspace::tasks::Tasks {
+    /// Fail just the note sink in the isolated GPUI probe. Other writes,
+    /// including AI registration, continue to use the real library.
+    pub fn fail_note_writes(&self, fail: bool) {
+        self.content
+            .fail_notes
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Save {
@@ -151,6 +163,7 @@ impl Save {
         };
         Ok(Self {
             key,
+            scope: run.scope,
             execution: run.id.uuid(),
             operation: binding.operation().id().key(),
             definition: binding.operation().revision(),
@@ -200,9 +213,7 @@ impl Save {
                         seal,
                     } => {
                         let source = match input {
-                            crate::operations::processors::PixelSource::Transform(index) => {
-                                Some(*index)
-                            }
+                            processors::PixelSource::Transform(source) => Some(*source),
                             _ => None,
                         };
                         Output::Rendered {
@@ -218,6 +229,17 @@ impl Save {
             })
             .collect()
     }
+    fn committed(&self, result: Result<Results, Error>) -> State {
+        match result {
+            Ok(results) => State::Complete(results),
+            Err(error) => State::CommittedUnavailable(Committed::batch(
+                self.scope,
+                self.key,
+                self.ready.clone(),
+                error,
+            )),
+        }
+    }
     pub fn resolve(&self, live: &Live, content: &content::Content) -> Result<Option<State>, Error> {
         match live.commit_fact(self.key)? {
             CommitFact::Uncommitted => Ok(None),
@@ -228,11 +250,9 @@ impl Save {
                 let result = live
                     .receipt(self.key)
                     .map_err(Error::Storage)
-                    .and_then(|receipt| receipt.ok_or(Error::Stale))
+                    .and_then(|receipt| receipt.ok_or(Error::Deleted))
                     .and_then(|receipt| content.stored(live, receipt.outputs()));
-                Ok(Some(
-                    result.map_or_else(State::CommittedUnavailable, State::Complete),
-                ))
+                Ok(Some(self.committed(result)))
             }
         }
     }
@@ -256,7 +276,7 @@ impl Save {
             time: self.time,
             frame_seconds: self.frame_seconds,
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "operation-probe"))]
         if self.grant.purpose() == Purpose::SaveNote
             && run
                 .content
@@ -271,10 +291,7 @@ impl Save {
             .live
             .publish_content(&publication, || !run.writes.valid());
         match receipt {
-            Ok(receipt) => Ok(run
-                .content
-                .stored(&run.live, receipt.outputs())
-                .map_or_else(State::CommittedUnavailable, State::Complete)),
+            Ok(receipt) => Ok(self.committed(run.content.stored(&run.live, receipt.outputs()))),
             Err(code) => {
                 if let Some(s) = self.resolve(&run.live, &run.content)? {
                     return Ok(s);

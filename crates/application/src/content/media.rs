@@ -33,6 +33,39 @@ pub struct Rendered {
 }
 
 impl Reader {
+    /// A panel may preview only the permitted composite. Charge its read
+    /// and decode to the same pool used by ordinary image operations.
+    pub fn thumbnail(&self, selection: &Selection) -> Result<Arc<[u8]>, Error> {
+        use image::GenericImageView;
+        let check = || {
+            self.check()?;
+            if !self.content.owns(selection) || !selection.allows(Permission::Process) {
+                return Err(Error::Denied);
+            }
+            self.content.check(&self.live, selection)
+        };
+        check()?;
+        let item = selection.single().ok_or(Error::Invalid)?;
+        let pool = transform::Pool::new(&self.content, Default::default());
+        let mut held = Vec::new();
+        let frame = render_with(&self.live, item, Some(&pool), &mut held)?;
+        let (image, _decoded) = pool.decode(&frame.pixels)?;
+        let _buffer = pool.reserve(320 * 320 * image.color().bytes_per_pixel() as usize)?;
+        let thumb = image.thumbnail(320, 320);
+        let encoded = pool.png(
+            thumb.width(),
+            thumb.height(),
+            png::ColorType::Rgba,
+            |y, row| {
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *pixel = thumb.get_pixel(x as u32, y).0;
+                }
+            },
+        )?;
+        check()?;
+        Ok(encoded.png)
+    }
+
     /// Run off the event loop. An offline volume cannot substitute a preview.
     pub fn rendered(&self, selection: &Selection) -> Result<Rendered, Error> {
         self.check()?;

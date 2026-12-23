@@ -488,7 +488,9 @@ mod tests {
     #[test]
     fn choosing_an_older_image_uses_only_its_own_seal() {
         use crate::input::archive::{REFERENCE, encode_seal};
+        use crate::workspace::DesktopWorkspace;
         let (_root, db) = setup();
+        let _workspace = DesktopWorkspace::isolated(db.clone());
         let left = encode_seal(&[andthen_core::Rect::new(0., 0., 0.3, 0.4)]).unwrap();
         let right = encode_seal(&[andthen_core::Rect::new(0.6, 0., 0.3, 0.4)]).unwrap();
         let mut events = vec![];
@@ -512,6 +514,17 @@ mod tests {
             for mode in [Mode::Preview, Mode::Paste] {
                 let value = load(&db, mode, &[plan]).unwrap().pop().unwrap();
                 assert_eq!(&value.markup, mask);
+            }
+            let (_, frame) = timeline(DesktopWorkspace::worker_token().unwrap(), plan, 0).unwrap();
+            let token = frame.retain();
+            let shot = ClipboardFrame::picture_job(token).unwrap()().unwrap();
+            ClipboardFrame::retire(token);
+            for _ in 0..2 {
+                shot.recognize(|pixels, seal| {
+                    assert_eq!(pixels.as_ref(), b"same");
+                    assert_eq!(seal.as_deref(), mask.as_deref());
+                })
+                .unwrap();
             }
         }
     }

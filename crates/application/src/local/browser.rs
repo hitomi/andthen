@@ -53,46 +53,63 @@ impl Session {
             .visit_library(section, Uuid::parse_str(id).ok());
     }
 
-    async fn insert(
+    /// Capture both grants before the native read. The original image may
+    /// further narrow recognition, independently of this explicit save.
+    pub async fn clipboard(
         &mut self,
-        input: crate::input::monitor::NativeSnapshot,
+        expected: std::result::Result<Sequence, ReadError>,
+        read: impl Future<Output = std::result::Result<crate::input::output::NativeRead, ReadError>>,
+        current: impl FnOnce() -> std::result::Result<Sequence, ReadError>,
         port: &impl Surface,
-    ) -> Option<String> {
-        let image = matches!(input, crate::input::monitor::NativeSnapshot::Image { .. });
-        match self.run(move |db| db.publish_snapshot(input)).await {
+    ) -> std::result::Result<(), ReadError> {
+        let generation = expected?;
+        let app = self.application();
+        let access = app.tasks.history_access();
+        let recognition = app.tasks.recognition_grant();
+        if !port.active() || !access.valid() || app.tasks.check_open().is_err() {
+            return Err(ReadError::Unavailable);
+        }
+        let input = read.await?;
+        if generation != current()? || !port.active() || !access.valid() {
+            return Err(ReadError::Changed);
+        }
+        let (item, original) = input
+            .verified(app, generation.0 as i64)
+            .map_err(|_| ReadError::Unsupported)?;
+        if !original
+            .iter()
+            .all(|grant| grant.allows(crate::content::Permission::Save))
+        {
+            return Err(ReadError::Unsupported);
+        }
+        let origin = app
+            .clipboard(generation.0 as i64)
+            .identity(generation.0 as i64);
+        let image = matches!(item, crate::input::monitor::NativeSnapshot::Image { .. });
+        let uses = original.clone();
+        match self
+            .run(move |db| db.publish_snapshot(item, origin, access, uses))
+            .await
+        {
             Ok(publication::Saved { id, scan }) => {
-                if let Some(scan) = scan {
+                // The synchronous handoff captures the current vision grant.
+                // Neither an old board nor a grant renewed during I/O can
+                // authorize a scan of the newly saved version.
+                if let Some(scan) = scan
+                    && recognition.valid()
+                    && original.iter().all(|grant| {
+                        grant.can_recognize() && grant.allows(crate::content::Permission::Save)
+                    })
+                    && app.tasks.check_open().is_ok()
+                {
                     port.index(scan);
                 }
                 if port.active() {
                     self.inserted(&id, image);
                 }
                 self.reload(port);
-                Some(id)
             }
-            Err(error) => {
-                self.error(port, error);
-                None
-            }
-        }
-    }
-    pub async fn clipboard(
-        &mut self,
-        input: std::result::Result<crate::input::output::NativeRead, ReadError>,
-        expected: std::result::Result<Sequence, ReadError>,
-        current: std::result::Result<Sequence, ReadError>,
-        port: &impl Surface,
-    ) -> std::result::Result<(), ReadError> {
-        let item = input?;
-        let generation = expected?;
-        if generation != current? {
-            return Err(ReadError::Changed);
-        }
-        if port.active() {
-            let (item, _) = item
-                .verified(self.application(), generation.0 as i64)
-                .map_err(|_| ReadError::Unsupported)?;
-            self.insert(item, port).await;
+            Err(error) => self.error(port, error),
         }
         Ok(())
     }

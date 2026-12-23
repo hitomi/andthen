@@ -275,9 +275,37 @@ pub(super) async fn exercise(
         .background_executor()
         .spawn(async move { samples(reader) })
         .await;
+    let first = app.tasks.temporary(
+        "coordinate",
+        andthen_application::content::Origin::Selection,
+    );
+    let result = show(cx, first.clone()).await;
+    let expected = [references(&first)[0], references(&sample)[0]];
+    show(cx, sample.clone()).await;
+    click(cx, result, "combine-previous").await;
+    let joined = input(cx, result, 2).await;
+    assert_eq!(references(&joined), expected);
+    close_result(cx, result).await;
     let result = show(cx, sample).await;
     click(cx, result, "builtin.saveSelected").await;
     let saved = receipt(cx, result, Retention::Library).await[0];
+    let image = wait(cx, "protected result thumbnail", || {
+        panel(cx, result, |panel| {
+            let Page::Content(content) = &panel.page else {
+                return None;
+            };
+            let (row, item) = content.view.rows().next()?;
+            assert_eq!(item.reference(), saved);
+            panel.previews.images.get(&row).cloned()
+        })
+    })
+    .await;
+    let pixels = image::load_from_memory(&image.bytes).unwrap().into_rgb8();
+    assert_eq!(pixels.get_pixel(2, 2).0, [0; 3]);
+    assert_eq!(pixels.get_pixel(2, pixels.height() - 2).0, A[0]);
+    eprintln!(
+        "GPUI explicitly combined external inputs; result thumbnail confirms the protected composite"
+    );
     close_result(cx, result).await;
 
     visit(cx, library, Section::Images, saved.id()).await;

@@ -12,15 +12,9 @@ impl Tasks {
     pub(crate) fn before_delete(self: &Rc<Self>, ids: &[Uuid]) -> Result<Deletion, Error> {
         self.check_open()?;
         let live = self.live.get().ok_or(Error::Retired)?;
-        let positions = live.deletion_positions(ids)?;
-        let mut ids = ids.to_vec();
-        for &(key, position) in &positions {
-            if let OutputState::Available(reference) = live.output_state(key, position)? {
-                ids.push(reference.id());
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
+        let targets = live.deletion_targets(ids)?;
+        let ids = targets.records;
+        let positions = targets.positions;
         self.content.suspend_records(&ids)?;
         let mut holds = self.deleting.borrow_mut();
         for &(key, position) in &positions {

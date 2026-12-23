@@ -1,5 +1,5 @@
 use crate::{
-    content::Selected,
+    content::{Permission, Selected},
     delivery::clipboard::safe_frame,
     images::vision,
     operations::execution::Admission,
@@ -15,6 +15,21 @@ use std::{
 type Observations = Result<Vec<Arc<str>>, vision::Failure>;
 pub type CodeReader =
     fn(Arc<[u8]>, Option<Arc<[u8]>>, Box<dyn FnOnce(Observations)>) -> vision::Cancel;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_RENDER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn authorized(session: &Admission) -> bool {
+    !session.cancelled()
+        && session.selection().allows(Permission::Process)
+        && session
+            .selection()
+            .items()
+            .iter()
+            .all(Selected::recognition_allowed)
+}
+
 impl Tasks {
     pub(crate) fn start_ocr(self: &Rc<Self>, session: Admission) -> Result<(), Error> {
         self.recognize(session, None)
@@ -56,16 +71,15 @@ impl Tasks {
             let image = rt
                 .spawn_blocking(move || safe_frame(reader.frozen_render(&input)?))
                 .await;
+            #[cfg(test)]
+            if let Ok(Ok(_)) = &image
+                && let Some(after) = AFTER_RENDER.take()
+            {
+                after();
+            }
             match image {
                 Ok(Ok((pixels, seal)))
-                    if !session.cancelled()
-                        && session.selection().valid()
-                        && session
-                            .selection()
-                            .items()
-                            .iter()
-                            .all(Selected::recognition_allowed)
-                        && owner.active.load(Ordering::Acquire) =>
+                    if authorized(&session) && owner.active.load(Ordering::Acquire) =>
                 {
                     let id = session.id();
                     let current = owner.clone();
@@ -102,7 +116,10 @@ impl Tasks {
                 Ok(Err(error)) => {
                     let _ = owner.finish(session.fail(error));
                 }
-                _ => {
+                Ok(Ok(_)) => {
+                    let _ = owner.finish(session.fail(Error::Denied));
+                }
+                Err(_) => {
                     let _ = owner.finish(session.fail(Error::Invalid));
                 }
             }
@@ -121,13 +138,7 @@ impl Tasks {
         }
         let Some(rt) = jobs::runtime() else { return };
         let owner = self.clone();
-        if session.cancelled()
-            || !session
-                .selection()
-                .items()
-                .iter()
-                .all(Selected::recognition_allowed)
-        {
+        if !authorized(&session) {
             let _ = self.finish(session.fail(Error::Denied));
             self.refresh();
             return;

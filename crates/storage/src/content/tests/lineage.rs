@@ -25,6 +25,7 @@ fn history(live: &Live, members: &[HistoryMember<'_>]) -> HistoryReceipt {
         HistoryInfo::default(),
         members,
         grant(Origin::Clipboard, Intent::Observe),
+        || false,
     )
     .unwrap()
 }
@@ -159,7 +160,7 @@ fn staged_publication_preserves_ocr_and_sparse_edges_after_midpoint_delete() {
     let between = Payload::note(removed, Origin::Authored, "to remove", removed).select();
     let uses = image_uses(&image, "before", between.clone());
     let changed = image_uses(&image, "after", between);
-    let ids = [0; 3].map(|_| Uuid::new_v4());
+    let ids = [0; 4].map(|_| Uuid::new_v4());
     let batch = |input, seal| {
         [
             Output::Text {
@@ -177,12 +178,21 @@ fn staged_publication_preserves_ocr_and_sparse_edges_after_midpoint_delete() {
                 bytes: b"transformed",
                 seal,
             },
+            Output::Rendered {
+                input: Some(TransformSource::AllInputs(3)),
+                id: ids[3],
+                bytes: b"whole group",
+                seal: Some(b"projected"),
+            },
         ]
     };
     for invalid in [
-        batch(0, None),
-        batch(1, Some(b"seal")),
-        batch(4, Some(b"seal")),
+        batch(TransformSource::Single(0), None),
+        batch(TransformSource::Single(1), Some(b"seal")),
+        batch(TransformSource::Single(4), Some(b"seal")),
+        batch(TransformSource::AllInputs(0), None),
+        batch(TransformSource::AllInputs(1), Some(b"seal")),
+        batch(TransformSource::AllInputs(4), Some(b"seal")),
     ] {
         assert_eq!(
             live.reserve_publication(&plan(&uses, &invalid)),
@@ -190,22 +200,24 @@ fn staged_publication_preserves_ocr_and_sparse_edges_after_midpoint_delete() {
         );
         assert!(live.pending_publications().unwrap().is_empty());
     }
-    let outputs = batch(0, Some(b"projected"));
+    let outputs = batch(TransformSource::Single(0), Some(b"projected"));
     let save = plan(&uses, &outputs);
     let modified = Publication {
         grant: plan(&changed, &outputs).grant,
         ..save
     };
     live.reserve_publication(&save).unwrap();
-    let swapped = batch(3, Some(b"projected"));
-    assert_eq!(
-        live.reserve_publication(&Publication {
-            outputs: &swapped,
-            grant: save.grant.clone(),
-            ..save
-        }),
-        Err(VOLUME_STALE)
-    );
+    for source in [TransformSource::Single(3), TransformSource::AllInputs(0)] {
+        let swapped = batch(source, Some(b"projected"));
+        assert_eq!(
+            live.reserve_publication(&Publication {
+                outputs: &swapped,
+                grant: save.grant.clone(),
+                ..save
+            }),
+            Err(VOLUME_STALE)
+        );
+    }
     assert_eq!(live.reserve_publication(&modified), Err(VOLUME_STALE));
     drop(live);
     let live = fixture.reopen();
@@ -214,7 +226,7 @@ fn staged_publication_preserves_ocr_and_sparse_edges_after_midpoint_delete() {
     assert_eq!(live.publish_content(&modified, || false), Err(VOLUME_STALE));
     let replay = live.publish_content(&save, || false).unwrap();
     assert!(replay.replayed());
-    let [derived, copied, transformed] = replay.outputs() else {
+    let [derived, copied, transformed, combined] = replay.outputs() else {
         panic!()
     };
     live.publish_record(false, |repo| repo.remove(&[key(removed.id())]))
@@ -226,6 +238,9 @@ fn staged_publication_preserves_ocr_and_sparse_edges_after_midpoint_delete() {
         store
             .read(|db, _| {
                 check_sparse(&db.input_details(*derived)?, event, &uses);
+                let all = db.input_details(*combined)?;
+                check_sparse(&all, event, &uses);
+                assert!(all.iter().all(|input| input.output_position == 3));
                 let copied = db.input_details(*copied)?;
                 assert_eq!(copied.len(), 1);
                 assert_eq!(copied[0].output_position, 1);
@@ -552,7 +567,7 @@ fn retry_delivery_rejects_changed_slot_or_ocr_revision() {
     let id = Uuid::new_v4();
     let uses = parts("original", 0);
     assert!(
-        live.prepare_materials(id, 0, 1, Delivery::Copy, &uses)
+        live.prepare_materials(id, 0, 1, Delivery::Copy, &uses, false)
             .unwrap()
     );
     live.finish_delivery(id, 0, 1, delivery::Outcome::Failed)
@@ -567,12 +582,12 @@ fn retry_delivery_rejects_changed_slot_or_ocr_revision() {
     );
     for changed in [parts("original", 1), parts("changed", 0)] {
         assert_eq!(
-            live.prepare_materials(id, 0, 2, Delivery::Copy, &changed),
+            live.prepare_materials(id, 0, 2, Delivery::Copy, &changed, false),
             Err(VOLUME_STALE)
         );
     }
     assert!(
-        live.prepare_materials(id, 0, 2, Delivery::Copy, &uses)
+        live.prepare_materials(id, 0, 2, Delivery::Copy, &uses, false)
             .unwrap()
     );
 }

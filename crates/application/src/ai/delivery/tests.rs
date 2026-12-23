@@ -1,4 +1,5 @@
 mod branches;
+mod clipboard;
 mod recovery;
 use super::*;
 use crate::{ai::directory, workspace::DesktopWorkspace};
@@ -222,6 +223,7 @@ fn clip() -> Option<Clipboard> {
     Some(Clipboard {
         text: Some("内容".into()),
         app: Some("源".into()),
+        uses: None,
     })
 }
 

@@ -19,6 +19,21 @@ pub struct Publication<'a> {
     pub time: f64,
 }
 
+/// Both variants verify pixels and the projected seal against the same use.
+/// The transform may also depend on other operands (e.g. crop coordinates).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransformSource {
+    Single(usize),
+    AllInputs(usize),
+}
+impl TransformSource {
+    pub fn pixel_use(self) -> usize {
+        match self {
+            Self::Single(index) | Self::AllInputs(index) => index,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Output<'a> {
     Text {
@@ -31,9 +46,8 @@ pub enum Output<'a> {
     },
     Rendered {
         id: Uuid,
-        /// Exact use that supplied the transformed pixels. None designates
-        /// a whole-group result or an independent generation.
-        input: Option<usize>,
+        /// None for newly generated pixels and independent session saves.
+        input: Option<TransformSource>,
         bytes: &'a [u8],
         seal: Option<&'a [u8]>,
     },
@@ -107,11 +121,17 @@ impl Publication<'_> {
             Purpose::Derived => self.outputs.iter().all(|o| match o {
                 Output::Note { .. } => false,
                 Output::Rendered {
-                    input: Some(index), ..
-                } => self.grant.inputs().items().get(*index).is_some_and(|item| {
-                    item.representation() == Representation::RenderedImage
-                        && item.reference().version().is_some()
-                }),
+                    input: Some(source),
+                    ..
+                } => self
+                    .grant
+                    .inputs()
+                    .items()
+                    .get(source.pixel_use())
+                    .is_some_and(|item| {
+                        item.representation() == Representation::RenderedImage
+                            && item.reference().version().is_some()
+                    }),
                 _ => true,
             }),
             Purpose::SaveSelected => {
@@ -126,7 +146,7 @@ impl Publication<'_> {
                             Output::Rendered {
                                 bytes, seal, input, ..
                             } => {
-                                input.is_none_or(|slot| slot == index)
+                                input.is_none_or(|source| source == TransformSource::Single(index))
                                     && item.session_image().is_some_and(|image| {
                                         image.pixels.as_ref() == *bytes
                                             && image.markup.as_deref() == *seal
@@ -203,9 +223,14 @@ impl Publication<'_> {
                     bytes, seal, input, ..
                 } => {
                     hash.update(b"pixels");
-                    hash.update([u8::from(input.is_some())]);
-                    if let Some(index) = input {
-                        hash.update((index as u64).to_le_bytes());
+                    // Keep the original independent and single-use fingerprints.
+                    hash.update([match input {
+                        None => 0,
+                        Some(TransformSource::Single(_)) => 1,
+                        Some(TransformSource::AllInputs(_)) => 2,
+                    }]);
+                    if let Some(source) = input {
+                        hash.update((source.pixel_use() as u64).to_le_bytes());
                     }
                     hash.update(Sha256::digest(bytes));
                     hash.update([u8::from(seal.is_some())]);
@@ -239,7 +264,8 @@ impl Publication<'_> {
         match self.outputs[position] {
             Output::Image { input, .. }
             | Output::Rendered {
-                input: Some(input), ..
+                input: Some(TransformSource::Single(input)),
+                ..
             } => Some(input as i64),
             _ if self.grant.purpose() == Purpose::SaveSelected => Some(position as i64),
             _ => None,

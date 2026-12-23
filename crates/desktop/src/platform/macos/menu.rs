@@ -57,7 +57,7 @@ impl Item {
                 send(Request::ChooseVideo);
             }
             Self::Qr => {
-                send(Request::Generate(String::new()));
+                send(Request::Generate);
             }
             Self::Access => {
                 send(Request::Permission(permissions::Action::Open(

@@ -243,16 +243,21 @@ impl Session {
         state.view()
     }
 
-    /// Resolve the exact result selected by GPUI before any clipboard access.
-    pub fn script_output(&self, id: &str, revision: &str) -> Option<crate::content::Selection> {
+    /// Resolve the exact trial revision before sharing it with another action.
+    pub fn script_output(
+        &self,
+        id: &str,
+        revision: &str,
+        range: Option<Range<usize>>,
+    ) -> Option<crate::content::Selection> {
         if self.committing.get() || self.composing.get() || self.deciding.get() {
             return None;
         }
-        let mut state = self.state.try_borrow_mut().ok()?;
+        let state = self.state.try_borrow().ok()?;
         if state.closed || !state.current(id) {
             return None;
         }
-        state.output("copy", revision)
+        state.result(revision, range)
     }
 
     /// A trial may reuse the exact output of the previous run. Only an
@@ -524,10 +529,18 @@ impl Session {
                     job,
                 };
             }
-            "use" | "restore" | "stop" => {
-                self.state.borrow_mut().output(op, value);
-                true
+            "use" => {
+                let Ok((revision, range)) =
+                    serde_json::from_str::<(&str, Option<Range<usize>>)>(value)
+                else {
+                    return Reply::default();
+                };
+                self.state
+                    .borrow_mut()
+                    .use_result(revision, range)
+                    .is_some()
             }
+            "restore" | "stop" => self.state.borrow_mut().clear_output(op, value).is_some(),
             _ => self.state.borrow_mut().edit(op, value),
         };
         Reply::approved(approved)
@@ -720,7 +733,7 @@ mod tests {
         drop(window);
         assert!(finish(&workspace, job));
         let reopened = workspace.clone();
-        assert_eq!(reopened.view().output, "结果");
+        assert_eq!(reopened.view().output.as_deref(), Some("结果"));
         assert!(!reopened.view().running);
     }
 
@@ -790,7 +803,7 @@ mod tests {
         let first = s.send("action.run", S, "{}", &no_io).job.unwrap();
         s.send("action.body", S, "return 'local'", &no_io);
         assert!(!finish(&s, first));
-        assert!(s.view().output.is_empty());
+        assert!(s.view().output.is_none());
         let mut updated = catalog();
         updated.scripts[0].name = "External".into();
         assert!(s.sync(updated));
@@ -906,7 +919,7 @@ mod tests {
         );
         let enabled = send("action.run", r#"{"active":"true"}"#).unwrap();
         assert!(finish(&s, enabled));
-        assert_eq!(s.view().output, "stale");
+        assert_eq!(s.view().output.as_deref(), Some("stale"));
         let old = send("action.run", r#"{"active":"true"}"#).unwrap();
         let first = s.view().script_state.unwrap();
         send("action.stop", &first);
@@ -915,7 +928,7 @@ mod tests {
         assert!(!finish(&s, old));
         assert!(s.view().running);
         assert!(finish(&s, replacement));
-        assert_eq!(s.view().output, "current");
+        assert_eq!(s.view().output.as_deref(), Some("current"));
     }
 
     #[test]
@@ -944,7 +957,7 @@ mod tests {
         let job = send("action.run", "{}").job.unwrap();
         assert!(finish(&session, job));
         let revision = session.view().script_state.unwrap();
-        let selection = session.script_output(&id, &revision).unwrap();
+        let selection = session.script_output(&id, &revision, None).unwrap();
         assert_eq!(selection.retention(), Retention::Session);
         {
             let state = session.state.borrow();
@@ -969,7 +982,13 @@ mod tests {
         }));
         assert!(matches!(receipt, Receipt::Copied));
         assert_eq!(writes, 1);
-        assert!(send("action.use", &revision).approved);
+        assert!(
+            send(
+                "action.use",
+                &serde_json::json!([revision, null]).to_string()
+            )
+            .approved
+        );
         let applied = session.view().script_state.unwrap();
         let part =
             |key: &str, rev: &str, text: &str| session.script_input_fragment(key, rev, text, 2..6);
@@ -1007,7 +1026,7 @@ mod tests {
         assert!(!original.same_inputs(&fragment));
         assert!(send("action.input", "next").approved);
         assert!(part(&id, &restored, "private").is_none());
-        assert!(session.script_output(&id, &revision).is_none());
+        assert!(session.script_output(&id, &revision, None).is_none());
         fixture::drain();
         let reader = app.tasks.reader().unwrap();
         assert_eq!(reader.search(&Default::default(), 10, 0).unwrap().total, 0);
@@ -1043,12 +1062,17 @@ mod tests {
         let task = s.send("action.run", S, "{}", &no_io).job.unwrap();
         let old = s.view().script_state.unwrap();
         assert!(finish(&s, task));
-        assert!(s.script_output(S, &old).is_none());
+        assert!(s.script_output(S, &old, None).is_none());
         let live = s.view().script_state.unwrap();
-        assert!(s.script_output(T, &live).is_none());
-        let output = s.script_output(S, &live).unwrap();
+        assert!(s.script_output(T, &live, None).is_none());
+        let output = s.script_output(S, &live, None).unwrap();
         assert_eq!(output.single().unwrap().text(), Some("example"));
-        s.send("action.use", S, &live, &no_io);
+        s.send(
+            "action.use",
+            S,
+            &serde_json::json!([live, null]).to_string(),
+            &no_io,
+        );
         assert_eq!(s.view().input, "example");
         s.send("action.restore", S, &s.view().script_state.unwrap(), &no_io);
         assert_eq!(s.view().input, " example ");

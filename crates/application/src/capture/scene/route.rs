@@ -453,17 +453,59 @@ mod tests {
                 editing_text,
                 ..tab(Point::new(-120., 10.))
             };
-            for code in [b'\t', F5] {
+            for code in [b'\t', F5, b'Z', b'C'] {
                 assert!(!scene.route(event(code), None, false).native.consume);
             }
             let mut canvas = Canvas::test_canvas(SELECT);
-            assert!(
-                !scene
-                    .route(event(LEFT), Some((&mut canvas, &[])), false)
-                    .native
-                    .consume
-            );
+            for code in [LEFT, b'Z', b'C'] {
+                assert!(
+                    !scene
+                        .route(event(code), Some((&mut canvas, &[])), false)
+                        .native
+                        .consume
+                );
+            }
         }
+    }
+
+    #[test]
+    fn loupe_shortcuts_preserve_the_picker_and_in_progress_drag() {
+        let mut scene = frozen();
+        let point = Point::new(-120., 10.);
+        let key = |code| Event { code, ..tab(point) };
+        assert!(scene.install_displays(
+            [(scene.displays[0], Point::new(200., 300.), None)],
+            false,
+            false,
+            false
+        ));
+        assert_eq!(scene.toggle_picker(), Some(true));
+        let format = scene.route(key(b'C'), None, false).native;
+        assert!(format.consume && format.command == Command::CycleColorFormat as u8);
+        assert!(!scene.route(key(b'Z'), None, false).native.consume);
+        assert!(scene.picking());
+        scene.stop_picker();
+
+        let press = Event {
+            point,
+            phase: pointer::DOWN,
+            clicks: 1,
+            ..Default::default()
+        };
+        scene.route(press, None, false);
+        let toggle = scene.route(key(b'Z'), None, false).native;
+        assert!(toggle.consume && toggle.command == Command::ToggleLoupe as u8);
+        let release = scene.route(
+            Event {
+                phase: pointer::UP,
+                point: Point::new(-90., 40.),
+                ..press
+            },
+            None,
+            false,
+        );
+        assert_eq!(release.native.action, Action::Region);
+        assert_eq!(release.native.frame, Rect::new(-120., 10., 30., 30.));
     }
 
     #[test]

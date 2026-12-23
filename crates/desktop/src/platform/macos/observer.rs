@@ -62,6 +62,20 @@ fn current(id: u64) -> Option<Rc<Input>> {
             .map(|w| w.input.clone())
     })
 }
+
+// GPUI's active_window() reports mainWindow, which can be the library while
+// a different window is key. Compare only the current AppKit window numbers.
+pub(crate) fn input_window_number(window: &gpui::Window) -> Option<isize> {
+    let number = super::popup::native(window)?.windowNumber();
+    (number > 0).then_some(number)
+}
+
+pub(crate) fn input_foreground() -> Option<isize> {
+    let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new()?);
+    let key = app.keyWindow()?;
+    (app.isActive() && key.isVisible() && key.isKeyWindow()).then(|| key.windowNumber())
+}
+
 fn tick(id: u64) {
     let Some(input) = current(id) else {
         return;
@@ -212,10 +226,8 @@ impl Board for Sample<'_> {
     fn matched_document(&mut self) -> Option<Option<String>> {
         focus::matched_document(self.pid, self.payload.as_ref()?.text()?)
     }
-    fn capture(&mut self) -> Option<andthen_application::input::monitor::Capture> {
-        self.payload
-            .take()
-            .map(andthen_application::input::monitor::Capture::Native)
+    fn capture(&mut self) -> Option<andthen_application::input::monitor::NativeSnapshot> {
+        self.payload.take()
     }
     fn hint(&self, count: i64) -> Option<async_channel::Sender<Vec<u8>>> {
         let reserved = crate::capture::thumbnail_rect();
@@ -246,12 +258,7 @@ fn committed(commit: andthen_application::input::monitor::Commit) {
                 crate::quick::palette::history_changed();
             }
             match scan {
-                Ok(Some(target)) => super::recognize_image(
-                    target.id,
-                    target.version,
-                    &target.image,
-                    target.markup.as_deref(),
-                ),
+                Ok(Some(target)) => target.index(super::read_image, crate::english()),
                 Ok(None) => (),
                 Err(code) => fail(
                     label(

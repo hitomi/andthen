@@ -17,6 +17,75 @@ fn confirm(code: i32) -> bool {
 }
 
 #[test]
+fn inline_preview_retains_use_limits_when_the_user_reorders_attachments() {
+    use crate::{content::Permission, input::incoming::Imported};
+    fixture("http://127.0.0.1:1/v1".into(), |_, _, system| {
+        let app = DesktopWorkspace::application().unwrap();
+        let bytes = crate::qr::Artwork::encode("preview", 256)
+            .unwrap()
+            .into_png();
+        for revoked in [Permission::Save, Permission::Model] {
+            let source = app.authorize_import(Uuid::new_v4()).unwrap();
+            let input = app
+                .begin_import(&source, Uuid::new_v4())
+                .unwrap()
+                .read(|| {
+                    Ok(Imported::Image {
+                        pixels: bytes.clone(),
+                        protection: None,
+                    })
+                })
+                .unwrap()
+                .selection(&app)
+                .unwrap();
+            let doc = document::Document::from_composite(
+                bytes.clone(),
+                None,
+                |_, _, _| panic!("unexpected OCR"),
+                input.single().unwrap().use_grant().cloned(),
+            );
+            let mut runner = document::mock::attach(doc, system.clone());
+            assert!(
+                runner
+                    .session
+                    .batch
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .can_recognize()
+            );
+            source.revoke_use(Permission::Process);
+            assert!(
+                !runner
+                    .session
+                    .batch
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .can_recognize()
+            );
+            assert!(runner.add_images(vec![Image {
+                title: "second".into(),
+                bytes: bytes.clone(),
+                thumbnail: None,
+            }]));
+            assert!(runner.command("chat.images", r#"{"key":"1","text":"up"}"#, || panic!()));
+            source.revoke_use(revoked);
+            assert!(runner.command("chat.send", "describe", || panic!()));
+            assert!(!runner.view().busy && !runner.view().issue.is_empty());
+            assert!(runner.view().frame.turns.is_empty());
+            assert_eq!(system.calls.load(Ordering::SeqCst), 0);
+            assert!(runner.command("chat.images", r#"{"key":"1","text":"remove"}"#, || panic!()));
+            assert!(runner.command("chat.send", "describe", || panic!()));
+            assert!(runner.view().busy, "{}", runner.view().issue);
+            assert!(runner.command("chat.stop", "", || panic!()));
+            assert!(runner.close());
+            directory::abandon(2);
+        }
+    });
+}
+
+#[test]
 fn modal_exit_blocks_new_questions_followups_and_replays_before_any_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/v1", listener.local_addr().unwrap());

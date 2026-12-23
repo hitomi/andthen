@@ -4,11 +4,28 @@ mod board;
 use super::archive::port::Port;
 use crate::workspace::Application;
 use crate::{content::Retention, content::Selection};
+use andthen_core::content::{Permission, UseGrant};
 use async_channel::Receiver;
 pub(in crate::input) use board::Proof;
 pub use board::{
     ClipboardDevice, ClipboardItem, Format, Layout, NativeRead, NativeWrite, Position,
 };
+
+/// Keep the original positions alive across the device's reentrant sequence
+/// query. A device adapter only hands the write back to the shared publisher.
+pub struct ClipboardWrite<'a> {
+    pub(crate) items: &'a [Port],
+    pub(in crate::input) selected: &'a [crate::content::Selected],
+}
+#[cfg(test)]
+impl<'a> ClipboardWrite<'a> {
+    pub(in crate::input) fn fixture(items: &'a [Port]) -> Self {
+        Self {
+            items,
+            selected: &[],
+        }
+    }
+}
 
 /// The native writer identifies *its own* generation, even when it could
 /// clear but not publish. A later external owner must not be suppressed.
@@ -108,12 +125,19 @@ impl Application {
         write: impl FnOnce(&str) -> Write,
     ) -> Receipt {
         let Ok((receipt, report)) = transfer.dispatch(|_, source| {
-            let receipt = match source.text() {
-                Some(text) if history.is_some_and(|access| access.valid()) => {
-                    self.copy_output(text, write)
-                }
-                Some(text) => self.copy_temporary(text, write),
-                None => Receipt::Failed,
+            let receipt = match (source.text(), source.use_grant()) {
+                (Some(text), Some(grant)) => self.write_once(
+                    Some(grant),
+                    || write(text),
+                    || {
+                        (history.is_some_and(|access| access.valid())
+                            && source.allows(Permission::Save))
+                        .then(|| {
+                            Log::New(Port::plain(text.to_owned()), (Some("AndThen".into()), None))
+                        })
+                    },
+                ),
+                _ => Receipt::Failed,
             };
             let outcome = receipt.outcome();
             (receipt, outcome)
@@ -138,6 +162,7 @@ impl Application {
             return Receipt::Failed;
         }
         self.write_once(
+            None,
             || write(text),
             || Some(Log::New(Port::plain(text.to_owned()), origin)),
         )
@@ -147,7 +172,19 @@ impl Application {
         if text.is_empty() {
             return Receipt::Failed;
         }
-        self.write_once(|| write(text), || None)
+        self.write_once(None, || write(text), || None)
+    }
+
+    pub(in crate::input) fn copy_preview_text(
+        &self,
+        text: &str,
+        grant: &UseGrant,
+        write: impl FnOnce(&str) -> Write,
+    ) -> Receipt {
+        if text.is_empty() {
+            return Receipt::Failed;
+        }
+        self.write_once(Some(grant), || write(text), || None)
     }
 
     /// Forward the reviewed file identities to the history queue. Never
@@ -184,7 +221,7 @@ impl Application {
             }],
             |_| write(value),
         );
-        self.finish_write(result, access, false, || None)
+        self.finish_write(result, access, false, None, || None)
     }
 
     /// History entries keep their original event payload. Capture copies
@@ -224,24 +261,18 @@ impl Application {
                     *generation,
                     &value.composite,
                     value.markup.as_deref(),
-                    grant,
+                    grant.into(),
                 ))
             }
             _ => None,
         };
-        let receipt = self.finish_write(result, access, capture, || {
+        self.finish_write(result, access, capture, protected, || {
             Some(if value.log_copy {
                 Log::Replay(Box::new(value))
             } else {
                 Log::image(value.composite.into(), value.markup)
             })
-        });
-        if let Some(proof) = protected
-            && monitor.state.get().observed() == proof.generation()
-        {
-            monitor.protection.replace(Some(proof));
-        }
-        receipt
+        })
     }
 
     fn recording_allowed(&self) -> bool {
@@ -251,6 +282,7 @@ impl Application {
     }
     fn write_once(
         &self,
+        grant: Option<&UseGrant>,
         write: impl FnOnce() -> Write,
         log: impl FnOnce() -> Option<Log>,
     ) -> Receipt {
@@ -260,7 +292,17 @@ impl Application {
         };
         let access = self.tasks.history_access();
         let capture = self.recording_allowed();
-        self.finish_write(write(), access, capture, log)
+        if grant.is_some_and(|g| !g.allows(Permission::Clipboard)) {
+            return Receipt::Failed;
+        }
+        let result = write();
+        let proof = match (&result, grant) {
+            (Write::Published { generation, .. }, Some(grant)) => {
+                Some(Proof::plain(*generation, grant.clone()))
+            }
+            _ => None,
+        };
+        self.finish_write(result, access, capture, proof, log)
     }
 
     fn finish_write(
@@ -268,6 +310,7 @@ impl Application {
         result: Write,
         access: crate::workspace::tasks::WriteSnapshot,
         capture: bool,
+        proof: Option<Proof>,
         log: impl FnOnce() -> Option<Log>,
     ) -> Receipt {
         let (generation, source) = match result {
@@ -288,7 +331,14 @@ impl Application {
             } => (generation, application),
         };
         let monitor = self.clipboard(generation);
-        monitor.own_write(generation);
+        let uses = if let Some(proof) = proof {
+            let uses = proof.grants.clone();
+            monitor.remember_proof(proof);
+            uses
+        } else {
+            monitor.own_write(generation);
+            Default::default()
+        };
         let Some(bundle) = source.filter(|id| {
             capture
                 && access.valid()
@@ -305,7 +355,7 @@ impl Application {
         };
         match log {
             Log::New(item, origin) => {
-                self.record_copy(hold, access, bundle, origin, vec![(item, None)])
+                self.record_copy(hold, access, bundle, origin, vec![(item, None)], uses)
             }
             Log::Replay(value) => {
                 let (tx, rx) = async_channel::bounded(1);

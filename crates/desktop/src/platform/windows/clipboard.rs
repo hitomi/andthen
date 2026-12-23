@@ -156,7 +156,7 @@ impl ClipboardSource for System {
 mod history {
     use super::*;
     use andthen_application::{
-        input::monitor::{Board, Capture, Frontmost, Header, Monitor, NativeSnapshot},
+        input::monitor::{Board, Frontmost, Header, Monitor, NativeSnapshot},
         workspace::DesktopWorkspace,
     };
     use gpui::App;
@@ -290,8 +290,8 @@ mod history {
         fn hint(&self, count: i64) -> Option<async_channel::Sender<Vec<u8>>> {
             crate::quick::active::hint(count, self.kind, Default::default())
         }
-        fn capture(&mut self) -> Option<Capture> {
-            Some(Capture::Native(self.sample.take()?))
+        fn capture(&mut self) -> Option<NativeSnapshot> {
+            self.sample.take()
         }
     }
 

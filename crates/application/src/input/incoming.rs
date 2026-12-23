@@ -200,11 +200,10 @@ pub enum Imported {
     },
 }
 pub struct Received {
-    copied: std::cell::Cell<bool>,
     grant: EventGrant,
     selection: Selection,
     intent: Option<CopyIntent>,
-    items: Vec<NativeSnapshot>,
+    items: std::cell::Cell<Result<Vec<NativeSnapshot>, Error>>,
 }
 pub(crate) fn preview(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
     crate::local::preview(&crate::local::decode(bytes).ok()?).ok()
@@ -215,24 +214,21 @@ impl Incoming {
     /// alone never reads the board or supersedes another operation.
     pub fn with_copy(mut self, board: &impl ClipboardDevice) -> Result<Self, Error> {
         self.grant.check()?;
-        if self.grant.persistent
-            || !self
-                .grant
-                .source
-                .flag(Permission::Clipboard)
-                .load(Ordering::Acquire)
-        {
+        if self.grant.persistent {
             return Err(Error::Denied);
         }
         if self.intent.is_some() {
             return Err(Error::Duplicate);
         }
-        let intent = CopyIntent::observe(|| board.sequence());
-        self.grant.check()?;
-        if !intent.accepts(intent.sequence()) {
-            return Err(Error::Denied);
+        if self
+            .grant
+            .source
+            .flag(Permission::Clipboard)
+            .load(Ordering::Acquire)
+        {
+            self.intent = Some(CopyIntent::observe(|| board.sequence()));
+            self.grant.check()?;
         }
-        self.intent = Some(intent);
         Ok(self)
     }
 
@@ -271,62 +267,25 @@ impl Incoming {
                     .image_from(policy(), pixels, protection, app, url, timestamp_ms)?
             }
         };
-        let items = if self.intent.is_some() {
-            if !selection.allows(Permission::Clipboard) {
-                return Err(Error::Denied);
-            }
-            reader.native_items(&selection)?
+        // A receipt survives failure or revocation of the optional delivery.
+        // Do the conversion here, off the UI thread, and report it on copy.
+        let items = if self.intent.is_some() && selection.allows(Permission::Clipboard) {
+            reader.native_items(&selection)
         } else {
-            Vec::new()
+            Err(Error::Denied)
         };
         if !self.grant.persistent {
             self.grant.check()?;
         }
         Ok(Received {
-            copied: Default::default(),
             grant: self.grant,
             intent: self.intent,
             selection,
-            items,
+            items: items.into(),
         })
     }
 }
 
-struct Authorized<'a, D>(&'a D, &'a EventGrant);
-impl<D: ClipboardDevice> ClipboardDevice for Authorized<'_, D> {
-    fn sequence(&self) -> Option<crate::platform::Sequence> {
-        let number = self.0.sequence()?;
-        self.1.check().ok()?;
-        if !self
-            .1
-            .source
-            .flag(Permission::Clipboard)
-            .load(Ordering::Acquire)
-        {
-            return None;
-        }
-        Some(number)
-    }
-    fn layout(&self) -> crate::input::output::Layout {
-        self.0.layout()
-    }
-    fn write(
-        &self,
-        items: &[NativeSnapshot],
-        intent: CopyIntent,
-    ) -> crate::input::output::NativeWrite {
-        if self.1.check().is_err()
-            || !self
-                .1
-                .source
-                .flag(Permission::Clipboard)
-                .load(Ordering::Acquire)
-        {
-            return crate::input::output::NativeWrite::Failed;
-        }
-        self.0.write(items, intent)
-    }
-}
 impl Received {
     /// A local user may independently choose Save Selected or another
     /// compatible command. Receiving or copying never exercises that choice.
@@ -345,9 +304,7 @@ impl Received {
         if !input.allows(Permission::Clipboard) {
             return Err(Error::Denied);
         }
-        if self.copied.replace(true) {
-            return Err(Error::Duplicate);
-        }
+        let items = self.items.replace(Err(Error::Duplicate))?;
         let tasks = &app.tasks;
         if !intent.accepts(board.sequence()) {
             return Err(Error::Stale);
@@ -357,9 +314,11 @@ impl Received {
         // Only session material is accepted. Preparing this transfer cannot
         // entail reopening an asset, a file or a durable delivery journal.
         let transfer = batch.prepare(0)?;
-        let (result, report) = transfer.dispatch(|_, _| {
+        let (result, report) = transfer.dispatch_many(|_, selected| {
             let write = if self.grant.check().is_ok() && intent.accepts(board.sequence()) {
-                app.write_clipboard(intent, &Authorized(board, &self.grant), &self.items)
+                app.copy_materials(false, tasks.history_access(), selected, items, |items| {
+                    app.write_clipboard(intent, board, items)
+                })
             } else {
                 Write::Failed
             };

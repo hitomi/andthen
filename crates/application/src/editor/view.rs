@@ -34,7 +34,7 @@ pub struct View {
     pub name: String,
     pub body: String,
     pub input: String,
-    pub output: String,
+    pub output: Option<String>,
     pub script_state: Option<String>,
     pub can_restore: bool,
     pub issue: String,
@@ -400,7 +400,7 @@ impl Editor {
                     .collect();
                 view.body.clone_from(code);
                 view.input.clone_from(&draft.input);
-                view.output = draft.output.clone().unwrap_or_default();
+                view.output = draft.output().map(str::to_owned);
                 view.running = draft.running();
                 view.script_state = Some(draft.revision.to_string());
                 view.can_restore = draft.original_input.is_some();

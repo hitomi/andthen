@@ -54,6 +54,7 @@ impl Hooks {
             copy_intent: crate::platform::copy_intent,
             write: crate::platform::write_materials,
         });
+        app.tasks.install_player(crate::playback::handoff);
         app.tasks
             .install_editor(andthen_application::content::media::EditorPort {
                 measure: crate::capture::paint::measure,
@@ -87,6 +88,31 @@ impl Drop for Checkout<'_> {
     }
 }
 impl Connection {
+    // The operation probe already bound its trial workspace and synthetic
+    // devices. Never start a second session or rebind native services.
+    #[cfg(all(feature = "operation-probe", target_os = "macos"))]
+    pub(crate) fn trial(session: Session) -> Self {
+        assert!(DesktopWorkspace::is_trial());
+        assert!(std::ptr::eq(
+            DesktopWorkspace::application().unwrap().as_ref(),
+            session.application()
+        ));
+        Self(Rc::new(Owner {
+            session: RefCell::new(Some(session)),
+            hooks: Hooks {
+                service: |_, _| unreachable!(),
+                exit: |_| unreachable!(),
+                credentials: || unreachable!(),
+                recording: || unreachable!(),
+                note: |_, _| unreachable!(),
+                dates: |_| unreachable!(),
+                movie: |_| unreachable!(),
+                switched: || unreachable!(),
+                reload: |_| unreachable!(),
+            },
+        }))
+    }
+
     pub(crate) fn open(catalog: Catalog, profile: Profile, hooks: Hooks) -> Option<Self> {
         let mut session = Session::attach(catalog, profile).ok()?;
         if !session.bind_desktop(crate::english(), hooks.service, hooks.exit) || !hooks.bind() {

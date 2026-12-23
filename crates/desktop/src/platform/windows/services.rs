@@ -1,8 +1,5 @@
-use super::{System, label};
-use crate::{
-    platform::input::{ClipboardContent, ClipboardSource, ContentKind},
-    services::vault::{Credentials, Vault, target},
-};
+use super::label;
+use crate::services::vault::{Credentials, Vault, target};
 use andthen_application::ai::service::Book;
 use std::ptr::null_mut;
 use uuid::Uuid;
@@ -13,14 +10,6 @@ use windows_sys::Win32::{
         CredDeleteW, CredFree, CredReadW, CredWriteW,
     },
 };
-
-pub(crate) fn clipboard_text() -> Option<String> {
-    let seq = System.sequence().ok()?;
-    match System.read(seq, ContentKind::PlainText).ok()? {
-        ClipboardContent::Text(text) => Some(text),
-        _ => None,
-    }
-}
 
 pub(crate) fn bind_services() {
     if let Some(book) = Book::desktop() {

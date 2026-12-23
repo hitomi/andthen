@@ -63,8 +63,13 @@ impl StripAction for Action {
         for (i, choice) in self.choices.iter().enumerate() {
             let token = token.to_owned();
             let value = format!("{index}:{i}");
+            let caption = choice.unavailable.map_or_else(
+                || choice.label.clone(),
+                |why| format!("{} · {}", choice.label, crate::operations::reason(why)),
+            );
             menu = menu.item(
-                PopupMenuItem::new(choice.label.clone())
+                PopupMenuItem::new(caption)
+                    .disabled(choice.unavailable.is_some())
                     .checked(choice.selected)
                     .on_click(move |_, _, cx| send(cx, "strip.run", &token, &value)),
             );

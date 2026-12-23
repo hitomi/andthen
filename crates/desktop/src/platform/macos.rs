@@ -42,7 +42,7 @@ pub(crate) use library::{
     thumbnail as window_thumbnail, verify_pin_movie,
 };
 mod observer;
-pub(crate) use observer::input_delay;
+pub(crate) use observer::{input_delay, input_foreground, input_window_number};
 pub(crate) use popup::input_area;
 mod paste;
 mod permissions;
@@ -51,6 +51,8 @@ pub(crate) use paste::overlay_window;
 #[path = "macos/video.rs"]
 pub(crate) mod av_decoder;
 mod popup;
+#[cfg(feature = "operation-probe")]
+pub(crate) mod probe;
 mod services;
 mod startup;
 pub use startup::prepare_language;
@@ -60,8 +62,7 @@ pub(crate) use storage::{movies_directory, recording_picker};
 
 pub(crate) use popup::{fit_popup, pointer_display, stop_watching, watch_outside};
 pub(crate) use services::{
-    clipboard_text, credential, publish_output, publish_output_checked, publish_readout,
-    publish_text,
+    credential, publish_output, publish_output_checked, publish_readout, publish_text,
 };
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -125,9 +126,6 @@ pub(crate) fn apply_filter(section: &str, update: andthen_application::filters::
     });
 }
 
-pub(crate) fn pin_clipboard_video(paths: &[String]) -> bool {
-    clipboard::movie(paths) && send(Request::PinVideo(paths[0].clone()))
-}
 fn schedule(work: impl Into<Envelope>) {
     if let (Some(id), Some(window)) = (DesktopWorkspace::generation(), shell::library_window()) {
         send(Request::Library(id, window, Box::new(work.into())));
@@ -301,11 +299,10 @@ impl ClipboardSource for System {
         if !matches!(kind, ContentKind::PlainText) {
             return Err(ReadError::Unsupported);
         }
-        services::read_text(Some(expected)).map(ClipboardContent::Text)
+        services::read_text(expected).map(ClipboardContent::Text)
     }
 }
 
-gpui::actions!(andthen, [PastePlainText]);
 enum Request {
     Start,
     History(Choice),
@@ -316,16 +313,15 @@ enum Request {
     AddApplications(String),
     Note(u64, andthen_application::notes::DesktopNoteEvent),
     Reopen,
-    Paste(Sequence, u64),
+    Paste(u64, Sequence, u64),
     OpenLibrary(Option<LibrarySection>, Option<[u8; 16]>),
     Reveal(u64),
     Navigate(String, bool),
     ChooseVideo,
-    PinVideo(String),
     ShortcutsChanged,
     RecordingChanged,
     RestartVision(u64),
-    Generate(String),
+    Generate,
     Export(composer::Delivery),
     PinOutput(
         gpui::AnyWindowHandle,
@@ -345,6 +341,25 @@ pub(crate) fn async_app() -> Option<gpui::AsyncApp> {
 }
 thread_local! { static PASTE_APP: std::cell::OnceCell<gpui::AsyncApp> = const { std::cell::OnceCell::new() }; }
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
+
+fn deliver_library(
+    session: Option<&Connection>,
+    windows: &mut Windows,
+    id: u64,
+    window: gpui::WindowId,
+    work: Envelope,
+    cx: &mut gpui::AsyncApp,
+) {
+    if DesktopWorkspace::generation() != Some(id) || shell::library_window() != Some(window) {
+        return;
+    }
+    if let Some(session) = session {
+        library::deliver(session, work, cx);
+    }
+    if let Some(library) = DesktopWorkspace::library() {
+        windows.committed(library.section());
+    }
+}
 
 pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
     if HOST.set(callbacks).is_err() {
@@ -392,13 +407,20 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
             async {}
         })
         .detach();
-        cx.bind_keys([gpui::KeyBinding::new("cmd-shift-v", PastePlainText, None)]);
-        cx.on_action(|_: &PastePlainText, cx| {
-            if let Some(token) = qr::paste_token(cx)
-                && let Ok(sequence) = System.sequence()
-            {
-                send(Request::Paste(sequence, token));
-            }
+        cx.bind_keys([gpui::KeyBinding::new(
+            "cmd-shift-v",
+            qr::PastePlainText,
+            None,
+        )]);
+        cx.on_action(|_: &qr::PastePlainText, cx| {
+            cx.defer(|cx| {
+                if let Some(generation) = DesktopWorkspace::generation()
+                    && let Some(token) = qr::paste_token(cx)
+                    && let Ok(sequence) = System.sequence()
+                {
+                    send(Request::Paste(generation, sequence, token));
+                }
+            });
         });
         cx.spawn(async move |cx| {
             // Modal platform operations must run outside any GPUI borrow.
@@ -455,7 +477,6 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
                         cx.update(|cx| shell::show(route, true, cx));
                     }
                     Request::ChooseVideo => library::choose_video(cx),
-                    Request::PinVideo(path) => library::pin_video(path, cx),
                     Request::ShortcutsChanged => {
                         menu::update();
                         recording::refresh();
@@ -491,30 +512,34 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
                         }
                     }
                     Request::Library(id, window, work) => {
-                        if DesktopWorkspace::generation() == Some(id)
-                            && shell::library_window() == Some(window)
-                        {
-                            if let Some(session) = launch.session.get() {
-                                library::deliver(session, *work, cx);
-                            }
-                            if let Some(library) = DesktopWorkspace::library() {
-                                windows.committed(library.section());
-                            }
-                        }
+                        deliver_library(launch.session.get(), &mut windows, id, window, *work, cx);
                     }
                     Request::PinOutput(parent, bytes, copy) => {
                         cx.update(|cx| composer::pin_output(parent, bytes, copy, cx))
                     }
                     Request::Export(output) => cx.update(|cx| output.start(cx)),
-                    Request::Generate(text) => cx.update(|cx| qr::open(text, cx)),
-                    Request::Paste(sequence, token) => {
+                    Request::Generate => cx.update(qr::open),
+                    Request::Paste(generation, sequence, token) => {
                         // The system can run an access prompt during read. Never
                         // hold a GPUI borrow while waiting for a clipboard owner.
-                        if !composer::focused(token) {
+                        if DesktopWorkspace::generation() != Some(generation)
+                            || !composer::focused(token)
+                        {
                             continue;
                         }
-                        let result = System.read(sequence, ContentKind::PlainText);
-                        if !composer::focused(token) {
+                        let Some(app) = DesktopWorkspace::application() else {
+                            continue;
+                        };
+                        let result = app
+                            .qr_clipboard(
+                                sequence,
+                                async { System.read(sequence, ContentKind::PlainText) },
+                                || System.sequence(),
+                            )
+                            .await;
+                        if DesktopWorkspace::generation() != Some(generation)
+                            || !composer::focused(token)
+                        {
                             continue;
                         }
                         cx.update(|cx| qr::complete_paste(token, result, cx));

@@ -206,10 +206,7 @@ pub(super) fn definitions() -> Vec<Definition> {
     entries.push(definition(
         builtin(
             Builtin::SaveSelected,
-            List(
-                AtLeast(1),
-                &[Rep::PlainText, Rep::RenderedImage, Rep::Files, Rep::Video],
-            ),
+            List(AtLeast(1), access::SAVABLE),
             Outputs::SavedSelection,
             Save,
         ),

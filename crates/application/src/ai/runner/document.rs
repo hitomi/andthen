@@ -3,6 +3,7 @@
 use super::*;
 use crate::images::vision::Reader;
 use crate::{capture::delivery::Prompt, images::vision};
+use andthen_core::content::UseGrant;
 use std::cell::Cell;
 
 type Reply = Rc<Cell<Option<Result<String, String>>>>;
@@ -17,7 +18,7 @@ struct Pending {
 
 pub(crate) struct Document {
     pixels: Option<Arc<[u8]>>,
-    recognition: Option<andthen_core::content::RecognitionGrant>,
+    recognition: Option<UseGrant>,
     scan: Scan,
     cancel: Option<vision::Cancel>,
     ocr: Option<Reply>,
@@ -48,6 +49,11 @@ impl Document {
                 cancel();
             }
         }
+    }
+    fn can_recognize(&self) -> bool {
+        self.recognition
+            .as_ref()
+            .is_some_and(UseGrant::can_recognize)
     }
     fn recognize(&mut self, pixels: &[u8], system: &Arc<dyn System>) {
         if self.ocr.is_some() {
@@ -84,8 +90,13 @@ impl Runner {
             && let Some(pixels) = doc.pixels.take()
         {
             self.uploads.push(pixels);
-            if let Some(input) = self.session.batch.borrow_mut().as_mut() {
-                input.recognition.clone_from(&doc.recognition);
+            // The reader belongs to this single document. Its use
+            // restrictions follow the attachment even if it is reordered.
+            if let Some(input) = self.session.batch.borrow_mut().as_mut()
+                && let [image] = input.rows.as_mut_slice()
+            {
+                input.live_reader = true;
+                image.fields.uses.clone_from(&doc.recognition);
             }
         }
     }
@@ -94,7 +105,7 @@ impl Runner {
     /// its menu alone never initiates a scan.
     pub(super) fn prepare_recognition(&mut self) {
         if let (Some(doc), [pixels]) = (self.document.as_mut(), self.uploads.as_slice())
-            && doc.recognition.as_ref().is_some_and(|grant| grant.valid())
+            && doc.can_recognize()
             && self
                 .session
                 .capture_requirements(&self.book)
@@ -117,7 +128,7 @@ impl Runner {
             self.state.changed();
             return;
         };
-        if !doc.recognition.as_ref().is_some_and(|grant| grant.valid()) {
+        if !doc.can_recognize() {
             self.state.changed();
             return;
         }
@@ -158,7 +169,7 @@ impl Runner {
         if let Some(text) = doc.ocr.as_ref().and_then(|reply| reply.take()) {
             doc.cancel.take();
             doc.ocr = None;
-            let text = if doc.recognition.as_ref().is_some_and(|grant| grant.valid()) {
+            let text = if doc.can_recognize() {
                 text
             } else {
                 Err(String::new())
@@ -168,7 +179,7 @@ impl Runner {
                     self.state.changed();
                 } else if let Ok(value) = text
                     && composer::nonblank(&value)
-                    && composer::install(&self.session, 2, &value, None)
+                    && composer::install(&self.session, composer::Supplement::Ocr(&value))
                 {
                     self.submit(None, pending.read);
                 } else {
@@ -182,7 +193,7 @@ impl Runner {
                 && self.session.requested.get().is_none()
             {
                 // install rechecks idle, unpublished and OCR still absent.
-                composer::install(&self.session, 2, &text, None);
+                composer::install(&self.session, composer::Supplement::Ocr(&text));
             }
         }
         // A stopped request can still be finishing the one capture save.
@@ -209,8 +220,8 @@ impl Runner {
     }
 }
 
-fn current_grant() -> Option<andthen_core::content::RecognitionGrant> {
-    DesktopWorkspace::application().map(|app| app.tasks.recognition_grant())
+fn current_grant() -> Option<UseGrant> {
+    DesktopWorkspace::application().map(|app| app.tasks.recognition_grant().into())
 }
 
 pub(crate) fn capture(
@@ -253,7 +264,7 @@ impl Document {
         pixels: Arc<[u8]>,
         markup: Option<Arc<[u8]>>,
         reader: impl Fn(Vec<u8>, Option<Arc<[u8]>>, vision::Completion) -> vision::Cancel + 'static,
-        recognition: Option<andthen_core::content::RecognitionGrant>,
+        recognition: Option<UseGrant>,
     ) -> Self {
         Self {
             scan: Box::new(move |pixels, done| reader(pixels, markup.clone(), done)),
@@ -376,7 +387,7 @@ pub(super) mod mock {
             attach(doc, system)
         }
     }
-    fn attach(doc: Document, system: Arc<dyn System>) -> Runner {
+    pub(in super::super) fn attach(doc: Document, system: Arc<dyn System>) -> Runner {
         let mut batch = crate::ai::session::LibraryInput::default();
         batch.append(vec![doc.title(false)]);
         let directory = DesktopWorkspace::conversations().unwrap();

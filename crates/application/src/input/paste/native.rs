@@ -3,8 +3,9 @@
 //! rechecking AX focus or switching the key window, before posting any key.
 use super::*;
 use crate::{
-    delivery::Outcome as Fact, delivery::Transfer, input::archive::load, input::archive::port,
-    input::output::Write, pages::delivery::media::Output, workspace::DesktopWorkspace,
+    content::Selection, delivery::Outcome as Fact, delivery::Transfer, input::archive::load,
+    input::archive::port, input::output::Write, pages::delivery::media::Output,
+    workspace::DesktopWorkspace,
 };
 use std::cell::Cell;
 use uuid::Uuid;
@@ -14,14 +15,18 @@ type Encode = fn(&[u8]) -> Option<Vec<u8>>;
 pub struct Board {
     /// Optional secondary native image representation, e.g. a Windows DIB.
     pub bitmap: Option<Encode>,
-    pub group: fn(&crate::workspace::Application, CopyIntent, &[port::Port]) -> Write,
+    pub group: fn(&crate::workspace::Application, CopyIntent, ClipboardWrite<'_>) -> Write,
     pub write: fn(&Output, Option<&[u8]>, CopyIntent) -> Write,
     pub png: fn(&[u8]) -> Option<Vec<u8>>,
     pub generation: fn() -> i64,
     pub readable: fn(&str) -> bool,
     pub copied: fn(),
 }
-use crate::{input::output::CopyIntent, platform::Sequence};
+use crate::{
+    input::output::{ClipboardWrite, CopyIntent, Layout, Position, Proof},
+    platform::Sequence,
+};
+use andthen_core::content::{Permission, UseGrant};
 impl Board {
     fn intent(self) -> CopyIntent {
         CopyIntent::observe(|| Some(Sequence((self.generation)() as u64)))
@@ -36,7 +41,7 @@ pub(in crate::input) trait Destination: Host {
     fn name(&self) -> &str;
     fn bundle(&self) -> Option<&str>;
     fn local(&self) -> bool;
-    fn insert(&self, text: Option<&str>, check: &dyn Fn() -> bool) -> Fact;
+    fn insert(&self, text: Option<&Selection>, check: &dyn Fn() -> bool) -> Fact;
     fn reject(&self, code: i32);
 }
 const STALE: i32 = -14;
@@ -44,6 +49,9 @@ const FAILED: i32 = -605;
 const OFFLINE: i32 = -601;
 const FORMAT: i32 = -602;
 const UNKNOWN: i32 = -617;
+const UNKNOWN_INSERTION: i32 = -618;
+const COPIED_STALE: i32 = -619;
+const COPIED_OFFLINE: i32 = -620;
 
 /// Only immutable identity and thread-safe encoders cross the worker boundary.
 /// No OS handles, window or editor leases can escape the foreground task.
@@ -67,7 +75,7 @@ struct Packet {
     group: Vec<port::Port>,
     value: Output,
     bitmap: Option<Vec<u8>>,
-    source: crate::content::Selection,
+    source: Selection,
     permit: Option<Transfer>,
 }
 impl Drop for Packet {
@@ -176,7 +184,7 @@ impl Request {
                 };
                 members.push(item.clone().restrict(representation).map_err(|_| STALE)?);
             }
-            let source = crate::content::Selection::new(members).map_err(|_| STALE)?;
+            let source = Selection::new(members).map_err(|_| STALE)?;
             let mut value = Output {
                 id,
                 history_event: event,
@@ -341,9 +349,10 @@ impl Publication<'_> {
         let result = Cell::new(Fact::Failed);
         let insert = || {
             let check = || authorized() && (local || self.current_board());
-            let text = self.packet.value.text.as_deref().filter(|_| {
-                self.packet.value.files.is_empty() && self.packet.value.composite.is_empty()
-            });
+            let value = &self.packet.value;
+            let text =
+                (value.text.is_some() && value.files.is_empty() && value.composite.is_empty())
+                    .then_some(&self.packet.source);
             let fact = if check() {
                 target.insert(text, &check)
             } else {
@@ -380,14 +389,12 @@ impl Publication<'_> {
                 }
                 Ok(())
             }
+            Fact::Unknown if self.generation.get().is_some() => Err(UNKNOWN_INSERTION),
             Fact::Unknown => Err(UNKNOWN),
-            Fact::Failed
-                if local || self.generation.get().is_none() || self.error.get() == STALE =>
-            {
-                Err(self.error.get())
-            }
+            Fact::Failed if local || self.generation.get().is_none() => Err(self.error.get()),
             Fact::Failed if !self.current_board() => Err(Outcome::Changed as i32),
-            Fact::Failed if self.error.get() == OFFLINE => Err(OFFLINE),
+            Fact::Failed if self.error.get() == STALE => Err(COPIED_STALE),
+            Fact::Failed if self.error.get() == OFFLINE => Err(COPIED_OFFLINE),
             Fact::Failed => Err(Outcome::CopyOnly as i32),
         }
     }
@@ -448,9 +455,15 @@ impl Publication<'_> {
                 self.packet.bitmap.as_deref(),
                 board,
                 intent,
+                None,
+                || self.packet.source.allows(Permission::Clipboard),
             )
         } else {
-            match (board.group)(&app, intent, &self.packet.group) {
+            let materials = ClipboardWrite {
+                items: &self.packet.group,
+                selected: self.packet.source.items(),
+            };
+            match (board.group)(&app, intent, materials) {
                 Write::Published { generation, .. } => Ok(generation),
                 Write::Unknown(_) => Err(UNKNOWN),
                 Write::Unsupported => Err(FORMAT),
@@ -459,12 +472,14 @@ impl Publication<'_> {
         };
         match result {
             Ok(generation) => {
-                for item in self.packet.source.items() {
-                    if let Some(grant) = item.recognition_grant() {
-                        app.clipboard(generation)
-                            .restrict_recognition(generation, grant);
-                    }
-                }
+                let grants = self
+                    .packet
+                    .source
+                    .items()
+                    .iter()
+                    .filter_map(|item| item.use_grant().cloned())
+                    .collect();
+                app.clipboard(generation).restrict_write(generation, grants);
                 self.generation.set(Some(generation));
                 Fact::Confirmed
             }
@@ -485,19 +500,26 @@ fn publish(
     bitmap: Option<&[u8]>,
     board: Board,
     intent: CopyIntent,
+    preview: Option<(Vec<Position>, UseGrant)>,
+    permitted: impl FnOnce() -> bool,
 ) -> Result<i64, i32> {
     let app = DesktopWorkspace::application().ok_or(STALE)?;
     let before = (board.generation)();
     let monitor = app.clipboard(before);
     let _writing = monitor.writing().ok_or(STALE)?;
-    if !intent.consume(Some(Sequence(before as u64))) {
+    if !permitted()
+        || preview
+            .as_ref()
+            .is_some_and(|(_, grant)| !grant.allows(Permission::Clipboard))
+        || !intent.consume(Some(Sequence(before as u64)))
+    {
         return Err(STALE);
     }
     let grant = app.tasks.recognition_grant();
     let generation = match (board.write)(value, bitmap, intent) {
         Write::Published { generation, .. } => generation,
         Write::Unknown(count) => {
-            monitor.remember_proof(crate::input::output::Proof::unknown(count));
+            monitor.remember_proof(Proof::unknown(count));
             return Err(UNKNOWN);
         }
         Write::Cleared(count) => {
@@ -508,17 +530,21 @@ fn publish(
         Write::Unsupported => return Err(FORMAT),
     };
     if generation < 0 || generation == before {
-        monitor.remember_proof(crate::input::output::Proof::unknown(generation));
+        monitor.remember_proof(Proof::unknown(generation));
         return Err(UNKNOWN);
     }
     if value.composite.is_empty() {
-        monitor.own_write(generation);
+        if let Some((positions, original)) = preview {
+            monitor.remember_proof(Proof::non_image(generation, positions, original));
+        } else {
+            monitor.own_write(generation);
+        }
     } else {
-        monitor.remember_proof(crate::input::output::Proof::single(
+        monitor.remember_proof(Proof::single(
             generation,
             &value.composite,
             value.markup.as_deref(),
-            grant,
+            preview.map_or_else(|| grant.into(), |(_, original)| original),
         ));
     }
     Ok(generation)
@@ -542,7 +568,7 @@ pub fn copy_temporary_image(
     {
         return Receipt::Failed;
     }
-    match publish(&value, bitmap, board, intent) {
+    match publish(&value, bitmap, board, intent, None, || true) {
         Ok(_) => Receipt::Copied,
         Err(UNKNOWN) => Receipt::Unknown,
         Err(FORMAT) => Receipt::Unsupported,
@@ -593,6 +619,14 @@ pub(in crate::input) async fn copy_preview(
         || andthen_peek_selected(frame) && DesktopWorkspace::worker_token() == Some(session);
     if selected.ephemeral {
         let capture = capture.ok_or(STALE)?;
+        let layout = if cfg!(windows) {
+            Layout::Windows
+        } else {
+            Layout::Mac
+        };
+        let positions = layout
+            .positions(std::slice::from_ref(&capture))
+            .ok_or(FORMAT)?;
         let snapshot = runtime
             .spawn_blocking(move || capture.prepare(board.png))
             .await
@@ -600,10 +634,6 @@ pub(in crate::input) async fn copy_preview(
         if !current() {
             return Err(STALE);
         }
-        let grant = selected
-            .transient
-            .as_ref()
-            .and_then(|source| source.recognition());
         // This is a replay of a transient preview. The original observation
         // already had its own history decision. This gesture grants none.
         if !snapshot
@@ -614,13 +644,19 @@ pub(in crate::input) async fn copy_preview(
         {
             return Err(OFFLINE);
         }
-        let generation = publish(&snapshot.value, None, board, intent)?;
-        if let Some(grant) = grant
-            && let Some(app) = DesktopWorkspace::application()
-        {
-            app.clipboard(generation)
-                .restrict_recognition(generation, &grant);
-        }
+        let grant = selected
+            .transient
+            .as_ref()
+            .and_then(|source| source.grant())
+            .ok_or(STALE)?;
+        publish(
+            &snapshot.value,
+            None,
+            board,
+            intent,
+            Some((positions, grant)),
+            current,
+        )?;
     } else {
         let entry = selected.descriptor()?;
         let request = Request::replay(entry, Some(intent));

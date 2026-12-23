@@ -1,6 +1,6 @@
 use crate::{
     content::{
-        Selection,
+        Permission, Selection,
         media::{
             Request,
             transform::{Encoded, Pool},
@@ -140,7 +140,10 @@ impl Generated {
                             _ => Err(Error::Invalid),
                         };
                     }
-                    State::Failed(e) | State::CommittedUnavailable(e) | State::PendingSave(e) => {
+                    State::CommittedUnavailable(receipt) => {
+                        return Err(Error::CommittedUnavailable(receipt));
+                    }
+                    State::Failed(e) | State::PendingSave(e) => {
                         return Err(e);
                     }
                     State::Cancelled => return Err(Error::Stale),
@@ -228,6 +231,13 @@ impl Generation {
     }
 
     pub async fn render(self) -> Option<Generated> {
+        self.render_with(Artwork::encode_with).await
+    }
+
+    async fn render_with(
+        self,
+        encode: impl FnOnce(&Pool, &str, usize) -> Result<(Artwork, Encoded), Error> + Send + 'static,
+    ) -> Option<Generated> {
         let Self {
             tasks,
             admission,
@@ -241,28 +251,23 @@ impl Generation {
             let _handler = content.enter_handler().ok()?;
             let source = input.single()?;
             if source.retention() == crate::content::Retention::Library {
-                let reader = reader.as_ref()?;
-                let selected = reader
-                    .select_member(
-                        source.reference(),
-                        source.event(),
-                        source.member(),
-                        source.range(),
-                    )
-                    .ok()?;
-                if selected.single()?.text() != source.text() {
-                    return None;
-                }
+                content.frozen(&reader.as_ref()?.live, &input).ok()?;
+            }
+            if !input.allows(Permission::Process) {
+                return None;
             }
             let text = source.text()?;
             let _loan = content.reserve_pixels(text.len()).ok()?;
-            Artwork::encode_with(&pool, text, side).ok()
+            encode(&pool, text, side).ok()
         };
         let rendered = match crate::workspace::jobs::runtime() {
             Some(runtime) => runtime.spawn_blocking(work).await.ok().flatten(),
             None => None,
         };
         let (artwork, encoded) = rendered?;
+        if !admission.selection().allows(Permission::Process) {
+            return None;
+        }
         let image = admission.preview(encoded).ok()?;
         Some(Generated { artwork, image })
     }
@@ -297,6 +302,49 @@ fn raster(code: &QrCode, side: usize) -> GrayImage {
 }
 
 impl Tasks {
+    /// Pasting can leave text from a previous paste in the field. Until
+    /// the user rewrites it, the draft must honor both sources.
+    pub fn qr_insert(
+        &self,
+        previous: Option<&Selection>,
+        text: &str,
+        range: std::ops::Range<usize>,
+        inserted: &Selection,
+    ) -> Result<Selection, Error> {
+        if !self.owns(inserted) || !inserted.allows(Permission::Process) {
+            return Err(Error::Denied);
+        }
+        let pasted = inserted
+            .single()
+            .and_then(|s| s.text())
+            .ok_or(Error::Invalid)?;
+        if pasted.is_empty() || text.get(range.clone()).is_none() {
+            return Err(Error::Invalid);
+        }
+        if range == (0..text.len()) {
+            return Ok(inserted.clone());
+        }
+        if previous.is_some_and(|source| {
+            !self.owns(source)
+                || !source.allows(Permission::Process)
+                || source.single().and_then(|s| s.text()) != Some(text)
+        }) {
+            return Err(Error::Stale);
+        }
+        let mut draft = text.to_owned();
+        draft.replace_range(range, pasted);
+        let combined = self.temporary(draft, crate::content::Origin::Authored);
+        let mut item = combined.single().unwrap().clone();
+        for input in previous.into_iter().chain([inserted]) {
+            let grant = input
+                .single()
+                .and_then(|s| s.use_grant())
+                .ok_or(Error::Denied)?;
+            item = self.content.preview_item(item, grant)?;
+        }
+        Ok(item.into())
+    }
+
     pub(crate) fn generate_qr(
         self: &Rc<Self>,
         session: crate::operations::execution::Admission,
@@ -317,6 +365,56 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qr_preview_rechecks_processing_before_encoding_and_before_publication() {
+        use crate::{
+            input::incoming::Imported,
+            workspace::{Application, jobs},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = std::env::temp_dir().join(crate::library::new_record_id());
+        let _queue = jobs::bind();
+        {
+            let db = andthen_storage::live::Live::open(&root, false, 4 << 20).unwrap();
+            let app = Application::new(db);
+            let runtime = jobs::runtime().unwrap();
+            for revoke_before_encode in [true, false] {
+                let grant = app.authorize_import(uuid::Uuid::new_v4()).unwrap();
+                let input = app
+                    .begin_import(&grant, uuid::Uuid::new_v4())
+                    .unwrap()
+                    .read(|| Ok(Imported::Text("private".into())))
+                    .unwrap()
+                    .selection(&app)
+                    .unwrap();
+                let qr = Generation::start(app.tasks.clone(), input, 256).unwrap();
+                if revoke_before_encode {
+                    grant.revoke_use(Permission::Process);
+                }
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                let result = runtime.block_on(qr.render_with(move |pool, text, size| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let rendered = Artwork::encode_with(pool, text, size)?;
+                    grant.revoke_use(Permission::Process);
+                    Ok(rendered)
+                }));
+                assert!(result.is_none());
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    usize::from(!revoke_before_encode)
+                );
+            }
+            assert!(app.tasks.pending().is_empty());
+        }
+        jobs::shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn retainable_image_is_published_verbatim_and_archived_only_after_consent() {
         use crate::{

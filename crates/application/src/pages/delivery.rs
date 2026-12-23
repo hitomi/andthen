@@ -145,12 +145,15 @@ pub(crate) struct LibraryPin {
 }
 
 pub(crate) struct Editable {
-    owner: LibraryPin,
+    owner: Arc<LibraryPin>,
     body: PinInput,
 }
 
 impl LibraryPin {
-    pub(crate) fn authorized(self, input: &crate::content::Selection) -> Result<Editable, i32> {
+    pub(crate) fn authorized(
+        self: Arc<Self>,
+        input: &crate::content::Selection,
+    ) -> Result<Editable, i32> {
         let selected = input.single().ok_or(STALE)?;
         let body = self.job.pin_body()?;
         match &body {
@@ -167,22 +170,18 @@ impl LibraryPin {
 impl Editable {
     pub(crate) fn mount(self, done: Box<dyn FnOnce(bool)>) -> bool {
         use crate::pins::registry::managed;
-        let LibraryPin {
-            job,
-            preview,
-            sample,
-        } = self.owner;
+        let job = &self.owner.job;
         let Some(library) = DesktopWorkspace::library() else {
             return false;
         };
-        if !job.is_current(&library, preview) {
+        if !job.is_current(&library, self.owner.preview) {
             return false;
         }
         let id = Uuid::from_bytes(job.card.key);
         match self.body {
             PinInput::Text(text) => managed::create(text, Some(id), None, job.note_version, done),
             PinInput::Pixels(composite, base, markup) => {
-                managed::from_library(id, composite, base, markup, sample, done)
+                managed::from_library(id, composite, base, markup, self.owner.sample, done)
             }
         }
     }

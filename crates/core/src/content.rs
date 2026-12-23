@@ -2,7 +2,7 @@
 //! A Selection holds a reference-counted, immutable view of each exact input.
 pub mod access;
 mod identity;
-pub use identity::{Authority, Publication, RecognitionGrant, ocr_revision};
+pub use identity::{Authority, Publication, RecognitionGrant, UseGrant, ocr_revision};
 
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, path::PathBuf, sync::Arc};

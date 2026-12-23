@@ -220,6 +220,50 @@ pub(super) fn grant(origin: Origin, intent: Intent) -> ReadGrant {
 }
 
 #[test]
+fn history_revocation_rolls_back_the_card_and_stops_image_continuation() {
+    // Cancel just before a text commit, on entry to the image continuation,
+    // and after the image card has been written but before it commits.
+    for (material, stop) in [
+        (Material::Text("queued"), 2),
+        (Material::Image(b"queued image"), 3),
+        (Material::Image(b"queued image"), 6),
+    ] {
+        let (_fixture, live) = Fixture::create();
+        let id = Uuid::new_v4();
+        let checks = Cell::new(0);
+        let saved = live.save_history(
+            id,
+            123.,
+            HistoryInfo::default(),
+            &[HistoryMember {
+                material,
+                rich: None,
+                markup: None,
+            }],
+            grant(Origin::Clipboard, Intent::Observe),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= stop
+            },
+        );
+        assert_eq!(saved, Err(CANCELLED));
+        assert_eq!(checks.get(), stop);
+        if stop > 2 {
+            assert_eq!(live.pending_publications().unwrap(), [id]);
+            live.revoke_writes().unwrap();
+            assert!(live.resume_publication(id, || false).is_err());
+        } else {
+            assert!(live.pending_publications().unwrap().is_empty());
+        }
+        assert!(
+            live.read(|db, _| db.clipboard_owner(&key(id)))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn native_text_and_clipboard_share_a_read_path_without_sharing_identity() {
     let (fixture, live) = Fixture::create();
     let raw = "Ａ\0甲😀\r\nfirst";
@@ -684,6 +728,150 @@ fn a_fragment_grant_cannot_publish_the_whole_input_or_an_equal_fragment_elsewher
 }
 
 #[test]
+fn only_proven_local_imports_can_reopen_a_failed_delivery() {
+    use andthen_core::content::Authority;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let (fixture, live) = Fixture::create();
+    let event = observation();
+    live.ingest_content(
+        &Ingest::new(
+            Uuid::new_v4(),
+            &event,
+            Material::Text("test"),
+            grant(Origin::Import, Intent::Confirm),
+        ),
+        || false,
+    )
+    .unwrap();
+    let item = Payload::text(event.reference, Origin::Import, Retention::Library, "test")
+        .select()
+        .with_event(event)
+        .unwrap();
+    let issuer = Authority::default();
+    let restricted = issuer
+        .restrict_source(
+            issuer.issue(item.clone(), None).unwrap(),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+    let intent = Uuid::new_v4();
+    for (index, source) in [(0, &item), (1, &item), (2, &restricted)] {
+        live.prepare_delivery(intent, index, 1, Delivery::Paste, source)
+            .unwrap();
+        live.begin_insertion(intent, index, 1).unwrap();
+        live.finish_delivery(intent, index, 1, Outcome::Failed)
+            .unwrap();
+    }
+    // A pre-scope import cannot prove which source permissions applied.
+    live.write(|db| {
+        db.0.run(
+            c"UPDATE deliveries SET operation='paste' WHERE position=1",
+            &[],
+        )
+    })
+    .unwrap();
+    drop(live);
+    let live = fixture.reopen();
+    let pending = live.read(|db, _| db.pending_deliveries()).unwrap();
+    assert_eq!(pending.len(), 3);
+    assert!(pending.iter().all(|p| p.outcome == Outcome::Failed));
+    assert!(!pending[0].requires_source);
+    assert!(pending[1].requires_source && pending[2].requires_source);
+    for (index, source) in [(1, &item), (2, &item), (2, &restricted)] {
+        assert_eq!(
+            live.prepare_delivery(intent, index, 2, Delivery::Paste, source),
+            Err(VOLUME_STALE)
+        );
+    }
+    live.prepare_delivery(intent, 0, 2, Delivery::Paste, &item)
+        .unwrap();
+}
+
+#[test]
+fn unsent_paste_settles_after_rollback_or_a_lost_reservation_reply_without_reissuing() {
+    let (fixture, live) = Fixture::create();
+    let id = note(&live, "paste");
+    let source = Payload::note(id, Origin::Authored, "paste", id).select();
+    let intent = Uuid::new_v4();
+    for index in 0..5 {
+        live.prepare_delivery(intent, index, 1, Delivery::Paste, &source)
+            .unwrap();
+    }
+    live.write(|db| {
+        db.0.run(
+            c"CREATE TEMP TRIGGER fail_insertion BEFORE INSERT ON delivery_steps
+              WHEN NEW.step=1 BEGIN SELECT RAISE(ABORT,'stop'); END",
+            &[],
+        )
+    })
+    .unwrap();
+    assert!(live.begin_insertion(intent, 0, 1).is_err());
+    assert!(live.finish_unsent_paste(intent, 0, 1).is_err());
+    live.read(|db, _| {
+        assert_eq!(db.delivery_steps(intent, 0, 1)?, [None]);
+        assert_eq!(db.unknown_deliveries()?, 5);
+        Ok(())
+    })
+    .unwrap();
+    live.write(|db| db.0.run(c"DROP TRIGGER fail_insertion", &[]))
+        .unwrap();
+    for index in 1..5 {
+        live.begin_insertion(intent, index, 1).unwrap();
+    }
+    for index in 0..2 {
+        // A second settlement models losing the settlement reply itself.
+        for _ in 0..2 {
+            live.finish_unsent_paste(intent, index, 1).unwrap();
+        }
+        assert_eq!(live.begin_insertion(intent, index, 1), Err(VOLUME_STALE));
+        assert_eq!(
+            live.finish_unsent_paste(intent, index, 2),
+            Err(VOLUME_STALE)
+        );
+    }
+    for (index, outcome) in [(2, Outcome::Sent), (3, Outcome::Unknown)] {
+        live.finish_delivery(intent, index, 1, outcome).unwrap();
+        assert_eq!(
+            live.finish_unsent_paste(intent, index, 1),
+            Err(VOLUME_STALE)
+        );
+    }
+    drop(live);
+    fixture
+        .reopen()
+        .read(|db, _| {
+            for (index, outcome) in [
+                Outcome::Failed,
+                Outcome::Failed,
+                Outcome::Sent,
+                Outcome::Unknown,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    db.delivery_steps(intent, index as u32, 1)?,
+                    [Some(Outcome::Confirmed), Some(outcome)]
+                );
+            }
+            // The last attempt was interrupted after reserving insertion.
+            // Only the clipboard is provable on reopening.
+            assert_eq!(
+                db.delivery_steps(intent, 4, 1)?,
+                [Some(Outcome::Confirmed), None]
+            );
+            let pending = db.pending_deliveries()?;
+            assert_eq!(pending.len(), 4);
+            assert!(pending.iter().all(|p| p.clipboard_confirmed));
+            assert_eq!(pending[3].outcome, Outcome::Unknown);
+            assert_eq!(db.unknown_deliveries()?, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn recovery_tracks_each_delivery_slot_without_converting_unknown_into_failure() {
     let (fixture, live) = Fixture::create();
     let id = note(&live, "a文字b");
@@ -797,6 +985,7 @@ fn copy_file(live: &Live, path: &std::path::Path, time: f64) -> (ContentRef, Uui
             HistoryInfo::default(),
             &[member],
             grant(Origin::Clipboard, Intent::Copy),
+            || false,
         )
         .unwrap();
     (saved.receipt.outputs()[0], event)
@@ -1309,7 +1498,7 @@ fn deleting_one_output_preserves_commit_fact_and_retires_only_unpublished_depend
     live.reserve_publication(&child).unwrap();
     assert_eq!(live.commit_fact(child.key), Ok(CommitFact::Uncommitted));
     assert_eq!(
-        live.deletion_positions(&[a.id()]).unwrap(),
+        live.deletion_targets(&[a.id()]).unwrap().positions,
         [(request.key, 0)]
     );
     live.publish_record(false, |repo| repo.remove(&[key(a.id())]))
@@ -1425,9 +1614,12 @@ fn staged_batch_survives_revocation_without_reusing_the_authority_of_a_backup() 
         Err(VOLUME_STALE)
     );
     assert_eq!(independent.commit_fact(plan.key), Ok(CommitFact::Retired));
-    let calls = Cell::new(false);
+    // Interrupt after a real media append, independent of how many times
+    // the writer rechecks the grant before touching a volume.
+    let first = fixture.0.join("Images-0001.sqlite");
+    assert!(!first.exists());
     assert_eq!(
-        live.resume_publication(plan.key, || calls.replace(true)),
+        live.resume_publication(plan.key, || first.is_file()),
         Err(CANCELLED)
     );
     assert_eq!(
@@ -1497,6 +1689,7 @@ fn grouped_history_preserves_repeated_positions_and_clears_only_matching_events(
             },
             members,
             grant(Origin::Clipboard, Intent::Observe),
+            || false,
         )
         .unwrap()
     };
@@ -1831,6 +2024,7 @@ fn history_ocr_matches_only_the_displayed_member_and_survives_reopen() {
                 rich: None,
             }],
             grant(Origin::Clipboard, Intent::Observe),
+            || false,
         )
         .unwrap()
     };
@@ -1923,6 +2117,7 @@ fn clearing_an_image_event_restores_only_a_surviving_seal_and_never_recycles_ref
                 rich: None,
             }],
             grant(Origin::Clipboard, Intent::Observe),
+            || false,
         )
         .unwrap()
     };

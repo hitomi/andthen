@@ -50,7 +50,7 @@ impl Save {
                     return Ok(Self(std::rc::Rc::new(retry)));
                 }
                 State::Running => return Err(Error::Duplicate),
-                State::CommittedUnavailable(error) => return Err(error),
+                State::CommittedUnavailable(_) => return Ok(old.clone()),
                 State::Complete(items) if items.single().is_some_and(|n| n.writable_note()) => {
                     return Ok(old.clone());
                 }
@@ -63,13 +63,15 @@ impl Save {
     }
 
     pub async fn receipt(&self) -> Result<ContentRef, Error> {
-        self.0
-            .results()
-            .await?
-            .single()
-            .filter(|n| n.valid() && n.writable_note())
-            .map(|n| n.reference())
-            .ok_or(Error::Stale)
+        if matches!(self.0.snapshot()?.state, State::CommittedUnavailable(_)) {
+            self.0.read_again()?.await;
+        }
+        let results = self.0.results().await?;
+        match results.single() {
+            Some(note) if note.deleted() => Err(Error::Deleted),
+            Some(note) if note.valid() && note.writable_note() => Ok(note.reference()),
+            _ => Err(Error::Stale),
+        }
     }
 }
 

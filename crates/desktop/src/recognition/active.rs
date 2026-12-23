@@ -10,8 +10,8 @@ use crate::{
     platform::{self, pin_panel::Panel},
 };
 use andthen_application::{
-    capture::recognition, capture::recognition::Delivery, delivery::Outcome as CopyOutcome,
-    images::vision,
+    capture::recognition, capture::recognition::Delivery, content::ContentRef,
+    delivery::Outcome as CopyOutcome, images::vision, workspace::tasks::Error,
 };
 use andthen_core::{
     Rect,
@@ -67,6 +67,10 @@ fn get(token: u64) -> Option<Rc<Session>> {
 pub(super) fn current(token: u64) -> bool {
     get(token).is_some_and(|s| s.valid())
 }
+fn current_target(token: u64, key: &str) -> bool {
+    current(token)
+        && recognition::frame(token).is_some_and(|frame| frame.selected_input(key).is_some())
+}
 pub(crate) fn owns(token: u64) -> bool {
     get(token).is_some()
 }
@@ -104,7 +108,11 @@ fn start(anchor: Rect, source: Source, qr: bool) -> Option<(u64, u64)> {
     let limit = (area.height - 12.).clamp(46., 480.);
     let token = overlay::reserve();
     let capture = source.is_capture();
-    let ticket = recognition::begin(token, qr, capture, close);
+    let still = match &source {
+        Source::Still(image) => Some(image),
+        _ => None,
+    };
+    let ticket = recognition::begin(token, qr, capture, still, close);
     if ticket == 0 {
         return None;
     }
@@ -221,6 +229,18 @@ fn place(token: u64, height: Option<usize>) {
     panel.place(rect);
     panel.show(true, 1., false, cfg!(windows));
 }
+fn save_receipt(token: u64, key: &str, result: Result<ContentRef, Error>, cx: &mut App) {
+    if !current_target(token, key) {
+        return;
+    }
+    if let Err(error) = result {
+        crate::feedback::show(error.message(crate::english()), cx);
+    } else {
+        close(token);
+        crate::feedback::show(tr("已存入笔记", "Saved to Notes").into(), cx)
+    }
+}
+
 fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>, cx: &mut App) {
     let Some(active) = get(token) else {
         return;
@@ -254,6 +274,7 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             })
         },
     );
+    let key = id.to_owned();
     let toast = |zh, en, cx: &mut App| crate::feedback::show(tr(zh, en).into(), cx);
     match action {
         Delivery::Ignore => (),
@@ -314,17 +335,11 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             }
         }
         Delivery::Process(input) => {
-            let key = id.to_owned();
-            let current = move || {
-                get(token).is_some_and(|source| source.valid())
-                    && recognition::frame(token)
-                        .and_then(|frame| frame.selected_input(&key))
-                        .is_some_and(|input| input.valid())
-            };
-            let accepted = current.clone();
+            let target_is_current = move || current_target(token, &key);
+            let accepted = target_is_current.clone();
             crate::operations::open_selection(
                 input,
-                current,
+                target_is_current,
                 move || {
                     if accepted() {
                         close(token);
@@ -334,18 +349,10 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             );
         }
         Delivery::Pinning(receipt) => {
-            let Some(frame) = recognition::frame(token) else {
-                return;
-            };
-            let index = frame.selected.get();
             cx.spawn(async move |cx| {
                 let mounted = receipt.recv().await == Ok(true);
                 cx.update(|cx| {
-                    if !recognition::frame(token)
-                        .is_some_and(|current| Rc::ptr_eq(&frame, &current))
-                        || frame.selected.get() != index
-                        || !get(token).is_some_and(|s| s.valid())
-                    {
+                    if !current_target(token, &key) {
                         return;
                     }
                     if mounted {
@@ -362,47 +369,18 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             .detach();
         }
         Delivery::Saving(save) => {
-            let Some(frame) = recognition::frame(token) else {
-                return;
-            };
-            let index = frame.selected.get();
             cx.spawn(async move |cx| {
-                let saved = save.receipt().await.is_ok();
-                cx.update(|cx| {
-                    if !recognition::frame(token)
-                        .is_some_and(|current| Rc::ptr_eq(&frame, &current))
-                        || frame.selected.get() != index
-                        || !get(token).is_some_and(|s| s.valid())
-                    {
-                        return;
-                    }
-                    if saved {
-                        close(token);
-                        toast("已存入笔记", "Saved to Notes", cx)
-                    } else {
-                        toast(
-                            "未能保存笔记。请重试。",
-                            "Couldn’t save the note. Try again.",
-                            cx,
-                        )
-                    }
-                });
+                let saved = save.receipt().await;
+                cx.update(|cx| save_receipt(token, &key, saved, cx));
             })
             .detach();
         }
         Delivery::Open(url) => cx.open_url(&url),
         Delivery::Opening(receipt) => {
-            let Some(frame) = recognition::frame(token) else {
-                return;
-            };
-            let index = frame.selected.get();
             cx.spawn(async move |cx| {
                 let opened = receipt.recv().await.is_ok();
                 cx.update(|cx| {
-                    if recognition::frame(token).is_some_and(|active| Rc::ptr_eq(&active, &frame))
-                        && frame.selected.get() == index
-                        && get(token).is_some_and(|s| s.valid())
-                    {
+                    if current_target(token, &key) {
                         if opened {
                             close(token)
                         } else {
@@ -454,20 +432,11 @@ pub(crate) fn pin_changed(owner: &str) {
         close(token)
     }
 }
-pub(crate) fn clipboard(
-    composite: Arc<[u8]>,
-    markup: Option<Arc<[u8]>>,
-    frame: Option<Arc<andthen_application::input::ClipboardFrame>>,
-    qr: bool,
-) -> bool {
-    launch(recognition::Still::clipboard(composite, markup, frame), qr)
+pub(crate) fn clipboard(image: recognition::Still, qr: bool) -> bool {
+    launch(image, qr)
 }
-pub(crate) fn library_codes(
-    subject: vision::Subject,
-    pixels: Vec<u8>,
-    markup: Option<Vec<u8>>,
-) -> bool {
-    launch(recognition::Still::library(subject, pixels, markup), true)
+pub(crate) fn library_codes(output: andthen_application::pages::delivery::media::Output) -> bool {
+    recognition::Still::library(output).is_some_and(|image| launch(image, true))
 }
 fn launch(image: recognition::Still, qr: bool) -> bool {
     if !image.current() {
@@ -492,22 +461,23 @@ fn read_still(token: u64, ticket: u64, qr: bool, n: u32) {
     let Source::Still(image) = &active.source else {
         return;
     };
-    if !image.current() {
+    let Some(cancel) = image.recognize(|pixels, markup| {
+        if qr {
+            platform::read_codes(
+                pixels,
+                markup,
+                n,
+                Box::new(move |answer| scanned(token, ticket, answer)),
+            )
+        } else {
+            platform::read_image(
+                pixels.to_vec(),
+                markup,
+                Box::new(move |answer| text_complete(token, ticket, answer)),
+            )
+        }
+    }) else {
         return close(token);
-    }
-    let cancel = if qr {
-        platform::read_codes(
-            image.pixels.clone(),
-            image.markup.clone(),
-            n,
-            Box::new(move |answer| scanned(token, ticket, answer)),
-        )
-    } else {
-        platform::read_image(
-            image.pixels.to_vec(),
-            image.markup.clone(),
-            Box::new(move |answer| text_complete(token, ticket, answer)),
-        )
     };
     if let Some(previous) = active.cancel.replace(Some(cancel)) {
         previous()
@@ -641,7 +611,24 @@ pub(crate) async fn exercise_readout(cx: &gpui::AsyncApp, image: Arc<[u8]>) {
     use crate::capture::host::interaction::until;
     // Exercise both completion orders without reading or writing the clipboard.
     for (delayed, text) in [(true, "文字 OCR"), (false, "输入文字\n第二行\n第三行")] {
-        let source = Source::Still(recognition::Still::clipboard(image.clone(), None, None));
+        let input = andthen_application::workspace::DesktopWorkspace::application()
+            .unwrap()
+            .tasks
+            .reader()
+            .unwrap()
+            .temporary_image(
+                image.clone(),
+                None,
+                andthen_application::content::Origin::Clipboard,
+            )
+            .unwrap();
+        let grant = input.single().unwrap().use_grant().unwrap().clone();
+        let source = Source::Still(recognition::Still::clipboard(
+            image.clone(),
+            None,
+            None,
+            grant,
+        ));
         let (token, ticket) = start(Rect::new(120., 200., 20., 20.), source, false).unwrap();
         if delayed {
             until(cx, "recognition spinner", || {
@@ -679,6 +666,41 @@ pub(crate) async fn exercise_readout(cx: &gpui::AsyncApp, image: Arc<[u8]>) {
             })
         })
         .await;
+        if delayed {
+            // The old action must stop owning this popup immediately, even
+            // if its receipt arrives before the new range is painted.
+            let popup =
+                cx.update(|cx| overlay::probe_view::<super::Recognition>(token, cx).unwrap());
+            let field = cx.update(|cx| popup.read(cx).reading.clone());
+            let select = |range| {
+                cx.update(|cx| {
+                    field.update(cx, |state, cx| {
+                        state.set_selections(vec![(range, false)], cx)
+                    });
+                })
+            };
+            select(0..3);
+            let key = cx.update(|cx| popup.read(cx).target(cx).unwrap());
+            assert!(current_target(token, &key));
+            let Delivery::Saving(save) = recognition::perform(
+                token,
+                "note",
+                &key,
+                "",
+                Rect::default(),
+                true,
+                |_| unreachable!(),
+            ) else {
+                panic!("OCR note was not accepted")
+            };
+            select(3..6);
+            assert!(!current_target(token, &key));
+            let saved = save.receipt().await.unwrap();
+            cx.update(|cx| save_receipt(token, &key, Ok(saved), cx));
+            assert!(owns(token));
+            let key = cx.update(|cx| popup.read(cx).target(cx).unwrap());
+            assert!(current_target(token, &key));
+        }
         close(token);
     }
 }

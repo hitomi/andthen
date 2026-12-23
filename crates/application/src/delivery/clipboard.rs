@@ -232,7 +232,7 @@ impl Tasks {
 impl CaptureCopy {
     pub(crate) fn send(
         self,
-        write: impl FnOnce(&Application, &[NativeSnapshot]) -> Write,
+        write: impl FnOnce(&Application, crate::input::output::ClipboardWrite<'_>) -> Write,
     ) -> Result<(delivery::Outcome, delivery::Report), Error> {
         let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
         self.transfer.dispatch_many(|_, items| {

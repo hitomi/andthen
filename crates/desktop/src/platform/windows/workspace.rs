@@ -413,7 +413,7 @@ impl Surface for Adapter {
         warning(self.owner, &mut self.cx.clone(), text)
     }
     fn index(&self, job: andthen_application::input::monitor::Recognition) {
-        super::recognize_image(job.id, job.version, &job.image, job.markup.as_deref())
+        job.index(super::read_image, crate::english())
     }
 }
 
@@ -636,7 +636,7 @@ pub(super) fn start(cx: &mut App) {
                 (Event::Command(cmd), _)
                     if matches!(cmd.op.as_str(), "library-fallback" | "qr") =>
                 {
-                    cx.update(|cx| qr::open(String::new(), cx))
+                    cx.update(qr::open)
                 }
                 (Event::Command(cmd), _) if cmd.op == "warning" => {
                     crate::feedback::recording_warning(cx);
@@ -736,13 +736,6 @@ pub(super) fn start(cx: &mut App) {
                     if !binding.current() || !port.active() {
                         continue;
                     }
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { super::clipboard::explicit(seq?) })
-                        .await;
-                    if !binding.current() {
-                        continue;
-                    }
                     let Some(mut active) = session.checkout() else {
                         warning(
                             port.owner,
@@ -753,7 +746,22 @@ pub(super) fn start(cx: &mut App) {
                     };
                     if let Err(e) = active
                         .session()
-                        .clipboard(result, seq, System.sequence(), port)
+                        .clipboard(
+                            seq,
+                            async {
+                                cx.background_executor()
+                                    .spawn(async move { super::clipboard::explicit(seq?) })
+                                    .await
+                            },
+                            || {
+                                if binding.current() {
+                                    System.sequence()
+                                } else {
+                                    Err(ReadError::Changed)
+                                }
+                            },
+                            port,
+                        )
                         .await
                     {
                         commands::notice(cx, e);

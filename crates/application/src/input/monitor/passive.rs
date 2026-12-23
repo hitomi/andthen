@@ -1,11 +1,6 @@
 //! A platform snapshot remains on the owner thread until the last generation,
 //! permission and attribution checks pass. Only then may it enter the FIFO.
-use super::super::archive::{
-    Content, Details,
-    commit::{self, Commit},
-    port::Port,
-};
-use crate::{platform::ClipboardContent, workspace::DesktopWorkspace};
+use super::NativeSnapshot;
 use async_channel::Sender;
 
 use super::{Effect, Monitor, Origin, Step, board};
@@ -31,84 +26,6 @@ pub struct Header {
     pub own_bundle: Option<String>,
 }
 
-pub enum Capture {
-    Native(Port),
-    Owned(ClipboardContent, Sender<Commit>),
-}
-
-impl Capture {
-    fn enqueue(
-        self,
-        monitor: &Monitor,
-        source: Option<String>,
-        url: Option<String>,
-        target: Option<Sender<Vec<u8>>>,
-    ) {
-        let (sample, receipt) = match self {
-            Self::Native(port) => {
-                port.enqueue(monitor, (source, url), target);
-                return;
-            }
-            Self::Owned(sample, receipt) => (sample, receipt),
-        };
-        let Some(db) = DesktopWorkspace::store() else {
-            return;
-        };
-        let Ok(hold) = monitor.orders.reserve() else {
-            return;
-        };
-        let hold = hold.accepted();
-        let stamp = super::super::archive::now();
-        monitor.journal.submit(move || {
-            let _hold = hold;
-            let mut details = Details {
-                source,
-                url,
-                ..Default::default()
-            };
-            let preview;
-            let content = match &sample {
-                ClipboardContent::Text(text) if !text.is_empty() => Content {
-                    text,
-                    details,
-                    ..Default::default()
-                },
-                ClipboardContent::Png(bytes) => {
-                    let Ok((dimensions, thumbnail)) =
-                        crate::local::decode(bytes).and_then(|im| crate::local::preview(&im))
-                    else {
-                        let _ = receipt.try_send(Commit::Failed(-2));
-                        return;
-                    };
-                    if let Some(tx) = target
-                        && !tx.is_closed()
-                    {
-                        let _ = tx.try_send(thumbnail.clone());
-                    }
-                    preview = thumbnail;
-                    details.dimensions = Some(dimensions);
-                    Content {
-                        image: Some(bytes),
-                        thumbnail: Some(&preview),
-                        details,
-                        ..Default::default()
-                    }
-                }
-                _ => {
-                    let _ = receipt.try_send(Commit::Failed(-2));
-                    return;
-                }
-            };
-            let saved = content
-                .save(&db, crate::library::new_record_id(), stamp)
-                .map_or_else(Commit::Failed, |id| {
-                    commit::saved(&db, &id, content.image.is_some())
-                });
-            let _ = receipt.try_send(saved);
-        });
-    }
-}
-
 pub trait Board {
     fn generation(&self) -> i64;
     fn changed(&mut self);
@@ -119,7 +36,7 @@ pub trait Board {
     fn resolve(&self, marker: &str) -> Option<String>;
     fn matched_document(&mut self) -> Option<Option<String>>;
     fn readable(&self) -> bool;
-    fn capture(&mut self) -> Option<Capture>;
+    fn capture(&mut self) -> Option<NativeSnapshot>;
     /// A visible image hint may subscribe to the writer's reduced image.
     fn hint(&self, _count: i64) -> Option<Sender<Vec<u8>>> {
         None
@@ -278,7 +195,7 @@ impl Monitor {
                         && let Some(snapshot) = platform.capture()
                     {
                         let target = facts.hint.then(|| platform.hint(generation)).flatten();
-                        snapshot.enqueue(self, app, document, target);
+                        snapshot.enqueue(self, (app, document), target);
                     }
                     return true;
                 }

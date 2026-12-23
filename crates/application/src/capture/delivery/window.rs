@@ -10,7 +10,7 @@ use std::rc::Weak;
 type PublishCopy = Box<
     dyn Fn(
         &crate::workspace::Application,
-        &[crate::input::monitor::NativeSnapshot],
+        crate::input::output::ClipboardWrite<'_>,
     ) -> crate::input::output::Write,
 >;
 pub struct Window {
@@ -57,7 +57,7 @@ impl Window {
         source: Option<String>,
         copy: impl Fn(
             &crate::workspace::Application,
-            &[crate::input::monitor::NativeSnapshot],
+            crate::input::output::ClipboardWrite<'_>,
         ) -> crate::input::output::Write
         + 'static,
     ) -> Option<Self> {
@@ -282,7 +282,8 @@ mod tests {
             let calls = count.clone();
             let source = pixels.clone();
             let shot = Window::begin(Rc::downgrade(&review), pixels, None, move |_, items| {
-                let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = items else {
+                let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = items.items
+                else {
                     panic!()
                 };
                 assert_eq!(data.as_slice(), source.as_ref());
@@ -380,7 +381,7 @@ mod tests {
                 bytes.clone(),
                 Some("Window".into()),
                 |_, data| {
-                    assert_eq!(data.len(), 1);
+                    assert_eq!(data.items.len(), 1);
                     Write::Failed
                 },
             )

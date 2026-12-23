@@ -210,7 +210,12 @@ impl Recognition {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         let reading = cx.new(|cx| TextareaState::new(w, cx).soft_wrap(true).rows(4));
-        cx.observe(&reading, |_, _, cx| cx.notify()).detach();
+        cx.observe(&reading, |view, _, cx| {
+            // Invalidate queued actions and late receipts before the next paint.
+            view.target(cx);
+            cx.notify()
+        })
+        .detach();
         Self {
             token,
             data: Model::default(),
@@ -523,17 +528,20 @@ impl Recognition {
         });
     }
 
-    fn actions(&self, c: &Code, width: f32, cx: &App) -> Div {
-        let id = format!("{}/{}", self.data.id, self.selected);
+    fn target(&self, cx: &App) -> Option<String> {
         let field = self.reading.read(cx);
         let range = match field.selections().as_slice() {
             [(range, _)] if !field.is_composing() => Some(range.clone()),
             _ => None,
         };
-        let target = self.data.follow_target(field.value().as_str(), range);
+        self.data.follow_target(field.value().as_str(), range)
+    }
+
+    fn actions(&self, c: &Code, width: f32, cx: &App) -> Div {
+        let original = format!("{}/{}", self.data.id, self.selected);
         let t = self.token;
-        let button = |op: &'static str, icon: I, title: &'static str| {
-            let id = id.clone();
+        let button = |key: &str, op: &'static str, icon: I, title: &'static str| {
+            let id = key.to_owned();
             tool(op, icon, title).on_click(move |_, _, _| send(t, op, &id, ""))
         };
         row()
@@ -541,32 +549,40 @@ impl Recognition {
             .h(px(43.))
             .when(c.link, |d| {
                 d.child(button(
+                    &original,
                     "open",
                     I::SquareArrowOutUpRight,
                     tr("在浏览器打开", "Open in browser"),
                 ))
             })
-            .child(button("pin", I::Pin, tr("贴成文字", "Pin as text")))
-            .child(button("note", I::NotebookPen, tr("存笔记", "Save note")))
-            .when_some(target, |row, key| {
-                let target = key.clone();
-                row.child(
-                    tool(
+            .when_some(self.target(cx), |row, key| {
+                row.child(button(&key, "pin", I::Pin, tr("贴成文字", "Pin as text")))
+                    .child(button(
+                        &key,
+                        "note",
+                        I::NotebookPen,
+                        tr("存笔记", "Save note"),
+                    ))
+                    .child(button(
+                        &key,
                         "process",
                         I::ArrowRight,
                         tr("继续处理", "Continue processing"),
-                    )
-                    .on_click(move |_, _, _| send(t, "process", &target, "")),
-                )
-                .child(result_strip(
-                    t,
-                    &key,
-                    &self.data.choices,
-                    self.data.pinned,
-                    width - if c.link { 160. } else { 128. },
-                ))
+                    ))
+                    .child(result_strip(
+                        t,
+                        &key,
+                        &self.data.choices,
+                        self.data.pinned,
+                        width - if c.link { 160. } else { 128. },
+                    ))
             })
-            .child(button("copy", I::Copy, tr("复制原文", "Copy original")))
+            .child(button(
+                &original,
+                "copy",
+                I::Copy,
+                tr("复制原文", "Copy original"),
+            ))
     }
 }
 impl Render for Recognition {

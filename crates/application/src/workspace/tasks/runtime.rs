@@ -134,6 +134,7 @@ impl Tasks {
             uncertain: Default::default(),
             devices: Cell::default(),
             editor: Cell::default(),
+            player: Cell::default(),
             worker: RefCell::default(),
             directory: RefCell::new(builtins.into_iter().map(Arc::new).collect()),
             executions: RefCell::default(),
@@ -356,7 +357,10 @@ impl Tasks {
         self.drain();
         // Delivery can outlive its view or a completed content publication.
         // Revoking unsent tickets must never roll back the published result.
-        let revoked = self.deliveries.borrow().revoke(Some(id));
+        let revoked = self
+            .deliveries
+            .borrow()
+            .revoke(|execution, _| execution == id);
         let mut table = self.executions.borrow_mut();
         let Some(entry) = table.get_mut(&id) else {
             return revoked;
@@ -423,7 +427,7 @@ impl Tasks {
     pub(crate) fn retire(&self) {
         self.active.store(false, Ordering::Release);
         self.writes.0.fetch_or(1, Ordering::AcqRel);
-        self.deliveries.borrow().revoke(None);
+        self.deliveries.borrow().revoke(|_, _| true);
         self.incoming.close();
         self.drain();
         for (_, entry) in self.executions.take() {

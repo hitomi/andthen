@@ -57,6 +57,7 @@ fn copy(live: &Live, event: u128, values: &[String]) -> Uuid {
         HistoryInfo::default(),
         &members,
         grant(),
+        || false,
     )
     .unwrap()
     .entry

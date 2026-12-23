@@ -2,7 +2,8 @@
 //! on an exact observation. A repeated member keeps its own source formats.
 use super::{ingest::Resolved, *};
 use crate::{
-    Request, catalog, clipboard::index::Entry, live::Live, media::hex, repository::Repository,
+    CANCELLED, Request, catalog, clipboard::index::Entry, live::Live, media::hex,
+    repository::Repository,
 };
 use andthen_core::{content::access::ReadGrant, storage::ClipboardIdentity};
 use sha2::{Digest, Sha256};
@@ -116,6 +117,7 @@ impl Live {
         info: HistoryInfo<'_>,
         members: &[HistoryMember<'_>],
         grant: ReadGrant,
+        cancelled: impl Fn() -> bool,
     ) -> Result<HistoryReceipt> {
         if !stamp.is_finite()
             || event.is_nil()
@@ -168,13 +170,27 @@ impl Live {
                     );
                     return Ok(Some(HistoryReceipt { entry, receipt }));
                 }
-                if !images {
-                    return repo
-                        .commit_history(Observation::new(event, stamp), &metadata, members)
-                        .map(Some);
+                // A write grant can expire during hashing or while waiting
+                // for the writer. Revocation does not undo a known commit.
+                if cancelled() {
+                    return Err(CANCELLED);
                 }
-                catalog.stage_history(&observation, stamp, &metadata, members, info.thumbnail)?;
-                Ok(None)
+                let saved = if images {
+                    catalog.stage_history(
+                        &observation,
+                        stamp,
+                        &metadata,
+                        members,
+                        info.thumbnail,
+                    )?;
+                    None
+                } else {
+                    Some(repo.commit_history(Observation::new(event, stamp), &metadata, members)?)
+                };
+                if cancelled() {
+                    return Err(CANCELLED);
+                }
+                Ok(saved)
             })?;
             let changed = result.as_ref().is_some_and(|item| !item.receipt.replayed());
             Ok((result, changed))
@@ -182,7 +198,7 @@ impl Live {
         if let Some(done) = replay {
             return Ok(done);
         }
-        let receipt = self.resume_publication(event, || false)?;
+        let receipt = self.resume_publication(event, cancelled)?;
         let entry = Uuid::from_bytes(
             self.read(|c, _| c.clipboard_owner(&observation))?
                 .ok_or(VOLUME_STALE)?,

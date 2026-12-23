@@ -151,7 +151,16 @@ impl Bar {
             }
         };
         self.picker = title("取色");
-        if !self.selected && !self.picking {
+        if self.picking {
+            self.hint = label("单击复制颜色", "Click to copy color").into();
+            if self.frozen
+                && let Some(key) = capture.keys.get(tools::CYCLE_COLOR_FORMAT)
+            {
+                self.hint
+                    .push_str(&format!(" · {key} {}", label("切换格式", "Format")));
+            }
+            self.hint.push_str(label(" · Esc 取消", " · Esc to cancel"));
+        } else if !self.selected {
             let mut parts = vec![if self.display_mode {
                 if self.compact {
                     label("整屏 · 回车复制", "Display · Enter to copy").into()
@@ -175,6 +184,8 @@ impl Bar {
             for (action, name) in [
                 (tools::TOGGLE_DISPLAY, switch),
                 (tools::REFRESH_CAPTURE, label("刷新", "Refresh")),
+                (tools::TOGGLE_LOUPE, label("放大镜", "Loupe")),
+                (tools::CYCLE_COLOR_FORMAT, label("色值格式", "Color format")),
             ] {
                 if let Some(key) = capture.keys.get(action) {
                     parts.push(format!("{key} {name}"));
@@ -312,15 +323,6 @@ impl Bar {
         let key = |id| self.button(token, id);
         let mut row = toolbar(cx).justify_center().child(key("cancel"));
         if self.picking || !self.selected {
-            let hint = if self.picking {
-                label(
-                    "点按复制颜色 · Esc 取消",
-                    "Click to copy the color · Esc to cancel",
-                )
-                .to_owned()
-            } else {
-                self.hint.clone()
-            };
             return row
                 .child(
                     div()
@@ -328,7 +330,7 @@ impl Bar {
                         .min_w_0()
                         .truncate()
                         .text_center()
-                        .child(hint),
+                        .child(self.hint.clone()),
                 )
                 .child(key("picker"))
                 .when(self.frozen && !self.no_pin_layer, |d| d.child(key("pins")));
@@ -629,12 +631,12 @@ impl Bar {
             }
             "tools" => 18 + 44 * self.tools.len().div_ceil(5),
             "more" => 18 + 34 * self.more_actions().len(),
-            _ if self.picking => 354,
+            _ if self.picking => 416,
             _ if !self.selected => {
                 if self.compact {
-                    388
+                    480
                 } else {
-                    678
+                    782
                 }
             }
             _ => {

@@ -1,16 +1,39 @@
 use super::*;
+use crate::library::style;
 use andthen_application::{
     content::Kind, content::Representation, content::Selected, operations::Reason,
 };
 use andthen_core::ParameterKind;
 use gpui_component::input::Textarea;
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
     spinner::Spinner,
 };
 use gpui_kit_assets::IconName;
+use std::sync::Arc;
+
+const PAGE: usize = 40;
+
+// Only the current page holds thumbnails. Row IDs change on a new view,
+// including publication and back navigation to a different selection.
+#[derive(Default)]
+pub(super) struct Previews {
+    rows: Vec<Uuid>,
+    pub(super) images: HashMap<Uuid, Arc<Image>>,
+    job: Option<Task<()>>,
+}
+
+impl Previews {
+    pub(super) fn clear(&mut self, cx: &mut App) {
+        self.job = None;
+        self.rows.clear();
+        for (_, image) in self.images.drain() {
+            image.release_asset(cx);
+        }
+    }
+}
 
 fn row() -> Div {
     div()
@@ -30,7 +53,25 @@ fn preview(value: &str, limit: usize) -> String {
 
 fn title(item: &Selected, limit: usize) -> String {
     if let Some(text) = item.text() {
+        if text.is_empty() {
+            return label("（空字符串）", "(Empty string)").into();
+        }
         return preview(text, limit);
+    }
+    if let Some(files) = item.files() {
+        let names = files
+            .iter()
+            .take(3)
+            .filter_map(|file| file.path.file_name())
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let caption = if item.kind() == Kind::Video {
+            label("视频", "Video")
+        } else {
+            label("文件", "Files")
+        };
+        return preview(&format!("{caption} ({}) · {names}", files.len()), limit);
     }
     match item.kind() {
         Kind::Image => label("图片", "Image"),
@@ -62,7 +103,7 @@ fn role(value: andthen_application::content::Role) -> &'static str {
     }
 }
 
-pub(super) fn reason(reason: Reason) -> &'static str {
+pub(crate) fn reason(reason: Reason) -> &'static str {
     use Reason::*;
     match reason {
         Disabled => label("操作未启用", "Action disabled"),
@@ -78,7 +119,8 @@ pub(super) fn reason(reason: Reason) -> &'static str {
         Fragment => label("请选取完整内容", "Select the entire item"),
         ReadOnly => label("只读内容", "Read-only content"),
         Empty => label("内容为空", "Empty content"),
-        TooLarge | ImageLimit => label("超出处理限制", "Input exceeds the limit"),
+        TooLarge => label("超出处理限制", "Input exceeds the limit"),
+        ImageLimit => label("超出模型图片上限", "Model image limit exceeded"),
         UnknownSize => label("无法确定大小", "Size unavailable"),
         Offline => label("内容离线", "Offline"),
         Missing => label("找不到所选内容", "Missing content"),
@@ -99,7 +141,86 @@ pub(super) fn reason(reason: Reason) -> &'static str {
 }
 
 impl Panel {
-    fn receipts(&self, cx: &App) -> Div {
+    fn load_previews(&mut self, cx: &mut Context<Self>) {
+        use andthen_application::content::Permission;
+        let mut rows = vec![];
+        let mut inputs = vec![];
+        if let Page::Content(content) = &self.page
+            && self.form.is_none()
+            && self.running.is_none()
+            && self.source_current()
+        {
+            for (id, item) in content.view.positions().skip(self.offset).take(PAGE) {
+                if let Some(item) = item
+                    && item.representation() == Representation::RenderedImage
+                    && item.allows(Permission::Process)
+                {
+                    rows.push(id);
+                    inputs.push((id, Selection::from(item.clone())));
+                }
+            }
+        }
+        if self.previews.rows == rows {
+            return;
+        }
+        self.previews.clear(cx);
+        self.previews.rows = rows;
+        if inputs.is_empty() {
+            return;
+        }
+        let Ok(reader) = self.tasks.reader() else {
+            return;
+        };
+        // Decode serially, with bounded dimensions, from the authorized
+        // composite only. Never use the base image as a fallback.
+        self.previews.job = Some(cx.spawn(async move |weak, cx| {
+            for (id, input) in inputs {
+                let read = reader.clone();
+                let selected = input.clone();
+                let thumb = cx
+                    .background_executor()
+                    .spawn(async move { read.thumbnail(&selected).ok() })
+                    .await;
+                if weak
+                    .update(cx, |panel, cx| {
+                        if !panel.previews.rows.contains(&id) || !panel.source_current() {
+                            return false;
+                        }
+                        if let Some(png) = thumb
+                            && input.allows(Permission::Process)
+                        {
+                            let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
+                            image.claim_asset(cx);
+                            panel.previews.images.insert(id, image);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn thumbnail(&self, id: Uuid) -> Option<Div> {
+        self.previews.rows.contains(&id).then(|| {
+            div()
+                .size(px(36.))
+                .flex_shrink_0()
+                .rounded_sm()
+                .overflow_hidden()
+                .children(self.previews.images.get(&id).map(|image| {
+                    img(image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                }))
+        })
+    }
+
+    fn receipts(&self, cx: &Context<Self>) -> Div {
         let body = div().text_sm().text_color(cx.theme().muted_foreground);
         let Page::Content(Materials {
             watch: Some(watch), ..
@@ -127,8 +248,31 @@ impl Panel {
                 "临时结果可用 · 保存失败，可在待处理任务中重试",
                 "Ready · Save failed. Retry from Pending actions.",
             ),
+            State::CommittedUnavailable(receipt) if !receipt.can_reread() => {
+                return body.child(Error::Deleted.message(crate::english()));
+            }
             State::CommittedUnavailable(_) => {
-                label("已保存 · 内容不可用", "Saved · Content unavailable")
+                let id = watch.subscription.id();
+                return body
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(label("已保存 · 暂时无法读取", "Saved · Read unavailable"))
+                    .child(
+                        Button::new("read-again")
+                            .small()
+                            .label(label("重新读取", "Read again"))
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                if let Page::Content(Materials {
+                                    watch: Some(watch), ..
+                                }) = &panel.page
+                                    && watch.subscription.id() == id
+                                    && let Err(error) = watch.subscription.reread()
+                                {
+                                    panel.failed(error, cx);
+                                }
+                            })),
+                    );
             }
             State::Cancelled => label("已取消", "Cancelled"),
             State::Failed(_) => label("处理失败", "Failed"),
@@ -150,7 +294,9 @@ impl Panel {
                 FilePaths,
                 OcrText,
             ] {
-                if item.supports(rep) || rep == FilePaths && item.kind() == Kind::Files {
+                if rep == Video && item.kind() == Kind::Files && matches!(item.files(), Some([_])) {
+                    options.push((label("核验为视频", "Verify as video"), Edit::ReviewVideo));
+                } else if item.supports(rep) || rep == FilePaths && item.kind() == Kind::Files {
                     options.push((representation(rep), Edit::Representation(rep)));
                 }
             }
@@ -181,6 +327,48 @@ impl Panel {
                 }
                 menu
             })
+    }
+
+    fn material_controls(
+        &self,
+        mut line: Div,
+        index: usize,
+        multiple: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let revision = self.revision;
+        for (action, icon, caption, visible) in [
+            (
+                Edit::Up,
+                IconName::ArrowUp,
+                label("上移", "Move up"),
+                index > 0,
+            ),
+            (
+                Edit::Duplicate,
+                IconName::CopyPlus,
+                label("重复", "Repeat"),
+                true,
+            ),
+            (Edit::Remove, IconName::X, label("移除", "Remove"), multiple),
+        ] {
+            if !visible {
+                continue;
+            }
+            let control = div().child(
+                Button::new((caption, index))
+                    .small()
+                    .ghost()
+                    .icon(icon)
+                    .tooltip(caption)
+                    .accessibility_label(caption)
+                    .on_click(cx.listener(move |p, _, _, cx| p.edit(revision, index, action, cx))),
+            );
+            #[cfg(feature = "operation-probe")]
+            let control = probe::measure(control, 0, format!("{caption}-{index}"));
+            line = line.child(control);
+        }
+        line
     }
 
     fn actions(&self, input: &Selection, cx: &mut Context<Self>) -> Div {
@@ -215,21 +403,49 @@ impl Panel {
             }
             return body;
         }
-        let mut controls = row();
+        let mut controls = row().flex_wrap().justify_end();
+        if self.host == Host::Results && self.previous_selection().is_some() {
+            controls = controls.child(
+                Button::new("combine-previous")
+                    .small()
+                    .label(label("追加到上一份选择", "Add to previous selection"))
+                    .on_click(cx.listener(move |panel, _, _, cx| panel.combine(revision, cx))),
+            );
+            #[cfg(feature = "operation-probe")]
+            {
+                controls = probe::measure(controls, 0, "combine-previous");
+            }
+        }
         if let Some(item) = input.single() {
-            controls = controls.child(div().flex_1().text_sm().child(match item.retention() {
+            let retention = match item.retention() {
                 andthen_application::content::Retention::Session => {
                     label("临时内容", "Temporary content")
                 }
                 andthen_application::content::Retention::Library => {
                     label("资料库内容", "Library content")
                 }
-            }));
+            };
+            let info = row()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(retention),
+                )
+                .child(self.restrictions(0, item, cx));
+            body = body.child(if self.host == Host::Results {
+                self.material_controls(info, 0, false, cx)
+            } else {
+                info
+            });
             if let Some(reading) = &self.reading {
                 // The default Textarea copy bypasses clipboard ownership and
                 // could let the history observer persist a temporary result.
                 let field = div()
-                    .child(Textarea::new(reading).readonly(true).h(px(86.)).w_full())
+                    .child(Textarea::new(reading).readonly(true).h(px(72.)).w_full())
                     .capture_action(cx.listener(
                         move |panel, _: &gpui_component::input::Copy, window, cx| {
                             cx.stop_propagation();
@@ -244,6 +460,7 @@ impl Panel {
                 let button = div().child(
                     Button::new("fragment")
                         .small()
+                        .ghost()
                         .label(label("使用选中文字", "Use selected text"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(selection) = this.fragment(revision, cx) {
@@ -254,55 +471,40 @@ impl Panel {
                 #[cfg(feature = "operation-probe")]
                 let button = probe::measure(button, 0, "fragment");
                 controls = controls.child(button);
-            } else {
-                body = body.child(title(item, 100));
+            } else if let Page::Content(content) = &self.page
+                && let Some((id, _)) = content.view.rows().next()
+            {
+                body = body.child(
+                    row()
+                        .children(self.thumbnail(id))
+                        .child(div().min_w_0().flex_1().truncate().child(title(item, 100))),
+                );
             }
-        }
-        if !self.shared
-            && let Some(item) = input.single()
-        {
-            body = body.child(row().child(self.restrictions(0, item, cx)));
         } else {
-            for (index, item) in input.items().iter().enumerate() {
-                let mut line = row()
+            let Page::Content(content) = &self.page else {
+                return body;
+            };
+            for (index, (id, item)) in content.view.rows().enumerate().skip(self.offset).take(PAGE)
+            {
+                let line = row()
+                    .children(self.thumbnail(id))
                     .child(div().flex_1().min_w_0().truncate().child(format!(
                         "{} · {}",
                         index + 1,
                         title(item, 64)
                     )))
                     .child(self.restrictions(index, item, cx));
-                for (action, caption, visible) in [
-                    (Edit::Up, label("上移", "Move up"), index > 0),
-                    (Edit::Duplicate, label("重复", "Repeat"), true),
-                    (
-                        Edit::Remove,
-                        label("移除", "Remove"),
-                        input.items().len() > 1,
-                    ),
-                ] {
-                    if !visible {
-                        continue;
-                    }
-                    let control = div().child(
-                        Button::new((caption, index))
-                            .small()
-                            .ghost()
-                            .label(caption)
-                            .on_click(
-                                cx.listener(move |p, _, _, cx| p.edit(revision, index, action, cx)),
-                            ),
-                    );
-                    #[cfg(feature = "operation-probe")]
-                    let control = probe::measure(control, 0, format!("{caption}-{index}"));
-                    line = line.child(control);
-                }
+                let line = self.material_controls(line, index, true, cx);
                 body = body.child(line);
             }
+            body = self.page_controls(body, input.items().len(), cx);
         }
-        if !self.shared {
+        if self.host != Host::Results {
             let send = div().child(
                 Button::new("share")
                     .small()
+                    .ghost()
+                    .icon(IconName::Layers)
                     .label(label("加入结果窗", "Add to results"))
                     .on_click(cx.listener(move |p, _, _, cx| p.share(revision, None, cx))),
             );
@@ -310,7 +512,12 @@ impl Panel {
             let send = probe::measure(send, 0, "share");
             controls = controls.child(send);
         }
-        body = body.child(controls);
+        if self.host != Host::Results
+            || self.previous_selection().is_some()
+            || self.reading.is_some()
+        {
+            body = body.child(controls);
+        }
         let choices = self.choices();
         if choices.is_empty() {
             return body.child(label(
@@ -318,96 +525,178 @@ impl Panel {
                 "No actions available for this selection",
             ));
         }
-        let revision = self.revision;
-        #[cfg(feature = "operation-probe")]
-        let mut body = probe::measure_actions(body, &choices);
-        for choice in choices {
-            let plan = choice.alternative().unwrap_or_default();
-            let mut name = choice.label(crate::english()).to_owned();
-            if choice.alternative().is_some()
-                && let Some(uses) = choice.uses()
-            {
-                let uses = uses
-                    .iter()
-                    .map(|u| {
-                        format!(
-                            "{} {} {}",
-                            u.position + 1,
-                            role(u.role),
-                            representation(u.representation)
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                name.push_str(&format!(" · {}", uses.join(", ")));
+        let available = choices.partition_point(Choice::can_configure);
+        for (heading, group) in [
+            (
+                label("可用操作", "Available actions"),
+                &choices[..available],
+            ),
+            (label("暂不可用", "Unavailable"), &choices[available..]),
+        ] {
+            if group.is_empty() {
+                continue;
             }
-            let button = Button::new(SharedString::from(format!(
-                "{}-{plan}",
-                choice.offer.id.key()
-            )))
-            .small()
-            .outline()
-            .label(name);
-            let button =
-                if let Status::Unavailable(why) | Status::Forbidden(why) = choice.offer.status {
-                    button
-                        .disabled(true)
-                        .tooltip(reason(why))
-                        .into_any_element()
-                } else if let [field] = choice.parameters()
-                    && field.kind == ParameterKind::Choice
-                {
-                    let key = field.key.clone();
-                    let options = field.options.clone();
-                    let tasks = self.tasks.clone();
-                    let weak = cx.weak_entity();
-                    button
-                        .dropdown_caret(true)
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for value in &options {
-                                let (weak, choice, key, value) =
-                                    (weak.clone(), choice.clone(), key.clone(), value.clone());
-                                let status = tasks.preflight_choice(
-                                    &choice,
-                                    &HashMap::from([(key.clone(), value.clone())]),
-                                );
-                                let item = match status {
-                                    Status::Ready => PopupMenuItem::new(value.clone()),
-                                    Status::Unavailable(why) | Status::Forbidden(why) => {
-                                        PopupMenuItem::new(format!("{value} · {}", reason(why)))
-                                            .disabled(true)
-                                    }
-                                    Status::Parameters(_) => {
-                                        PopupMenuItem::new(value.clone()).disabled(true)
-                                    }
-                                };
-                                menu = menu.item(item.on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |panel, cx| {
-                                        panel.submit(
-                                            revision,
-                                            &choice,
-                                            HashMap::from([(key.clone(), value.clone())]),
-                                            cx,
-                                        );
-                                    });
-                                }));
-                            }
-                            menu
-                        })
-                        .into_any_element()
-                } else {
-                    button
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.choose(revision, &choice, window, cx)
-                        }))
-                        .into_any_element()
-                };
-            body = body.child(button);
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(style::edge(cx))
+                .child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(heading),
+                );
+            #[cfg(feature = "operation-probe")]
+            {
+                list = probe::measure_actions(list, group);
+            }
+            for choice in group {
+                list = list.child(self.action(choice.clone(), cx));
+            }
+            body = body.child(list);
         }
         body
     }
 
+    fn action(&self, choice: Choice, cx: &mut Context<Self>) -> AnyElement {
+        let revision = self.revision;
+        let plan = choice.alternative().unwrap_or_default();
+        let name = choice.label(crate::english()).to_owned();
+        let why = if let Status::Unavailable(why) | Status::Forbidden(why) = choice.offer.status {
+            Some(reason(why))
+        } else {
+            None
+        };
+        let detail = if let Some(why) = why {
+            Some(why.to_owned())
+        } else if choice.alternative().is_some()
+            && let Some(uses) = choice.uses()
+        {
+            Some(
+                uses.iter()
+                    .map(|u| {
+                        if uses.len() == 1 && u.role == andthen_application::content::Role::Primary
+                        {
+                            representation(u.representation).to_owned()
+                        } else {
+                            format!(
+                                "{} · {} · {}",
+                                u.position + 1,
+                                role(u.role),
+                                representation(u.representation)
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        } else {
+            None
+        };
+        use andthen_application::operations::UsePurpose;
+        let (icon, kind) = match choice.purpose() {
+            UsePurpose::Ai => (IconName::Sparkles, Some(label("AI 模板", "AI template"))),
+            UsePurpose::Script => (IconName::Code, Some(label("本地脚本", "Local script"))),
+            UsePurpose::Save => (IconName::Save, None),
+            UsePurpose::Edit => (IconName::SquarePen, None),
+            _ if choice.needs_folder() => (IconName::FolderOpen, None),
+            _ if !choice.parameters().is_empty() => (IconName::Settings2, None),
+            _ => (IconName::Play, None),
+        };
+        let description = std::iter::once(name.as_str())
+            .chain(kind)
+            .chain(detail.as_deref())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let button = Button::new(SharedString::from(format!(
+            "{}-{plan}",
+            choice.offer.id.key()
+        )))
+        .small()
+        .ghost()
+        .w_full()
+        .h(px(34.))
+        .accessibility_label(description.clone())
+        .tooltip(description)
+        .child(
+            row()
+                .w_full()
+                .gap(px(10.))
+                .child(
+                    Icon::new(icon)
+                        .size(px(14.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().min_w_0().flex_1().truncate().child(name))
+                .when_some(detail.or_else(|| kind.map(str::to_owned)), |d, s| {
+                    d.child(
+                        div()
+                            .max_w(relative(0.54))
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(s),
+                    )
+                }),
+        );
+        if why.is_some() {
+            button.disabled(true).into_any_element()
+        } else if let [field] = choice.parameters()
+            && field.kind == ParameterKind::Choice
+        {
+            let key = field.key.clone();
+            let options = field.options.clone();
+            let tasks = self.tasks.clone();
+            let weak = cx.weak_entity();
+            button
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for value in &options {
+                        let (weak, choice, key, value) =
+                            (weak.clone(), choice.clone(), key.clone(), value.clone());
+                        let status = tasks.preflight_choice(
+                            &choice,
+                            &HashMap::from([(key.clone(), value.clone())]),
+                        );
+                        let item = match status {
+                            Status::Ready => PopupMenuItem::new(value.clone()),
+                            Status::Unavailable(why) | Status::Forbidden(why) => {
+                                PopupMenuItem::new(format!("{value} · {}", reason(why)))
+                                    .disabled(true)
+                            }
+                            Status::Parameters(_) => {
+                                PopupMenuItem::new(value.clone()).disabled(true)
+                            }
+                        };
+                        menu = menu.item(item.on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |panel, cx| {
+                                panel.submit(
+                                    revision,
+                                    &choice,
+                                    HashMap::from([(key.clone(), value.clone())]),
+                                    cx,
+                                );
+                            });
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            button
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.choose(revision, &choice, window, cx)
+                }))
+                .into_any_element()
+        }
+    }
+
     fn results(&self, view: &View, cx: &mut Context<Self>) -> Div {
-        const PAGE: usize = 40;
         let mut body = div().flex().flex_col().gap_2();
         let revision = self.revision;
         let count = view.positions().count();
@@ -440,41 +729,64 @@ impl Panel {
                 ));
                 continue;
             };
-            #[cfg(not(feature = "operation-probe"))]
-            let line = row();
+            let controls = row().justify_end().flex_wrap();
             #[cfg(feature = "operation-probe")]
-            let line =
-                probe::measure_pair(row(), format!("result-{index}"), format!("share-{index}"));
-            body = body.child(
-                line.p_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child((index + 1).to_string()),
-                    )
-                    .child(div().flex_1().min_w_0().child(title(item, 750)))
-                    .child(
-                        Button::new(("use-result", index))
+            let controls = probe::measure_pair(
+                controls,
+                format!("result-{index}"),
+                format!("share-{index}"),
+            );
+            let controls = controls
+                .child(
+                    Button::new(("use-result", index))
+                        .small()
+                        .primary()
+                        .label(label("继续处理", "Continue"))
+                        .on_click(
+                            cx.listener(move |panel, _, _, cx| panel.select(revision, &pick, cx)),
+                        ),
+                )
+                .when(self.host != Host::Results, |line| {
+                    line.child(
+                        Button::new(("share-result", index))
                             .small()
-                            .label(label("继续处理", "Continue"))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                panel.select(revision, &pick, cx)
-                            })),
+                            .ghost()
+                            .icon(IconName::Layers)
+                            .label(label("加入结果窗", "Add to results"))
+                            .on_click(
+                                cx.listener(move |p, _, _, cx| p.share(revision, Some(id), cx)),
+                            ),
                     )
-                    .when(!self.shared, |line| {
-                        line.child(
-                            Button::new(("share-result", index))
-                                .small()
-                                .label(label("加入结果窗", "Add to results"))
-                                .on_click(
-                                    cx.listener(move |p, _, _, cx| p.share(revision, Some(id), cx)),
-                                ),
-                        )
-                    }),
+                });
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(style::canvas(cx))
+                            .when(count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child((index + 1).to_string()),
+                                )
+                            })
+                            .children(self.thumbnail(id))
+                            .child(div().flex_1().min_w_0().child(title(item, 750))),
+                    )
+                    .child(controls),
             );
         }
+        self.page_controls(body, count, cx)
+    }
+
+    fn page_controls(&self, mut body: Div, count: usize, cx: &mut Context<Self>) -> Div {
+        let revision = self.revision;
         if count > PAGE {
             body = body.child(
                 row()
@@ -581,6 +893,7 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_previews(cx);
         if let Page::Content(content) = &self.page
             && content
                 .selected
@@ -617,12 +930,15 @@ impl Render for Panel {
             }
         };
         let mut top = row();
-        if self.running.is_none() && (self.form.is_some() || !self.back.is_empty()) {
+        let can_back = self.running.is_none() && (self.form.is_some() || !self.back.is_empty());
+        if can_back {
             let back = div().child(
                 Button::new("back-operation")
                     .small()
                     .ghost()
-                    .label(label("返回", "Back"))
+                    .icon(IconName::ChevronLeft)
+                    .accessibility_label(label("返回", "Back"))
+                    .tooltip(label("返回", "Back"))
                     .on_click(cx.listener(|panel, _, window, cx| panel.back(window, cx))),
             );
             #[cfg(feature = "operation-probe")]
@@ -631,11 +947,7 @@ impl Render for Panel {
         }
         let close = label("关闭", "Close");
         #[cfg(feature = "operation-probe")]
-        let mut top = probe::measure(
-            top,
-            usize::from(self.form.is_some() || !self.back.is_empty()) + 1,
-            "close",
-        );
+        let mut top = probe::measure(top, usize::from(can_back) + 1, "close");
         top = top
             .child(
                 div()
@@ -704,18 +1016,26 @@ impl Render for Panel {
             })
         });
         let card = div()
-            .w(px(482.))
+            .min_h_0()
             .max_w_full()
             .max_h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded_xl()
-            .bg(cx.theme().background)
-            .shadow_md()
+            .gap_2()
+            .p(px(14.))
+            .bg(style::paper(cx))
+            .when(self.host != Host::Results, |card| {
+                card.w(px(CARD_WIDTH))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(style::edge(cx))
+                    .shadow(style::lift(cx, false))
+            })
             .child(top)
-            .child(self.receipts(cx))
+            .when(
+                matches!(self.page, Page::Content(Materials { watch: Some(_), .. })),
+                |d| d.child(self.receipts(cx)),
+            )
             .when_some(self.issue.clone(), |d, issue| {
                 d.child(div().text_color(cx.theme().danger).child(issue))
             })
@@ -728,17 +1048,17 @@ impl Render for Panel {
             );
         // Quick supplies the popup's shadow padding and measures this card.
         // Embedded dialogs need a backdrop over the rest of the host window.
-        let surface = if cfg!(windows) && self.transferred.is_some() {
-            card.min_h_0()
-        } else {
-            div()
+        let surface = match self.host {
+            Host::Popup { .. } => card,
+            Host::Results => card.size_full(),
+            Host::Dialog => div()
                 .size_full()
                 .p_4()
                 .bg(gpui::black().opacity(0.20))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(card)
+                .child(card),
         };
         surface.track_focus(&self.focus).on_key_down(cx.listener(
             |panel, event: &KeyDownEvent, window, cx| {

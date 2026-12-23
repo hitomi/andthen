@@ -14,6 +14,7 @@ use super::{
     service::Book,
     session::Session,
 };
+use andthen_core::content::{Permission, UseGrant};
 use andthen_storage::live::Live;
 #[cfg(test)]
 pub(super) use driver::AFTER_REGISTRATION;
@@ -45,6 +46,7 @@ pub(crate) enum Attachment {
 }
 #[derive(Clone, Default)]
 pub(crate) struct ImageFields {
+    pub uses: Option<andthen_core::content::UseGrant>,
     pub position: Option<usize>,
     pub app: Option<String>,
     pub url: Option<String>,
@@ -68,10 +70,13 @@ pub struct Material {
 pub struct Input {
     #[serde(skip)]
     pub(crate) uploads: Vec<Arc<[u8]>>,
+    // A draft paste and a template read can refer to different generations.
+    #[serde(skip)]
+    pub(crate) text_uses: Option<UseGrant>,
+    #[serde(skip)]
+    pub(crate) clipboard_uses: Option<UseGrant>,
     #[serde(skip)]
     pub selection: Option<crate::content::Selection>,
-    #[serde(skip)]
-    pub(crate) recognition: Option<andthen_core::content::RecognitionGrant>,
     pub template: Value,
     pub origin: String,
     pub model: Option<Uuid>,
@@ -93,10 +98,21 @@ pub struct Input {
     pub revision: isize,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default)]
 pub struct Clipboard {
     pub text: Option<String>,
     pub app: Option<String>,
+    pub(crate) uses: Option<UseGrant>,
+}
+
+fn permits_ai(grant: &UseGrant) -> bool {
+    grant.allows(Permission::Model) && grant.allows(Permission::Save)
+}
+
+impl Clipboard {
+    pub(crate) fn authorized(&self) -> bool {
+        self.uses.as_ref().is_none_or(permits_ai)
+    }
 }
 
 /// A platform may supply inline pixels, verify and transcode images, and
@@ -149,11 +165,29 @@ struct Proof {
 
 impl Input {
     fn authorized(&self, usage: &andthen_core::intelligence::TemplateUsage) -> bool {
-        (!usage.contains("ocr") || self.recognition.as_ref().is_none_or(|grant| grant.valid()))
-            && self.selection.as_ref().is_none_or(|selection| {
-                selection.allows(crate::content::Permission::Model)
-                    && selection.allows(crate::content::Permission::Save)
-            })
+        // Pasted draft text is already bound, including free-form questions.
+        // A template grant is present only if its branch actually read text.
+        if !self
+            .text_uses
+            .iter()
+            .chain(&self.clipboard_uses)
+            .all(permits_ai)
+        {
+            return false;
+        }
+        let ocr = usage.contains("ocr");
+        if (ocr || usage.contains("image"))
+            && self
+                .images
+                .iter()
+                .filter_map(|image| image.fields.uses.as_ref())
+                .any(|grant| !permits_ai(grant) || (ocr && !grant.can_recognize()))
+        {
+            return false;
+        }
+        self.selection.as_ref().is_none_or(|selection| {
+            selection.allows(Permission::Model) && selection.allows(Permission::Save)
+        })
     }
 }
 

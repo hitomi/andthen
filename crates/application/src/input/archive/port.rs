@@ -4,7 +4,7 @@ use super::*;
 use crate::input::output::{Receipt, Write};
 use crate::input::{journal::Record, monitor::Monitor};
 use crate::{workspace::Application, workspace::DesktopWorkspace, workspace::tasks::WriteSnapshot};
-use andthen_core::content::{FileRef, Retention, Selected};
+use andthen_core::content::{FileRef, Permission, Retention, Selected, UseGrant};
 use andthen_storage::content::CommitFact;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -133,25 +133,32 @@ impl Port {
         }
         event
     }
+    pub(crate) fn rich_formats(
+        rtf: Option<Vec<u8>>,
+        html: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut formats = plist::Dictionary::new();
+        for (id, data) in [("public.rtf", rtf), ("public.html", html)] {
+            if let Some(bytes) = data {
+                formats.insert(id.into(), plist::Value::Data(bytes));
+            }
+        }
+        if formats.is_empty() {
+            return Ok(None);
+        }
+        let mut encoded = Vec::new();
+        plist::Value::Dictionary(formats)
+            .to_writer_binary(&mut encoded)
+            .map_err(|_| INVALID)?;
+        Ok(Some(encoded))
+    }
     fn freeze(self) -> Result<Frozen> {
         let mut result = Frozen::default();
         match self {
             Self::Group(_) => return Err(INVALID),
             Self::Text { text, rtf, html } => {
                 result.value.text = Some(text);
-                let mut formats = plist::Dictionary::new();
-                for (id, data) in [("public.rtf", rtf), ("public.html", html)] {
-                    if let Some(bytes) = data {
-                        formats.insert(id.into(), plist::Value::Data(bytes));
-                    }
-                }
-                if !formats.is_empty() {
-                    let mut encoded = Vec::new();
-                    plist::Value::Dictionary(formats)
-                        .to_writer_binary(&mut encoded)
-                        .map_err(|_| INVALID)?;
-                    result.value.rich = Some(encoded);
-                }
+                result.value.rich = Self::rich_formats(rtf, html)?;
             }
             Self::Files { paths, describe } => {
                 if paths.is_empty() {
@@ -185,6 +192,40 @@ impl Port {
         }
         Ok(result)
     }
+    /// "Add from clipboard" is an explicit retention gesture even when
+    /// background history is paused. Use the exact same per-member encoder.
+    pub(crate) fn publish_explicit(
+        self,
+        db: &Live,
+        origin: Attribution,
+        access: WriteSnapshot,
+        uses: Arc<[UseGrant]>,
+    ) -> std::result::Result<(String, Uuid), crate::local::Error> {
+        let grant = history_grant(Intent::Copy, access.valid())?;
+        let mut record = Observation::new(Record::now(), origin, None, access, grant);
+        record.uses = uses;
+        let items = match self {
+            Self::Group(items) => items,
+            one => vec![one],
+        };
+        for mut item in items {
+            let image = if let Self::Image { preview, .. } = &mut item {
+                *preview = crate::input::incoming::preview;
+                true
+            } else {
+                false
+            };
+            let value = item.freeze()?;
+            if (image && value.thumbnail.is_none())
+                || (!image && value.value.text.as_ref().is_none_or(String::is_empty))
+            {
+                return Err(crate::local::Error::Invalid);
+            }
+            record.add(value, None)?;
+        }
+        Ok((record.publish(db)?, record.key()))
+    }
+
     pub(in crate::input) fn prepare(self, png: fn(&[u8]) -> Option<Vec<u8>>) -> Result<Frozen> {
         let mut snapshot = self.freeze()?;
         super::load::normalize(&mut snapshot.value, png)?;
@@ -203,6 +244,7 @@ pub(super) struct Observation {
     origin: Attribution,
     bundle: Option<String>,
     access: WriteSnapshot,
+    uses: Arc<[UseGrant]>,
     grant: Option<ReadGrant>,
     members: Vec<Member>,
     attempted: bool,
@@ -220,6 +262,7 @@ impl Observation {
             origin,
             bundle,
             access,
+            uses: Arc::default(),
             grant: Some(grant),
             members: Vec::new(),
             attempted: false,
@@ -227,6 +270,9 @@ impl Observation {
     }
     pub(super) fn key(&self) -> Uuid {
         Uuid::from_bytes(self.event.id)
+    }
+    fn can_save(&self) -> bool {
+        self.access.valid() && self.uses.iter().all(|grant| grant.allows(Permission::Save))
     }
     fn add(&mut self, frozen: Frozen, witnesses: Option<Vec<FileRef>>) -> Result<()> {
         if let Some(mask) = frozen.value.markup.as_deref() {
@@ -252,7 +298,7 @@ impl Observation {
         Ok(())
     }
     pub(super) fn authorize(&mut self, monitor: &Monitor) -> Result<()> {
-        if !self.access.valid() {
+        if !self.can_save() {
             return Err(INVALID);
         }
         self.grant = Some(history_grant(
@@ -272,7 +318,20 @@ impl Observation {
             });
         }
         self.attempted = true;
-        if !self.access.valid() {
+        let owner = self.publish(db)?;
+        let image = matches!(self.members.as_slice(), [one] if !one.frozen.value.composite.is_empty())
+            && self.uses.iter().all(UseGrant::can_recognize);
+        Ok(commit::saved(
+            db,
+            &owner,
+            image.then_some(event),
+            self.uses.clone(),
+        ))
+    }
+
+    fn publish(&mut self, db: &Live) -> Result<String> {
+        let event = self.key();
+        if !self.can_save() {
             return Err(INVALID);
         }
         let grant = self.grant.take().ok_or(INVALID)?;
@@ -310,19 +369,15 @@ impl Observation {
                 .filter(|s| !s.value.files.is_empty())
                 .and_then(|s| s.value.text.as_deref()),
         };
-        let receipt =
-            db.save_history(event, self.event.stamp + REFERENCE, info, &members, grant)?;
-        Ok(commit::saved(
-            db,
-            &canonical(*receipt.entry.as_bytes()),
-            matches!(
-                members.as_slice(),
-                [HistoryMember {
-                    material: Material::Image(_),
-                    ..
-                }]
-            ),
-        ))
+        let receipt = db.save_history(
+            event,
+            self.event.stamp + REFERENCE,
+            info,
+            &members,
+            grant,
+            || !self.can_save(),
+        )?;
+        Ok(canonical(*receipt.entry.as_bytes()))
     }
 }
 
@@ -335,13 +390,26 @@ impl Application {
         access: WriteSnapshot,
         selected: &[Selected],
         items: Vec<Port>,
-        write: impl FnOnce(&[Port]) -> Write,
+        write: impl FnOnce(crate::input::output::ClipboardWrite<'_>) -> Write,
     ) -> Write {
         if selected.len() != items.len() {
             return Write::Failed;
         }
+        let Some(uses) = selected
+            .iter()
+            .map(|s| s.use_grant().cloned())
+            .collect::<Option<Arc<[_]>>>()
+        else {
+            return Write::Failed;
+        };
+        let can_save = || {
+            access.valid()
+                && selected
+                    .iter()
+                    .all(|item| item.allows(crate::content::Permission::Save))
+        };
         let eligible = recordable
-            && access.valid()
+            && can_save()
             && selected
                 .iter()
                 .all(|item| item.retention() == Retention::Library || item.publication().is_some())
@@ -350,16 +418,9 @@ impl Application {
                 .any(|item| item.origin() != Origin::Clipboard);
         let monitor = self.clipboard(0);
         let write = |items: &[Port]| {
-            let result = write(items);
+            let result = write(crate::input::output::ClipboardWrite { items, selected });
             if let Write::Published { generation, .. } = &result {
-                for source in selected
-                    .iter()
-                    .filter(|s| s.kind() == andthen_core::content::Kind::Image)
-                {
-                    if let Some(grant) = source.recognition_grant() {
-                        monitor.restrict_recognition(*generation, grant);
-                    }
-                }
+                monitor.restrict_write(*generation, uses.clone());
             }
             result
         };
@@ -375,7 +436,7 @@ impl Application {
             ..
         } = &result
             && !bundle.is_empty()
-            && access.valid()
+            && can_save()
             && active(&monitor).is_some()
         {
             let files = selected.iter().map(|s| s.files().map(<[FileRef]>::to_vec));
@@ -385,6 +446,7 @@ impl Application {
                 bundle.clone(),
                 (Some("AndThen".into()), None),
                 items.into_iter().zip(files).collect(),
+                uses,
             );
         }
         result
@@ -399,6 +461,7 @@ impl Application {
         bundle: String,
         origin: Attribution,
         materials: Vec<(Port, Option<Vec<FileRef>>)>,
+        uses: Arc<[UseGrant]>,
     ) -> Receipt {
         let allowed = !bundle.is_empty()
             && access.valid()
@@ -414,6 +477,7 @@ impl Application {
             return Receipt::Recording(rx);
         };
         let mut record = Observation::new(Record::now(), origin, Some(bundle), access, grant);
+        record.uses = uses;
         let hold = hold.accepted();
         commit::submit(&self.clipboard(0), live, move |db| {
             let saved = (|| {

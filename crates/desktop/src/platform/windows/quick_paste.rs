@@ -3,7 +3,10 @@
 //! selection after focus changes, including between queued pastes.
 use super::{hwnd, scan};
 use crate::{overlay, panels::PasteOwner, shell};
-use andthen_application::input::bubbles::surface::{Editor, LocalEditor};
+use andthen_application::{
+    content::Selection,
+    input::bubbles::surface::{Editor, LocalEditor},
+};
 use gpui::{App, WindowId};
 use std::cell::Cell;
 use windows_sys::Win32::{
@@ -181,7 +184,7 @@ impl LocalEditor for Local {
                 self.owner.capture(super::PASTE.get(), cx)
             }) == Some(token)
     }
-    fn insert(&self, text: &str, gate: &dyn Fn() -> bool) -> bool {
+    fn insert(&self, input: &Selection, gate: &dyn Fn() -> bool) -> bool {
         let Some(token) = self.token.get() else {
             return false;
         };
@@ -192,7 +195,7 @@ impl LocalEditor for Local {
             if self.owner.capture(super::PASTE.get(), cx) != Some(token)
                 || !gate()
                 || Field::read() != Some(self.field)
-                || !self.owner.insert(token, text, cx)
+                || !self.owner.insert(token, input, cx)
             {
                 return None;
             }

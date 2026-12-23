@@ -6,6 +6,7 @@ pub(crate) mod active;
 mod frames;
 pub(crate) mod palette;
 mod photo;
+mod preview;
 pub(crate) use actions::{action_width, choose_result, result_strip};
 mod history;
 mod invalidation;
@@ -92,6 +93,7 @@ fn kind_icon(s: &str) -> I {
 #[derive(Default)]
 pub(crate) struct State {
     mode: String,
+    paste_preview: Option<Arc<Image>>,
     kind: String,
     menu: String,
     rows: Vec<Entry>,
@@ -204,7 +206,7 @@ impl Update {
 
 pub(crate) struct Quick {
     token: u64,
-    processing: Option<Entity<crate::operations::Panel>>,
+    processing: Option<(Entity<crate::operations::Panel>, Option<FocusHandle>)>,
     data: State,
     field: Entity<InputState>,
     serial: usize,
@@ -225,66 +227,18 @@ impl Quick {
             let owner = w.window_handle().window_id();
             let weak = cx.weak_entity();
             let interceptor = cx.intercept_keystrokes(move |event, w, cx| {
-                // GPUI may not have processed the activation notification yet.
-                // Dispatch is already scoped to the window receiving this key.
-                if w.window_handle().window_id() != owner {
-                    return;
-                }
-                let Some(view) = weak.upgrade() else {
-                    return;
-                };
-                let s = view.read(cx);
-                if s.processing.is_some() {
-                    if event.keystroke.key == "escape"
+                // Record Escape before the inner editor can collapse the
+                // processing panel and expose the selection toolbar.
+                if event.keystroke.key == "escape"
+                    && w.window_handle().window_id() == owner
+                    && let Some(view) = weak.upgrade()
+                {
+                    let s = view.read(cx);
+                    if s.processing.is_some()
                         && matches!(s.data.mode.as_str(), "selection" | "special")
                     {
                         crate::platform::processing_escape();
                     }
-                    return;
-                }
-                let stroke = &event.keystroke;
-                use andthen_application::preferences::{
-                    hotkeys::windows::{ALT, CTRL, SHIFT},
-                    tools::Shortcut,
-                };
-                use andthen_core::input::{self, Event};
-                let mode = match s.data.mode.as_str() {
-                    "quick" => 1,
-                    "history" => 2,
-                    "cycle" => 3,
-                    "peek" => 4,
-                    _ => return,
-                };
-                let key = match stroke.key.as_str() {
-                    "escape" => input::ESCAPE,
-                    "enter" => input::ENTER,
-                    "up" => input::UP,
-                    "down" => input::DOWN,
-                    "left" => input::LEFT,
-                    "right" => input::RIGHT,
-                    "f" => input::FIND,
-                    "v" => input::PASTE,
-                    _ => 0,
-                };
-                let m = stroke.modifiers;
-                let modifiers = (u32::from(m.control) * CTRL)
-                    | (u32::from(m.alt) * ALT)
-                    | (u32::from(m.shift) * SHIFT);
-                let event = Event {
-                    mode,
-                    key,
-                    marked: s.field.read(cx).is_composing(),
-                    modified: modifiers != 0 || m.platform || m.function,
-                    command_only: modifiers == CTRL && !m.platform && !m.function,
-                    ..Event::default()
-                };
-                let code = if stroke.key.len() == 1 {
-                    u32::from(stroke.key.as_bytes()[0].to_ascii_uppercase())
-                } else {
-                    0
-                };
-                if palette::key(s.token, event, Shortcut { code, modifiers }) {
-                    cx.stop_propagation();
                 }
             });
             cx.on_release(move |_, _| drop(interceptor)).detach();
@@ -335,6 +289,16 @@ impl Quick {
             photo: photo::Photo::default(),
         }
     }
+    fn close_processing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, focus)) = self.processing.take() {
+            active::expand(self.token, None, cx);
+            if let Some(focus) = focus {
+                w.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn replace_image(&mut self, next: Option<Arc<Image>>, cx: &mut App) {
         // Claim first: the old and new preview may share a decoded asset.
         if let Some(image) = &next {
@@ -359,6 +323,12 @@ impl Quick {
                 return;
             }
         };
+        if data.mode == "paste-preview" {
+            self.replace_image(data.paste_preview.take(), cx);
+            self.data = data;
+            cx.notify();
+            return;
+        }
         if let Some(ticket) = data.review {
             let id = ticket.to_string();
             data.deletion =
@@ -449,9 +419,7 @@ impl Quick {
         };
         let frame = data.preview.as_ref().and_then(|p| p.frame);
         if frame != self.data.preview.as_ref().and_then(|p| p.frame) {
-            if self.processing.take().is_some() {
-                active::expand(self.token, false, cx);
-            }
+            self.close_processing(w, cx);
             self.replace_image(frames::thumbnail(frame), cx);
         }
         if data.mode == "menu" {
@@ -502,6 +470,7 @@ impl Quick {
             }
         }
         self.data = data;
+        self.sync_preview();
         if self.data.serial >= self.serial || refocus {
             self.serial = self.data.serial;
             let field = self.field.read(cx);
@@ -510,7 +479,10 @@ impl Quick {
                     .update(cx, |f, cx| f.set_value(self.data.query.clone(), w, cx));
             }
         }
-        if refocus && (self.data.mode == "history" || self.data.searching) {
+        if self.processing.is_none()
+            && refocus
+            && (self.data.mode == "history" || self.data.searching)
+        {
             self.field.update(cx, |f, cx| f.focus(w, cx));
             if self.data.mode == "history" && self.data.searching {
                 send(self.token, "focused", &self.data.focus.to_string(), "")
@@ -594,34 +566,31 @@ impl Quick {
 impl Render for Quick {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _tips = crate::overlay::rendering_toolbar(w);
-        if let Some(panel) = &self.processing {
-            #[cfg(windows)]
-            {
-                use active::Popup;
-                let token = self.token;
-                let popup = Popup::current(token);
-                // The first frame may still be the toolbar or a loading indicator.
-                // Measure against the display limit, never the last window height.
-                return div()
-                    .w_full()
-                    .h(px(popup.map_or(Popup::MAX_HEIGHT, Popup::max_height)))
-                    .p(px(Popup::PADDING))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_size(px(13.))
-                    .text_color(cx.theme().foreground)
-                    .child(panel.clone())
-                    .on_children_prepainted(move |children, _, cx| {
-                        if let (Some(layout), Some(child)) = (popup, children.first())
-                            && child.size.height > px(0.)
-                        {
-                            layout.fit(token, child.size.height.into(), cx);
-                        }
-                    });
-            }
-            #[cfg(target_os = "macos")]
-            return surface(cx).child(panel.clone());
+        if let Some((panel, _)) = &self.processing {
+            use active::Popup;
+            let token = self.token;
+            let popup = Popup::current(token);
+            // The first frame may still be the toolbar or a loading indicator.
+            // Measure against the display limit, never the last window height.
+            return div()
+                .w_full()
+                .h(px(popup.map_or(Popup::MAX_HEIGHT, Popup::max_height)))
+                .p(px(Popup::PADDING))
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_size(px(13.))
+                .text_color(cx.theme().foreground)
+                .child(panel.clone())
+                .on_children_prepainted(move |children, _window, cx| {
+                    if let (Some(layout), Some(child)) = (popup, children.first())
+                        && child.size.height > px(0.)
+                    {
+                        #[cfg(feature = "operation-probe")]
+                        crate::operations::probe::record(_window, "popup-card", child);
+                        layout.fit(token, child.size.height.into(), cx);
+                    }
+                });
         }
         let width = f32::from(w.viewport_size().width);
         match self.data.mode.as_str() {
@@ -630,6 +599,9 @@ impl Render for Quick {
             "progress" => self.progress(width, cx),
             "history" => self.history(width, cx),
             "quick" | "cycle" => self.quick(cx),
+            "paste-preview" => surface(cx)
+                .p(px(8.))
+                .when_some(self.image.as_ref(), |d, image| d.child(picture(image))),
             "peek" => self.peek(width, cx),
             _ => self.bar(width, cx),
         }

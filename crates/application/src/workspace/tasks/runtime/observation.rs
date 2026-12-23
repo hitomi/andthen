@@ -110,6 +110,7 @@ impl Subscription {
         self.sequence.set(entry.sequence);
         let ready = match &entry.state {
             State::Complete(outputs) => Some(outputs.clone()),
+            State::CommittedUnavailable(receipt) => receipt.ready.clone(),
             _ => entry.publication.current().map(|p| p.ready.clone()),
         };
         Ok(Snapshot {
@@ -118,6 +119,52 @@ impl Subscription {
             persistence: Snapshot::persistence(&entry.state, &ready),
             ready,
             deliveries: entry.activity.receipts(),
+        })
+    }
+    /// A confirmed write can only be read again. Keep the frozen positions
+    /// usable while I/O runs. A stale completion cannot replace a newer view.
+    pub fn reread(&self) -> Result<(), Error> {
+        let read = self.read_again()?;
+        jobs::task(async move {
+            read.await;
+            Ok(())
+        })
+        .then_some(())
+        .ok_or(Error::Retired)
+    }
+
+    pub(crate) fn read_again(&self) -> Result<impl Future<Output = ()> + use<>, Error> {
+        let snapshot = self.snapshot()?;
+        let State::CommittedUnavailable(receipt) = snapshot.state else {
+            return Err(Error::Stale);
+        };
+        if !receipt.can_reread() {
+            return Err(Error::Deleted);
+        }
+        let runtime = jobs::runtime().ok_or(Error::Retired)?;
+        let reader = self.tasks.reader()?;
+        let owner = self.tasks.clone();
+        let id = self.id;
+        Ok(async move {
+            let read = runtime
+                .spawn_blocking(move || reader.reread_results(&receipt))
+                .await;
+            if owner.check_open().is_ok()
+                && let Some(entry) = owner.executions.borrow_mut().get_mut(&id)
+                && entry.sequence == snapshot.sequence
+            {
+                match read {
+                    Ok(Ok(results)) => entry.state = State::Complete(results),
+                    Ok(Err(Error::Deleted)) => {
+                        if let State::CommittedUnavailable(fact) = &mut entry.state {
+                            fact.removed = true;
+                        }
+                    }
+                    _ => {}
+                }
+                entry.sequence += 1;
+                owner.mailbox.notify();
+            }
         })
     }
     pub async fn changed(&self) -> Result<Snapshot, Error> {
@@ -161,7 +208,10 @@ impl Subscription {
             match snapshot.state {
                 State::Running => snapshot = self.changed().await?,
                 State::Complete(results) => return Ok(results),
-                State::CommittedUnavailable(e) | State::Failed(e) | State::PendingSave(e) => {
+                State::CommittedUnavailable(receipt) => {
+                    return Err(Error::CommittedUnavailable(receipt));
+                }
+                State::Failed(e) | State::PendingSave(e) => {
                     return Err(e);
                 }
                 State::Delivered | State::HandedOff => return Err(Error::Invalid),

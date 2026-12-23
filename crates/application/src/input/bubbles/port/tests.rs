@@ -15,11 +15,14 @@ impl surface::LocalEditor for Rc<Field> {
     fn current(&self) -> bool {
         self.valid.get()
     }
-    fn insert(&self, text: &str, gate: &dyn Fn() -> bool) -> bool {
+    fn insert(&self, input: &crate::content::Selection, gate: &dyn Fn() -> bool) -> bool {
         if !self.current() || !gate() {
             return false;
         }
-        self.inserted.borrow_mut().push(text.into());
+        let item = input.single().unwrap();
+        assert_eq!(item.retention(), crate::content::Retention::Library);
+        assert!(item.occurrence().is_some());
+        self.inserted.borrow_mut().push(item.text().unwrap().into());
         true
     }
 }
@@ -30,7 +33,9 @@ struct FrameBytes {
     data: std::sync::Arc<Vec<u8>>,
 }
 struct Mock {
+    recognized: RefCell<Option<crate::capture::recognition::Still>>,
     images: RefCell<Vec<FrameBytes>>,
+    file: RefCell<Option<String>>,
     local: RefCell<Option<Rc<Field>>>,
     native_focus: Cell<usize>,
     geometry: Cell<Option<(Rect, Rect)>>,
@@ -44,6 +49,7 @@ struct Mock {
     count: Cell<i64>,
     moved: Cell<bool>,
     lost: Cell<bool>,
+    processing: Cell<Option<u64>>,
     palette: Cell<i32>,
     window: Cell<u64>,
     review: Cell<Option<u64>>,
@@ -147,12 +153,32 @@ impl Reader for Mock {
             ..Default::default()
         })
     }
+    fn recognize(&self, image: crate::capture::recognition::Still, qr: bool) -> bool {
+        assert!(qr);
+        self.recognized.replace(Some(image));
+        true
+    }
     fn read(&self) -> Result<crate::input::output::NativeRead, ReadError> {
         self.reads.set(self.reads.get() + 1);
         if self.moved.get() {
             self.count.set(self.count.get() + 1);
         }
         use crate::input::output::{Format, NativeRead, Position};
+        if let Some(path) = self.file.borrow().clone() {
+            return Ok(NativeRead {
+                material: monitor::NativeSnapshot::Files {
+                    paths: vec![path],
+                    describe: |_| None,
+                },
+                positions: vec![Position {
+                    format: Format::FileUrl,
+                    material: 0,
+                    item: 0,
+                    file: Some(0),
+                    offset: None,
+                }],
+            });
+        }
         let raw = self.images.borrow();
         if !raw.is_empty() {
             let mut positions = Vec::new();
@@ -180,7 +206,11 @@ impl Reader for Mock {
                 });
             }
             return Ok(NativeRead {
-                material: monitor::NativeSnapshot::Group(items),
+                material: if items.len() == 1 {
+                    items.pop().unwrap()
+                } else {
+                    monitor::NativeSnapshot::Group(items)
+                },
                 positions,
             });
         }
@@ -197,6 +227,9 @@ impl Reader for Mock {
     }
 }
 impl surface::Screens for Mock {
+    fn processing_focus(&self) -> Option<u64> {
+        self.processing.get()
+    }
     fn observe(&self, _: i32, _: bool, _: bool) {}
     fn present(&self, _: Rect, _: usize, state: surface::Projection) -> u64 {
         self.palette.set(state.mode);
@@ -230,7 +263,9 @@ fn fixture(body: impl FnOnce(Rc<Driver>, Rc<Mock>)) {
             .get_or_init(|| Rc::new(Profile::open(&dir.join("profile"))));
         profile.panel_edit("bubble", "", "1", true);
         let mock = Rc::new(Mock {
+            recognized: RefCell::default(),
             images: RefCell::default(),
+            file: RefCell::default(),
             local: RefCell::default(),
             native_focus: Cell::default(),
             geometry: Cell::default(),
@@ -244,6 +279,7 @@ fn fixture(body: impl FnOnce(Rc<Driver>, Rc<Mock>)) {
             count: Cell::new(100),
             moved: Cell::new(false),
             lost: Cell::default(),
+            processing: Cell::default(),
             palette: Cell::default(),
             window: Cell::default(),
             review: Cell::default(),
@@ -263,6 +299,220 @@ fn fixture(body: impl FnOnce(Rc<Driver>, Rc<Mock>)) {
 }
 
 #[test]
+fn single_video_shortcut_rechecks_board_owner_and_frozen_file_before_mounting() {
+    use crate::{
+        input::output::Layout, operations::Devices, pins::registry::managed as pins,
+        recording::media::playback::Decode, workspace::jobs,
+    };
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    static DECODES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {static OPENS: Cell<usize> = const { Cell::new(0) };}
+    fixture(|_, board| {
+        let app = DesktopWorkspace::application().unwrap();
+        let file = app.store().unwrap().root().join("clip.mp4");
+        fs::write(&file, b"clip").unwrap();
+        board.file.replace(Some(file.to_str().unwrap().into()));
+        let previous = UI.replace(Some(Presenter {
+            present: |_, _| panic!("unexpected preview"),
+            retire: |_| {},
+            cancel_hint: || {},
+            movie: |paths| matches!(paths, [path] if path.ends_with(".mp4")),
+            thumbnail: |_, _| {},
+            peek: || {},
+            history_changed: || {},
+        }));
+        pins::attach(pins::Host {
+            screens: || {
+                let frame = Rect::new(0., 0., 1000., 800.);
+                vec![pins::Monitor::new("screen".into(), frame, frame)]
+            },
+            mouse: || andthen_core::Point::new(100., 200.),
+            english: || true,
+            checkpoint: |_| true,
+            refresh: |_| {},
+            open: |id| {
+                OPENS.set(OPENS.get() + 1);
+                pins::mounted(id);
+                true
+            },
+        });
+        app.tasks.connect(Devices {
+            video: Some(|path, seconds, _| {
+                DECODES.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(fs::read(path).unwrap(), b"clip");
+                Some((
+                    Decode {
+                        width: 256.,
+                        height: 256.,
+                        cover: crate::qr::Artwork::encode("frame", 256)
+                            .unwrap()
+                            .into_png()
+                            .to_vec(),
+                    },
+                    seconds,
+                ))
+            }),
+            clipboard_layout: Layout::Mac,
+            codes: None,
+            copy_intent: || panic!("video pin requested a clipboard write"),
+            write: |_, _, _| panic!("unexpected write"),
+            recognize: |_, _, _| panic!("unexpected recognition"),
+        });
+        let queue = jobs::bind();
+        let trigger = || {
+            assert!(queue.is_empty());
+            assert!(shortcut("pin", None));
+            queue.try_recv().unwrap()
+        };
+        let reject = |job: jobs::Job| {
+            jobs::runtime().unwrap().block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), job)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+            assert!(queue.is_empty());
+        };
+        // Native read has completed. A newer system generation must stop the
+        // queued handoff before even dispatching the movie reader.
+        let stale = trigger();
+        board.count.set(board.count.get() + 1);
+        reject(stale);
+        assert_eq!(DECODES.load(Ordering::Relaxed), 0);
+        assert_eq!(OPENS.get(), 0);
+
+        let run = |replace| {
+            let action = trigger();
+            tokio::task::LocalSet::new().block_on(jobs::runtime().unwrap(), async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let wait = tokio::task::spawn_local(action);
+                    // Admission has frozen the file identity. Substitute an
+                    // equal-length file at the same path before preparation.
+                    let mount = queue.recv().await.unwrap();
+                    if replace {
+                        fs::rename(&file, file.with_extension("old")).unwrap();
+                        fs::write(&file, b"swap").unwrap();
+                    }
+                    mount.await.unwrap();
+                    wait.await.unwrap().unwrap();
+                })
+                .await
+                .unwrap()
+            });
+            while let Ok(job) = queue.try_recv() {
+                jobs::drive(job).unwrap();
+            }
+        };
+        run(false);
+        let rows = app.pins.borrow().manager();
+        let [pin] = rows.as_slice() else {
+            panic!("expected one mounted video")
+        };
+        assert_eq!(pins::movie(&pin.id).unwrap().path(), file.to_str().unwrap());
+        assert!(pins::remove(&pin.id));
+        while let Ok(job) = queue.try_recv() {
+            jobs::drive(job).unwrap();
+        }
+        run(true);
+        let detached = trigger();
+        stop();
+        reject(detached);
+        assert_eq!(DECODES.load(Ordering::Relaxed), 1);
+        assert_eq!(OPENS.get(), 1);
+        assert!(app.pins.borrow().manager().is_empty());
+        assert_eq!(board.reads.get(), 4);
+        UI.set(previous);
+        jobs::shutdown();
+    });
+}
+
+#[test]
+fn processing_focus_preserves_only_the_frozen_frame_and_releases_the_external_target() {
+    for special in [false, true] {
+        fixture(|active, mock| {
+            let open = || {
+                let ticket = active.state.ticket();
+                if special {
+                    let monitor = bind(&active).unwrap();
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(active.copy(ticket, &monitor, None))
+                        .unwrap();
+                } else {
+                    let input = active.sample(selection::SCHEDULE, 0);
+                    active.state.probe.borrow_mut().advance(input);
+                    let probe = active.state.probe.borrow().ticket;
+                    assert!(active.resolve_selection(ticket, probe, None));
+                }
+                active.state.frame.get()
+            };
+            let frame = open();
+            assert_eq!(active.surface.owner(), Some(123));
+            mock.lost.set(true);
+            mock.processing.set(Some(frame));
+            let checks = mock.checks.get();
+            activated(456, 456);
+            assert!(ClipboardFrame::is_current(frame));
+            assert_eq!(active.surface.owner(), None);
+            assert_eq!(mock.checks.get(), checks);
+
+            // An interrupted receipt cannot keep validating after focus leaves.
+            mock.processing.set(None);
+            assert!(!validate(frame));
+            assert!(ClipboardFrame::get(frame).is_none());
+
+            mock.lost.set(false);
+            let next = open();
+            mock.processing.set(Some(frame));
+            activated(456, 456);
+            assert!(ClipboardFrame::get(next).is_none());
+
+            let third = open();
+            mock.processing.set(Some(third));
+            activated(789, 456);
+            assert!(ClipboardFrame::get(third).is_none());
+
+            // Esc restores the source field. The next foreground poll must
+            // keep this toolbar alive without reinstating the paste target.
+            let toolbar = open();
+            let collapse = || {
+                mock.processing.set(Some(toolbar));
+                mock.lost.set(true);
+                activated(456, 456);
+                assert_eq!(active.surface.owner(), None);
+                mock.processing.set(None);
+                mock.lost.set(false);
+                resume_toolbar(toolbar, 42);
+            };
+            collapse();
+            activated(123, 456);
+            assert_eq!(active.surface.owner(), None);
+            let source = ClipboardFrame::get(toolbar).unwrap();
+            let command = source.toolbar(toolbar, false);
+            let launch =
+                || command.execute("chooseScript", "", true, |_| panic!("unexpected copy"));
+            assert!(matches!(launch(), QuickEffect::Opening(_)));
+
+            collapse();
+            if special {
+                mock.lost.set(true);
+            } else {
+                mock.selection.set("另一段");
+            }
+            activated(123, 456);
+            assert!(ClipboardFrame::get(toolbar).is_none());
+            assert!(matches!(launch(), QuickEffect::Stale));
+            assert_eq!(mock.insertions.get(), 0);
+        });
+    }
+}
+
+#[test]
 fn changed_selection_refuses_delivery_and_closed_window_drops_frame() {
     fixture(|active, mock| {
         let input = active.sample(selection::SCHEDULE, 0);
@@ -277,6 +527,14 @@ fn changed_selection_refuses_delivery_and_closed_window_drops_frame() {
         let frame = ClipboardFrame::get(token).unwrap();
         assert_eq!(frame.text, "字词");
         assert!(frame.bubble_valid());
+        let from_panel = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        let from_button = frame
+            .selected_text(&DesktopWorkspace::application().unwrap())
+            .unwrap();
+        let event = from_panel.single().unwrap().occurrence().unwrap();
+        assert_eq!(event.app.as_deref(), Some("Browser"));
+        assert_eq!(event.url.as_deref(), Some("https://example.org"));
+        assert_eq!(from_button.single().unwrap().occurrence(), Some(event));
         mock.selection.set("已更改");
         let effect = frame
             .toolbar(token, false)
@@ -356,6 +614,10 @@ fn explicit_copy_uses_board_instead_of_selected_text_and_rejects_late_owners() {
             Some("actual browser copy")
         );
         assert_eq!(frame.source.as_deref(), Some("Browser"));
+        let event = selected.single().unwrap().occurrence().unwrap();
+        assert_eq!(event.app, frame.source);
+        assert_eq!(event.url, frame.source_url());
+        assert_eq!(selected.single().unwrap().member(), Some(0));
         assert_eq!(mock.checks.get(), 0);
         active.reset();
         assert!(active.state.snapshot.borrow().is_none());
@@ -421,6 +683,7 @@ fn linked_history_honors_copy_event_and_routes_ime_without_replacing_the_request
         );
         let action = |key, marked, command| {
             palette_key(
+                mock.window.get(),
                 andthen_core::input::Event {
                     mode: 2,
                     key,
@@ -450,7 +713,7 @@ fn paste_step(queue: &async_channel::Receiver<crate::workspace::jobs::Job>) {
 }
 
 #[test]
-fn deferred_enter_cannot_paste_the_row_selected_after_confirmation() {
+fn deferred_enter_and_click_never_paste_after_navigation_or_retargeting() {
     use crate::{input::archive::Content, library::new_record_id, workspace::jobs};
     use andthen_core::input::{DOWN, ENTER, Event, Route};
     fixture(|_, mock| {
@@ -471,6 +734,7 @@ fn deferred_enter_cannot_paste_the_row_selected_after_confirmation() {
         let token = mock.window.get();
         let press = |key| {
             palette_key(
+                token,
                 Event {
                     mode: 1,
                     key,
@@ -480,18 +744,46 @@ fn deferred_enter_cannot_paste_the_row_selected_after_confirmation() {
             )
         };
         assert_eq!(press(ENTER), Route::Confirm);
-        let first = surface::deferred_paste(token).unwrap();
+        let (paste, first) = surface::command(token, "enter", "", "").unwrap();
+        assert!(paste);
+        let row = crate::input::history::browser::current()
+            .unwrap()
+            .active
+            .unwrap()
+            .key;
+        let (_, click) = surface::command(token, "confirm", &row, "").unwrap();
         assert_eq!(press(DOWN), Route::Next);
         first();
+        click();
         assert!(queue.is_empty());
         assert!(field.inserted.borrow().is_empty());
 
         assert_eq!(press(ENTER), Route::Confirm);
-        let second = surface::deferred_paste(token).unwrap();
+        let (_, second) = surface::command(token, "enter", "", "").unwrap();
+        surface::panel_event(token, "close", "");
+        let new_field = Rc::new(Field::default());
+        new_field.valid.set(true);
+        mock.local.replace(Some(new_field.clone()));
+        assert!(shortcut("paste", None));
+        let replacement = mock.window.get();
+        assert_ne!(token, replacement);
+        assert_eq!(press(DOWN), Route::Pass);
         second();
+        assert!(queue.is_empty());
+        assert!(field.inserted.borrow().is_empty());
+        assert!(new_field.inserted.borrow().is_empty());
+
+        let row = crate::input::history::browser::current()
+            .unwrap()
+            .rows
+            .remove(1)
+            .key;
+        let (paste, click) = surface::command(replacement, "confirm", &row, "").unwrap();
+        assert!(paste);
+        click();
         paste_step(&queue);
         jobs::shutdown();
-        assert_eq!(field.inserted.borrow().as_slice(), ["second"]);
+        assert_eq!(new_field.inserted.borrow().as_slice(), ["second"]);
         assert_eq!(mock.palette.get(), 0);
     });
 }
@@ -532,14 +824,48 @@ fn stale_palette_and_repeated_commit_never_paste_to_a_new_target() {
         assert!(shortcut("paste", None));
         let current = mock.window.get();
         assert_ne!(current, old);
-        surface::panel_event(old, "paste", "");
+        surface::panel_event(old, "enter", "");
         assert_eq!(mock.insertions.get(), 0);
-        surface::panel_event(current, "paste", "");
-        surface::panel_event(current, "paste", "");
+        surface::panel_event(current, "enter", "");
+        surface::panel_event(current, "enter", "");
         paste_step(&jobs);
         crate::workspace::jobs::shutdown();
         assert_eq!(mock.insertions.get(), 1);
         assert_eq!(mock.palette.get(), 0);
+    });
+}
+
+#[test]
+fn delayed_preview_completion_cannot_close_another_card_or_removal_review() {
+    use crate::input::{archive::Content, history::browser};
+    fixture(|_, mock| {
+        let store = DesktopWorkspace::store().unwrap();
+        for text in ["one", "two"] {
+            Content {
+                text,
+                ..Default::default()
+            }
+            .publish(&store)
+            .unwrap();
+        }
+        assert!(shortcut("history", None));
+        let token = mock.window.get();
+        let page = browser::current().unwrap();
+        let original = page.preview.unwrap();
+        let (_, done) = surface::command(token, "finishPreview", &original, "").unwrap();
+        let other = page
+            .rows
+            .iter()
+            .find(|row| row.key != page.active.as_ref().unwrap().key)
+            .unwrap();
+        surface::panel_event(token, "pick", &other.key);
+        done();
+        let current = browser::current().unwrap().preview.unwrap();
+        assert_ne!(original, current);
+        let (_, done) = surface::command(token, "finishPreview", &current, "").unwrap();
+        surface::panel_event(token, "clear", "all");
+        done();
+        assert!(mock.review.get().is_some() && browser::current().is_some());
     });
 }
 
@@ -606,7 +932,7 @@ fn in_process_history_targets_are_native_independent_and_fail_closed_after_focus
         };
         let token = open();
         field.valid.set(false);
-        surface::panel_event(token, "paste", "");
+        surface::panel_event(token, "enter", "");
         paste_step(&jobs);
         assert!(field.inserted.borrow().is_empty());
 
@@ -614,7 +940,7 @@ fn in_process_history_targets_are_native_independent_and_fail_closed_after_focus
         surface::panel_event(token, "close", "");
         let replaced = open();
         BOARD.set(2);
-        surface::panel_event(replaced, "paste", "");
+        surface::panel_event(replaced, "enter", "");
         paste_step(&jobs);
         assert_eq!(field.inserted.borrow().len(), 1);
         assert_eq!(BOARD.get(), 2);
@@ -622,8 +948,8 @@ fn in_process_history_targets_are_native_independent_and_fail_closed_after_focus
 
         let current = open();
         BOARD.set(1);
-        surface::panel_event(current, "paste", "");
-        surface::panel_event(current, "paste", "");
+        surface::panel_event(current, "enter", "");
+        surface::panel_event(current, "enter", "");
         paste_step(&jobs);
         crate::workspace::jobs::shutdown();
         assert_eq!(field.inserted.borrow().as_slice(), ["a\u{301} 你好\n"; 2]);
@@ -684,7 +1010,7 @@ fn shared_picker_leases_do_not_publish_for_a_replaced_picker_or_a_changed_target
         let request = || {
             assert!(shortcut("paste", None));
             let id = mock.window.get();
-            surface::panel_event(id, "paste", "");
+            surface::panel_event(id, "enter", "");
             id
         };
         let timeline = || {
@@ -707,7 +1033,7 @@ fn shared_picker_leases_do_not_publish_for_a_replaced_picker_or_a_changed_target
         assert_eq!(mock.window.get(), current);
         assert_eq!(mock.palette.get(), 1);
         assert_eq!(WRITES.get(), 0);
-        surface::panel_event(current, "paste", "");
+        surface::panel_event(current, "enter", "");
         mock.lost.set(true);
         paste_step(&jobs);
         assert_eq!(WRITES.get(), 0);
@@ -838,7 +1164,7 @@ mod positional_read {
                     panic!("expected only unannotated native image bytes")
                 };
                 raw.push(FrameBytes {
-                    index: Some(index),
+                    index: (items.len() > 1).then_some(index),
                     format: Format::Png,
                     data: data.clone(),
                 });
@@ -865,7 +1191,11 @@ mod positional_read {
                 });
                 let intent = CopyIntent::issue(board.sequence());
                 assert!(matches!(
-                    app.write_clipboard(intent, board.as_ref(), &items),
+                    app.write_clipboard(
+                        intent,
+                        board.as_ref(),
+                        crate::input::output::ClipboardWrite::fixture(&items)
+                    ),
                     Write::Published { .. }
                 ));
             }
@@ -898,11 +1228,94 @@ mod positional_read {
     }
 
     #[test]
+    fn closed_preview_keeps_its_use_grant_for_retries_late_replies_and_text() {
+        use crate::{
+            capture::recognition as scan, content::Permission, input::incoming::Imported,
+            workspace::jobs,
+        };
+        use uuid::Uuid;
+        fixture(|active, board| {
+            let app = DesktopWorkspace::application().unwrap();
+            let queue = jobs::bind();
+            let pixels = crate::qr::Artwork::encode("preview", 256)
+                .unwrap()
+                .into_png();
+            let source = app.authorize_import(Uuid::new_v4()).unwrap();
+            let write = app
+                .begin_import(&source, Uuid::new_v4())
+                .unwrap()
+                .with_copy(board.as_ref())
+                .unwrap()
+                .read(|| {
+                    Ok(Imported::Image {
+                        pixels: pixels.clone(),
+                        protection: None,
+                    })
+                })
+                .unwrap()
+                .copy(&app, board.as_ref())
+                .unwrap();
+            assert!(matches!(write, Write::Published { .. }));
+            peek::open(&active, false);
+            paste_step(&queue);
+            let token = peek_view().unwrap().frame;
+            assert!(peek_action("qr", &token.to_string()));
+            paste_step(&queue);
+            assert!(!andthen_peek_selected(token));
+            let image = board.recognized.take().unwrap();
+            assert_eq!(image.pixels, pixels);
+            assert!(image.current());
+            let qr = scan::begin(10, true, false, Some(&image), |_| {});
+            assert!(scan::finish_native(10, qr, 0, 0, "", true));
+            let retry = || {
+                scan::perform(
+                    10,
+                    "retry",
+                    &scan::frame(10).unwrap().id,
+                    "",
+                    Rect::default(),
+                    true,
+                    |_| panic!("unexpected write"),
+                )
+            };
+            let scan::Delivery::Retry(next, 1) = retry() else {
+                panic!("missing authorized retry")
+            };
+            assert!(scan::finish_native(10, next, 0, 0, "", true));
+            let pending = scan::begin(11, false, false, Some(&image), |_| {});
+            let result = scan::begin(12, false, false, Some(&image), |_| {});
+            let text = "transient text";
+            assert!(scan::finish_ocr(12, result, text, ""));
+            let selection = scan::frame(12)
+                .unwrap()
+                .copy_fragment(0, text, 0..text.len())
+                .unwrap();
+            assert!(selection.allows(Permission::Save));
+            source.revoke_use(Permission::Save);
+            source.revoke_use(Permission::Model);
+            assert!(!selection.allows(Permission::Save) && !selection.allows(Permission::Model));
+            assert!(image.current());
+            source.revoke_use(Permission::Process);
+            assert!(!image.current());
+            assert!(!selection.allows(Permission::Process));
+            assert_eq!(scan::begin(13, true, false, Some(&image), |_| {}), 0);
+            assert!(!scan::finish_ocr(11, pending, "late", ""));
+            assert!(scan::frame(11).unwrap().codes.is_empty());
+            assert!(matches!(retry(), scan::Delivery::Ignore));
+            for token in [10, 11, 12] {
+                scan::close(token);
+            }
+            jobs::shutdown();
+        });
+    }
+
+    #[test]
     fn copy_close_reopen_and_recognize_repeated_positions_with_history_off() {
         use crate::{
             content::Origin, content::Retention, content::Selection, input::bubbles::peek,
             operations::Builtin, operations::Devices, operations::OperationId, workspace::jobs,
         };
+        use crate::{content::Permission, input::incoming::Imported};
         use uuid::Uuid;
         thread_local! {
             static DEVICE:RefCell<Option<Rc<Mock>>>=const{RefCell::new(None)};
@@ -962,11 +1375,31 @@ mod positional_read {
                 .unwrap()
                 .into_png();
             let seals = [0., 0.5, 0.].map(|x| encode_seal(&[Rect::new(x, 0., 0.5, 1.)]).unwrap());
+            let middle = app.authorize_import(Uuid::new_v4()).unwrap();
+            middle.revoke_use(Permission::Save);
             {
                 let reader = app.tasks.reader().unwrap();
                 let images = seals
                     .iter()
-                    .map(|seal| {
+                    .enumerate()
+                    .map(|(i, seal)| {
+                        if i == 1 {
+                            return app
+                                .begin_import(&middle, Uuid::new_v4())
+                                .unwrap()
+                                .read(|| {
+                                    Ok(Imported::Image {
+                                        pixels: pixels.clone(),
+                                        protection: Some(seal.clone().into()),
+                                    })
+                                })
+                                .unwrap()
+                                .selection(&app)
+                                .unwrap()
+                                .single()
+                                .unwrap()
+                                .clone();
+                        }
                         reader
                             .temporary_image(
                                 pixels.clone(),
@@ -988,6 +1421,7 @@ mod positional_read {
             peek::open(&active, false);
             drive();
             let mut previous = None;
+            let mut event = None;
             for (i, expected) in ["right", "left", "right"].into_iter().enumerate() {
                 if i > 0 {
                     peek::move_by(1);
@@ -1001,6 +1435,18 @@ mod positional_read {
                 let load = ClipboardFrame::selection_job(view.frame).unwrap();
                 let selection = std::thread::spawn(load).join().unwrap().unwrap();
                 assert_eq!(selection.retention(), Retention::Session);
+                let member = selection.single().unwrap();
+                assert_eq!(member.member(), Some(i));
+                assert_eq!(member.allows(Permission::Save), i != 1);
+                assert!(member.allows(Permission::Model));
+                if i == 1 {
+                    middle.revoke_use(Permission::Model);
+                    assert!(!member.allows(Permission::Model));
+                }
+                assert_eq!(
+                    member.event().unwrap(),
+                    *event.get_or_insert(member.event().unwrap())
+                );
                 let job = invoke(selection, Builtin::RecognizeText);
                 drive();
                 let ready = job.snapshot().unwrap().ready.unwrap();

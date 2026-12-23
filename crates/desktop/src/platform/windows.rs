@@ -58,7 +58,7 @@ pub(crate) fn manage_follow_ups() {
 mod bubbles;
 pub(super) use bubbles::NativeBoard;
 pub(crate) mod clipboard;
-pub(crate) use bubbles::{input_area, input_delay, pin_clipboard_video, processing_escape};
+pub(crate) use bubbles::{input_area, input_delay, processing_escape};
 pub(crate) mod quick_paste;
 pub(crate) mod recording;
 mod startup;
@@ -82,7 +82,7 @@ use andthen_application::workspace::{Application as Workspace, DesktopWorkspace}
 use gpui::*;
 use gpui_component::{WindowExt, notification::Notification};
 use raw_window_handle::RawWindowHandle;
-pub(crate) use services::{bind_services, clipboard_text, credential};
+pub(crate) use services::{bind_services, credential};
 use std::{
     cell::{Cell, OnceCell},
     rc::{Rc, Weak},

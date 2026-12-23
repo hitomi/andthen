@@ -398,12 +398,9 @@ impl Capture {
     }
 
     fn loupe(&self, w: &Window, cx: &App) -> Div {
-        let d = if cfg!(windows) {
-            131.
-        } else {
-            f32::from(w.viewport_size().width)
-        };
-        let cell = ((d - 10.) / 11.).floor().max(1.);
+        let size = w.viewport_size();
+        let d = f32::from(size.width).min(f32::from(size.height) - 43.);
+        let cell = ((d - 8.) / 11.).floor().clamp(1., 11.);
         let grid = cell * 11.;
         let mut pixels = div().relative().size(px(grid));
         if let Some(frame) = &self.base {
@@ -432,12 +429,25 @@ impl Capture {
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
                     .rounded_full()
-                    .px(px(12.))
-                    .py(px(5.))
+                    .px(px(10.))
+                    .h(px(28.))
                     .bg(style::paper(cx))
                     .text_color(cx.theme().foreground)
-                    .text_size(px(13.))
+                    .text_size(px(12.))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .size(px(13.))
+                            .rounded_full()
+                            .bg(rgb(self.state.pixels[60]))
+                            .border_1()
+                            .border_color(cx.theme().foreground.opacity(0.24)),
+                    )
                     .child(self.state.color.clone()),
             )
     }
@@ -496,14 +506,18 @@ impl Render for Capture {
             }
             "screen" => self.screen(w, cx),
             "loupe" => self.loupe(w, cx),
-            "style" => self.state.bar.styles(self.token, self.colors.as_ref(), cx),
-            "tools" => self.state.bar.tools(self.token, cx),
-            "more" => self.state.bar.more(self.token, cx),
-            "templates" => self
-                .state
-                .bar
-                .templates(self.token, self.state.template_options, cx),
-            _ => self.state.bar.row(self.token, cx),
+            mode => {
+                let token = self.token;
+                let bar = &self.state.bar;
+                match mode {
+                    "style" => bar.styles(token, self.colors.as_ref(), cx),
+                    "tools" => bar.tools(token, cx),
+                    "more" => bar.more(token, cx),
+                    "templates" => bar.templates(token, self.state.template_options, cx),
+                    _ => bar.row(token, cx),
+                }
+                .on_mouse_move(move |e, w, _| host::track_loupe(token, e.position, w))
+            }
         };
         #[cfg(windows)]
         if matches!(self.state.mode.as_str(), "screen" | "editor") {

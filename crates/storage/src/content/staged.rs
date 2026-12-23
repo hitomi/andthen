@@ -233,7 +233,7 @@ impl Live {
                     return Err(crate::media::operations::OFFLINE)
                 }
                 authority::check(db,&publication)?;
-                if source_generation.is_some() && cancelled(){return Err(CANCELLED)}
+                if cancelled(){return Err(CANCELLED)}
                 repo.db.put_image(&repo.root,&row.body,repo.target,job.time)?;
             }
             db.transaction(||{
@@ -281,7 +281,9 @@ impl Live {
                         };
                         Ok(HistoryMember{material,rich,markup})
                     }).collect::<Result<Vec<_>>>()?;
-                    return repo.commit_history(history::Observation::new(id,job.time),&job.operation,&members).map(|saved|saved.receipt)
+                    let saved = repo.commit_history(history::Observation::new(id,job.time),&job.operation,&members)?;
+                    if cancelled(){return Err(CANCELLED)}
+                    return Ok(saved.receipt)
                 }
                 let execution=key(job.execution);
                 catalog.reserve_execution(job.execution,id,&job.operation,job.definition,job.time,&job.hash)?;
@@ -295,16 +297,20 @@ impl Live {
                     let id=row.id;
                     let seal=row.seal.as_deref();
                     let files;
-                    let input = row.input_position.map(usize::try_from).transpose().map_err(|_|VOLUME_STALE)?;
+                    // Pixel authority was verified before staging. Only the
+                    // dependency scope survives in the sealed manifest.
+                    if row.input_position.is_some_and(|i| usize::try_from(i).is_err()) {
+                        return Err(VOLUME_STALE);
+                    }
                     let output=match kind.as_str(){
                         "text"=>Output::Text{id,text:std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?},
                         "files"=>{files=decode_files(&row.body)?; Output::Files{id,files:&files}},
                         "video"=>{files=decode_files(&row.body)?; Output::Video{id,file:files.first().ok_or(VOLUME_STALE)?}},
-                        "rendered"=>Output::Rendered{id,input,bytes:&row.body,seal},
+                        "rendered"=>Output::Rendered{id,input:None,bytes:&row.body,seal},
                         "image"=>{
                             let digest=std::str::from_utf8(&row.body).map_err(|_|VOLUME_STALE)?;
                             let pixels=repo.original(digest)?.ok_or(VOLUME_STALE)?;
-                            outputs.push(catalog.publish_output(&execution,position,row.input_position,&[],Output::Rendered{id,input,bytes:&pixels,seal},job.time)?);
+                            outputs.push(catalog.publish_output(&execution,position,row.input_position,&[],Output::Rendered{id,input:None,bytes:&pixels,seal},job.time)?);
                             continue
                         }
                         _=>return Err(VOLUME_STALE)
@@ -399,8 +405,13 @@ impl Catalog<'_> {
                 Output::Rendered {
                     input, bytes, seal, ..
                 } if !bytes.is_empty() => {
-                    if let Some(index) = input {
-                        self.rendered_input(plan.grant.inputs().items(), index, seal, true)?;
+                    if let Some(source) = input {
+                        self.rendered_input(
+                            plan.grant.inputs().items(),
+                            source.pixel_use(),
+                            seal,
+                            true,
+                        )?;
                     }
                     ("rendered", bytes, seal)
                 }

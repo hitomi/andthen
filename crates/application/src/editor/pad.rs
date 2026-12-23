@@ -46,7 +46,7 @@ struct Pad {
     current: Option<Box<dyn FnOnce() -> bool>>,
     document: u64,
     change: u64,
-    pending: Option<(u64, String, String)>,
+    pending: Option<PendingCommand>,
     composing: bool,
     choosing: bool,
     expanded: bool,
@@ -57,7 +57,14 @@ struct Pad {
     waiting: Option<Watch>,
     note_saved: bool,
     note: Option<execution::Note>,
-    saved_result: Option<Uuid>,
+    saved_result: Option<(Uuid, Option<Range<usize>>)>,
+}
+
+struct PendingCommand {
+    change: u64,
+    op: String,
+    value: String,
+    range: Option<Range<usize>>,
 }
 
 pub struct Presentation {
@@ -77,6 +84,7 @@ pub struct Presentation {
     pub enabled: bool,
     pub busy: bool,
     pub unsaved: bool,
+    pub reread: bool,
     pub note_saved: bool,
     pub pending: bool,
     pub dirty: bool,
@@ -101,12 +109,13 @@ pub enum Effect {
 }
 
 const PREVIEW_LIMIT: usize = 16 * 1024;
-fn preview(text: &str, all: bool) -> String {
+fn preview(text: &str, all: bool) -> &str {
     if all || text.len() <= PREVIEW_LIMIT {
-        text.to_owned()
-    } else {
-        text.chars().take(4096).collect()
+        return text;
     }
+    text.char_indices()
+        .nth(4096)
+        .map_or(text, |(end, _)| &text[..end])
 }
 fn inline(text: &str) -> bool {
     !text.trim().is_empty()
@@ -116,7 +125,7 @@ fn inline(text: &str) -> bool {
             .chars()
             .map(|ch| if ch.is_ascii() { 8 } else { 15 })
             .sum::<usize>()
-            <= 146
+            <= 116
 }
 
 impl Pad {
@@ -275,7 +284,7 @@ impl Pad {
     }
 
     fn fields(&self, d: &Draft, expanded: bool) -> bool {
-        expanded || !self.choosing && !d.running() && d.output.is_none()
+        expanded || !self.choosing && !d.running() && d.produced.is_none()
     }
 
     fn presentation(&mut self, owner: u64) -> Option<Presentation> {
@@ -296,9 +305,8 @@ impl Pad {
             &self.editor.issue
         };
         let output = d
-            .output
-            .as_deref()
-            .map(|text| preview(text, self.full_output == Some(d.revision)));
+            .output()
+            .map(|text| preview(text, self.full_output == Some(d.revision)).to_owned());
         let choices = if self.choosing || expanded {
             self.choices
                 .iter()
@@ -308,6 +316,9 @@ impl Pad {
         } else {
             vec![]
         };
+        let unsaved = self.pending_save();
+        let reread = self.unread().is_some();
+        let busy = d.running() || self.note.is_some() && !unsaved && !reread;
         Some(Presentation {
             document: self.document(),
             title: self.editor.catalog.title(&d.entry).into(),
@@ -315,19 +326,20 @@ impl Pad {
             choices,
             name: source.then(|| d.entry.name.clone()),
             code: source.then(|| code.clone()),
-            input: input.then(|| preview(&d.input, self.full_input)),
+            input: input.then(|| preview(&d.input, self.full_input).to_owned()),
             trimmed: !self.full_input && d.input.len() > PREVIEW_LIMIT,
             inline: !expanded
                 && !d.running()
                 && issue.is_empty()
                 && output.as_deref().is_some_and(inline),
             output,
-            shortened: d.output.as_ref().is_some_and(|s| s.len() > PREVIEW_LIMIT),
+            shortened: d.output().is_some_and(|s| s.len() > PREVIEW_LIMIT),
             issue: issue.clone(),
             revision: d.revision.to_string(),
             enabled: *enabled,
-            busy: d.running() || self.note.is_some() && !self.pending_save(),
-            unsaved: self.pending_save(),
+            busy,
+            unsaved,
+            reread,
             note_saved: std::mem::take(&mut self.note_saved),
             pending: self.pending.is_some(),
             dirty: d.dirty(),
@@ -347,17 +359,22 @@ impl Pad {
         })
     }
 
-    fn command(&mut self, op: &str, value: &str, approved: bool) -> Option<Effect> {
+    fn command(
+        &mut self,
+        op: &str,
+        value: &str,
+        range: Option<Range<usize>>,
+        approved: bool,
+    ) -> Option<Effect> {
         self.refresh(false)?;
         let draft = self.editor.draft.as_ref()?;
         let revision = value.len() == 36 && Uuid::parse_str(value).ok() == Some(draft.revision);
         let busy = draft.running();
-        if self.pending_save() && matches!(op, "retry" | "checkpoint" | "discardSave") {
-            match op {
-                "checkpoint" | "retry" if revision => self.retry_save(),
-                "discardSave" if revision => self.discard_save()?,
-                _ => return None,
+        if self.pending_save() && matches!(op, "retry" | "checkpoint") {
+            if !revision {
+                return None;
             }
+            self.resume_save(None)?;
             return Some(Effect::Update);
         }
         if self.expanded && op == "composition" {
@@ -372,15 +389,17 @@ impl Pad {
             return None;
         }
         if op == "resolve" {
-            let (revision, op, argument) = self.pending.take()?;
-            if revision != self.change || !matches!(value, "save" | "discard") {
+            let pending = self.pending.take()?;
+            if pending.change != self.change || !matches!(value, "save" | "discard") {
                 return Some(Effect::Update);
             }
             let saved = value == "save";
             if saved && !self.commit(false) {
                 return Some(Effect::Update);
             }
-            let effect = self.command(&op, &argument, true).unwrap_or(Effect::Update);
+            let effect = self
+                .command(&pending.op, &pending.value, pending.range, true)
+                .unwrap_or(Effect::Update);
             return Some(if saved {
                 if matches!(effect, Effect::Close) {
                     Effect::SavedClose
@@ -399,14 +418,19 @@ impl Pad {
             if self.pending.is_some() {
                 return None;
             }
-            self.pending = Some((self.change, op.to_owned(), value.to_owned()));
+            self.pending = Some(PendingCommand {
+                change: self.change,
+                op: op.into(),
+                value: value.into(),
+                range,
+            });
             return Some(Effect::Confirm);
         }
         match op {
             "close" => return Some(Effect::Close),
             "expand" if !self.expanded => {
                 if !busy
-                    && draft.output.is_none()
+                    && draft.produced.is_none()
                     && let Ok(values) = serde_json::from_str(value)
                 {
                     self.editor.draft.as_mut()?.arguments = values;
@@ -416,14 +440,26 @@ impl Pad {
                 self.publish_source = true;
                 return Some(Effect::Expand);
             }
-            "stop" if revision && busy => {
-                self.editor.output("stop", value);
+            "stop" if revision && busy && draft.produced.is_none() => {
+                self.editor.clear_output("stop", value);
                 self.waiting = None;
                 self.editor.issue = self.editor.catalog.text("已停止。", "Stopped.").into();
             }
-            "run" if !busy && !self.choosing => self.run(serde_json::from_str(value).ok()?),
+            "run" if !busy && !self.choosing && !self.pending_save() && self.unread().is_none() => {
+                self.run(serde_json::from_str(value).ok()?)
+            }
+            "reread" if revision => {
+                let result = self.unread()?.reread();
+                self.editor.issue = result
+                    .err()
+                    .map_or_else(String::new, |e| e.message(self.editor.catalog.english));
+            }
             "retry"
-                if !busy && revision && draft.output.is_none() && !self.editor.issue.is_empty() =>
+                if !busy
+                    && revision
+                    && self.unread().is_none()
+                    && draft.produced.is_none()
+                    && !self.editor.issue.is_empty() =>
             {
                 self.retry()
             }
@@ -432,9 +468,8 @@ impl Pad {
                 let key = if chain {
                     let data: Values = serde_json::from_str(value).ok()?;
                     if !self.expanded
-                        || busy
                         || data.get("output")? != &draft.revision.to_string()
-                        || draft.output.is_none()
+                        || draft.produced.is_none()
                         || draft.stale(&self.editor.catalog)
                     {
                         return None;
@@ -458,7 +493,7 @@ impl Pad {
                     return Some(Effect::Update);
                 };
                 if chain {
-                    self.apply_output(&draft.revision.to_string())?;
+                    self.apply_output(&draft.revision.to_string(), range)?;
                 }
                 let run = auto && next.fields().is_empty();
                 self.choosing = false;
@@ -467,29 +502,18 @@ impl Pad {
                     self.run(Values::new())
                 }
             }
-            "note" if revision && !busy => self.save_note()?,
-            "ai" | "qr" if revision && !busy => {
-                let selection = self.result_selection()?;
-                return Some(if op == "ai" {
-                    Effect::AI(selection)
-                } else {
-                    Effect::Qr(selection)
-                });
+            "note" if !busy && !self.pending_save() && self.unread().is_none() => {
+                self.save_note(self.editor.result(value, range)?)?
             }
-            "copy" if revision && !busy => {
-                return Some(Effect::Copy(self.editor.output("copy", value)?));
-            }
-            "pin" if revision && !busy => {
-                let output = self.editor.output("copy", value)?;
-                return Some(Effect::Pin(output));
-            }
+            "ai" => return Some(Effect::AI(self.editor.result(value, range)?)),
+            "qr" => return Some(Effect::Qr(self.editor.result(value, range)?)),
+            "copy" => return Some(Effect::Copy(self.editor.result(value, range)?)),
+            "pin" => return Some(Effect::Pin(self.editor.result(value, range)?)),
             "full" if revision => {
                 self.full_output =
                     (self.full_output != Some(draft.revision)).then_some(draft.revision);
             }
-            "use" if revision && !busy && draft.output.is_some() => {
-                self.apply_output(value)?;
-            }
+            "use" => self.apply_output(value, range)?,
             _ if !self.expanded => return None,
             "save" | "remove" => {
                 if self.commit(op == "remove") {
@@ -499,7 +523,8 @@ impl Pad {
             "new" => self.select(Entry::blank(true, Uuid::new_v4()), false),
             "restore" => {
                 self.input = Some(self.original.take()?);
-                self.editor.output("restore", &draft.revision.to_string());
+                self.editor
+                    .clear_output("restore", &draft.revision.to_string());
                 self.publish_input = true;
                 self.full_input = false;
             }
@@ -550,7 +575,55 @@ pub fn has_windows() -> bool {
 pub fn presentation(token: u64, owner: u64) -> Option<Presentation> {
     WINDOWS.with_borrow_mut(|all| all.get_mut(&token)?.presentation(owner))
 }
+/// Approval belongs to the exact failed attempt displayed by this window.
+/// Dropping the callback cancels the prompt without touching the save.
+pub fn request_discard(
+    owner: u64,
+    document: &str,
+    revision: &str,
+) -> Option<impl FnOnce() -> Option<u64> + use<>> {
+    let revision = Uuid::parse_str(revision).ok()?;
+    let document = document.to_owned();
+    let eligible = move |pad: &Pad| {
+        pad.owner == owner
+            && pad.opening.is_none()
+            && pad.document() == document
+            && pad
+                .editor
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.revision == revision)
+    };
+    let (token, pending) = WINDOWS.with_borrow(|all| {
+        let pad = all.values().find(|p| eligible(p))?;
+        Some((pad.token, pad.save_ticket()?))
+    })?;
+    Some(move || {
+        WINDOWS.with_borrow_mut(|all| {
+            let pad = all.get_mut(&token)?;
+            pad.refresh(false)?;
+            if !eligible(pad) {
+                return None;
+            }
+            pad.resume_save(Some(pending))?;
+            Some(token)
+        })
+    })
+}
+
 pub fn dispatch(owner: u64, id: &str, op: &str, value: &str) -> Option<(u64, Effect)> {
+    dispatch_output(owner, id, op, value, None)
+}
+
+/// A displayed preview is an exact prefix of one frozen script result.
+/// Never reinterpret a stale or unmappable selection as the full result.
+pub fn dispatch_output(
+    owner: u64,
+    id: &str,
+    op: &str,
+    value: &str,
+    fragment: Option<(&str, Range<usize>)>,
+) -> Option<(u64, Effect)> {
     let (token, _) = id.strip_prefix("pad:")?.split_once(':')?;
     let token = token.parse().ok()?;
     WINDOWS
@@ -559,11 +632,25 @@ pub fn dispatch(owner: u64, id: &str, op: &str, value: &str) -> Option<(u64, Eff
             if pad.owner != owner
                 || (pad.initial_run.is_some() || pad.mounted.is_some()) && op != "close"
                 || pad.document() != id
-                || pad.opening.is_some() && !matches!(op, "close" | "copy")
+                || pad.opening.is_some() && !matches!(op, "close" | "copy" | "stop")
             {
                 return None;
             }
-            pad.command(op, value, false)
+            let range = if let Some((displayed, range)) = fragment {
+                let draft = pad.editor.draft.as_ref()?;
+                let text = draft.output()?;
+                if !matches!(op, "note" | "ai" | "qr" | "copy" | "use" | "chain")
+                    || range.is_empty()
+                    || displayed.get(range.clone()).is_none()
+                    || displayed != preview(text, pad.full_output == Some(draft.revision))
+                {
+                    return None;
+                }
+                Some(range)
+            } else {
+                None
+            };
+            pad.command(op, value, range, false)
         })
         .map(|effect| (token, effect))
 }
@@ -577,16 +664,12 @@ pub fn copy_fragment(
     displayed: &str,
     range: std::ops::Range<usize>,
 ) -> Option<Selection> {
-    let (_, Effect::Copy(selection)) = dispatch(owner, id, "copy", revision)? else {
+    let (_, Effect::Copy(selection)) =
+        dispatch_output(owner, id, "copy", revision, Some((displayed, range)))?
+    else {
         return None;
     };
-    let item = selection.single()?;
-    let text = item.text()?;
-    if displayed != text && displayed != preview(text, false) {
-        return None;
-    }
-    displayed.get(range.clone())?;
-    Some(item.clone().fragment(range).ok()?.into())
+    Some(selection)
 }
 
 /// An expanded pad can display a temporary result as its next input.
@@ -827,6 +910,77 @@ mod tests {
     }
 
     #[test]
+    fn an_expanding_tip_keeps_stop_until_the_target_accepts_the_same_execution() {
+        use crate::workspace::{jobs, tasks::State};
+        use std::task::{Context, Waker};
+        fixture(|session, entry| {
+            let mut draft = entry.clone();
+            draft.body = Body::Script {
+                code: "for (;;) {}".into(),
+                enabled: true,
+            };
+            let script = session
+                .directory
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .edit(directory::ScriptEdit {
+                    draft,
+                    original: Some(entry),
+                    delete: false,
+                    english: true,
+                })
+                .unwrap()
+                .unwrap();
+            let queue = jobs::bind();
+            for (source, target, stop_before_ack) in [(507, 508, true), (509, 510, false)] {
+                let input = session.tasks.temporary("running", Origin::Selection);
+                let pad = Pad::open(session.clone(), source, request(&script), input).unwrap();
+                WINDOWS.with_borrow_mut(|all| all.insert(source, pad));
+                presented(source);
+                let mut tip = presentation(source, source).unwrap();
+                let watch = tip.watch.take().unwrap();
+                let mut job = queue.try_recv().unwrap();
+                assert!(
+                    job.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                assert!(matches!(
+                    session.tasks.observe(watch.id),
+                    Some(State::Running)
+                ));
+                dispatch(source, &tip.document, "expand", "{}").unwrap();
+                assert!(windows::transfer(source, source, target));
+                let candidate = presentation(source, target).unwrap();
+                assert!(candidate.busy && candidate.watch.is_none());
+                let stop = |owner| dispatch(owner, &tip.document, "stop", &tip.revision);
+                assert!(stop(target).is_none());
+                assert!(
+                    dispatch(source, &tip.document, "stop", &Uuid::new_v4().to_string()).is_none()
+                );
+                if stop_before_ack {
+                    stop(source).unwrap();
+                }
+                presented(target);
+                presented(target);
+                assert!(stop(source).is_none());
+                if !stop_before_ack {
+                    assert!(WINDOWS.with_borrow(|all| all[&source].editor.observing(watch.id)));
+                    stop(target).unwrap();
+                }
+                assert!(watch.wakeups.is_closed());
+                jobs::drive(job).unwrap();
+                let stopped = presentation(source, target).unwrap();
+                assert!(!stopped.busy && stopped.output.is_none() && stopped.watch.is_none());
+                assert_eq!(stopped.issue, "Stopped.");
+                assert!(queue.is_empty() && !session.tasks.blocks_close());
+                closed(target);
+            }
+        });
+    }
+
+    #[test]
     fn expanded_tip_keeps_one_ticket_and_rejects_old_output_and_window() {
         fixture(|session, entry| {
             let token = 1;
@@ -850,10 +1004,11 @@ mod tests {
                 Some((_, Effect::Expand))
             ));
             assert!(windows::transfer(token, 1, 2));
-            assert!(dispatch(1, &tip.document, "stop", &tip.revision).is_none());
+            assert!(dispatch(2, &tip.document, "stop", &tip.revision).is_none());
             let editor = presentation(token, 2).unwrap();
             assert!(editor.busy && editor.watch.is_none() && editor.code.is_some());
             presented(2);
+            assert!(dispatch(1, &tip.document, "stop", &tip.revision).is_none());
             fixture::drive();
             WINDOWS.with_borrow_mut(|all| {
                 let pad = all.get_mut(&token).unwrap();
@@ -873,7 +1028,7 @@ mod tests {
             };
             assert_eq!(selection.single().unwrap().text(), Some("5Lit5paH"));
             assert!(WINDOWS.with_borrow(|all| {
-                selection.same_instance(&all[&token].result_selection().unwrap())
+                selection.same_instance(&all[&token].editor.result(&output.revision, None).unwrap())
             }));
             let fragment = |owner, revision: &str, displayed: &str, range| {
                 copy_fragment(owner, &output.document, revision, displayed, range)
@@ -908,6 +1063,174 @@ mod tests {
             );
             closed(2);
             assert!(presentation(token, 2).is_none());
+        });
+    }
+
+    #[test]
+    fn script_actions_share_the_exact_fragment_of_a_shortened_preview() {
+        fixture(|session, entry| {
+            let owner = 504;
+            let input = session.tasks.temporary("initial", Origin::Selection);
+            let pad = Pad::open(session.clone(), owner, request(&entry), input).unwrap();
+            WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            presented(owner);
+            fixture::drive();
+            let id = presentation(owner, owner).unwrap().document;
+            dispatch(owner, &id, "expand", "{}").unwrap();
+            dispatch(
+                owner,
+                &id,
+                "code",
+                "return 'before双语🌱after' + 'x'.repeat(20000)",
+            )
+            .unwrap();
+            dispatch(owner, &id, "run", "{}").unwrap();
+            fixture::drive();
+            let result = presentation(owner, owner).unwrap();
+            assert!(result.shortened);
+            let shown = result.output.as_deref().unwrap();
+            let selected =
+                |op| dispatch_output(owner, &id, op, &result.revision, Some((shown, 6..16)));
+            assert!(
+                dispatch_output(owner, &id, "note", &result.revision, Some((shown, 7..16)))
+                    .is_none()
+            );
+            assert!(
+                dispatch_output(
+                    owner,
+                    &id,
+                    "note",
+                    &result.revision,
+                    Some((shown, 0..shown.len() + 1))
+                )
+                .is_none()
+            );
+            let (_, Effect::Copy(fragment)) = selected("copy").unwrap() else {
+                panic!()
+            };
+            let item = fragment.single().unwrap();
+            assert_eq!(item.text(), Some("双语🌱"));
+            assert_eq!(item.range(), Some(6..16));
+            selected("note").unwrap();
+            assert!(presentation(owner, owner).unwrap().busy);
+            assert!(
+                matches!(selected("ai"), Some((_, Effect::AI(ai))) if ai.same_inputs(&fragment))
+            );
+            assert!(
+                matches!(selected("qr"), Some((_, Effect::Qr(qr))) if qr.same_inputs(&fragment))
+            );
+            assert!(
+                matches!(dispatch(owner, &id, "copy", &result.revision), Some((_, Effect::Copy(full))) if full.single().unwrap().text().unwrap().len() > PREVIEW_LIMIT)
+            );
+            fixture::drive();
+            assert!(presentation(owner, owner).unwrap().note_saved);
+            assert!(selected("note").is_none());
+            let reader = session.tasks.reader().unwrap();
+            let page = reader.search(&Default::default(), 5, 0).unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(
+                reader
+                    .resolve(&page.hits[0], None)
+                    .unwrap()
+                    .single()
+                    .unwrap()
+                    .text(),
+                Some("双语🌱")
+            );
+            selected("use").unwrap();
+            assert_eq!(
+                presentation(owner, owner).unwrap().input.as_deref(),
+                Some("双语🌱")
+            );
+            assert!(selected("note").is_none());
+            closed(owner);
+        });
+    }
+
+    #[test]
+    fn a_script_committed_before_first_observation_can_only_reread_its_result() {
+        use crate::content::{
+            Retention,
+            access::{Intent, Policy},
+        };
+        use std::sync::atomic::Ordering;
+        fixture(|session, entry| {
+            let owner = 505;
+            let tasks = &session.tasks;
+            let reader = tasks.reader().unwrap();
+            let policy = Policy {
+                same_library: true,
+                authorized: true,
+                current: true,
+                ..Default::default()
+            };
+            let input = reader
+                .import_utf8(Intent::Confirm, policy, || Ok(b"input".to_vec()), || policy)
+                .unwrap();
+            let pad = Pad::open(session.clone(), owner, request(&entry), input).unwrap();
+            WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            tasks.content.fail_readback.store(true, Ordering::Release);
+            presented(owner);
+            fixture::drive();
+            let failed = presentation(owner, owner).unwrap();
+            assert!(failed.reread && !failed.busy && !failed.unsaved);
+            assert_eq!(failed.output.as_deref(), Some("aW5wdXQ="));
+            let press = |op| dispatch(owner, &failed.document, op, &failed.revision);
+            assert!(press("retry").is_none() && press("checkpoint").is_none());
+            let (_, Effect::Copy(frozen)) = press("copy").unwrap() else {
+                panic!()
+            };
+            assert_eq!(frozen.retention(), Retention::Session);
+            let selected = || {
+                copy_fragment(owner, &failed.document, &failed.revision, "aW5wdXQ=", 1..5).unwrap()
+            };
+            let marked = selected();
+            tasks.content.fail_readback.store(false, Ordering::Release);
+            tasks.configure_worker(None);
+            press("reread").unwrap();
+            fixture::drive();
+            let loaded = presentation(owner, owner).unwrap();
+            assert!(
+                !loaded.reread && loaded.issue.is_empty(),
+                "{}",
+                loaded.issue
+            );
+            assert_eq!(loaded.revision, failed.revision);
+            assert!(selected().same_inputs(&marked));
+            assert_eq!(selected().retention(), Retention::Session);
+            assert_eq!(selected().single().unwrap().text(), Some("W5wd"));
+            let page = reader.search(&Default::default(), 10, 0).unwrap();
+            assert_eq!(page.total, 2);
+            let stored = page
+                .hits
+                .iter()
+                .map(|hit| reader.resolve(hit, None).unwrap())
+                .find(|item| item.single().unwrap().text() == frozen.single().unwrap().text())
+                .unwrap();
+            assert_eq!(stored.retention(), Retention::Library);
+            assert!(press("reread").is_none());
+            let id = stored.single().unwrap().reference().id();
+            {
+                let _deletion = tasks.before_delete(&[id]).unwrap();
+                tasks
+                    .live
+                    .get()
+                    .unwrap()
+                    .publish_record(false, |repo| repo.remove(&[id.to_string().to_uppercase()]))
+                    .unwrap();
+            }
+            assert!(!marked.valid() && press("copy").is_none());
+            tasks.configure_worker(Some(fixture::worker()));
+            dispatch(owner, &loaded.document, "expand", "{}").unwrap();
+            let chain =
+                serde_json::json!({"next":entry.revision("").unwrap(),"output":loaded.revision});
+            assert!(dispatch(owner, &loaded.document, "chain", &chain.to_string()).is_none());
+            assert!(press("use").is_none());
+            assert_eq!(
+                presentation(owner, owner).unwrap().input.as_deref(),
+                Some("input")
+            );
+            closed(owner);
         });
     }
 
@@ -981,6 +1304,15 @@ mod tests {
 
     #[test]
     fn the_original_tip_tracks_a_save_recovered_from_another_view() {
+        resolve_note_save(false)
+    }
+
+    #[test]
+    fn discarding_a_failed_note_requires_confirmation_for_the_latest_attempt() {
+        resolve_note_save(true)
+    }
+
+    fn resolve_note_save(discard: bool) {
         fixture_at(|session, entry, root| {
             let owner = 425;
             let input = session.tasks.temporary("only the note", Origin::Selection);
@@ -997,6 +1329,11 @@ mod tests {
             fixture::drive();
             let unsaved = presentation(owner, owner).unwrap();
             assert!(unsaved.unsaved);
+            assert!(dispatch(owner, &unsaved.document, "discardSave", &unsaved.revision).is_none());
+            let prompt = || request_discard(owner, &unsaved.document, &unsaved.revision).unwrap();
+            drop(prompt());
+            assert_eq!(session.tasks.pending().len(), 1);
+            let stale = prompt();
             let Some((_, Effect::Copy(copy))) =
                 dispatch(owner, &unsaved.document, "copy", &unsaved.revision)
             else {
@@ -1014,11 +1351,29 @@ mod tests {
                 Some((_, Effect::Expand))
             ));
             assert!(dispatch(owner, &unsaved.document, "note", &unsaved.revision).is_none());
+            if discard {
+                let first = session.tasks.pending()[0];
+                let second = session.tasks.retry(first).unwrap().unwrap();
+                fixture::drive();
+                assert!(presentation(owner, owner).unwrap().unsaved);
+                assert_ne!(first, session.tasks.pending()[0]);
+                assert!(stale().is_none());
+                std::fs::rename(&away, root).unwrap();
+                assert_eq!(prompt()(), Some(owner));
+                assert!(session.tasks.pending().is_empty());
+                let current = presentation(owner, owner).unwrap();
+                assert!(!current.unsaved && !current.note_saved);
+                assert_eq!(current.output, unsaved.output);
+                drop(second);
+                closed(owner);
+                return;
+            }
             std::fs::rename(&away, root).unwrap();
             let pending = session.tasks.pending()[0];
             let other = session.tasks.retry(pending).unwrap().unwrap();
             assert!(presentation(owner, owner).unwrap().busy);
             fixture::drive();
+            assert!(stale().is_none());
             let recovered = presentation(owner, owner).unwrap();
             assert!(
                 recovered.note_saved
@@ -1115,8 +1470,10 @@ mod tests {
             )
             .unwrap();
             window = mount_for_editing(window);
-            window.command("expand", "{}", false).unwrap();
-            window.command("code", "return 'persisted'", false).unwrap();
+            window.command("expand", "{}", None, false).unwrap();
+            window
+                .command("code", "return 'persisted'", None, false)
+                .unwrap();
             let id = window.document();
             WINDOWS.with_borrow_mut(|all| all.insert(99, window));
             assert!(!confirm_close(99));
@@ -1144,8 +1501,10 @@ mod tests {
             )
             .unwrap();
             window = mount_for_editing(window);
-            window.command("expand", "{}", false).unwrap();
-            window.command("code", "return 'draft'", false).unwrap();
+            window.command("expand", "{}", None, false).unwrap();
+            window
+                .command("code", "return 'draft'", None, false)
+                .unwrap();
             let id = window.document();
             WINDOWS.with_borrow_mut(|all| all.insert(97, window));
             assert!(!windows::confirm_exit(
@@ -1187,13 +1546,15 @@ mod tests {
             .unwrap();
             left = mount_for_editing(left);
             right = mount_for_editing(right);
-            left.command("expand", "", false).unwrap();
-            right.command("expand", "", false).unwrap();
-            left.command("code", "return 'left'", false).unwrap();
-            right.command("code", "return 'right'", false).unwrap();
+            left.command("expand", "", None, false).unwrap();
+            right.command("expand", "", None, false).unwrap();
+            left.command("code", "return 'left'", None, false).unwrap();
+            right
+                .command("code", "return 'right'", None, false)
+                .unwrap();
             assert!(left.commit(false));
             assert!(!right.commit(false));
-            right.command("run", "{}", false).unwrap();
+            right.command("run", "{}", None, false).unwrap();
             let view = right.presentation(2).unwrap();
             assert!(view.dirty && view.watch.is_none() && !view.issue.is_empty());
             assert_eq!(view.code.as_deref(), Some("return 'right'"));
@@ -1219,30 +1580,30 @@ mod tests {
             )
             .unwrap();
             pad = mount_for_editing(pad);
-            pad.command("expand", "{}", false).unwrap();
-            pad.command("definitions",r#"[{"id":"","key":"a","kind":"toggle","label":"A","options":[],"defaultValue":"true"}]"#,false).unwrap();
+            pad.command("expand", "{}", None, false).unwrap();
+            pad.command("definitions",r#"[{"id":"","key":"a","kind":"toggle","label":"A","options":[],"defaultValue":"true"}]"#, None, false).unwrap();
             let state = pad.presentation(1).unwrap();
             assert_eq!(state.fields.len(), 1);
-            pad.command("run", r#"{"a":"false"}"#, false).unwrap();
+            pad.command("run", r#"{"a":"false"}"#, None, false).unwrap();
             let watch = pad.presentation(1).unwrap().watch.unwrap();
             let draft = pad.editor.draft.as_ref().unwrap();
             assert!(matches!(
                 script::arguments(draft.entry.fields(), &draft.arguments).unwrap()["a"],
                 script::Argument::Toggle(false)
             ));
-            pad.command("composition", "true", false).unwrap();
-            assert!(pad.command("remove", "", false).is_none());
+            pad.command("composition", "true", None, false).unwrap();
+            assert!(pad.command("remove", "", None, false).is_none());
             fixture::drive();
             fixture::drive();
             assert!(!pad.editor.observing(watch.id));
             assert!(pad.presentation(1).unwrap().output.is_none());
-            pad.command("composition", "false", false).unwrap();
+            pad.command("composition", "false", None, false).unwrap();
             let generation = pad.change;
             assert!(matches!(
-                pad.command("new", "", false),
+                pad.command("new", "", None, false),
                 Some(Effect::Confirm)
             ));
-            pad.command("name", "保存该输入", false).unwrap();
+            pad.command("name", "保存该输入", None, false).unwrap();
             assert_ne!(generation, pad.change);
             WINDOWS.with_borrow_mut(|all| all.insert(1, pad));
             assert!(!windows::save(1, generation));
@@ -1251,6 +1612,81 @@ mod tests {
             closed(1);
         })
     }
+    #[test]
+    fn empty_trial_is_an_input_and_a_trial_fragment_survives_changing_the_draft() {
+        use crate::{operations::OperationId, workspace::tasks::State};
+        fixture(|session, entry| {
+            let id = entry.key();
+            let edit = |op, value: &str| {
+                session.edit_local(crate::Command { op, id: &id, value }, |_, _| panic!())
+            };
+            assert!(session.prepare_local(true));
+            edit("action.select", "");
+            edit("action.input", "input");
+            let run = |code: &str| {
+                edit("action.body", code);
+                assert!(session.view().output.is_none());
+                edit("action.run", "{}").unwrap();
+                fixture::drive();
+                session.view().script_state.unwrap()
+            };
+            let first = run("return ''");
+            let process = |input: &Selection| {
+                // The current unsaved script must not replace the saved
+                // Base64 action offered in the ordinary menu.
+                let choice = session
+                    .tasks
+                    .menu(input)
+                    .into_iter()
+                    .find(|c| c.offer.id == OperationId::Script(entry.id))
+                    .unwrap();
+                session
+                    .tasks
+                    .invoke(Uuid::new_v4(), &choice, Values::new())
+                    .unwrap()
+            };
+            assert_eq!(session.view().output.as_deref(), Some(""));
+            let original = session.script_output(&id, &first, None).unwrap();
+            let empty = process(&original);
+            fixture::drive();
+            assert!(
+                matches!(empty.snapshot().unwrap().state, State::Complete(items) if items.single().unwrap().text() == Some(""))
+            );
+            edit("action.run", "{}").unwrap();
+            fixture::drive();
+            let repeated = session.view().script_state.unwrap();
+            assert_ne!(first, repeated);
+            assert!(
+                !session
+                    .script_output(&id, &repeated, None)
+                    .unwrap()
+                    .same_inputs(&original)
+            );
+            let next = run("return 'a中文b'");
+            assert!(session.script_output(&id, &first, None).is_none());
+            assert!(session.script_output(&id, &next, Some(2..7)).is_none());
+            let selected = session.script_output(&id, &next, Some(1..7)).unwrap();
+            let accepted = process(&selected);
+            edit("action.use", &serde_json::json!([next, 1..7]).to_string());
+            assert_eq!(session.view().input, "中文");
+            assert!(session.script_output(&id, &next, None).is_none());
+            fixture::drive();
+            assert!(
+                matches!(accepted.snapshot().unwrap().state, State::Complete(items) if items.single().unwrap().text() == Some("5Lit5paH"))
+            );
+            assert_eq!(
+                session
+                    .tasks
+                    .reader()
+                    .unwrap()
+                    .search(&Default::default(), 10, 0)
+                    .unwrap()
+                    .total,
+                0
+            );
+        });
+    }
+
     #[test]
     fn both_editors_keep_trials_private_and_an_admitted_fragment_outlives_the_draft() {
         use crate::{
@@ -1274,14 +1710,14 @@ mod tests {
             let main = edit("action.run", &id, "{}").unwrap();
             let mut pad =
                 Pad::open(session.clone(), 1, Request::default(), source.clone()).unwrap();
-            pad.command("expand", "{}", false).unwrap();
-            pad.command("choose", &entry.revision("").unwrap(), false)
+            pad.command("expand", "{}", None, false).unwrap();
+            pad.command("choose", &entry.revision("").unwrap(), None, false)
                 .unwrap();
             let saved_launch = pad.presentation(1).unwrap().watch.unwrap();
-            pad.command("code", "return input + '双语🌱private'", false)
+            pad.command("code", "return input + '双语🌱private'", None, false)
                 .unwrap();
             assert!(saved_launch.wakeups.is_closed());
-            pad.command("run", "{}", false).unwrap();
+            pad.command("run", "{}", None, false).unwrap();
             let trial = pad.presentation(1).unwrap().watch.unwrap();
             assert_ne!(main.id, trial.id);
             // The directory and globally accessible execution still use v1.
@@ -1318,12 +1754,18 @@ mod tests {
                 panic!()
             };
             assert_eq!(original.single().unwrap().text(), Some("YWJjZA=="));
-            assert_eq!(session.view().output, "main:private");
+            assert_eq!(session.view().output.as_deref(), Some("main:private"));
             assert_eq!(
                 pad.presentation(1).unwrap().output.as_deref(),
                 Some("abcd双语🌱private")
             );
-            let output = pad.result_selection().unwrap();
+            let output = pad
+                .editor
+                .result(
+                    &pad.editor.draft.as_ref().unwrap().revision.to_string(),
+                    None,
+                )
+                .unwrap();
             assert_eq!(output.retention(), Retention::Session);
             let view = tasks.open(&[output]).unwrap();
             let mut part = view.row(view.rows().next().unwrap().0);
@@ -1333,7 +1775,8 @@ mod tests {
             let save = tasks
                 .dispatch(Uuid::new_v4(), &save, fragment, Values::new(), &caps)
                 .unwrap();
-            pad.command("code", "return 'different'", false).unwrap();
+            pad.command("code", "return 'different'", None, false)
+                .unwrap();
             drop(pad);
             drop(view);
             fixture::drive();
@@ -1350,7 +1793,7 @@ mod tests {
             edit("action.body", &blank, "return input + '!'");
             let fresh = edit("action.run", &blank, "{}").unwrap();
             fixture::drive();
-            assert_eq!(session.view().output, "new!");
+            assert_eq!(session.view().output.as_deref(), Some("new!"));
             assert!(fresh.wakeups.is_closed());
             assert!(
                 session.menu().unwrap().items.iter().all(|item| format!(

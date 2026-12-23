@@ -29,7 +29,7 @@ use crate::{
 use andthen_core::content::{
     ContentRef, Kind, Occurrence, Origin, Representation, Retention, Role, Selection,
 };
-pub use publish::{Output, Publication};
+pub use publish::{Output, Publication, TransformSource};
 pub use query::{Boundary, Chapter, Counts, Group, Hit, HitPage, Page, Query, Scope, Target};
 use serde_json::{Value as Json, json};
 use uuid::Uuid;

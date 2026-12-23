@@ -52,6 +52,7 @@ impl LibraryInput {
                         inline,
                         link,
                         fields: ImageFields {
+                            uses: None,
                             position: Some(position),
                             app: item.occurrence().and_then(|e| e.app.clone()),
                             url: item.occurrence().and_then(|e| e.url.clone()),

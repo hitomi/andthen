@@ -17,6 +17,7 @@ mod shortcut;
 pub mod surface;
 use super::{
     ClipboardFrame, copy,
+    journal::Record,
     monitor::{self, Monitor},
     selection,
 };
@@ -48,6 +49,8 @@ thread_local! {
 
 #[derive(Clone)]
 pub(super) struct Transient {
+    pub event: Record,
+    pub member: usize,
     pub ticket: u64,
     pub special: bool,
     pub peek: bool,
@@ -61,7 +64,7 @@ struct State {
     probe: RefCell<selection::Probe>,
     peek: RefCell<Option<peek::Book>>,
     snapshot: RefCell<Option<monitor::NativeSnapshot>>,
-    recognition: RefCell<Option<(u64, andthen_core::content::RecognitionGrant)>>,
+    grants: RefCell<Option<(u64, std::sync::Arc<[andthen_core::content::UseGrant]>)>>,
     generation: Cell<u64>,
     copying: Cell<bool>,
     picture: Cell<u64>,
@@ -149,12 +152,19 @@ impl State {
 }
 
 impl Driver {
+    fn processing_focus(&self) -> bool {
+        let frame = self.state.frame.get();
+        frame != 0
+            && self.state.active.get() == self.state.generation.get()
+            && self.screens.processing_focus() == Some(frame)
+    }
     fn live(self: &Rc<Self>, ticket: u64) -> bool {
         self.state.generation.get() == ticket && bind(self).is_some()
     }
     fn retire(&self) {
         self.state.peek.take();
         self.state.snapshot.take();
+        self.state.grants.take();
         self.state.copy_event.take();
         let token = self.state.frame.take();
         if token != 0 {
@@ -248,7 +258,7 @@ impl Driver {
         if self.state.probe.borrow_mut().advance(reply) != selection::Action::Show {
             return false;
         }
-        self.show(ticket, source, anchor, false, [0; 16])
+        self.show(ticket, source, anchor, false, None)
     }
     fn show(
         self: &Rc<Self>,
@@ -256,12 +266,14 @@ impl Driver {
         source: Reading,
         anchor: Rect,
         special: bool,
-        copy_id: [u8; 16],
+        copy: Option<Record>,
     ) -> bool {
         if !self.live(ticket) {
             return false;
         }
         let info = Transient {
+            event: copy.unwrap_or_else(Record::now),
+            member: 0,
             ticket,
             peek: false,
             special,
@@ -282,9 +294,7 @@ impl Driver {
         };
         self.state.active.set(ticket);
         self.state.frame.set(frame);
-        self.state
-            .copy_event
-            .set((special && copy_id != [0; 16]).then_some(copy_id));
+        self.state.copy_event.set(copy.map(|event| event.id));
         self.state.anchor.set(anchor);
         presenter::dismiss();
         if !self.claim(ticket, special)
@@ -455,25 +465,27 @@ impl Driver {
                         };
                         let port = acquired.take().ok_or(0)?;
                         if let monitor::NativeSnapshot::Group(items) = port {
-                            if save {
+                            let event = if save {
                                 monitor::NativeSnapshot::Group(items.clone()).enqueue(
                                     monitor,
                                     (source.app.clone(), url),
                                     None,
-                                );
-                            }
+                                )
+                            } else {
+                                Record::now()
+                            };
                             source.facts.anchor = anchor.unwrap_or(source.facts.anchor);
-                            peek::group(self, ticket, source, items, true);
+                            peek::group(self, ticket, source, items, Some(event));
                             return Ok(());
                         }
                         self.state.snapshot.replace(Some(port.clone()));
                         let event = if save {
-                            port.enqueue(monitor, (source.app.clone(), url), tx).id
+                            Some(port.enqueue(monitor, (source.app.clone(), url), tx))
                         } else {
                             if let Some(tx) = tx {
                                 payload::thumbnail(&port, tx);
                             }
-                            [0; 16]
+                            None
                         };
                         let rect = anchor.unwrap_or(source.facts.anchor);
                         if !self.show(ticket, source, rect, true, event) {
@@ -509,14 +521,14 @@ impl Driver {
 }
 
 impl Transient {
-    pub(in crate::input) fn recognition(&self) -> Option<andthen_core::content::RecognitionGrant> {
+    pub(in crate::input) fn grant(&self) -> Option<andthen_core::content::UseGrant> {
         let d = driver().filter(|d| d.state.active.get() == self.ticket)?;
         d.state
-            .recognition
+            .grants
             .borrow()
             .as_ref()
             .filter(|(ticket, _)| *ticket == self.ticket)
-            .map(|(_, grant)| grant.clone())
+            .and_then(|(_, grants)| grants.get(self.member).cloned())
     }
 
     pub(in crate::input) fn frozen(&self) -> Option<monitor::NativeSnapshot> {
@@ -540,7 +552,7 @@ impl Transient {
             data.as_slice().into(),
             masks.map(Into::into),
             d.board.vision()?,
-            self.recognition(),
+            Some(self.grant()?),
         ))
     }
 
@@ -553,9 +565,9 @@ impl Transient {
         }
         // The source was verified before expanding the action panel. Its
         // own focus must not invalidate the immutable input during the job.
-        let frame = active.state.frame.get();
-        if frame != 0 && active.native.processing_focus(frame) {
-            return active.live(self.ticket);
+        if active.processing_focus() {
+            return active.live(self.ticket)
+                && (self.special || allowed(true, self.bundle.as_deref()));
         }
         let Some(check) = active.native.read(
             if self.special {
@@ -611,7 +623,7 @@ pub struct Presenter {
     pub present: fn(u64, Rect) -> bool,
     pub retire: fn(u64),
     pub cancel_hint: fn(),
-    pub pin_video: fn(&[String]) -> bool,
+    pub movie: fn(&[String]) -> bool,
     pub thumbnail: fn(u64, Vec<u8>),
     pub peek: fn(),
     pub history_changed: fn(),
@@ -665,6 +677,32 @@ fn validate(frame: u64) -> bool {
     }
     valid
 }
+
+/// Restore the selection owner only while our own Windows action panel
+/// still has focus. Later commands must pass the normal field/text checks.
+#[cfg(any(windows, test))]
+pub fn resume_toolbar(frame: u64, panel: i64) {
+    let Some(d) = driver().filter(|d| frame != 0 && panel != 0 && d.state.frame.get() == frame)
+    else {
+        return;
+    };
+    let ticket = d.state.active.get();
+    if ticket != 0 && d.live(ticket) {
+        d.surface.resumed.take();
+        d.native.target(Op::Bind, ticket, panel);
+        let restored = d.state.frame.get() == frame && d.live(ticket) && d.native.resume(ticket);
+        d.native.target(Op::Bind, ticket, 0);
+        if restored
+            && let Some(source) = d.native.read(Op::Position, ticket)
+            && source.facts.current
+            && d.state.frame.get() == frame
+            && d.live(ticket)
+        {
+            d.surface.resumed.set(Some((frame, source.facts.pid)));
+        }
+    }
+}
+
 pub fn command(frame: u64, op: &str) {
     let Some(d) = driver().filter(|d| d.state.frame.get() == frame) else {
         return;

@@ -114,6 +114,7 @@ impl Assistant {
             self.data.output.clone(),
             self.data.choices.clone(),
         );
+        let output = self.output.clone();
         let title = if chain {
             label("接续处理", "Continue")
         } else {
@@ -130,13 +131,40 @@ impl Assistant {
             })
             .disabled(!chain && items.is_empty())
             .dropdown_caret(true)
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, _, cx| {
+                // Capture before the dropdown takes focus. A delayed click is
+                // still checked against the originating draft and revision.
+                let field = output.read(cx);
+                let fragment = match crate::script::selected_range(field) {
+                    Ok(Some(range)) if chain => Some((field.value(), range)),
+                    Err(()) if chain => return menu,
+                    _ => None,
+                };
+                let choose = {
+                    let id = id.clone();
+                    move |op, value: &str, cx: &mut App| {
+                        if chain {
+                            crate::script::output(
+                                token,
+                                op,
+                                &id,
+                                value,
+                                fragment
+                                    .as_ref()
+                                    .map(|(text, range)| (text.as_ref(), range.clone())),
+                                cx,
+                            )
+                        } else {
+                            send(token, op, &id, value)
+                        }
+                    }
+                };
                 if chain {
-                    let (id, result) = (id.clone(), result.clone());
+                    let (choose, result) = (choose.clone(), result.clone());
                     menu = menu
                         .item(
                             PopupMenuItem::new(label("用作输入", "Use as input"))
-                                .on_click(move |_, _, _| send(token, "use", &id, &result)),
+                                .on_click(move |_, _, cx| choose("use", &result, cx)),
                         )
                         .separator();
                 }
@@ -144,7 +172,7 @@ impl Assistant {
                     if chain && !item.enabled {
                         continue;
                     }
-                    let (id, pick) = (id.clone(), item.id.clone());
+                    let (choose, pick) = (choose.clone(), item.id.clone());
                     let title = if item.enabled {
                         item.label.clone()
                     } else {
@@ -159,8 +187,7 @@ impl Assistant {
                         ("choose", pick)
                     };
                     menu = menu.item(
-                        PopupMenuItem::new(title)
-                            .on_click(move |_, _, _| send(token, op, &id, &value)),
+                        PopupMenuItem::new(title).on_click(move |_, _, cx| choose(op, &value, cx)),
                     );
                 }
                 menu
@@ -371,7 +398,9 @@ impl Assistant {
             );
         }
         if !d.output.is_empty() {
-            right = right.child(self.script_picker(true));
+            right = right
+                .child(self.script_picker(true))
+                .keep_text_selection("script-chain-selection");
         }
         let result = if d.answer.is_empty() {
             let message = if d.busy {
@@ -431,8 +460,8 @@ impl Assistant {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(label(
-                                "预览开头 · 操作使用全文",
-                                "Preview · Actions use the full output",
+                                "预览开头 · 复制和贴屏使用全文",
+                                "Preview · Copy and Pin use the full result",
                             )),
                     )
                 },
@@ -574,19 +603,28 @@ impl Assistant {
         if d.actionable {
             controls = controls.child(
                 self.copy_pin(style::capsule(cx))
-                    .when(!d.unsaved, |row| {
+                    .when(
+                        !d.unsaved && !d.busy && !d.reread && !d.answer.is_empty(),
+                        |row| {
+                            row.child(self.action(
+                                "note",
+                                IconName::NotebookPen,
+                                label("保存为笔记", "Save as note"),
+                            ))
+                        },
+                    )
+                    .when(!d.answer.is_empty(), |row| {
                         row.child(self.action(
-                            "note",
-                            IconName::NotebookPen,
-                            label("保存为笔记", "Save as note"),
+                            "qr",
+                            IconName::QrCode,
+                            label("生成二维码", "Create QR code"),
                         ))
-                    })
-                    .child(self.action(
-                        "qr",
-                        IconName::QrCode,
-                        label("生成二维码", "Create QR code"),
-                    ))
-                    .child(self.action("ai", IconName::Sparkles, label("交给 AI", "Send to AI"))),
+                        .child(self.action(
+                            "ai",
+                            IconName::Sparkles,
+                            label("交给 AI", "Send to AI"),
+                        ))
+                    }),
             );
         }
         controls = controls.child(div().flex_1());
@@ -602,12 +640,18 @@ impl Assistant {
                     IconName::Trash,
                     label("放弃保存", "Discard pending save"),
                 ));
-        } else if d.busy {
-            controls = controls.child(Spinner::new().small()).child(self.action(
-                "stop",
-                IconName::Square,
-                label("停止", "Stop"),
+        } else if d.reread {
+            controls = controls.child(self.action(
+                "reread",
+                IconName::RotateCcw,
+                label("重新读取  ⌘R", "Read again  ⌘R"),
             ));
+        } else if d.busy {
+            controls = controls.child(Spinner::new().small());
+            if !d.actionable {
+                controls =
+                    controls.child(self.action("stop", IconName::Square, label("停止", "Stop")));
+            }
         } else {
             controls = controls.child(
                 Button::new("run-script")

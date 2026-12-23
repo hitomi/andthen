@@ -41,7 +41,6 @@ pub(crate) struct Intent {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Check<'a> {
-    PixelSource(Option<isize>),
     FollowUp(isize),
     Delivery(&'a Intent, Option<&'a str>),
 }
@@ -63,9 +62,6 @@ impl Source<'_> {
                 return Err(STALE);
             }
             verified = match check {
-                Check::PixelSource(version) => {
-                    self.digest.is_some() && version.is_none_or(|v| v == data.version)
-                }
                 Check::FollowUp(v) => {
                     self.digest.is_some() && data.version == v && data.ocr.as_deref() == self.ocr
                 }
@@ -174,7 +170,7 @@ mod tests {
         intent.version += 1;
         assert_eq!(read(&intent), Err(STALE));
         assert_eq!(
-            store.read(|db, _| source.validate(&db, Check::PixelSource(None))),
+            store.read(|db, _| source.validate(&db, Check::FollowUp(1))),
             Err(STALE)
         );
         drop(store);

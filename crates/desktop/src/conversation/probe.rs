@@ -71,7 +71,7 @@ fn only() -> Rc<Conversation> {
 }
 
 impl Probe {
-    pub(crate) async fn exercise(self, cx: &gpui::AsyncApp) {
+    pub(crate) async fn exercise(self, cx: &gpui::AsyncApp, script: Uuid) {
         let app = DesktopWorkspace::application().unwrap();
         let prompt = format!("synthetic handoff {}Ａ７", "A7 ".repeat(20));
         let input = app.tasks.temporary(
@@ -118,7 +118,7 @@ impl Probe {
             );
             received.send(()).unwrap();
             release.recv_timeout(Duration::from_secs(20)).unwrap();
-            respond(&mut socket);
+            respond(&mut socket, "done");
             self.listener
         });
         let action = submit().unwrap();
@@ -181,14 +181,46 @@ impl Probe {
         closed(target);
         assert!(!has_windows());
         eprintln!("GPUI AI handoff passed");
+
+        // Image templates open a full editor. Exercise copy and pin in a
+        // separate, unexpanded text tip with a selectable Markdown body.
+        const REPLY: &str = "don't include the rest of this answer";
+        let service = std::thread::spawn(move || {
+            let (mut socket, body) = read_request(&listener);
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["messages"][0]["content"], "original tip");
+            respond(&mut socket, REPLY);
+            listener
+        });
+        let source = app.tasks.temporary(
+            "original tip",
+            andthen_application::content::Origin::Selection,
+        );
+        assert!(app.open_ai(source, "Synthetic", Some(self.template), None, false));
+        let original = only().key;
+        wait(cx, "completed original AI tip", || {
+            let answer = view(original)?;
+            (answer.tip && answer.actionable && answer.answer == REPLY).then_some(())
+        })
+        .await;
+        crate::operations::probe::tip_answer_fragment(cx, original).await;
+        overlay::close(original);
+        wait(cx, "original AI tip release", || {
+            (!has_windows()).then_some(())
+        })
+        .await;
+        let listener = service.join().unwrap();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
         let (sent, received) = mpsc::channel();
         let service = std::thread::spawn(move || {
             let (mut socket, body) = read_request(&listener);
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["messages"][0]["content"], "visible-ocr-only");
             assert!(!request.to_string().contains("image_url"));
-            respond(&mut socket);
+            respond(&mut socket, "done");
             sent.send(()).unwrap();
+            listener
         });
         crate::operations::probe::choose_ocr(cx, self.conditional).await;
         wait(cx, "OCR-only request", || received.try_recv().ok()).await;
@@ -203,12 +235,84 @@ impl Probe {
         .await;
         overlay::close(active.key);
         wait(cx, "OCR-only release", || (!has_windows()).then_some(())).await;
-        service.join().unwrap();
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        let mut listener = service.join().unwrap();
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
         cx.update(crate::operations::retire);
         eprintln!("GPUI conditional OCR passed");
         crate::operations::probe::navigate_prompts(cx, id, &prompt).await;
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+        #[cfg(unix)]
+        let cases = [false, true];
+        #[cfg(not(unix))]
+        let cases = [false];
+        for offline in cases {
+            let calls = CALLS.load(Ordering::SeqCst);
+            let service = std::thread::spawn(move || {
+                let (mut socket, body) = read_request(&listener);
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["messages"][0]["content"], "one");
+                respond(&mut socket, "one confirmed");
+                listener
+            });
+            let (editor, result) =
+                crate::operations::probe::script_handoff(cx, script, self.template, offline).await;
+            let owner = wait(cx, "AI launched from the pending script result", || {
+                has_windows().then(|| only().key)
+            })
+            .await;
+            if offline {
+                wait(cx, "registration error preserves a draft", || {
+                    let reply = view(owner)?;
+                    (!reply.busy && reply.frame.draft && !reply.issue.is_empty()).then_some(())
+                })
+                .await;
+                let root = app.store().unwrap().root().to_owned();
+                std::fs::rename(root.with_file_name("unavailable"), root).unwrap();
+                assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+                assert!(view(owner).unwrap().frame.draft);
+                if view(owner).unwrap().unsaved {
+                    assert!(!view(owner).unwrap().retry);
+                    crate::operations::probe::click(
+                        cx,
+                        overlay::probe_window(owner).unwrap(),
+                        "retry-saving",
+                    )
+                    .await;
+                    wait(cx, "registration reconciled without sending", || {
+                        let v = view(owner)?;
+                        (v.frame.draft && !v.unsaved).then_some(())
+                    })
+                    .await;
+                    assert_eq!(CALLS.load(Ordering::SeqCst), calls);
+                }
+                let ready = view(owner).unwrap();
+                assert!(
+                    ready.retry,
+                    "tip={} choosing={} fields={} turns={} unsaved={}",
+                    ready.tip,
+                    ready.choosing,
+                    ready.fields.len(),
+                    ready.frame.turns.len(),
+                    ready.unsaved
+                );
+                crate::operations::probe::click(
+                    cx,
+                    overlay::probe_window(owner).unwrap(),
+                    "assistant-retry",
+                )
+                .await;
+            }
+            wait(cx, "one confirmed answer from a fragment", || {
+                let answer = view(owner)?;
+                (!answer.busy && answer.answer == "one confirmed").then_some(())
+            })
+            .await;
+            listener = service.join().unwrap();
+            assert_eq!(CALLS.load(Ordering::SeqCst), calls + 1);
+            overlay::close(owner);
+            wait(cx, "fragment AI release", || (!has_windows()).then_some(())).await;
+            crate::operations::probe::finish_script_handoff(cx, editor, result).await;
+        }
     }
 }
 
@@ -232,8 +336,10 @@ fn read_request(listener: &TcpListener) -> (std::net::TcpStream, Vec<u8>) {
     reader.read_exact(&mut body).unwrap();
     (socket, body)
 }
-fn respond(socket: &mut std::net::TcpStream) {
-    let data = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+fn respond(socket: &mut std::net::TcpStream, answer: &str) {
+    let event =
+        serde_json::json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]});
+    let data = format!("data: {event}\n\ndata: [DONE]\n\n");
     write!(
         socket,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{data}",
