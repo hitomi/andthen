@@ -1,15 +1,13 @@
 use super::*;
-use crate::ai::{
-    archive::FREE,
-    session::Attribution,
-    submission::{Outcome, Step, Submission},
-};
+use crate::ai::{archive::FREE, session::Attribution};
 use andthen_core::{
     ActionParameter, actions,
     intelligence::{
         self, TemplateUsage,
-        conversation::{ContextTurn, RequestPolicy, Route, Size},
-        request::{self, Composition},
+        conversation::{
+            ContextTurn, RequestPolicy, Route, Size, andthen_request_route, budget, select,
+        },
+        request::{self, Composition, PromptPath, andthen_prompt_path},
     },
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -20,6 +18,49 @@ fn size(prompt: &Prompt, answer: &str) -> Size {
         images: prompt.images.len() as isize,
         characters: (count(&prompt.before) + count(&prompt.after) + count(answer)) as isize,
     }
+}
+
+fn selected_history(
+    prior: &[Arc<Turn>],
+    frozen: Option<&[String]>,
+    excluded: &[TurnId],
+    en: bool,
+) -> Result<Vec<Arc<Turn>>, String> {
+    let parse = |key: &str| turn_id(key).ok_or_else(|| errors::input_changed(en));
+    let mut turns = prior
+        .iter()
+        .map(|row| {
+            let id = parse(&row.id)?;
+            Ok(ContextTurn {
+                id,
+                complete: row.status == Status::Complete,
+                has_answer: !row.answer.trim().is_empty(),
+                excluded: excluded.contains(&id),
+                included: false,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let frozen = frozen
+        .map(|keys| {
+            keys.iter()
+                .map(|key| parse(key))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    if !select(&mut turns, frozen.as_deref()) {
+        return Err(t(
+            en,
+            "原调用上下文不完整，无法按快照重试。请使用原文新建对话。",
+            "The original context is incomplete. Start a new conversation.",
+        )
+        .into());
+    }
+    Ok(prior
+        .iter()
+        .zip(turns)
+        .filter(|(_, turn)| turn.included)
+        .map(|(row, _)| row.clone())
+        .collect())
 }
 
 fn present(value: &str) -> bool {
@@ -63,8 +104,6 @@ impl Input {
         .map_err(|(kind, key)| errors::template(kind, &key, self.english))
     }
 
-    // Keep only the material actually expanded in the frozen request.
-    // User-added images can be removed or reordered before submission.
     /// Bind only material actually requested by the expanded branch. Preserve
     /// the user's ordering independently of repeated representation uses.
     pub(super) fn used_selection(
@@ -108,7 +147,12 @@ impl Input {
                 uses.push((position, selected));
             }
         }
-        if pixels || (ocr && !self.temporary && self.images.len() == 1) {
+        let needs_image_ocr = ocr
+            && !self.temporary
+            && !uses
+                .iter()
+                .any(|(_, item)| item.representation() == Representation::OcrText);
+        if pixels || (needs_image_ocr && self.images.len() == 1) {
             for image in &self.images {
                 let position = if let Some(position) = image.fields.position {
                     position
@@ -119,9 +163,6 @@ impl Input {
                 };
                 let (position, item) = match &image.attachment {
                     Some(Attachment::Selected(item)) => (position, item.as_ref().clone()),
-                    Some(Attachment::Stored(_)) if image.link.record.is_some() => {
-                        (position, linked(&image.link)?)
-                    }
                     Some(Attachment::Native(index)) if image.inline && image.id.is_none() => {
                         let Some(bytes) = self.uploads.get(*index) else {
                             if self.images.len() == 1 {
@@ -137,11 +178,7 @@ impl Input {
                         )
                         .ok()?;
                         let input = reader.content.accept(Selection::one(revision)).ok()?;
-                        let mut item = input.single()?.clone();
-                        if let Some(grant) = &image.fields.uses {
-                            item = reader.content.preview_item(item, grant).ok()?;
-                        }
-                        (position, item)
+                        (position, input.single()?.clone())
                     }
                     _ => return None,
                 };
@@ -158,13 +195,7 @@ impl Input {
                     uses.push((position, item.represent(Representation::OcrText).ok()?));
                 }
             }
-        } else if ocr
-            && !self.temporary
-            && self.source.record.is_some()
-            && !uses
-                .iter()
-                .any(|(_, item)| item.representation() == Representation::OcrText)
-        {
+        } else if needs_image_ocr && self.source.record.is_some() {
             uses.push((
                 next,
                 linked(&self.source)?
@@ -252,14 +283,7 @@ impl Session {
         read: impl FnOnce() -> Option<Clipboard>,
     ) -> Result<Option<Admission>, String> {
         let en = input.english;
-        let failed = || {
-            t(
-                en,
-                "输入或设置已变更，请重试。",
-                "Input or settings changed. Try again.",
-            )
-            .to_owned()
-        };
+        let failed = || errors::input_changed(en);
         let journal = self.journal.borrow().clone();
         if let Some(existing) = &journal {
             input.template = existing.template.as_ref().clone();
@@ -331,9 +355,6 @@ impl Session {
         } else {
             TemplateUsage::default()
         };
-        if initial && !input.authorized(&usage) {
-            return Err(failed());
-        }
         let body = input.template["body"].as_str().ok_or_else(failed)?;
         let mut registered_definition = None;
         let inputs = if initial {
@@ -393,176 +414,125 @@ impl Session {
             let draft = self.draft.borrow();
             (draft.question.clone(), draft.excluded.clone())
         };
-        let history = prior
-            .iter()
-            .map(|row| {
-                let id = turn_id(&row.id)?;
-                Some(ContextTurn {
-                    id,
-                    complete: row.status == Status::Complete,
-                    has_answer: !row.answer.trim().is_empty(),
-                    excluded: excluded.contains(&id),
-                    included: false,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(failed)?;
-        let frozen = retry
-            .map(|row| {
-                row.context
-                    .iter()
-                    .map(|id| turn_id(id))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .unwrap_or_else(|| Some(vec![]))
-            .ok_or_else(failed)?;
         let multiple = initial && input.images.len() > 1;
         let limits = Size {
             images: selected["maxImages"].as_i64().unwrap_or_default() as isize,
             characters: selected["contextCharacters"].as_i64().unwrap_or_default() as isize,
         };
-        let plan = Submission {
-            composition: Composition {
-                retry: replay,
-                unsaved: input.unsaved,
-                target: current.is_some(),
-                services: destination.services,
-                initial,
-                current_template: free || destination.current,
-                multiple,
-                accepts_multiple: multiple
-                    && usage.allowed(
-                        input.has_text(),
-                        input.images.len(),
-                        input.ocr.as_deref().map(present),
-                    ),
-                blank: question.trim().is_empty(),
-                clipboard: usage.contains("clipboard"),
-            },
-            policy: RequestPolicy {
-                retry: replay,
-                belongs: retry.is_some(),
-                running: retry.is_some_and(|row| row.status == Status::Running),
-                available: current.is_some(),
-                same_endpoint: retry.zip(current).is_some_and(|(r, v)| {
-                    r.target["url"] == v["url"] && r.target["serviceID"] == v["serviceID"]
-                }),
-                same_model: retry.is_some_and(|r| r.target["model"]["name"] == selected["name"]),
-                all_direct: preference == Some("all"),
-                tools_direct: preference == Some("textTools"),
-                first_question: initial,
-                text_tool: initial
-                    && !free
-                    && !input.capture
-                    && !input.attached
-                    && input.text.as_deref().is_some_and(present)
-                    && usage.text_tool(),
-            },
-            limit: limits,
-            history: &history,
-            frozen: &frozen,
-            preview,
-        };
-        let mut reader = Some(read);
-        let mut clipboard = Clipboard::default();
-        let mut context = None;
-        let mut prompt = None;
-        let mut error = None;
-        let decision = plan.run(|step, indices, sizes| {
-            if context.is_none() {
-                let mut chosen = Vec::with_capacity(indices.len());
-                for (&index, slot) in indices.iter().zip(sizes.iter_mut()) {
-                    let row = prior.get(index)?;
-                    *slot = size(&row.prompt, &row.answer);
-                    chosen.push(row.clone());
-                }
-                context = Some(chosen);
-            }
-            let part = match step {
-                Step::Replay => retry?.prompt.clone(),
-                Step::Question => Prompt {
-                    before: question.clone(),
-                    images: vec![],
-                    after: String::new(),
-                },
-                Step::Read => {
-                    clipboard = reader.take()?()?;
-                    input.clipboard_uses = clipboard.uses.take();
-                    if !input.authorized(&usage) {
-                        error = Some(failed());
-                        return None;
-                    }
-                    return Some(Size::default());
-                }
-                Step::Placeholder | Step::Expand => {
-                    let clip = if step == Step::Placeholder {
-                        Some("\u{fffc}")
-                    } else {
-                        clipboard.text.as_deref()
-                    };
-                    match input.expand(&question, clip, &parameters, &usage) {
-                        Ok(part) => part,
-                        Err(e) => {
-                            error = Some(e);
-                            return None;
-                        }
-                    }
-                }
-            };
-            let total = size(&part, "");
-            prompt = Some(part);
-            Some(total)
+        let path = andthen_prompt_path(Composition {
+            retry: replay,
+            unsaved: input.unsaved,
+            target: current.is_some(),
+            services: destination.services,
+            initial,
+            current_template: free || destination.current,
+            multiple,
+            accepts_multiple: multiple
+                && usage.allowed(
+                    input.has_text(),
+                    input.images.len(),
+                    input.ocr.as_deref().map(present),
+                ),
+            blank: question.trim().is_empty(),
+            clipboard: usage.contains("clipboard"),
         });
-        if let Some(error) = error {
-            return Err(error);
-        }
-        if self.admission_owner(&destination.store).is_none()
-            || !access.valid()
-            || (initial && !input.authorized(&usage))
-            || self.draft.borrow().question != question
-            || self.draft.borrow().excluded != excluded
-        {
+        let route = andthen_request_route(RequestPolicy {
+            retry: replay,
+            belongs: retry.is_some(),
+            running: retry.is_some_and(|row| row.status == Status::Running),
+            available: current.is_some(),
+            same_endpoint: retry.zip(current).is_some_and(|(r, v)| {
+                r.target["url"] == v["url"] && r.target["serviceID"] == v["serviceID"]
+            }),
+            same_model: retry.is_some_and(|r| r.target["model"]["name"] == selected["name"]),
+            all_direct: preference == Some("all"),
+            tools_direct: preference == Some("textTools"),
+            first_question: initial,
+            text_tool: initial
+                && !free
+                && !input.capture
+                && !input.attached
+                && input.text.as_deref().is_some_and(present)
+                && usage.text_tool(),
+        });
+        let mut prompt = match (path, route) {
+            (PromptPath::Replay, Route::Replay) => retry.ok_or_else(failed)?.prompt.clone(),
+            (PromptPath::FollowUp, Route::Default | Route::Direct) => Prompt {
+                before: question.clone(),
+                images: vec![],
+                after: String::new(),
+            },
+            (PromptPath::Template | PromptPath::Clipboard, Route::Default | Route::Direct) => {
+                // Preflight the full template before requesting any clipboard access.
+                let placeholder = (path == PromptPath::Clipboard).then_some("\u{fffc}");
+                input.expand(&question, placeholder, &parameters, &usage)?
+            }
+            _ => return Err(errors::admission(path, route, en)),
+        };
+        let history = selected_history(
+            prior,
+            retry.map(|row| row.context.as_slice()),
+            &excluded,
+            en,
+        )?;
+        let check_budget = |prompt: &Prompt| -> Result<(), String> {
+            let sizes = history.iter().map(|row| size(&row.prompt, &row.answer));
+            let fit = budget(limits, size(prompt, ""), sizes);
+            if !fit.fits_images {
+                return Err(errors::image_limit(fit.images, limits.images, en));
+            }
+            if !fit.fits_characters {
+                return Err(t(
+ en,
+ "超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。",
+ "The context is too long. Shorten the input, exclude earlier replies or start a new chat.",
+).into());
+            }
+            Ok(())
+        };
+        let unchanged = || {
+            self.admission_owner(&destination.store).is_some()
+                && access.valid()
+                && inputs
+                    .as_ref()
+                    .is_none_or(|selection| app.tasks.owns(selection))
+                && self.draft.borrow().question == question
+                && self.draft.borrow().excluded == excluded
+        };
+        if !unchanged() {
             return Err(failed());
         }
-        if decision.outcome == Outcome::Cancelled {
-            return Ok(None);
-        }
-        if decision.outcome != Outcome::Ready {
-            return Err(errors::admission(&decision, limits.images, en));
-        }
+        check_budget(&prompt)?;
         if preview {
             return Ok(None);
         }
+        let mut clipboard_app = None;
+        if path == PromptPath::Clipboard {
+            let clipboard = read();
+            if !unchanged() {
+                return Err(failed());
+            }
+            let Some(clipboard) = clipboard else {
+                return Ok(None);
+            };
+            prompt = input.expand(&question, clipboard.text.as_deref(), &parameters, &usage)?;
+            check_budget(&prompt)?;
+            clipboard_app = clipboard.app;
+        }
         let mut target = destination.selected.ok_or_else(failed)?;
-        if decision.route == Route::Direct {
+        if route == Route::Direct {
             target["directAnswer"] = true.into()
         }
         if let Some(row) = retry {
             target = row.target.clone();
         }
         if let Some(selection) = &inputs {
-            if !selection.allows(crate::content::Permission::Model)
-                || !selection.allows(crate::content::Permission::Save)
-            {
-                return Err(failed());
-            }
-            app.tasks.bind(selection.clone()).map_err(|_| failed())?;
-            destination
-                .store
-                .read(|db, _| {
-                    for item in selection
-                        .items()
-                        .iter()
-                        .filter(|item| item.reference().version().is_some())
-                    {
-                        db.validate_input(item)?;
-                    }
-                    Ok(())
-                })
+            app.tasks
+                .content
+                .check(&destination.store, selection)
                 .map_err(|_| failed())?;
         }
         input.selection.clone_from(&inputs);
-        let history = context.ok_or_else(failed)?;
         let uses_image = usage.contains("image") || usage.contains("ocr");
         let uses_origin = usage.contains("app")
             || usage.contains("url")
@@ -584,7 +554,7 @@ impl Session {
                 vec![]
             },
             app: input.app.clone().filter(|_| uses_origin),
-            clipboard: clipboard.app,
+            clipboard: clipboard_app,
             replay: retry.map(|row| row.sources.clone()),
         }
         .sources();
@@ -637,7 +607,7 @@ impl Session {
             id: key(id),
             created: 0.,
             target,
-            prompt: prompt.ok_or_else(failed)?,
+            prompt,
             context: history.iter().map(|r| r.id.clone()).collect(),
             retry_of: retry.map(|row| row.id.clone()),
             status: Status::Running,

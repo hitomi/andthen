@@ -19,7 +19,7 @@ mod delivery;
 
 const QUICK: i32 = 1;
 const HISTORY: i32 = 2;
-const SELECTION: i32 = 5;
+pub(super) const SELECTION: i32 = 5;
 const SPECIAL: i32 = 6;
 const PERMISSION: i32 = -610;
 const LOST: i32 = -611;
@@ -126,7 +126,6 @@ impl Drop for Target {
 #[derive(Default)]
 pub(super) struct Surface {
     pub(super) mode: Cell<i32>,
-    pub(super) sending: Cell<bool>,
     panel: Cell<u64>,
     window: Cell<i64>,
     handles: Cell<u64>,
@@ -138,7 +137,7 @@ pub(super) struct Surface {
     review: RefCell<Option<index::Review>>,
     retry: Cell<Option<(Uuid, Entry)>>,
     error: Cell<i32>,
-    transfer: Cell<Transfer>,
+    pub(super) transfer: Transfer,
     queue: RefCell<Option<Rc<delivery::Queue>>>,
     progress: Cell<u64>,
 }
@@ -159,7 +158,7 @@ impl Surface {
         self.review.borrow().is_some()
     }
     pub(super) fn blocked(&self) -> bool {
-        self.sending.get() || self.reviewing()
+        self.transfer.busy() || self.reviewing()
     }
     fn review(&self, id: index::Request) -> Result<(), i32> {
         let proof = index::apply(id)?;
@@ -211,7 +210,7 @@ impl Driver {
     }
     pub(super) fn close(&self) {
         self.reset();
-        self.invalidate();
+        self.surface.transfer.invalidate_panel();
         let s = &self.surface;
         s.mode.set(0);
         s.target.take();
@@ -353,24 +352,29 @@ impl Driver {
             }
             _ => {}
         }
-        let Some(status) = self.surface.target().and_then(|t| {
-            t.sample(
-                self,
-                if mode == SELECTION {
-                    Op::Locate
-                } else {
-                    Op::Anchor
-                },
-            )
-        }) else {
-            self.close();
-            return;
+        let ticket = self.state.generation.get();
+        let op = if mode == SELECTION {
+            Op::Locate
+        } else {
+            Op::Anchor
         };
-        if !status.current || mode == SELECTION && (!status.located || !self.selection_current()) {
-            self.close();
+        let status = self
+            .surface
+            .target()
+            .and_then(|t| t.sample(self, op))
+            .filter(|s| s.current && (mode != SELECTION || s.located && self.selection_current()));
+        if self.state.generation.get() != ticket {
             return;
         }
-        let anchor = status.anchor;
+        let anchor = match status {
+            Some(s) => s.anchor,
+            // A verified copy can be repositioned without the original field.
+            _ if mode == SPECIAL => {
+                self.surface.target.take();
+                self.board.position()
+            }
+            _ => return self.close(),
+        };
         self.state.anchor.set(anchor);
         if matches!(mode, QUICK | CYCLE) {
             self.screens
@@ -525,7 +529,7 @@ impl Driver {
             self.handle_review(op, id, token);
             return;
         }
-        if s.sending.get() {
+        if s.transfer.busy() {
             return;
         }
         match op {
@@ -666,11 +670,7 @@ pub fn command(
         if s.blocked() || s.queued() {
             return None;
         }
-        Some((
-            s.target()?.handle,
-            browser::active(),
-            s.transfer.get().ticket,
-        ))
+        Some((s.target()?.handle, browser::active(), s.transfer.ticket()))
     } else {
         None
     };
@@ -679,14 +679,14 @@ pub fn command(
         let s = &d.surface;
         if bind(&d).is_none()
             || !s.owns(token)
-            || s.sending.get() && !matches!(op.as_str(), "close" | "finishPreview")
+            || s.transfer.busy() && !matches!(op.as_str(), "close" | "finishPreview")
         {
             return;
         }
         if let Some((target, selected, ticket)) = origin
             && (s.reviewing()
                 || s.queued()
-                || s.transfer.get().ticket != ticket
+                || s.transfer.ticket() != ticket
                 || s.target().is_none_or(|t| t.handle != target)
                 || browser::active() != selected)
         {

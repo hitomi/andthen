@@ -111,7 +111,7 @@ impl Raster {
 
 /// Match the existing swatch strip dimensions. The optional monospaced HEX
 /// captions are rasterized once per strip, without a platform font dependency.
-pub fn strip(colors: &[Rgb], labels: bool) -> Option<Vec<u8>> {
+pub fn strip(colors: &[Rgb], labels: bool) -> Option<RgbaImage> {
     let count = u32::try_from(colors.len()).ok()?;
     if count == 0 {
         return None;
@@ -159,9 +159,7 @@ pub fn strip(colors: &[Rgb], labels: bool) -> Option<Vec<u8>> {
             }
         }
     }
-    let mut out = Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Some(image)
 }
 
 fn glyphs() -> Option<tiny_skia::Pixmap> {

@@ -229,12 +229,15 @@ impl Board for Sample<'_> {
     fn capture(&mut self) -> Option<andthen_application::input::monitor::NativeSnapshot> {
         self.payload.take()
     }
-    fn hint(&self, count: i64) -> Option<async_channel::Sender<Vec<u8>>> {
+    fn hint(
+        &self,
+        hint: andthen_application::input::monitor::Hint,
+    ) -> Option<async_channel::Sender<Vec<u8>>> {
         let reserved = crate::capture::thumbnail_rect();
-        if !self.input.live() || self.generation() != count {
+        if !self.input.live() || self.generation() != hint.generation {
             return None;
         }
-        crate::quick::active::hint(count, self.kind, reserved)
+        crate::quick::active::hint(hint, self.kind, reserved)
     }
 }
 

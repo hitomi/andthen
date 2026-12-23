@@ -36,24 +36,6 @@ impl Drop for Library {
 fn runner() -> Runner {
     Runner::new(env!("CARGO_BIN_EXE_andthen-worker"), true)
 }
-fn caps() -> Capabilities {
-    Capabilities {
-        scripts: true,
-        library: true,
-        ..Default::default()
-    }
-}
-fn allowed() -> Policy {
-    Policy {
-        authorized: true,
-        focused: true,
-        same_library: true,
-        current: true,
-        history: History::Enabled,
-        selection: SelectionRule::Blocklist { blocked: false },
-        ..Default::default()
-    }
-}
 fn register(pipeline: &Tasks, code: &str) -> OperationId {
     let id = Uuid::new_v4();
     pipeline
@@ -83,42 +65,34 @@ fn drive(run: &Subscription) -> State {
     jobs::drive(next()).unwrap();
     run.snapshot().unwrap().state
 }
+fn pending_save(pipeline: &Tasks, id: ExecutionId) -> Pending {
+    let [item] = pipeline.pending()[..] else {
+        panic!("expected one pending save")
+    };
+    assert_eq!(item.execution(), Some(id));
+    item
+}
 fn retry(pipeline: &Rc<Tasks>, id: ExecutionId) -> Result<Subscription, Error> {
-    let item = pipeline
-        .pending()
-        .into_iter()
-        .find(|item| item.execution() == Some(id))
-        .ok_or(Error::Stale)?;
-    pipeline.retry(item)?.ok_or(Error::Invalid)
+    pipeline
+        .retry(pending_save(pipeline, id))?
+        .ok_or(Error::Invalid)
 }
 fn invoke(pipeline: &Rc<Tasks>, input: &Selection, op: OperationId) -> Subscription {
-    let offer = pipeline
-        .available(input, &caps())
-        .into_iter()
-        .find(|c| c.offer.id == op)
-        .unwrap();
-    assert_eq!(offer.offer.status, Status::Ready);
+    let choice = pipeline.action(op, input).unwrap();
+    assert_eq!(choice.offer.status, Status::Ready);
     pipeline
-        .dispatch(
-            Uuid::new_v4(),
-            &offer,
-            input.clone(),
-            Default::default(),
-            &caps(),
-        )
+        .invoke(Uuid::new_v4(), &choice, Default::default())
         .unwrap()
 }
-fn finish(pipeline: &Tasks, run: Subscription) -> Selection {
-    let id = run.id();
-    let state = drive(&run);
-    let output = match state {
-        State::Complete(output) => output.select(&[0]).unwrap(),
-        State::PendingSave(e) | State::Failed(e) => panic!("{e:?}"),
-        _ => panic!("expected a completed run"),
-    };
-    drop(run);
-    assert!(pipeline.observe(id).is_none());
-    output
+fn completed(state: State) -> Results {
+    match state {
+        State::Complete(results) => results,
+        State::PendingSave(e) | State::Failed(e) => panic!("unexpected error {e:?}"),
+        _ => panic!("no result"),
+    }
+}
+fn finish(run: Subscription) -> Selection {
+    completed(drive(&run)).select(&[0]).unwrap()
 }
 fn reference(input: &Selection) -> ContentRef {
     input.single().unwrap().reference()
@@ -137,10 +111,9 @@ fn reopen_the_exact_result_then_branch_to_a_script_and_an_independent_note() {
         let input = pipeline
             .reader()
             .unwrap()
-            .begin(Origin::Clipboard, Intent::Copy, allowed())
+            .begin(Origin::Clipboard, Intent::Copy)
             .unwrap()
             .text(
-                allowed(),
                 "  你好 🌍  ",
                 Some("Test".into()),
                 Some("https://example.invalid/".into()),
@@ -153,14 +126,14 @@ fn reopen_the_exact_result_then_branch_to_a_script_and_an_independent_note() {
             Some("Test")
         );
         let op = register(pipeline, "return 'intermediate-' + input.trim()");
-        let result = finish(pipeline, invoke(pipeline, &input, op));
+        let result = finish(invoke(pipeline, &input, op));
         assert_eq!(text(&result), "intermediate-你好 🌍");
         (reference(&result), reference(&input), result)
     };
     let (second, note) = {
         let app = library.open(true);
         let pipeline = &app.tasks;
-        assert!(pipeline.available(&original, &caps()).is_empty());
+        assert!(pipeline.menu(&original).is_empty());
         let reader = pipeline.reader().unwrap();
         let page = reader
             .search(
@@ -177,8 +150,8 @@ fn reopen_the_exact_result_then_branch_to_a_script_and_an_independent_note() {
         assert_eq!(hit.reference(), Some(first));
         let input = reader.resolve(hit, None).unwrap();
         let op = register(pipeline, "return input + '-branch'");
-        let result = finish(pipeline, invoke(pipeline, &input, op));
-        let note = finish(pipeline, invoke(pipeline, &input, NOTE));
+        let result = finish(invoke(pipeline, &input, op));
+        let note = finish(invoke(pipeline, &input, NOTE));
         assert_ne!(reference(&result), reference(&note));
         assert_eq!(text(&note), text(&original));
         assert!(note.single().unwrap().writable_note());
@@ -206,26 +179,16 @@ fn two_session_scripts_only_persist_the_explicit_note() {
     let note = {
         let app = library.open(false);
         let pipeline = &app.tasks;
-        let off = Policy {
-            history: History::Off,
-            ..allowed()
-        };
         let input = pipeline
             .reader()
             .unwrap()
-            .begin(Origin::Selection, Intent::Observe, off)
+            .begin(Origin::Selection, Intent::Observe)
             .unwrap()
-            .text(
-                off,
-                "private source",
-                Some("hidden".into()),
-                None,
-                1720000000000,
-            )
+            .text("private source", Some("hidden".into()), None, 1720000000000)
             .unwrap();
         let op = register(pipeline, "return input.length.toString()");
-        let first = finish(pipeline, invoke(pipeline, &input, op));
-        let second = finish(pipeline, invoke(pipeline, &first, op));
+        let first = finish(invoke(pipeline, &input, op));
+        let second = finish(invoke(pipeline, &first, op));
         assert_eq!(text(&second), "2");
         for selection in [&input, &first, &second] {
             assert_eq!(selection.retention(), Retention::Session)
@@ -239,7 +202,7 @@ fn two_session_scripts_only_persist_the_explicit_note() {
                 .total,
             0
         );
-        reference(&finish(pipeline, invoke(pipeline, &second, NOTE)))
+        reference(&finish(invoke(pipeline, &second, NOTE)))
     };
     let app = library.open(true);
     let reader = app.tasks.reader().unwrap();
@@ -262,31 +225,19 @@ fn stale_permissions_duplicate_intent_cancel_and_observer_close() {
     let app = library.open(false);
     let pipeline = &app.tasks;
     let reader = pipeline.reader().unwrap();
-    let read = reader
-        .begin(Origin::Clipboard, Intent::Copy, allowed())
-        .unwrap();
+    let read = reader.begin(Origin::Clipboard, Intent::Copy).unwrap();
+    // Restoring permission must not reauthorize an in-flight acquisition.
+    pipeline.set_library_writable(false).unwrap();
+    pipeline.set_library_writable(true).unwrap();
     assert!(matches!(
-        read.text(
-            Policy {
-                sensitive: true,
-                ..allowed()
-            },
-            "sensitive",
-            None,
-            None,
-            1
-        ),
+        read.text("late", None, None, 1),
         Err(Error::Denied)
     ));
     let op = register(pipeline, "return input");
     let input = pipeline.temporary("text", Origin::Selection);
-    let offer = pipeline
-        .available(&input, &caps())
-        .into_iter()
-        .find(|c| c.offer.id == op)
-        .unwrap();
+    let choice = pipeline.action(op, &input).unwrap();
     let intent = Uuid::new_v4();
-    let submit = || pipeline.dispatch(intent, &offer, input.clone(), Default::default(), &caps());
+    let submit = || pipeline.invoke(intent, &choice, Default::default());
     let run = submit().unwrap();
     let id = run.id();
     assert!(matches!(submit(), Err(Error::Duplicate)));
@@ -309,9 +260,9 @@ fn disconnected_library_retries_publication_even_without_a_worker() {
     let input = pipeline
         .reader()
         .unwrap()
-        .begin(Origin::Clipboard, Intent::Copy, allowed())
+        .begin(Origin::Clipboard, Intent::Copy)
         .unwrap()
-        .text(allowed(), "a", None, None, 1720000000000)
+        .text("a", None, None, 1720000000000)
         .unwrap();
     let run = invoke(pipeline, &input, op);
     let id = run.id();
@@ -321,8 +272,7 @@ fn disconnected_library_retries_publication_even_without_a_worker() {
     let outcome = drive(&run);
     fs::rename(&away, &root).unwrap();
     assert!(matches!(outcome, State::PendingSave(_)));
-    assert_eq!(pipeline.pending_saves(), vec![id]);
-    let item = pipeline.pending()[0];
+    let item = pending_save(pipeline, id);
     pipeline.configure_worker(Some(Runner::new(library.0.join("missing-worker"), true)));
     let retry = pipeline.retry(item).unwrap().unwrap();
     assert!(matches!(pipeline.retry(item), Err(Error::Stale)));
@@ -330,7 +280,7 @@ fn disconnected_library_retries_publication_even_without_a_worker() {
         panic!("save did not complete")
     };
     assert_eq!(text(&output.select(&[0]).unwrap()), "a saved");
-    assert!(pipeline.pending_saves().is_empty());
+    assert!(pipeline.pending().is_empty());
     drop(retry);
     drop(run);
     assert!(pipeline.observe(id).is_none());
@@ -343,7 +293,7 @@ fn only_confirmed_failure_can_be_retried_and_missing_receipt_is_not_resent() {
     let intent = Uuid::new_v4();
     let caps = Capabilities {
         clipboard_write: true,
-        ..caps()
+        ..Default::default()
     };
     let copy = |pipeline: &Tasks, intent, input: &Selection| -> Result<Batch, Error> {
         let choice = pipeline
@@ -358,9 +308,9 @@ fn only_confirmed_failure_can_be_retried_and_missing_receipt_is_not_resent() {
         let pipeline = &app.tasks;
         let reader = pipeline.reader().unwrap();
         let input = reader
-            .begin(Origin::Clipboard, Intent::Copy, allowed())
+            .begin(Origin::Clipboard, Intent::Copy)
             .unwrap()
-            .text(allowed(), "payload", None, None, 1720000000000)
+            .text("payload", None, None, 1720000000000)
             .unwrap();
         let batch = copy(pipeline, intent, &input).unwrap();
         let work = batch.prepare(0).unwrap();
@@ -464,8 +414,12 @@ fn recomputation_gets_a_new_identity_and_cannot_cross_a_retired_workspace() {
     let input = pipeline.temporary("a", Origin::Selection);
     let first = invoke(pipeline, &input, op);
     let original = first.id();
+    let caps = Capabilities {
+        scripts: true,
+        ..Default::default()
+    };
     assert!(matches!(
-        pipeline.rerun_dispatch(original, Uuid::new_v4(), &caps()),
+        pipeline.rerun_dispatch(original, Uuid::new_v4(), &caps),
         Err(Error::Stale)
     ));
     let State::Complete(old) = drive(&first) else {
@@ -473,21 +427,19 @@ fn recomputation_gets_a_new_identity_and_cannot_cross_a_retired_workspace() {
     };
     let old = old.select(&[0]).unwrap();
     let next = pipeline
-        .rerun_dispatch(original, Uuid::new_v4(), &caps())
+        .rerun_dispatch(original, Uuid::new_v4(), &caps)
         .unwrap();
     assert_ne!(next.id(), original);
-    assert_eq!(pipeline.previous(next.id()), Some(original));
-    let output = finish(pipeline, next);
+    assert_eq!(text(&old), "a!");
+    let output = finish(next);
     assert_ne!(reference(&output), reference(&old));
     assert_eq!(text(&output), text(&old));
     let reader = pipeline.reader().unwrap();
-    let pending = reader
-        .begin(Origin::Clipboard, Intent::Copy, allowed())
-        .unwrap();
+    let pending = reader.begin(Origin::Clipboard, Intent::Copy).unwrap();
     drop(first);
     drop(app);
     assert!(matches!(
-        pending.text(allowed(), "late", None, None, 2),
+        pending.text("late", None, None, 2),
         Err(Error::Retired)
     ));
     assert!(matches!(

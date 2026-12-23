@@ -155,7 +155,7 @@ fn label(backing: RgbaImage, seal: &[u8]) -> crate::markup::portable::Picture {
             true
         })
         .unwrap();
-    assert_eq!(picture.metrics().unwrap().labels, ["T"]);
+    assert_eq!(picture.labels().unwrap(), ["T"]);
     picture
 }
 
@@ -190,8 +190,8 @@ fn pinned_composites_rotate_independently_remap_sampling_and_reopen_at_the_saved
     let base = png(&marked);
     let layered = label(marked, &seal);
     let marked = image::load_from_memory(&layered.png).unwrap().into_rgba8();
-    let composite: Arc<[u8]> = layered.png.into();
-    let archive: Arc<[u8]> = layered.markup.unwrap().into();
+    let composite = layered.png;
+    let archive = layered.markup.unwrap();
     let (mut expected, mut excluded) = (marked.clone(), mask.clone());
     let (window, sibling, copy_digest) = {
         let live = Live::open(&path, false, 1 << 28).unwrap();
@@ -203,7 +203,8 @@ fn pinned_composites_rotate_independently_remap_sampling_and_reopen_at_the_saved
         for id in [&owner, &other] {
             let editor = ImageSession::begin(id).unwrap();
             assert!(!orient(id, Direction::Left, |_| panic!()));
-            assert!(editor.commit_shared(composite.clone(), Some(archive.clone())));
+            assert!(editor.preview(composite.clone(), Some(archive.clone())));
+            assert!(editor.finish(true));
         }
         let app = DesktopWorkspace::application().unwrap();
         {

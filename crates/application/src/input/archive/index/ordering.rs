@@ -3,25 +3,25 @@
 use super::*;
 use crate::{
     content::Material, content::Origin, content::Selection, content::access::Intent,
-    content::access::Policy, input::archive::tests::setup, input::monitor::NativeSnapshot,
-    input::output::ClipboardDevice, input::output::CopyIntent, input::output::Layout,
-    input::output::NativeWrite, operations::Builtin, operations::Devices, operations::OperationId,
-    platform::Sequence, preferences::Profile, removal::Applied, removal::Issue,
-    workspace::Application, workspace::DesktopWorkspace, workspace::jobs,
+    input::archive::tests::setup, input::monitor::NativeSnapshot, input::output::ClipboardDevice,
+    input::output::CopyIntent, input::output::Layout, input::output::NativeWrite,
+    operations::Builtin, operations::Devices, operations::OperationId, platform::Sequence,
+    preferences::Profile, removal::Applied, removal::Issue, workspace::Application,
+    workspace::DesktopWorkspace, workspace::jobs,
 };
 use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
 
 thread_local! {
     static WRITES:Cell<u64>=const{Cell::new(0)};
     static CONFIRM:Cell<Option<u64>>=const{Cell::new(None)};
-    static REVOKE:Cell<Option<crate::input::incoming::SourceGrant>>=const{Cell::new(None)};
+    static REPLACE_INTENT:Cell<bool>=const{Cell::new(false)};
 }
 
 struct Device;
 impl ClipboardDevice for Device {
     fn sequence(&self) -> Option<Sequence> {
-        if let Some(grant) = REVOKE.take() {
-            grant.revoke_use(crate::content::Permission::Clipboard);
+        if REPLACE_INTENT.take() {
+            let _newer = CopyIntent::issue(Some(Sequence(50 + WRITES.get())));
         }
         Some(Sequence(50 + WRITES.get()))
     }
@@ -80,18 +80,12 @@ fn attach(app: &Application) {
     });
 }
 fn stored(app: &Application, material: Material<'_>) -> Selection {
-    let policy = Policy {
-        same_library: true,
-        authorized: true,
-        current: true,
-        ..Default::default()
-    };
     app.tasks
         .reader()
         .unwrap()
-        .begin(Origin::Import, Intent::Confirm, policy)
+        .begin(Origin::Import, Intent::Confirm)
         .unwrap()
-        .accept(policy, material, None, None, 0)
+        .accept(material, None, None, 0)
         .unwrap()
 }
 fn copy(app: &Application, input: &Selection) {
@@ -160,14 +154,14 @@ fn delayed_history_write_rechecks_the_original_grant_under_the_writer_lease() {
 }
 
 #[test]
-fn generic_copy_rechecks_permission_after_the_native_sequence_callback() {
+fn generic_copy_rechecks_the_latest_intent_after_the_native_sequence_callback() {
     use crate::input::incoming::Imported;
     let (_root, db) = setup();
     let _workspace = DesktopWorkspace::isolated(db);
     let app = DesktopWorkspace::application().unwrap();
     attach(&app);
     let queue = jobs::bind();
-    for revoke in [true, false] {
+    for superseded in [true, false] {
         let grant = app.authorize_import(Uuid::new_v4()).unwrap();
         let input = app
             .begin_import(&grant, Uuid::new_v4())
@@ -177,16 +171,17 @@ fn generic_copy_rechecks_permission_after_the_native_sequence_callback() {
             .selection(&app)
             .unwrap();
         copy(&app, &input);
-        REVOKE.set(revoke.then_some(grant));
+        grant.revoke();
+        REPLACE_INTENT.set(superseded);
         drain(&queue);
-        assert!(REVOKE.take().is_none());
-        assert_eq!(WRITES.get(), u64::from(!revoke));
+        assert!(!REPLACE_INTENT.take());
+        assert_eq!(WRITES.get(), u64::from(!superseded));
     }
 }
 
 #[test]
-fn restricted_source_can_copy_without_adding_an_observation() {
-    use crate::{content::Permission, input::incoming::Imported, input::output::Write};
+fn lost_library_write_access_does_not_cancel_copy_or_add_a_history_observation() {
+    use crate::{input::incoming::Imported, input::output::Write};
     let (_root, db) = setup();
     let _workspace = DesktopWorkspace::isolated(db.clone());
     let app = DesktopWorkspace::application().unwrap();
@@ -202,7 +197,7 @@ fn restricted_source_can_copy_without_adding_an_observation() {
             .selection(&app)
             .unwrap();
         if revoke_early {
-            grant.revoke_use(Permission::Save);
+            app.tasks.set_library_writable(false).unwrap();
         }
         let intent = CopyIntent::issue(Device.sequence());
         let result = app.copy_materials(
@@ -211,11 +206,12 @@ fn restricted_source_can_copy_without_adding_an_observation() {
             input.items(),
             vec![NativeSnapshot::plain("limited".into())],
             |items| {
-                grant.revoke_use(Permission::Save);
+                app.tasks.set_library_writable(false).unwrap();
                 app.write_clipboard(intent, &Device, items)
             },
         );
         assert!(matches!(result, Write::Published { .. }));
+        app.tasks.set_library_writable(true).unwrap();
     }
     drain(&queue);
     assert_eq!(WRITES.get(), 2);
@@ -655,9 +651,10 @@ fn history_code_retry_keeps_the_image_event_after_the_preview_retires() {
     assert!(!retry(&shots[0]));
     assert!(retry(&shots[1]));
     assert_eq!(calls.get(), 5);
-    app.tasks.set_recognition_allowed(false).unwrap();
-    app.tasks.set_recognition_allowed(true).unwrap();
-    assert!(shots[1].pixels_current() && !retry(&shots[1]));
+    assert!(shots[1].current());
+    drop(_workspace);
+    assert!(!shots[1].current() && !retry(&shots[1]));
+    assert_eq!(calls.get(), 5);
 }
 
 #[test]
@@ -694,7 +691,7 @@ fn library_vision_rechecks_the_exact_event_after_loading_before_native_dispatch(
         let frame = ClipboardFrame::get(token).unwrap();
         let event = frame.choice().unwrap().id.parse().unwrap();
         ClipboardFrame::retire(token);
-        pending_recognition(&db, &key(owner.into_bytes()), event, Arc::default())
+        pending_recognition(&db, &key(owner.into_bytes()), event)
             .unwrap()
             .unwrap()
     });
@@ -762,10 +759,10 @@ fn replay_and_remove(newest: bool) {
     use crate::input::{
         ClipboardFrame,
         output::{Format, NativeRead, Position},
-        paste::{self, Host, Operation, native},
+        paste::{self, native},
     };
     use NativeSnapshot as Item;
-    use andthen_core::input::clipboard::{control::Entry as Pick, history::Cursor};
+    use andthen_core::input::clipboard::control::Entry as Pick;
     use andthen_storage::live::Live;
     use std::sync::Arc;
     // The clipboard journal and delivery receipts run on different queues.
@@ -782,12 +779,13 @@ fn replay_and_remove(newest: bool) {
         static SENT:std::cell::RefCell<Vec<Vec<Item>>>=const{std::cell::RefCell::new(Vec::new())};
     }
     struct Sink(Cell<usize>);
-    impl Host for Sink {
-        fn call(&self, _: Operation, _: Cursor) -> i32 {
-            1
-        }
-    }
     impl native::Destination for Sink {
+        fn validate(&self) -> std::result::Result<(), i32> {
+            Ok(())
+        }
+        fn active(&self) -> bool {
+            true
+        }
         fn name(&self) -> &str {
             "Editor"
         }
@@ -796,9 +794,6 @@ fn replay_and_remove(newest: bool) {
         }
         fn local(&self) -> bool {
             false
-        }
-        fn reject(&self, code: i32) {
-            panic!("replay unexpectedly rejected: {code}")
         }
         fn insert(
             &self,
@@ -841,13 +836,9 @@ fn replay_and_remove(newest: bool) {
                 };
                 if item == 1 {
                     add(Format::Png);
-                    material.push(Item::Image {
-                        data: Arc::new(pixels.to_vec()),
-                        masks: None,
-                        preview: |bytes| {
-                            crate::local::preview(&crate::local::decode(bytes).ok()?).ok()
-                        },
-                    });
+                    material.push(Item::image(Arc::new(pixels.to_vec()), |bytes| {
+                        crate::local::preview(&crate::local::decode(bytes).ok()?).ok()
+                    }));
                 } else {
                     add(Format::Plain);
                     if rich == Some(item) {
@@ -860,7 +851,7 @@ fn replay_and_remove(newest: bool) {
                     });
                 }
             }
-            let mut read = NativeRead {
+            let read = NativeRead {
                 material: if material.len() == 1 {
                     material.pop().unwrap()
                 } else {
@@ -868,14 +859,11 @@ fn replay_and_remove(newest: bool) {
                 },
                 positions,
             };
-            let slice = match &mut read.material {
-                Item::Group(group) => group.as_mut_slice(),
-                v => std::slice::from_mut(v),
-            };
-            app.verify_clipboard_read(generation, &read.positions, slice)
-                .unwrap();
-            let record = read.material.enqueue(
+            let material = read.verified(&app, generation).unwrap();
+            let record = crate::input::journal::Record::now();
+            material.enqueue(
                 &app.clipboard(generation),
+                record,
                 (Some(name.into()), url.map(String::from)),
                 None,
             );
@@ -985,10 +973,17 @@ fn replay_and_remove(newest: bool) {
             assert_eq!(queue.current(), Some(entry(event)));
             let prepared = rt.block_on(
                 native::Request::selected(entry(event), false)
-                    .prepare()
-                    .reserve(),
+                    .prepare(crate::operations::Builtin::Paste),
             );
-            queue.execute(prepared, false, false, &sink);
+            assert_eq!(
+                queue.submit(
+                    entry(event),
+                    false,
+                    || true,
+                    || prepared?.send(Some(&sink)).map(|_| true)
+                ),
+                Some(Ok(true))
+            );
             assert_eq!(sink.0.get(), count + 1);
             assert_eq!(WRITES.get(), count as u64 + 1);
             flush(&app);

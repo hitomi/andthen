@@ -28,7 +28,6 @@ pub(crate) struct LibraryInput {
     pub shortcut: Option<(Uuid, Uuid, u64)>,
     pub selection: Option<crate::content::Selection>,
     pub text: Option<String>,
-    pub text_uses: Option<andthen_core::content::UseGrant>,
     pub app: Option<String>,
     pub url: Option<String>,
     pub ocr: Option<String>,
@@ -44,8 +43,7 @@ pub(crate) struct LibraryInput {
 impl LibraryInput {
     pub(super) fn can_recognize(&self) -> bool {
         self.live_reader
-            && matches!(self.rows.as_slice(), [one]
-            if one.fields.uses.as_ref().is_some_and(|grant| grant.can_recognize()))
+            && matches!(self.rows.as_slice(), [one] if matches!(one.attachment, Some(Attachment::Native(0))))
     }
 
     pub(super) fn apply(&self, input: &mut super::delivery::Input) {
@@ -65,7 +63,6 @@ impl LibraryInput {
         input.ocr.clone_from(&self.ocr);
         if self.text.is_some() || input.text.is_none() {
             input.text.clone_from(&self.text);
-            input.text_uses.clone_from(&self.text_uses);
             input.app.clone_from(&self.app);
             input.url.clone_from(&self.url);
         } else if !self.rows.is_empty() {
@@ -75,6 +72,17 @@ impl LibraryInput {
         }
     }
 
+    // An explicitly selected OCR fragment belongs to the text selection,
+    // independently of attachments added later or the window it came from.
+    fn selected_ocr(&self) -> bool {
+        self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .items()
+                .iter()
+                .any(|item| item.representation() == crate::content::Representation::OcrText)
+        })
+    }
+
     // Keep source metadata on its own attachment, even while the user
     // reorders it alongside inline uploads. Only independent text stays
     // in the draft selection. Image bindings come from the final rows.
@@ -82,7 +90,9 @@ impl LibraryInput {
         if self.rows.is_empty() {
             return;
         }
-        if let [row] = self.rows.as_mut_slice() {
+        if !self.selected_ocr()
+            && let [row] = self.rows.as_mut_slice()
+        {
             if self.text.is_none() {
                 row.fields.app = self.app.take();
                 row.fields.url = self.url.take();
@@ -98,7 +108,7 @@ impl LibraryInput {
             [row] => Some(row),
             _ => None,
         };
-        if self.origin != Origin::Ocr {
+        if !self.selected_ocr() {
             self.ocr = single.and_then(|row| row.fields.ocr.clone());
             self.source = single.map(|row| row.link.clone()).unwrap_or_default();
             if self.text.is_none() {
@@ -172,6 +182,7 @@ pub struct Session {
     pub(super) target: std::cell::Cell<Option<Uuid>>,
     pub(super) preferred: std::cell::Cell<Option<Uuid>>,
     pub(super) transcript: super::chat::History,
+    pub(super) notes: RefCell<super::chat::Notes>,
     pub(super) delivery: RefCell<Option<Rc<super::delivery::Driver>>>,
     pub(super) journal: RefCell<Option<super::archive::Journal>>,
     pub(super) running: RefCell<Option<Rc<super::run::Run>>>,
@@ -201,6 +212,7 @@ impl Session {
             target: Default::default(),
             preferred: Default::default(),
             transcript: Default::default(),
+            notes: RefCell::default(),
             delivery: RefCell::default(),
             journal: RefCell::default(),
             running: RefCell::default(),
@@ -215,7 +227,6 @@ pub(super) struct Draft {
     pub question: String,
     pub excluded: Vec<TurnId>,
     pub call: Call,
-    pub(super) execution: Option<super::submission::Execution>,
 }
 
 #[repr(C)]
@@ -281,7 +292,6 @@ impl Draft {
     pub fn new(id: TurnId) -> Self {
         Self {
             id,
-            execution: None,
             question: String::new(),
             excluded: Vec::new(),
             call: Call {
@@ -295,9 +305,6 @@ impl Draft {
     pub fn step(&mut self, event: u32, input: Input) -> Transition {
         let transition = andthen_call_step(self.call, event, input);
         self.call = transition.state;
-        if self.call.stage == 0 {
-            self.execution = None;
-        }
         transition
     }
 
@@ -469,7 +476,7 @@ mod tests {
                 id: Some("a".into()),
                 link: Link::default(),
                 fields: Default::default(),
-                attachment: Some(Attachment::Stored(None)),
+                attachment: None,
             }],
             ..Default::default()
         };

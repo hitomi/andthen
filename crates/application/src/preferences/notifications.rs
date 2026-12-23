@@ -1,6 +1,6 @@
 //! Permission requests may finish after navigation, revocation or a library
 //! switch. A result applies only to the requesting profile and pending edit.
-use super::{Edit, Effect, Profile};
+use super::Profile;
 use std::rc::{Rc, Weak};
 
 pub struct Authorization {
@@ -20,46 +20,40 @@ impl Profile {
         bundled: bool,
         english: bool,
     ) -> Option<Authorization> {
+        self.dismiss();
         if !enable {
             self.signals.authorization.take();
+            if !self.set_notifications(false) {
+                self.notification_error(english);
+            }
+            return None;
         }
-        self.dismiss();
-        let result = self.edit(Edit {
-            op: "notifications".into(),
-            tab: "tab.general".into(),
-            value: if enable { "1" } else { "0" }.into(),
-            bundled,
-            requesting: self.requesting_notifications(),
-            ..Default::default()
-        });
-        if result.failed {
+        if self.invalid() {
             self.notification_error(english);
             return None;
         }
-        match result.receipt.effect {
-            Effect::Notify => {
-                let request = Rc::new(());
-                self.signals.authorization.replace(Rc::downgrade(&request));
-                self.changed(0);
-                Some(Authorization {
-                    profile: Rc::downgrade(self),
-                    request,
-                    english,
-                })
-            }
-            Effect::NoBundle => {
-                self.notice_change(
-                    if english {
-                        "Launch AndThen from an application bundle to enable notifications."
-                    } else {
-                        "请从应用程序中启动 AndThen 后再开启通知。"
-                    }
-                    .into(),
-                );
-                None
-            }
-            _ => None,
+        if self.requesting_notifications() {
+            return None;
         }
+        if !bundled {
+            self.notice_change(
+                if english {
+                    "Launch AndThen from an application bundle to enable notifications."
+                } else {
+                    "请从应用程序中启动 AndThen 后再开启通知。"
+                }
+                .into(),
+            );
+            return None;
+        }
+        let request = Rc::new(());
+        self.signals.authorization.replace(Rc::downgrade(&request));
+        self.changed(0);
+        Some(Authorization {
+            profile: Rc::downgrade(self),
+            request,
+            english,
+        })
     }
     fn notification_error(&self, en: bool) {
         self.notice_change(
@@ -98,13 +92,7 @@ impl Authorization {
             );
             return;
         };
-        let result = profile.edit(Edit {
-            tab: "permission".into(),
-            op: "notificationResult".into(),
-            value: if allowed { "1" } else { "0" }.into(),
-            ..Default::default()
-        });
-        if result.failed {
+        if !profile.set_notifications(allowed) {
             profile.notification_error(self.english);
         } else if !allowed {
             profile.notice_change(

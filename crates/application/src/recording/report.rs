@@ -1,15 +1,11 @@
 //! A completed writer may be playable even when review, sound or registration
 //! failed. Retain the path for inspection without deleting or replacing it.
-use super::{
-    Outcome,
-    run::{Fault, Job, Signal, Work},
-};
+use super::run::{Fault, Job, Outcome, Work};
 #[derive(Default)]
 pub(super) struct Facts {
     pub(super) path: String,
     failure: String,
     sound: String,
-    review: u8,
 }
 
 #[derive(Default)]
@@ -52,7 +48,6 @@ impl Notice {
 impl Facts {
     pub(super) fn receive(
         &mut self,
-        signal: Signal,
         next: &Work,
         detail: &str,
         audio: &str,
@@ -63,27 +58,20 @@ impl Facts {
         if next.job == Job::BindDirectory {
             self.path = detail.to_owned();
         }
-        if next.remember || signal == Signal::SetupFailed {
+        if next.remember {
             self.failure = detail.to_owned();
         }
-        if matches!(
-            signal,
-            Signal::Missing | Signal::Unverified | Signal::Playable
-        ) {
-            self.review = review;
+        if next.job == Job::Register {
             self.sound = audio.to_owned();
         }
-        if !matches!(next.job, Job::Deliver | Job::NoWriter | Job::Cancelled) {
+        let Job::Deliver(outcome) = next.job else {
             return None;
+        };
+        if outcome == Outcome::Saved {
+            return Some(Notice::Saved);
         }
-        let outcome = next.outcome;
-        if next.job == Job::Deliver {
-            if outcome == Outcome::Saved as u8 {
-                return Some(Notice::Saved);
-            }
-            if outcome == Outcome::RetrySetup as u8 {
-                return None;
-            }
+        if outcome == Outcome::RetrySetup {
+            return None;
         }
         let failure = match next.fault {
             Fault::Native => self.failure.as_str(),
@@ -104,7 +92,7 @@ impl Facts {
             Fault::Unexpected => l("录制意外中断。", "Recording ended unexpectedly."),
             Fault::None => "",
         };
-        if next.job == Job::Cancelled {
+        if outcome == Outcome::Cancelled {
             return (!failure.is_empty()).then(|| {
                 Notice::Failed(format!(
                     "{}{}",
@@ -114,20 +102,20 @@ impl Facts {
             });
         }
         let mut parts = vec![failure];
-        let title = if next.job == Job::NoWriter {
+        let title = if outcome == Outcome::NoWriter {
             parts.push(l(
                 "未收到写入开始通知，请检查录屏位置。",
                 "No writer confirmation was received. Check the destination.",
             ));
             l("未能确认视频已写入", "Couldn’t verify video output")
-        } else if outcome == Outcome::Replaced as u8 {
+        } else if outcome == Outcome::Replaced {
             parts.push(l(
                 "未能加入资料库，请核对原文件。",
                 "Check the original file. It was not added to the library.",
             ));
             l("视频位置或内容已变化", "The video moved or changed")
-        } else if outcome == Outcome::Unverified as u8 {
-            parts.push(match self.review {
+        } else if outcome == Outcome::Unverified {
+            parts.push(match review {
                 1 => l(
                     "在保存位置找不到视频文件。",
                     "No file found at the destination.",
@@ -152,13 +140,13 @@ impl Facts {
             l("录屏未能通过检查", "Couldn’t verify recording")
         } else {
             parts.push(&self.sound);
-            if outcome == Outcome::NotRegistered as u8 {
+            if outcome == Outcome::NotRegistered {
                 parts.push(detail);
                 l(
                     "视频已保存，未能加入资料库",
                     "Video saved but not added to library",
                 )
-            } else if outcome == Outcome::Partial as u8 {
+            } else if outcome == Outcome::Partial {
                 l("已保留可播放的录制部分", "Playable part of recording saved")
             } else {
                 l("录屏已保存，请检查声音", "Recording saved. Check the audio")

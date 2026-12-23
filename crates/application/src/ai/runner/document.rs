@@ -3,7 +3,6 @@
 use super::*;
 use crate::images::vision::Reader;
 use crate::{capture::delivery::Prompt, images::vision};
-use andthen_core::content::UseGrant;
 use std::cell::Cell;
 
 type Reply = Rc<Cell<Option<Result<String, String>>>>;
@@ -18,7 +17,6 @@ struct Pending {
 
 pub(crate) struct Document {
     pixels: Option<Arc<[u8]>>,
-    recognition: Option<UseGrant>,
     scan: Scan,
     cancel: Option<vision::Cancel>,
     ocr: Option<Reply>,
@@ -49,11 +47,6 @@ impl Document {
                 cancel();
             }
         }
-    }
-    fn can_recognize(&self) -> bool {
-        self.recognition
-            .as_ref()
-            .is_some_and(UseGrant::can_recognize)
     }
     fn recognize(&mut self, pixels: &[u8], system: &Arc<dyn System>) {
         if self.ocr.is_some() {
@@ -90,13 +83,8 @@ impl Runner {
             && let Some(pixels) = doc.pixels.take()
         {
             self.uploads.push(pixels);
-            // The reader belongs to this single document. Its use
-            // restrictions follow the attachment even if it is reordered.
-            if let Some(input) = self.session.batch.borrow_mut().as_mut()
-                && let [image] = input.rows.as_mut_slice()
-            {
+            if let Some(input) = self.session.batch.borrow_mut().as_mut() {
                 input.live_reader = true;
-                image.fields.uses.clone_from(&doc.recognition);
             }
         }
     }
@@ -105,7 +93,7 @@ impl Runner {
     /// its menu alone never initiates a scan.
     pub(super) fn prepare_recognition(&mut self) {
         if let (Some(doc), [pixels]) = (self.document.as_mut(), self.uploads.as_slice())
-            && doc.can_recognize()
+            && self.session.admission_owner(&self.store).is_some()
             && self
                 .session
                 .capture_requirements(&self.book)
@@ -128,10 +116,6 @@ impl Runner {
             self.state.changed();
             return;
         };
-        if !doc.can_recognize() {
-            self.state.changed();
-            return;
-        }
         self.state.error.clear();
         doc.pending = Some(Pending {
             requested,
@@ -169,7 +153,7 @@ impl Runner {
         if let Some(text) = doc.ocr.as_ref().and_then(|reply| reply.take()) {
             doc.cancel.take();
             doc.ocr = None;
-            let text = if doc.can_recognize() {
+            let text = if self.session.admission_owner(&self.store).is_some() {
                 text
             } else {
                 Err(String::new())
@@ -211,6 +195,9 @@ impl Runner {
         }
         if saved.is_some() && doc.prompt.is_none() && doc.ocr.is_none() {
             self.document.take();
+            if let Some(input) = self.session.batch.borrow_mut().as_mut() {
+                input.live_reader = false;
+            }
         }
         match saved {
             Some(Ok(_)) => self.advance(Advance::Captured),
@@ -218,10 +205,6 @@ impl Runner {
             None => {}
         }
     }
-}
-
-fn current_grant() -> Option<UseGrant> {
-    DesktopWorkspace::application().map(|app| app.tasks.recognition_grant().into())
 }
 
 pub(crate) fn capture(
@@ -233,7 +216,7 @@ pub(crate) fn capture(
     prompt: Prompt,
     template: Option<crate::editor::menu::Selection>,
 ) -> bool {
-    let mut image = Document::from_composite(pixels, markup, reader, current_grant());
+    let mut image = Document::from_composite(pixels, markup, reader);
     let accept = prompt.accept();
     image.prompt = Some(Box::new(move |done| prompt.submit(done)));
     open_document(image, name, english, template, accept)
@@ -251,7 +234,7 @@ pub(crate) fn pin(
         return false;
     }
     open_document(
-        Document::from_composite(pixels, markup, reader, current_grant()),
+        Document::from_composite(pixels, markup, reader),
         None,
         english,
         None,
@@ -264,13 +247,11 @@ impl Document {
         pixels: Arc<[u8]>,
         markup: Option<Arc<[u8]>>,
         reader: impl Fn(Vec<u8>, Option<Arc<[u8]>>, vision::Completion) -> vision::Cancel + 'static,
-        recognition: Option<UseGrant>,
     ) -> Self {
         Self {
             scan: Box::new(move |pixels, done| reader(pixels, markup.clone(), done)),
             cancel: None,
             pixels: Some(pixels),
-            recognition,
             ocr: None,
             pending: None,
             saving: None,
@@ -296,14 +277,8 @@ fn open_document(
     let Some(app) = DesktopWorkspace::application() else {
         return false;
     };
-    if !DesktopWorkspace::application().is_some_and(|current| Rc::ptr_eq(&app, &current)) {
-        return false;
-    }
     let (template, arguments) = if let Some(selected) = template {
-        let Some(params) = app.editor().invocation(false, &selected) else {
-            return false;
-        };
-        let Ok(arguments) = params.plan(false, english) else {
+        let Some(arguments) = app.editor().template_arguments(&selected, english) else {
             return false;
         };
         (Some(selected.id), arguments)
@@ -376,7 +351,6 @@ pub(super) mod mock {
                     // A cancelled native request may still deliver a late reply.
                     Box::new(move || drop(reader))
                 },
-                current_grant(),
             );
             if capture {
                 let publisher = self.clone();
@@ -402,12 +376,7 @@ pub(super) mod mock {
         read: vision::Reader,
         system: Arc<dyn System>,
     ) -> Runner {
-        let doc = Document::from_composite(
-            bytes,
-            Some(Arc::from(b"excluded".as_slice())),
-            read,
-            current_grant(),
-        );
+        let doc = Document::from_composite(bytes, Some(Arc::from(b"excluded".as_slice())), read);
         attach(doc, system)
     }
 }

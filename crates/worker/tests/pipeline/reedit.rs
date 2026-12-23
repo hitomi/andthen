@@ -17,15 +17,7 @@ fn open(pipeline: &Rc<Tasks>, input: &Selection) -> media::Edit {
             true
         },
     });
-    let choice = pipeline
-        .menu(input)
-        .into_iter()
-        .find(|choice| choice.offer.id == OperationId::Builtin(Builtin::EditImage))
-        .unwrap();
-    assert_eq!(choice.offer.status, Status::Ready);
-    let watch = pipeline
-        .invoke(Uuid::new_v4(), &choice, Default::default())
-        .unwrap();
+    let watch = invoke(pipeline, input, OperationId::Builtin(Builtin::EditImage));
     assert!(matches!(drive(&watch), State::Running));
     MOUNT.take().unwrap()
 }
@@ -52,19 +44,13 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
             .temporary_image(pixels, Some(markup[..].into()), Origin::Import)
             .unwrap();
         register_crop(pipeline);
-        let image = finish(
-            pipeline,
-            invoke(pipeline, &source, OperationId::Native("safeTop")),
-        );
+        let image = finish(invoke(pipeline, &source, OperationId::Native("safeTop")));
         assert_eq!(image.retention(), Retention::Session);
-        let saved = finish(
+        let saved = finish(invoke(
             pipeline,
-            invoke(
-                pipeline,
-                &image,
-                OperationId::Builtin(Builtin::SaveSelected),
-            ),
-        );
+            &image,
+            OperationId::Builtin(Builtin::SaveSelected),
+        ));
         assert_eq!(reader.search(&Query::default(), 10, 0).unwrap().total, 1);
         reference(&saved)
     };
@@ -128,7 +114,7 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
     tools.command("redo", "", "", 3.);
     assert!(doc.annotated());
     assert!(!doc.snapshot(false, false).unwrap().masks().is_empty());
-    let edited = finish(pipeline, edit.confirm(|_, _| true).unwrap());
+    let edited = finish(edit.confirm(|_, _| true).unwrap());
     assert_ne!(reference(&edited), key);
     assert_eq!(reader.rendered(&image).unwrap().pixels, frame.pixels);
     let final_frame = reader.rendered(&edited).unwrap();
@@ -187,19 +173,16 @@ fn cropped_composite_alone_reopens_in_the_shared_editor_and_only_visible_ocr_rea
             Box::new(|| {})
         },
     });
-    let choice = pipeline
-        .menu(&edited)
-        .into_iter()
-        .find(|c| c.offer.id == OperationId::Builtin(Builtin::RecognizeText))
-        .unwrap();
-    let recognition = pipeline
-        .invoke(Uuid::new_v4(), &choice, Default::default())
-        .unwrap();
+    let recognition = invoke(
+        pipeline,
+        &edited,
+        OperationId::Builtin(Builtin::RecognizeText),
+    );
     assert!(matches!(drive(&recognition), State::Running));
-    let output = finish(pipeline, recognition);
+    let output = finish(recognition);
     let script = register(pipeline, "return 'worker:' + input");
     assert_eq!(
-        text(&finish(pipeline, invoke(pipeline, &output, script))),
+        text(&finish(invoke(pipeline, &output, script))),
         "worker:visible"
     );
 }
@@ -261,13 +244,12 @@ fn crop_by_text_preserves_both_parents_but_independent_crop_only_uses_the_pictur
             .unwrap();
         let reader = pipeline.reader().unwrap();
         let offset = reader
-            .import_utf8(Intent::Confirm, allowed(), || Ok(b"16".to_vec()), allowed)
+            .import_utf8(Intent::Confirm, || Ok(b"16".to_vec()))
             .unwrap();
         let image = reader
-            .begin(Origin::Import, Intent::Confirm, allowed())
+            .begin(Origin::Import, Intent::Confirm)
             .unwrap()
             .image(
-                allowed(),
                 qr::Artwork::encode("base", 256).unwrap().into_png(),
                 Some(MASK.into()),
             )
@@ -340,19 +322,13 @@ fn screenshot_crops_to_gray_runs_worker_and_reedits_only_the_new_code() {
     let mut buf = std::io::Cursor::new(Vec::new());
     colored.write_to(&mut buf, image::ImageFormat::Png).unwrap();
     let source = reader
-        .begin(Origin::Screenshot, Intent::Preview, allowed())
+        .begin(Origin::Screenshot, Intent::Preview)
         .unwrap()
-        .image(allowed(), buf.into_inner().into(), Some(MASK.into()))
+        .image(buf.into_inner().into(), Some(MASK.into()))
         .unwrap();
     register_crop(pipeline);
-    let cropped = finish(
-        pipeline,
-        invoke(pipeline, &source, OperationId::Native("safeTop")),
-    );
-    let gray = finish(
-        pipeline,
-        invoke(pipeline, &cropped, OperationId::Native("grayscale")),
-    );
+    let cropped = finish(invoke(pipeline, &source, OperationId::Native("safeTop")));
+    let gray = finish(invoke(pipeline, &cropped, OperationId::Native("grayscale")));
     let sample = |item: &Selection| {
         image::load_from_memory(&reader.rendered(item).unwrap().pixels)
             .unwrap()
@@ -407,11 +383,11 @@ fn screenshot_crops_to_gray_runs_worker_and_reedits_only_the_new_code() {
     };
     let ocr = command(&gray, Builtin::RecognizeText);
     assert!(matches!(drive(&ocr), State::Running));
-    let recognized = finish(pipeline, ocr);
+    let recognized = finish(ocr);
     let script = register(pipeline, "return 'worker:' + input");
-    let result = finish(pipeline, invoke(pipeline, &recognized, script));
+    let result = finish(invoke(pipeline, &recognized, script));
     assert_eq!(text(&result), "worker:visible");
-    let code = finish(pipeline, command(&result, Builtin::GenerateQr));
+    let code = finish(command(&result, Builtin::GenerateQr));
     let expected = qr::Artwork::encode("worker:visible", 512)
         .unwrap()
         .into_png();
@@ -425,7 +401,7 @@ fn screenshot_crops_to_gray_runs_worker_and_reedits_only_the_new_code() {
     assert!(doc.snapshot(false, false).unwrap().masks().is_empty());
     let tools = markup::PointerLayout::new(doc.clone(), Default::default());
     tools.command("canvas", "padding", "24", 1.);
-    let edited = finish(pipeline, edit.confirm(|_, _| true).unwrap());
+    let edited = finish(edit.confirm(|_, _| true).unwrap());
     assert_eq!(sample(&edited).dimensions(), (560, 560));
     for item in [
         &source,

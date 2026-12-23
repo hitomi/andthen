@@ -18,10 +18,11 @@ use std::{collections::HashMap, sync::Arc};
 
 const PANEL: u8 = 3;
 fn send(panel: u8, op: &str, id: &str, value: &str) {
-    if panel == PANEL && crate::pin::managed::manage(id, op, value) {
-        return;
+    if panel == PANEL {
+        crate::pin::managed::manage(id, op, value);
+    } else {
+        crate::panels::send(panel, op, id, value);
     }
-    crate::panels::send(panel, op, id, value)
 }
 
 fn label(zh: &'static str, en: &'static str) -> &'static str {
@@ -340,7 +341,7 @@ impl PinManager {
                             .text_color(cx.theme().primary)
                             .shadow(style::lift(cx, false))
                     })
-                    .on_click(move |_, _, _| send(PANEL, "mode", &id, value)),
+                    .on_click(move |_, _, _| send(PANEL, "mode", &id, &(mode as u8).to_string())),
             );
         }
         div()

@@ -6,7 +6,7 @@ mod player;
 #[cfg(all(feature = "editor-probe", target_os = "macos"))]
 pub(crate) mod probe;
 mod sampling;
-use super::Snapshot;
+use super::{Kind, Snapshot};
 use crate::{
     overlay,
     platform::pin_panel::{self as os, Panel},
@@ -64,7 +64,7 @@ thread_local! {
     static TICK:Cell<bool>=const{Cell::new(false)};
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Body,
     Tools,
     Close,
@@ -80,16 +80,6 @@ impl Part {
             Self::Close | Self::Colors => 2,
             Self::Menu => 3,
             Self::Lens => 4,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            Self::Body => "pin",
-            Self::Tools => "tools",
-            Self::Close => "close",
-            Self::Menu => "menu",
-            Self::Colors => "colors",
-            Self::Lens => "lens",
         }
     }
 }
@@ -203,11 +193,7 @@ pub(crate) fn install(cx: &mut App) {
         english: crate::english,
         open,
         checkpoint: |owner| {
-            find(owner).is_some_and(|d| {
-                d.decoder
-                    .get()
-                    .is_some_and(|decoder| decoder.invoke("checkpoint", "", "", false))
-            })
+            find(owner).is_some_and(|d| d.decoder.get().is_some_and(|decoder| decoder.checkpoint()))
         },
         refresh: |owner| {
             if let Some(d) = find(owner) {
@@ -355,7 +341,7 @@ pub(crate) fn install(cx: &mut App) {
                                 d.sampling(pins::Sampling::Stop);
                             } else if colors {
                                 if let Some(codec) = d.decoder.get() {
-                                    codec.invoke(&op, &id, &value, true);
+                                    codec.invoke(&op, &id, &value);
                                 }
                             } else {
                                 d.perform(&op, &id, &value);
@@ -501,23 +487,16 @@ pub(crate) fn motion_changed() {
 }
 
 pub(crate) fn manage(owner: &str, op: &str, value: &str) -> bool {
-    let Some((code, v)) = pins::manager(owner, op, value) else {
+    let Some(d) = find(owner) else { return false };
+    if op == "edit" && d.decoder.get().is_none() {
         return false;
-    };
-    if let Some(d) = find(owner) {
-        let command = match code {
-            1 => "pass",
-            2 => "mode",
-            3 => "speed",
-            4 => "edit",
-            5 => "fold",
-            6 => "hide",
-            7 => "close",
-            _ => return true,
-        };
-        self::command(d.main, command, &v.to_string(), "");
     }
-    true
+    post(Event::Command(
+        d.main,
+        op.into(),
+        value.into(),
+        String::new(),
+    ))
 }
 
 pub(crate) fn ready(token: u64, w: &Window) -> bool {
@@ -644,41 +623,20 @@ pub(crate) fn outside(token: u64, target: isize) -> bool {
 pub(super) fn video_plane(token: u64) -> Option<gpui::Entity<crate::platform::video::Plane>> {
     get(token)?.player.get()?.plane()
 }
-pub(super) fn texture(token: u64) -> (u64, u8) {
-    if let Some(d) = get(token)
-        && d.panels
-            .borrow()
-            .get(&token)
-            .is_some_and(|(part, _)| *part == Part::Colors)
-    {
-        return (d.main, 1);
-    }
-    (token, 0)
-}
-pub(super) fn snapshot(token: u64) -> Option<Snapshot> {
+pub(super) fn snapshot(token: u64) -> Option<(Snapshot, u64)> {
     let d = get(token)?;
     let p = pins::view(&d.owner)?;
     let part = d.panels.borrow().get(&token)?.0;
-    let key = DesktopWorkspace::application()?
-        .preferences
-        .get()
-        .map(|profile| {
-            crate::pin_manager::MotionDefaults::from_profile(profile)
-                .title()
-                .to_owned()
-        })
-        .unwrap_or_default();
     let state = d.player.get().map(|p| p.state.get()).unwrap_or_default();
     let mut s = Snapshot {
-        surface: part.name().into(),
+        surface: Some(part),
         kind: if p.video {
-            "video"
+            Kind::Video
         } else if p.image.is_some() {
-            "image"
+            Kind::Image
         } else {
-            "text"
-        }
-        .into(),
+            Kind::Text
+        },
         title: if p.video {
             pins::title(&d.owner).unwrap_or_default()
         } else {
@@ -703,8 +661,7 @@ pub(super) fn snapshot(token: u64) -> Option<Snapshot> {
         folded: p.folded,
         turning: p.turning,
         reoriented: p.reoriented,
-        can_convert: true,
-        pause_key: key,
+        pause_key: crate::pin_manager::MotionDefaults::key_title(p.pause),
         pass: p.pass,
         opacity: p.opacity as f32,
         font: p.font as f32,
@@ -716,7 +673,7 @@ pub(super) fn snapshot(token: u64) -> Option<Snapshot> {
     if let Some(decoder) = d.decoder.get() {
         decoder.project(part, &mut s);
     }
-    Some(s)
+    Some((s, d.main))
 }
 
 impl Display {
@@ -821,7 +778,7 @@ impl Display {
     fn open_menu(&self, anchor: MenuAnchor) {
         self.menu.set(Some(anchor));
         if let Some(c) = self.decoder.get() {
-            c.invoke("profiles", "", "", false);
+            c.profiles();
         }
     }
 
@@ -1011,14 +968,14 @@ impl Display {
         };
         let editing = codec.state.borrow().editing;
         let change = pins::sampling(&self.owner, request, self.held.get(), editing, || {
-            codec.invoke("canSample", "", "", false)
+            codec.checkpoint()
         });
         if let Some(previous) = change.stop.and_then(|owner| find(&owner))
             && let Some(old) = previous.decoder.get()
         {
-            old.invoke("endSample", "", "", false);
+            old.invoke("endSample", "", "");
         }
-        let refused = change.start && !codec.invoke("beginSample", "", "", false);
+        let refused = change.start && !codec.invoke("beginSample", "", "");
         if refused {
             pins::sampling(&self.owner, pins::Sampling::Stop, false, false, || false);
         }
@@ -1065,25 +1022,14 @@ impl Display {
                 self.menu.set(None);
                 // Flush active edits before borrowing any bytes. A composition or an
                 // unfinished stroke must not fall back to a previous unmasked frame.
-                if !device.invoke("checkpoint", "", "", false) {
+                if !device.checkpoint() {
                     Self::unfinished_annotation();
-                } else if !pins::original(&self.owner).is_some_and(|image| {
-                    if op == "export" {
-                        return device.export(&image);
-                    }
-                    if op == "copy" {
-                        return device.copy(&image);
-                    }
-                    if matches!(op, "ocr" | "qr") {
-                        return crate::recognition::pin(&self.owner, image, op == "qr");
-                    }
-                    if op == "ai" {
-                        return image.ask(crate::platform::read_image);
-                    }
-                    if op == "duplicate" {
-                        return image.duplicate(&self.owner);
-                    }
-                    image.save_copy(
+                } else if !pins::original(&self.owner).is_some_and(|image| match op {
+                    "copy" | "export" => device.output(&image, op == "copy"),
+                    "ocr" | "qr" => crate::recognition::pin(&self.owner, image, op == "qr"),
+                    "ai" => image.ask(crate::platform::read_image),
+                    "duplicate" => image.duplicate(&self.owner),
+                    "save" => image.save_copy(
                         crate::platform::measure,
                         crate::platform::recognize_image,
                         || {
@@ -1092,7 +1038,8 @@ impl Display {
                                 "Saved as a new screenshot",
                             )));
                         },
-                    )
+                    ),
+                    _ => unreachable!(),
                 }) {
                     post(Event::Feedback(super::label(
                         "无法完成贴图操作。",
@@ -1132,7 +1079,7 @@ impl Display {
             }
             "hover" => {
                 if let Some(c) = decoder {
-                    c.invoke(op, id, value, false);
+                    c.invoke(op, id, value);
                 }
                 if id != "1" || self.tools.get() || v.folded {
                     return;
@@ -1241,7 +1188,7 @@ impl Display {
                     self.menu.set(None);
                 }
                 if let Some(c) = decoder {
-                    c.invoke(op, id, value, false);
+                    c.invoke(op, id, value);
                 }
                 if matches!(
                     op,

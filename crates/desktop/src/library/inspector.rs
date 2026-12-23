@@ -12,9 +12,10 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use andthen_application::{
-    input::output::Write, inspector::Event, pages::delivery::ActiveSource,
+    input::output::Write, inspector::Event, library::Work, pages::delivery::ActiveSource,
     workspace::DesktopWorkspace,
 };
+use andthen_core::browse::drafts::InspectorField;
 use std::sync::Arc;
 
 fn timestamp(unix: f64) -> String {
@@ -30,7 +31,6 @@ fn timestamp(unix: f64) -> String {
 impl InspectorSnapshot {
     fn controls(&mut self, controls: andthen_application::inspector::Controls) {
         self.events = controls.events;
-        self.revision = controls.revision;
         self.loading = controls.loading;
         self.requested = controls.requested;
         self.more = controls.more;
@@ -103,7 +103,6 @@ pub(super) struct InspectorSnapshot {
     failure: String,
     ocr: SharedString,
     input: Option<ActiveSource>,
-    revision: String,
     selected: String,
     manual: bool,
     filtered: bool,
@@ -141,24 +140,16 @@ impl Inspector {
         crate::lifecycle::watch_library_input(&tags, InputState::is_composing, cx);
         cx.subscribe_in(&tags, w, |s, field, event: &InputEvent, _, cx| {
             let f = field.read(cx);
-            if matches!(event, InputEvent::Change)
-                && s.data.editable
-                && !f.is_composing()
-                && let Some(change) = s.tag_buffer.change(f.value())
-            {
-                send("inspector.tags", &s.data.id, &change);
+            if matches!(event, InputEvent::Change) && s.data.editable && !f.is_composing() {
+                s.edit(InspectorField::Tags, f.value());
             }
         })
         .detach();
         crate::lifecycle::watch_library_input(&comment, TextareaState::is_composing, cx);
         cx.subscribe_in(&comment, w, |s, field, event: &InputEvent, _, cx| {
             let f = field.read(cx);
-            if matches!(event, InputEvent::Change)
-                && s.data.editable
-                && !f.is_composing()
-                && let Some(change) = s.comment_buffer.change(f.value())
-            {
-                send("inspector.comment", &s.data.id, &change);
+            if matches!(event, InputEvent::Change) && s.data.editable && !f.is_composing() {
+                s.edit(InspectorField::Comment, f.value());
             }
         })
         .detach();
@@ -172,6 +163,21 @@ impl Inspector {
             comment,
             ocr: cx.new(|cx| TextareaState::new(w, cx).rows(7).soft_wrap(true)),
             source_url: cx.new(|cx| InputState::new(w, cx)),
+        }
+    }
+
+    fn edit(&mut self, field: InspectorField, value: SharedString) {
+        let buffer = match field {
+            InspectorField::Tags => &mut self.tag_buffer,
+            InspectorField::Comment => &mut self.comment_buffer,
+        };
+        if let Some((base, text)) = buffer.change(value) {
+            super::routes::schedule(Work::EditInspector {
+                id: self.data.id.clone(),
+                field,
+                base: base.into(),
+                text: text.into(),
+            });
         }
     }
 
@@ -453,13 +459,7 @@ impl Inspector {
             let Ok(input) = result else {
                 return super::routes::notice(stale, false, cx);
             };
-            let grant = input
-                .single()
-                .and_then(|item| item.recognition_grant())
-                .cloned();
-            let current = move || {
-                owner.current() && source.is_current() && grant.as_ref().is_some_and(|g| g.valid())
-            };
+            let current = move || owner.current() && source.is_current();
             if !current() || !cx.update(|cx| unchanged(cx)) {
                 return super::routes::notice(stale, false, cx);
             }

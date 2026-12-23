@@ -362,9 +362,7 @@ impl Library {
                 filter,
             }));
             self.set_preview_id(receipt.preview);
-            if page.reset {
-                self.details.take();
-            }
+            self.details.take();
         }
         Some(receipt)
     }

@@ -1,9 +1,7 @@
 //! The operation menu and the assistant use the same parameter controls.
 use super::*;
-use crate::assistant::{
-    Choice as OptionItem, Field,
-    definitions::{self, ArgumentHost},
-};
+use crate::assistant::definitions::{self, ArgumentHost};
+use andthen_application::editor::Field;
 use andthen_core::{ActionParameter, ParameterKind};
 use gpui_component::{
     Disableable, Sizable,
@@ -50,7 +48,7 @@ impl Form {
             crate::lifecycle::watch_library_input(input, InputState::is_composing, cx);
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
-        if let Some(input) = fields.iter().find_map(|f| inputs.get(&f.id)) {
+        if let Some(input) = fields.iter().find_map(|f| inputs.get(&f.key)) {
             window.focus(&input.focus_handle(cx), cx);
         }
         Self {
@@ -64,11 +62,7 @@ impl Form {
 }
 
 fn field(parameter: &ActionParameter) -> Field {
-    let item = |id: &str, name: &str| OptionItem {
-        id: id.into(),
-        label: name.into(),
-        enabled: true,
-    };
+    let item = |id: &str, name: &str| (id.to_owned(), name.to_owned());
     let options = match parameter.kind {
         ParameterKind::Text => vec![],
         ParameterKind::Toggle => vec![
@@ -78,7 +72,7 @@ fn field(parameter: &ActionParameter) -> Field {
         ParameterKind::Choice => parameter.options.iter().map(|key| item(key, key)).collect(),
     };
     Field {
-        id: parameter.key.clone(),
+        key: parameter.key.clone(),
         label: parameter.label.clone(),
         value: parameter.default_value.clone(),
         options,

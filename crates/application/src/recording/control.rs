@@ -1,7 +1,7 @@
 //! The application owns the active take. A stream callback borrows only its
 //! original take, even if a replacement has already begun. Never hold the
 //! session lock while calling into a window, an observer or a media backend.
-use super::{Admission, Phase, Session, Settlement, driver::Foreground, panel::Panel};
+use super::{Phase, Session, driver::Foreground, panel::Panel};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -66,29 +66,21 @@ impl Display {
 }
 impl Session {
     fn shortcuts(&self) -> bool {
-        !self.retired
-            && matches!(
-                self.status().admission,
-                Admission::FocusChooser | Admission::Recording
-            )
+        self.phase.preparing() || matches!(self.phase, Phase::Ready | Phase::Recording)
     }
     fn display(&self) -> Display {
-        if self.retired {
-            return Display::Idle;
-        }
-        match self.status().admission {
-            Admission::FocusChooser | Admission::Preparing => Display::Preview,
-            Admission::Recording if self.phase == Phase::Preparing => Display::Preparing,
-            Admission::Recording => Display::Recording {
+        match self.phase {
+            Phase::Retired => Display::Idle,
+            Phase::Preview | Phase::Direct | Phase::Ready => Display::Preview,
+            Phase::Recording => Display::Recording {
                 seconds: self.last_second.max(0),
                 system: self.target.options.system,
                 mic: self.target.options.microphone,
             },
-            Admission::Saving if matches!(self.receipt.stage, Settlement::Register) => {
-                Display::Adding
-            }
-            Admission::Saving if self.phase == Phase::Checking => Display::Checking,
-            Admission::Saving => Display::Saving,
+            Phase::StopPending | Phase::Stopping => Display::Saving,
+            Phase::Registering { .. } => Display::Adding,
+            Phase::Reviewing | Phase::Delivered => Display::Checking,
+            _ => Display::Preparing,
         }
     }
 }
@@ -169,7 +161,10 @@ impl Recorder {
 
     pub fn acquire(&self, preview: bool) -> Option<Lease> {
         let mut current = self.active.borrow_mut();
-        if current.as_ref().is_some_and(|s| !s.lock().unwrap().retired) {
+        if current
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap().phase != Phase::Retired)
+        {
             return None;
         }
         let state = Arc::new(Mutex::new(Session::new(preview)));
@@ -229,31 +224,27 @@ impl Active {
     /// The same confirmed plan drives native stream creation and final review.
     pub fn target(&self) -> Option<super::Plan> {
         let state = self.0.lock().ok()?;
-        (!state.retired && state.stage == super::Stage::Capturing).then_some(state.target)
+        state.phase.capturing().then_some(state.target)
     }
-    pub fn event(&self, event: super::Event) -> super::Action {
-        self.update(|s| {
-            s.dispatch(super::Input {
-                event,
-                writer: false,
-                needs_pins: false,
-                seconds: 0.,
-            })
-            .action
-        })
+    pub fn preview_ready(&self) -> bool {
+        self.update(Session::preview_ready)
+    }
+    pub fn preview_pending(&self) -> bool {
+        self.0.lock().unwrap().phase == Phase::Preview
+    }
+    pub(super) fn retire(&self) {
+        self.update(|s| s.phase = Phase::Retired);
     }
 
     pub(super) fn registering(&self, path: &str) -> Option<std::sync::MutexGuard<'_, Session>> {
         let session = self.0.lock().ok()?;
-        (!session.retired
-            && matches!(session.receipt.stage, Settlement::Register)
-            && session.report.path == path)
+        (matches!(session.phase, Phase::Registering { .. }) && session.report.path == path)
             .then_some(session)
     }
-    pub fn begin(&self, target: super::Plan) -> super::Action {
+    pub fn begin(&self, target: super::Plan) -> bool {
         self.update(|s| {
             let result = s.begin(target);
-            if result == super::Action::Capture {
+            if result {
                 self.2.lock().unwrap().warning = None;
             }
             result
@@ -271,9 +262,7 @@ impl Active {
         let mut delivered = false;
         let work = self.update(|s| {
             let work = s.run(signal, data);
-            if (!s.retired || work.job == super::run::Job::Cancelled)
-                && let Some(note) = s.report.receive(signal, &work, detail, audio, review, en)
-            {
+            if let Some(note) = s.report.receive(&work, detail, audio, review, en) {
                 let mut reports = self.2.lock().unwrap();
                 if let super::report::Notice::Warning(issue) = &note {
                     reports.warning = Some(issue.clone());
@@ -304,7 +293,7 @@ impl Active {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.1 {
-            self.update(|s| s.retired = true);
+            self.retire();
         }
     }
 }
@@ -312,7 +301,7 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{Action, Event, Input};
+    use crate::recording::run::{Evidence, Job, Outcome, Signal};
     #[test]
     fn workspace_owns_the_session_across_device_and_view_teardown() {
         let recorder = Recorder::default();
@@ -336,34 +325,61 @@ mod tests {
         let app = Recorder::default();
         let old = app.acquire(false).unwrap();
         assert!(app.acquire(true).is_none());
-        assert_eq!(old.update(|s| s.begin(Default::default())), Action::Capture);
+        assert!(old.begin(Default::default()));
         let button = app.stop_target().unwrap();
         assert!(app.accepts_stop(&button));
-        let send = |s: &mut Session, event| {
-            s.dispatch(Input {
-                event,
-                writer: false,
-                needs_pins: false,
-                seconds: 0.,
-            })
-        };
-        old.update(|s| send(s, Event::Retire));
+        old.retire();
         let next = app.acquire(false).unwrap();
-        next.update(|s| s.begin(Default::default()));
+        assert!(next.begin(Default::default()));
         assert!(!app.accepts_stop(&button));
-        assert!(old.update(|s| send(s, Event::Started)).stop_stream);
+        assert!(
+            old.run(Signal::Started, Default::default(), "", "", 0, false)
+                .stop
+        );
         drop(old);
         assert_eq!(app.display(), Display::Preparing);
-        for event in [
-            Event::DirectoryReady,
-            Event::ControlsReady,
-            Event::StreamReady,
-            Event::Started,
+        for signal in [
+            Signal::Launch,
+            Signal::Directory,
+            Signal::Controls,
+            Signal::Constructed,
+            Signal::Started,
         ] {
-            next.update(|s| send(s, event));
+            next.run(signal, Default::default(), "", "", 0, false);
         }
         assert_eq!(app.display().title(false), "00:00 · 静音");
         drop(next);
         assert_eq!(app.display(), Display::Idle);
+    }
+
+    #[test]
+    fn late_callbacks_cannot_replace_the_failure_or_verified_audio_warning() {
+        let recorder = Recorder::default();
+        let take = recorder.acquire(false).unwrap();
+        assert!(take.begin(Default::default()));
+        let run = |signal, detail: &str, audio: &str| {
+            let facts = Evidence {
+                writer: true,
+                sound: !audio.is_empty(),
+                ..Default::default()
+            };
+            take.run(signal, facts, detail, audio, 0, true).job
+        };
+        run(Signal::Launch, "take.mp4", "");
+        run(Signal::Directory, "", "");
+        run(Signal::Controls, "", "");
+        run(Signal::Constructed, "", "");
+        assert_eq!(run(Signal::SetupFailed, "interrupted", ""), Job::Review);
+        assert_eq!(run(Signal::Playable, "", "missing audio"), Job::Register);
+        assert_eq!(run(Signal::Unverified, "", ""), Job::Idle);
+        assert_eq!(run(Signal::SetupFailed, "late", ""), Job::Idle);
+        assert_eq!(
+            run(Signal::Registered, "", ""),
+            Job::Deliver(Outcome::Partial)
+        );
+        assert_eq!(
+            recorder.warning().unwrap().detail,
+            "interrupted missing audio\ntake.mp4"
+        );
     }
 }

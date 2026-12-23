@@ -1,6 +1,5 @@
 //! One library sheet owns a single frozen operation. Native tasks return
 //! receipts to that sheet, never to whichever list is currently visible.
-//! Result dictionaries are only serialized on publish, not for every write.
 mod delivery;
 mod export;
 pub(crate) use export::Exporter;
@@ -9,7 +8,6 @@ mod selection;
 pub use selection::Record;
 
 use andthen_core::browse::batch::{Command, Frozen, Reply, Session, allows_close};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -62,16 +60,15 @@ impl BatchSession {
     }
 }
 
-pub(super) struct Sheet {
+struct Sheet {
     selection: Option<selection::Selection>,
     page: Option<Page>,
     core: Session,
-    dirty: bool,
     status: Status,
-    notice_ticket: Option<u64>,
+    follow_ticket: Option<u64>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct Status {
     busy: bool,
     more: bool,
@@ -82,8 +79,7 @@ struct Status {
     notice: Notice,
 }
 
-#[derive(Default, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Default)]
 enum Notice {
     #[default]
     None,
@@ -102,43 +98,17 @@ enum Notice {
     },
 }
 
-#[derive(Deserialize)]
-#[cfg(test)]
-struct Open {
-    source: Frozen,
-}
-#[cfg(test)]
-#[derive(Deserialize)]
-struct Sync {
-    removal: Option<Removal>,
-}
-#[derive(Deserialize)]
 struct Removal {
     id: Uuid,
-    #[serde(default)]
     clear: bool,
-    #[serde(default)]
     total: usize,
 }
-#[derive(Deserialize)]
+#[derive(Default)]
 struct Event {
     command: Command,
     message: Option<String>,
     issues: Option<HashMap<String, String>>,
     checked: Option<Vec<Uuid>>,
-}
-
-#[cfg(test)]
-#[derive(Serialize)]
-struct Snapshot<'a> {
-    mode: &'a str,
-    status: &'a Status,
-    page: Option<Reply>,
-}
-
-#[cfg(test)]
-fn encode<T: Serialize>(t: T) -> Option<Vec<u8>> {
-    serde_json::to_vec(&t).ok()
 }
 
 impl Sheet {
@@ -147,9 +117,8 @@ impl Sheet {
             core,
             selection: None,
             page: None,
-            dirty: true,
             status: Status::default(),
-            notice_ticket: None,
+            follow_ticket: None,
         }
     }
 
@@ -157,8 +126,7 @@ impl Sheet {
         let op = match self.core.mode() {
             "delete" | "clear" => "batch.more",
             "export" | "ai" => "batch.inspect",
-            "merge" => return Some(Reply::new("menu")),
-            "tag" => return Some(Reply::new("idle")),
+            "merge" | "tag" => return Some(Reply::new("idle")),
             _ => return None,
         };
         let command = Command {
@@ -172,7 +140,6 @@ impl Sheet {
     }
 
     fn track(&mut self, reply: &Reply) {
-        self.dirty = true;
         self.page = (reply.action == "page").then(|| Page {
             id: self.core.id(),
             ticket: reply.ticket,
@@ -182,8 +149,7 @@ impl Sheet {
         self.status.busy = reply.busy;
         self.status.more = reply.more;
         self.status.revision.clone_from(&reply.revision);
-        self.notice_ticket = matches!(reply.action, "copy" | "directory" | "follow" | "deliver")
-            .then_some(reply.ticket);
+        self.follow_ticket = (reply.action == "follow").then_some(reply.ticket);
     }
 
     fn apply(&mut self, event: Event) -> Option<Reply> {
@@ -194,15 +160,6 @@ impl Sheet {
             checked,
             ..
         } = event;
-        if command.op == "notice" {
-            if command.id != self.core.id() || self.notice_ticket != Some(command.ticket) {
-                return None;
-            }
-            self.status.notice = Notice::Message { text: message? };
-            self.notice_ticket = None;
-            self.dirty = true;
-            return Some(Reply::new("idle"));
-        }
         if command.op == "inspect" {
             command.ok = if let Some(ids) = checked {
                 if !self.core.inspecting(&ids) {
@@ -260,16 +217,15 @@ impl Sheet {
 
 /// A pending picker, write or inspection receipt may never be retired by a
 /// pending deletion. The next refresh reconciles once that operation finishes.
-fn sync_review(sheet: &mut Option<Sheet>, removal: Option<Removal>) -> Option<Option<Reply>> {
+fn sync_review(sheet: &mut Option<Sheet>, removal: Option<Removal>) -> Option<()> {
     if let Some(r) = removal {
         if sheet
             .as_ref()
             .is_none_or(|s| s.core.id() != r.id && allows_close(s.core.mode(), s.status.busy))
         {
             let mut next = Sheet::new(Session::removal(r.id, r.clear, r.total)?);
-            let page = next.begin()?;
+            next.begin()?;
             *sheet = Some(next);
-            return Some(Some(page));
         }
     } else if sheet
         .as_ref()
@@ -277,7 +233,7 @@ fn sync_review(sheet: &mut Option<Sheet>, removal: Option<Removal>) -> Option<Op
     {
         *sheet = None;
     }
-    Some(None)
+    Some(())
 }
 
 impl BatchSession {
@@ -308,168 +264,163 @@ fn apply_review(sheet: &mut Option<Sheet>, event: Event) -> Option<Reply> {
 }
 
 #[cfg(test)]
-pub(super) fn step(sheet: &mut Option<Sheet>, op: &str, bytes: &[u8]) -> Option<Vec<u8>> {
-    match op {
-        #[cfg(test)]
-        "batch.open" => {
-            if sheet.as_ref().is_some_and(|s| s.status.busy) {
-                return None;
-            }
-            let open: Open = serde_json::from_slice(bytes).ok()?;
-            let mut next = Sheet::new(Session::new(open.source)?);
-            if matches!(next.core.mode(), "clear" | "delete") {
-                return None;
-            }
-            let start = next.begin()?;
-            *sheet = Some(next);
-            encode(start)
-        }
-        #[cfg(test)]
-        "batch.sync" => {
-            let Sync { removal } = serde_json::from_slice(bytes).ok()?;
-            let page = sync_review(sheet, removal)?;
-            let Some(active) = sheet.as_mut() else {
-                return encode(Snapshot {
-                    mode: "",
-                    status: &Status::default(),
-                    page: None,
-                });
-            };
-            if !active.dirty {
-                return None;
-            }
-            active.dirty = false;
-            encode(Snapshot {
-                mode: active.core.mode(),
-                status: &active.status,
-                page,
-            })
-        }
-        "batch.step" => {
-            let event: Event = serde_json::from_slice(bytes).ok()?;
-            if event.command.op == "page"
-                && crate::workspace::DesktopWorkspace::application().is_some()
-            {
-                return None;
-            }
-            encode(apply_review(sheet, event)?)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use crate::LibraryPanels;
-    use serde_json::{Value, json};
-    const ID: &str = "CC000000-0000-0000-0000-000000000001";
+    use super::*;
+    use andthen_core::browse::batch::{Row, Submission};
+    const ID: Uuid = Uuid::from_u128(1);
     const A: &str = "AA000000-0000-0000-0000-000000000002";
     const B: &str = "BB000000-0000-0000-0000-000000000003";
 
-    fn run(state: &mut LibraryPanels, req: Value) -> Option<Value> {
-        serde_json::from_slice(&state.step(&serde_json::to_vec(&req).unwrap())?).ok()
+    fn opened(mode: &str) -> (Sheet, Reply) {
+        let rows = [(A, "甲"), (B, "乙")]
+            .into_iter()
+            .map(|(id, text)| Row {
+                id: id.parse().unwrap(),
+                text: text.into(),
+                invalid: false,
+            })
+            .collect();
+        let core = Session::new(Frozen {
+            id: ID,
+            mode: mode.into(),
+            rows,
+            total: 2,
+        })
+        .unwrap();
+        let mut sheet = Sheet::new(core);
+        let reply = sheet.begin().unwrap();
+        (sheet, reply)
     }
-    fn open(mode: &str) -> Value {
-        json!({"op":"batch.open","source":{"id":ID,"mode":mode,"total":2,"rows":[
-            {"id":A,"text":"甲","invalid":false,"source":"one"},
-            {"id":B,"text":"乙","invalid":false,"source":"two"}
-        ]}})
+    fn command(op: &str) -> Event {
+        let submission = Submission {
+            ids: vec![B.parse().unwrap(), A.parse().unwrap()],
+            separator: "\n".into(),
+            revision: "1".into(),
+            tags: vec!["设计".into()],
+            command: Some("0:2".into()),
+            ..Default::default()
+        };
+        Event {
+            command: Command {
+                id: ID,
+                op: op.into(),
+                submission: Some(submission),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
-    fn command(op: &str) -> Value {
-        let payload = json!({"ids":[B,A],"revision":"1","separator":"\n","tags":["设计"]});
-        json!({"op":"batch.step","command":{"id":ID,"op":op,"value":payload.to_string()}})
-    }
-    fn sync() -> Value {
-        json!({"op":"batch.sync"})
+    fn inspection(ticket: u64, checked: &[&str]) -> Event {
+        Event {
+            command: Command {
+                id: ID,
+                op: "inspect".into(),
+                ticket,
+                ..Default::default()
+            },
+            issues: Some(Default::default()),
+            checked: Some(checked.iter().map(|id| id.parse().unwrap()).collect()),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn tag_retry_publishes_only_accepted_receipts_by_record_id() {
-        let mut s = LibraryPanels::default();
-        assert_eq!(run(&mut s, open("tag")).unwrap()["action"], "idle");
-        let first = run(&mut s, command("batch.tag")).unwrap();
-        assert_eq!(first["index"], 1);
-        let ticket = &first["ticket"];
-        assert!(run(&mut s, open("ai")).is_none());
-        assert_eq!(
-            run(&mut s, sync()).unwrap()["status"]["notice"]["position"],
-            1
-        );
-        assert!(run(&mut s, sync()).is_none());
-        let result = |id, ok, message: &str| {
-            json!({"op":"batch.step","message":message,
-            "command":{"op":"write","ticket":ticket,"row":id,"id":ID,"ok":ok}})
+        let (mut sheet, start) = opened("tag");
+        assert_eq!(start.action, "idle");
+        let first = sheet.apply(command("batch.tag")).unwrap();
+        assert_eq!(first.index, 1);
+        assert!(!allows_close(sheet.core.mode(), sheet.status.busy));
+        assert!(matches!(
+            sheet.status.notice,
+            Notice::Write { position: 1, .. }
+        ));
+        let result = |ticket, id: &str, ok, message: &str| Event {
+            command: Command {
+                id: ID,
+                op: "write".into(),
+                ticket,
+                row: Some(id.parse().unwrap()),
+                ok,
+                ..Default::default()
+            },
+            message: Some(message.into()),
+            ..Default::default()
         };
-        assert!(run(&mut s, result(A, true, "wrong")).is_none());
-        run(&mut s, result(B, true, "已完成")).unwrap();
-        run(&mut s, result(A, false, "离线")).unwrap();
-        let view = run(&mut s, sync()).unwrap();
-        assert_eq!(view["status"]["complete"][B], "已完成");
-        assert_eq!(view["status"]["errors"][A], "离线");
-        assert_eq!(view["status"]["notice"]["failed"], 1);
-        let retry = run(&mut s, command("batch.tag")).unwrap();
-        assert_eq!(retry["count"], 1);
-        let mut ok = result(A, true, "已完成");
-        assert!(run(&mut s, ok.clone()).is_none());
-        ok["command"]["ticket"] = retry["ticket"].clone();
-        run(&mut s, ok).unwrap();
-        let view = run(&mut s, sync()).unwrap();
-        assert_eq!(view["status"]["errors"], json!({}));
-        assert_eq!(view["status"]["notice"]["done"], 2);
+        assert!(
+            sheet
+                .apply(result(first.ticket, A, true, "wrong"))
+                .is_none()
+        );
+        sheet
+            .apply(result(first.ticket, B, true, "已完成"))
+            .unwrap();
+        sheet.apply(result(first.ticket, A, false, "离线")).unwrap();
+        assert_eq!(sheet.status.complete[B], "已完成");
+        assert_eq!(sheet.status.errors[A], "离线");
+        assert!(matches!(
+            sheet.status.notice,
+            Notice::Summary { failed: 1, .. }
+        ));
+        let retry = sheet.apply(command("batch.tag")).unwrap();
+        assert_eq!(retry.count, 1);
+        assert!(
+            sheet
+                .apply(result(first.ticket, A, true, "已完成"))
+                .is_none()
+        );
+        sheet
+            .apply(result(retry.ticket, A, true, "已完成"))
+            .unwrap();
+        assert!(sheet.status.errors.is_empty());
+        assert!(matches!(
+            sheet.status.notice,
+            Notice::Summary { done: 2, .. }
+        ));
     }
 
     #[test]
     fn only_the_complete_current_inspection_can_deliver_the_frozen_order() {
-        let mut state = LibraryPanels::default();
-        let open = run(&mut state, open("ai")).unwrap();
-        let receipt = |ticket: &Value, checked: Value| {
-            json!({
-                "op":"batch.step","issues":{},"checked":checked,
-                "command":{"op":"inspect","ticket":ticket,"id":ID}
-            })
-        };
-        run(&mut state, receipt(&open["ticket"], json!([A, B]))).unwrap();
-        let plan = run(&mut state, command("batch.ai")).unwrap();
-        assert!(run(&mut state, receipt(&open["ticket"], json!([B, A]))).is_none());
-        assert!(run(&mut state, receipt(&plan["ticket"], json!([A, B]))).is_none());
-        assert!(run(&mut state, receipt(&plan["ticket"], json!([B]))).is_none());
-        let accepted = receipt(&plan["ticket"], json!([B, A]));
-        let output = run(&mut state, accepted.clone()).unwrap();
-        assert_eq!(output["action"], "deliver");
-        assert_eq!(output["ordered"], json!([1, 0]));
-        assert_eq!(output["sources"], json!(["two", "one"]));
-        assert!(run(&mut state, accepted).is_none());
+        let (mut sheet, start) = opened("ai");
+        sheet.apply(inspection(start.ticket, &[A, B])).unwrap();
+        let plan = sheet.apply(command("batch.ai")).unwrap();
+        assert!(sheet.apply(inspection(start.ticket, &[B, A])).is_none());
+        assert!(sheet.apply(inspection(plan.ticket, &[A, B])).is_none());
+        assert!(sheet.apply(inspection(plan.ticket, &[B])).is_none());
+        let output = sheet.apply(inspection(plan.ticket, &[B, A])).unwrap();
+        assert_eq!(output.action, "deliver");
+        assert_eq!(output.ordered, [1, 0]);
+        assert!(sheet.apply(inspection(plan.ticket, &[B, A])).is_none());
     }
 
     #[test]
     fn inspection_defers_removal_and_cancel_discards_a_late_page() {
-        let mut s = LibraryPanels::default();
-        let inspect = run(&mut s, open("export")).unwrap();
-        assert_eq!(inspect["action"], "inspect");
-        let clear = json!({"op":"batch.sync","removal":{"id":A,"clear":true,"total":63}});
-        assert_eq!(run(&mut s, clear.clone()).unwrap()["mode"], "export");
-        run(
-            &mut s,
-            json!({"op":"batch.step","issues":{},"checked":[A,B],"command":{"id":ID,
-            "op":"inspect","ticket":inspect["ticket"]}}),
-        )
-        .unwrap();
-        let next = run(&mut s, clear).unwrap();
-        assert_eq!(next["mode"], "clear");
-        assert_eq!(next["page"]["end"], 60);
-        run(
-            &mut s,
-            json!({"op":"batch.step","command":{"id":A,"op":"batch.cancel"}}),
-        )
-        .unwrap();
-        assert!(
-            run(
-                &mut s,
-                json!({"op":"batch.step","command":{"id":A,"op":"page","ok":true,
-            "ticket":next["page"]["ticket"]}})
+        let (sheet, start) = opened("export");
+        assert_eq!(start.action, "inspect");
+        let batch = BatchSession(std::cell::RefCell::new(Some(sheet)));
+        let clear = || {
+            sync_review(
+                &mut batch.0.borrow_mut(),
+                Some(Removal {
+                    id: A.parse().unwrap(),
+                    clear: true,
+                    total: 63,
+                }),
             )
-            .is_none()
-        );
+            .unwrap()
+        };
+        clear();
+        {
+            let mut state = batch.0.borrow_mut();
+            let sheet = state.as_mut().unwrap();
+            assert_eq!(sheet.core.mode(), "export");
+            sheet.apply(inspection(start.ticket, &[A, B])).unwrap();
+        }
+        clear();
+        let page = batch.status(A).unwrap().2.unwrap();
+        assert_eq!(page.end, 60);
+        batch.perform("batch.cancel", A, String::new()).unwrap();
+        assert_eq!(batch.finish_page(page, true), None);
     }
 
     #[test]
@@ -499,57 +450,39 @@ mod tests {
         action("batch.more").unwrap();
         let retry = batch.status(B).unwrap().2.unwrap();
         assert_eq!(batch.finish_page(retry, true), Some(false));
-        action("batch.delete").unwrap();
+        assert!(batch.perform("batch.delete", A, String::new()).is_none());
+        assert!(action("batch.delete").unwrap().review.is_some());
         assert!(batch.status(B).is_none());
     }
 
     #[test]
-    fn replacing_a_pending_removal_never_reuses_its_page_or_delete_target() {
-        let mut s = LibraryPanels::default();
-        let removal =
-            |id: &str| json!({"op":"batch.sync","removal":{"id":id,"clear":false,"total":1}});
-        let old = run(&mut s, removal(A)).unwrap();
-        let new = run(&mut s, removal(B)).unwrap();
-        let receipt = |id: &str, ticket: &Value| {
-            json!({"op":"batch.step","command":{
-            "id":id,"op":"page","ticket":ticket,"ok":true}})
-        };
-        assert!(run(&mut s, receipt(A, &old["page"]["ticket"])).is_none());
-        run(&mut s, receipt(B, &new["page"]["ticket"])).unwrap();
-        assert!(
-            run(
-                &mut s,
-                json!({"op":"batch.step","command":{"id":A,"op":"batch.delete"}})
-            )
-            .is_none()
+    fn merge_is_bound_to_the_ordered_preview_and_reentrant_follow_ticket() {
+        let (mut sheet, start) = opened("merge");
+        assert_eq!(start.action, "idle");
+        let follow = sheet.apply(command("batch.follow")).unwrap();
+        assert_eq!(sheet.follow_ticket, Some(follow.ticket));
+        let copy = sheet.apply(command("batch.copy")).unwrap();
+        assert_eq!(
+            sheet.core.merged_text(&copy.revision).as_deref(),
+            Some("乙\n甲")
         );
-        let delete = run(
-            &mut s,
-            json!({"op":"batch.step","command":{"id":B,"op":"batch.delete"}}),
-        )
-        .unwrap();
-        assert_eq!(delete["action"], "delete");
-    }
-
-    #[test]
-    fn merge_feedback_is_scoped_to_the_ordered_preview_and_single_use() {
-        let mut s = LibraryPanels::default();
-        assert_eq!(run(&mut s, open("merge")).unwrap()["action"], "menu");
-        let copy = run(&mut s, command("batch.copy")).unwrap();
-        assert_eq!(copy["text"], "乙\n甲");
-        assert_eq!(copy["sources"], json!(["two", "one"]));
-        let feedback = json!({"op":"batch.step","message":"Copied","command":{"id":ID,
-            "ticket":copy["ticket"],"op":"notice"}});
-        run(&mut s, feedback.clone()).unwrap();
-        assert!(run(&mut s, feedback).is_none());
-        let save = run(&mut s, command("batch.note")).unwrap();
-        run(
-            &mut s,
-            json!({"op":"batch.step","command":{"id":ID,"op":"save","ok":true,
-            "ticket":save["ticket"]}}),
-        )
-        .unwrap();
-        assert_eq!(run(&mut s, sync()).unwrap()["status"]["saved"], "1");
-        assert!(run(&mut s, command("batch.note")).is_none());
+        assert_eq!(copy.ordered, [1, 0]);
+        assert_eq!(sheet.follow_ticket, None);
+        let save = sheet.apply(command("batch.note")).unwrap();
+        let receipt = |ticket| Event {
+            command: Command {
+                id: ID,
+                op: "save".into(),
+                ticket,
+                ok: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(sheet.apply(receipt(copy.ticket)).is_none());
+        sheet.apply(receipt(save.ticket)).unwrap();
+        assert_eq!(sheet.status.saved, "1");
+        assert!(sheet.apply(receipt(save.ticket)).is_none());
+        assert!(sheet.apply(command("batch.note")).is_none());
     }
 }

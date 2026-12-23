@@ -276,7 +276,7 @@ fn shared_browser_reads_notes_and_movies_and_preserves_conflicted_text_as_a_copy
 #[test]
 fn library_intents_commit_independently_of_the_view_and_coalesce_reload() {
     use crate::{
-        Command, Destination,
+        Command,
         library::{Effect, Work},
     };
     let root = Root::new();
@@ -324,14 +324,11 @@ fn library_intents_commit_independently_of_the_view_and_coalesce_reload() {
     assert_eq!(rt.block_on(pin.complete()), Ok(None));
     assert!(db.page("notes", "").cards[0].favorite);
     assert!(!library.transferring());
-    let search = Work::plan(
-        Destination::Browser,
-        Command {
-            op: "search",
-            id: "notes",
-            value: "does-not-match",
-        },
-    )
+    let search = Work::plan(Command {
+        op: "search",
+        id: "notes",
+        value: "does-not-match",
+    })
     .unwrap();
     assert!(matches!(
         route(search),

@@ -433,24 +433,6 @@ pub(super) fn export(
     Some((paint, composite))
 }
 
-impl Frozen {
-    /// Only the export worker can prepare an editable archive. Synchronous
-    /// publication never serializes large paths or substitutes missing masks
-    /// if sealing failed. A valid unedited original has a zero-length archive.
-    pub fn sealed_markup(&self) -> Option<&[u8]> {
-        self.publication.as_ref()?.encoded.get()?.as_deref()
-    }
-}
-
-#[cfg(test)]
-fn seal(frame: &Frozen) -> bool {
-    frame
-        .publication
-        .as_deref()
-        .and_then(Publication::archive)
-        .is_some()
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::{doc, mark};
@@ -459,12 +441,14 @@ mod tests {
 
     #[test]
     fn publication_requires_a_sealed_export_and_keeps_empty_distinct_from_failure() {
+        fn seal(frame: &Frozen) -> Option<&[u8]> {
+            frame.publication.as_deref()?.archive()
+        }
         let mut page = doc(Vec::new());
         let size = Point::new(80., 50.);
         page.sheet.original = size;
         let preview = Frozen::new(&page, &[], Rect::new(0., 0., size.x, size.y)).unwrap();
-        assert!(!seal(&preview));
-        assert!(preview.sealed_markup().is_none());
+        assert!(seal(&preview).is_none());
         // An unsupported mark must not become the same output as a valid
         // unedited frame when serialization fails.
         let (mut invalid, _) = export(&page, &[], size, true).unwrap();
@@ -475,27 +459,27 @@ mod tests {
             .editable
             .marks
             .push(mark(u8::MAX, (0., 0.), (1., 1.)));
-        assert!(!seal(&invalid));
-        assert!(invalid.sealed_markup().is_none());
-        assert!(crate::capture::delivery::Rendered::sealed(&[1], &[2], &invalid).is_none());
+        assert!(seal(&invalid).is_none());
+        assert_eq!(
+            invalid.publication.as_ref().unwrap().encoded.get(),
+            Some(&None)
+        );
         let (plain, _) = export(&page, &[], size, true).unwrap();
-        assert!(plain.sealed_markup().is_none());
-        assert!(seal(&plain));
-        assert_eq!(plain.sealed_markup(), Some(&[][..]));
+        assert!(plain.publication.as_ref().unwrap().encoded.get().is_none());
+        assert_eq!(seal(&plain), Some(&[][..]));
         page.masks.push(Rect::new(0., 0., 0.5, 0.5));
         let (frozen, _) = export(&page, &[], size, true).unwrap();
         page.masks.clear();
         let sealed = std::thread::spawn(move || {
-            assert!(seal(&frozen));
+            assert!(seal(&frozen).is_some());
             frozen
         })
         .join()
         .unwrap();
-        let bytes = sealed.sealed_markup().unwrap();
+        let bytes = seal(&sealed).unwrap();
         assert!(!bytes.is_empty());
         assert_eq!(recognition_masks(Some(bytes), 80, 50).unwrap().len(), 1);
-        assert!(seal(&sealed));
-        assert_eq!(sealed.sealed_markup().unwrap().as_ptr(), bytes.as_ptr());
+        assert_eq!(seal(&sealed).unwrap().as_ptr(), bytes.as_ptr());
     }
 
     #[test]

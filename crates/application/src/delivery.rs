@@ -130,9 +130,9 @@ impl Source {
             }
         }
     }
-    fn permits(&self, op: Delivery) -> bool {
+    fn can_retry(&self) -> bool {
         match self {
-            Self::Selected(s) => UsePurpose::Deliver(op).permitted(|p| s.allows(p)),
+            Self::Selected(s) => s.valid(),
             Self::Reference(data) => !data.requires_source,
             Self::Released => false,
         }
@@ -186,6 +186,7 @@ pub(crate) struct Update {
 impl Ledger {
     /// A transient authorization may be valid for one handoff only. Neither
     /// failure nor a dropped preflight turns it into a fresh user gesture.
+    #[cfg(test)]
     pub(crate) fn single_attempt(&mut self, id: ExecutionId) {
         for item in self
             .items
@@ -436,6 +437,9 @@ impl Batch {
     /// Each plan must be prepared off the UI thread. A retry batch contains
     /// exactly one plan and retains the original item's ordinal in its ticket.
     pub fn prepare(&self, index: usize) -> Result<Transfer, Error> {
+        self.prepare_with(index, None)
+    }
+    fn prepare_with(&self, index: usize, pixels: Option<&[u8]>) -> Result<Transfer, Error> {
         let (mut ticket, source) = self
             .plans
             .get(index)
@@ -444,19 +448,33 @@ impl Batch {
             .ok_or(Error::Duplicate)?;
         ticket.check()?;
         let material = source.resolve(&ticket.reader)?;
-        if ticket.attempt == 1 {
-            ticket
-                .reader
-                .content
-                .check(&ticket.reader.live, &material)?;
-        } else {
-            ticket
-                .reader
-                .content
-                .frozen(&ticket.reader.live, &material)?;
+        // The journal verifies frozen revisions in its transaction. Only the
+        // first OCR read also binds the text currently shown in the inspector.
+        let check_ocr = ticket.attempt == 1
+            && material
+                .items()
+                .iter()
+                .any(|item| item.representation() == Representation::OcrText);
+        if check_ocr || !ticket.durable || material.retention() == Retention::Session {
+            let reader = &ticket.reader;
+            if ticket.attempt == 1 {
+                reader.content.check(&reader.live, &material)?;
+            } else {
+                reader.content.frozen(&reader.live, &material)?;
+            }
+        }
+        if matches!(source, Source::Reference(_)) {
+            verify(ticket.op, &material, &ticket.caps)?;
+        }
+        if let Some(pixels) = pixels {
+            if ticket.op != Delivery::Copy {
+                return Err(Error::Denied);
+            }
+            if !media::matches_render(material.single().ok_or(Error::Invalid)?, pixels)? {
+                return Err(Error::Stale);
+            }
         }
         for selected in material.items() {
-            verify(ticket.op, selected, &ticket.caps)?;
             if let Some(files) = selected.files() {
                 for mut file in files.iter().cloned() {
                     andthen_storage::content::recheck_file(&mut file);
@@ -465,7 +483,9 @@ impl Batch {
                     }
                 }
             }
-            if let Some(asset) = selected.asset() {
+            if let Some(asset) = selected.asset()
+                && pixels.is_none()
+            {
                 match selected.reference().version() {
                     Some(_)
                         if !ticket
@@ -483,14 +503,21 @@ impl Batch {
             }
         }
         if ticket.durable {
-            ticket.durable = ticket.reader.live.prepare_materials(
-                ticket.key.intent,
-                ticket.key.index,
-                ticket.attempt,
-                ticket.op,
-                &material,
-                ticket.requires_mount,
-            )?;
+            ticket.durable = ticket
+                .reader
+                .live
+                .prepare_materials(
+                    ticket.key.intent,
+                    ticket.key.index,
+                    ticket.attempt,
+                    ticket.op,
+                    &material,
+                    ticket.requires_mount,
+                )
+                .map_err(|code| match code {
+                    andthen_storage::VOLUME_STALE => Error::Stale,
+                    _ => Error::Storage(code),
+                })?;
         }
         ticket.back.update.as_mut().ok_or(Error::Stale)?.journal = Some(ticket.durable);
         ticket.fallback(Outcome::Failed);
@@ -609,19 +636,18 @@ impl Transfer {
         {
             return Ok(self.report(Outcome::Failed));
         }
-        let outcome =
-            if ticket.reader.check().is_err() || !self.material.allows(Permission::Clipboard) {
-                Outcome::Failed
-            } else {
-                ticket.fallback(Outcome::Unknown);
-                insert()
-            };
+        let outcome = if ticket.reader.check().is_err() || !self.material.valid() {
+            Outcome::Failed
+        } else {
+            ticket.fallback(Outcome::Unknown);
+            insert()
+        };
         Ok(self.report(outcome))
     }
 
     fn begin_effect(&mut self) -> Result<(), Error> {
         self.ticket.reader.check()?;
-        if !UsePurpose::Deliver(self.ticket.op).permitted(|p| self.material.allows(p)) {
+        if !self.material.valid() {
             return Err(Error::Stale);
         }
         if !self.ticket.dispatch.swap(false, Ordering::AcqRel) {
@@ -668,11 +694,8 @@ impl Report {
     }
 }
 
-fn operation(op: Delivery) -> Operation {
-    Operation::delivery(op)
-}
-fn verify(op: Delivery, source: &Selected, caps: &Capabilities) -> Result<(), Error> {
-    let status = operation(op).preflight(&source.clone().into(), caps, &HashMap::new());
+fn verify(op: Delivery, input: &Selection, caps: &Capabilities) -> Result<(), Error> {
+    let status = Operation::delivery(op).preflight(input, caps, &HashMap::new());
     if status != Status::Ready {
         return Err(Error::Rejected(status));
     }
@@ -697,9 +720,7 @@ impl Tasks {
         {
             return Err(Error::Invalid);
         }
-        for item in input.items() {
-            verify(op, item, caps)?;
-        }
+        // The binding already matched all positions against the operation.
         // A clipboard write is one effect, however many positions it carries.
         // Exports are independent effects and may settle in any order.
         let units = if matches!(op, Delivery::Copy | Delivery::Paste) {
@@ -797,12 +818,10 @@ impl Tasks {
         let item = ledger
             .items
             .get_mut(&key)
-            .filter(|i| i.token == token && i.phase == Phase::Retry && i.source.permits(i.op))
+            .filter(|i| i.token == token && i.phase == Phase::Retry && i.source.can_retry())
             .ok_or(Error::Stale)?;
         if let Source::Selected(source) = &item.source {
-            for selected in source.items() {
-                verify(item.op, selected, caps)?;
-            }
+            verify(item.op, source, caps)?;
         }
         item.attempt.checked_add(1).ok_or(Error::Invalid)?;
         item.phase = Phase::Active;

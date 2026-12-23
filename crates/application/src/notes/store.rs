@@ -107,49 +107,27 @@ fn save(
     }
 }
 
-#[derive(Default)]
-#[repr(C)]
-pub(super) struct Receipt {
-    pub(super) id: [u8; 16],
-    pub(super) code: i32,
-    pub(super) changed: bool,
+pub(super) fn create(catalog: &Catalog<'_>, text: &str) -> Result<Uuid, i32> {
+    let id = Uuid::new_v4();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| INVALID)?
+        .as_secs_f64();
+    create_note(catalog, &id.to_string().to_ascii_uppercase(), now, text)?;
+    Ok(id)
 }
-pub(super) fn submit(
-    catalog: Catalog<'_>,
-    book: Option<&DraftBook>,
-    op: u32,
+
+pub(super) fn update(
+    catalog: &Catalog<'_>,
+    book: &DraftBook,
     id: Uuid,
     revision: u64,
-    supplied: &str,
-) -> Result<Receipt, i32> {
-    let draft;
-    let text = if op == 1 || revision == 0 {
-        supplied
-    } else {
-        draft = book
-            .and_then(|b| b.note(id))
-            .filter(|n| n.revision == revision)
-            .ok_or(STALE)?;
-        &draft.text
-    };
-    let (id, changed) = match op {
-        1 | 3 => {
-            let new = Uuid::new_v4();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| INVALID)?
-                .as_secs_f64();
-            create_note(&catalog, &new.to_string().to_ascii_uppercase(), now, text)?;
-            (new, true)
-        }
-        2 => (id, save(&catalog, book.ok_or(STALE)?, id, revision, text)?),
-        _ => return Err(INVALID),
-    };
-    Ok(Receipt {
-        id: *id.as_bytes(),
-        changed,
-        code: 0,
-    })
+) -> Result<bool, i32> {
+    let draft = book
+        .note(id)
+        .filter(|n| n.revision == revision)
+        .ok_or(STALE)?;
+    save(catalog, book, id, revision, &draft.text)
 }
 
 #[cfg(test)]
@@ -166,11 +144,7 @@ mod tests {
     }
 
     fn create(live: &Live, text: &str) -> Uuid {
-        let saved = live
-            .write(|db| submit(db, None, 1, Uuid::nil(), 0, text))
-            .unwrap();
-        assert!(saved.changed);
-        Uuid::from_bytes(saved.id)
+        live.write(|db| super::create(&db, text)).unwrap()
     }
 
     fn matching(live: &Live, text: &str) -> Vec<Uuid> {
@@ -193,11 +167,11 @@ mod tests {
             let text = "海岸\0Cafe\u{301}\r\n第二行";
             let (_, first, _) = book.edit(id, 1, "中文初稿", "过期版本", false).unwrap();
             let (_, next, _) = book.edit(id, 1, "中文初稿", text, false).unwrap();
-            let update = |rev| live.write(|db| submit(db, Some(&book), 2, id, rev, ""));
+            let update = |rev| live.write(|db| super::update(&db, &book, id, rev));
             assert!(matches!(update(first), Err(STALE)));
             assert_eq!(matching(live, "初稿"), [id]);
-            assert!(update(next).unwrap().changed);
-            assert!(!update(next).unwrap().changed);
+            assert!(update(next).unwrap());
+            assert!(!update(next).unwrap());
             assert!(matching(live, "初稿").is_empty());
             assert_eq!(matching(live, "第二行"), [id]);
             let saved = live
@@ -220,15 +194,11 @@ mod tests {
             let other = DraftBook::default();
             for (version, before, text) in [(1, "- [ ] A", "- [x] A"), (2, "- [x] A", "- [ ] A")] {
                 let (_, ticket, _) = other.edit(id, version, before, text, true).unwrap();
-                assert!(
-                    live.write(|db| submit(db, Some(&other), 2, id, ticket, ""))
-                        .unwrap()
-                        .changed
-                );
+                assert!(live.write(|db| update(&db, &other, id, ticket)).unwrap());
                 assert_eq!(other.note(id).unwrap().version, version + 1);
             }
             assert!(matches!(
-                live.write(|db| submit(db, Some(&stale), 2, id, rev, "")),
+                live.write(|db| update(&db, &stale, id, rev)),
                 Err(CONFLICT)
             ));
             assert_eq!(stale.note(id).unwrap().text.as_ref(), "uncommitted");
@@ -246,15 +216,15 @@ mod tests {
             let book = DraftBook::default();
             let (_, rev, _) = book.edit(id, 1, "本地基线", "待恢复的草稿", false).unwrap();
             assert!(matches!(
-                live.write(|db| submit(db, Some(&book), 2, id, rev, "")),
+                live.write(|db| update(&db, &book, id, rev)),
                 Err(CONFLICT)
             ));
             let saved = live
-                .write(|db| submit(db, Some(&book), 3, id, rev, ""))
+                .write(|db| super::create(&db, &book.note(id).unwrap().text))
                 .unwrap();
-            assert_ne!(saved.id, *id.as_bytes());
+            assert_ne!(saved, id);
             assert_eq!(matching(live, "别人"), [id]);
-            assert_eq!(matching(live, "恢复"), [Uuid::from_bytes(saved.id)]);
+            assert_eq!(matching(live, "恢复"), [saved]);
         });
     }
 }

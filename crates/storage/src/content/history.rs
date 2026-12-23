@@ -609,26 +609,40 @@ impl Catalog<'_> {
     }
     pub(crate) fn history_matches(
         &self,
-        entry: Uuid,
+        entry: &mut Entry,
         needle: &str,
         category: &str,
-    ) -> Result<Vec<HistoryEvent>> {
-        let mut events = vec![];
+        all: bool,
+    ) -> Result<usize> {
+        // A hit in any member selects the entire copy event. An entry can
+        // contain both matching and nonmatching events with identical text.
+        let mut outside = 0;
         self.0.query(
-            c"SELECT DISTINCT event, serial FROM history_fields WHERE entry=?1
-            AND (?2 IN ('all','favorites') OR kind=?2)
-            AND (length(?3)=0 OR instr(fields,?3)>0 OR instr(provenance,?3)>0) ORDER BY serial",
-            &[Text(&key(entry)), Text(category), Blob(needle.as_bytes())],
+            c"SELECT event, max((?2='all' OR (?2='favorites' AND ?4) OR kind=?2)
+                AND (length(?3)=0 OR instr(fields,?3)>0 OR instr(provenance,?3)>0))
+                FROM history_fields WHERE entry=?1 GROUP BY event, serial ORDER BY serial",
+            &[
+                Text(&key(Uuid::from_bytes(entry.id))),
+                Text(category),
+                Blob(needle.as_bytes()),
+                Integer(entry.favorite.into()),
+            ],
             |row| {
+                if row.integer(1) == 0 {
+                    if !all {
+                        return Ok(());
+                    }
+                    outside += 1;
+                }
                 let id = parse_uuid(row.bytes(0)?)?;
-                events.push(HistoryEvent {
+                entry.observations.push(HistoryEvent {
                     id,
                     members: self.history_event(id)?,
                 });
                 Ok(())
             },
         )?;
-        Ok(events)
+        Ok(outside)
     }
 }
 

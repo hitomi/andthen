@@ -2,10 +2,7 @@
 //! deduplication rule. All other sources retain their own content identity.
 use super::*;
 use crate::{CANCELLED, Request, catalog, live::Live};
-use andthen_core::content::{
-    FileRef,
-    access::{Purpose, ReadGrant},
-};
+use andthen_core::content::{FileRef, access::ReadGrant};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -61,7 +58,6 @@ pub struct Ingest {
     event: Occurrence,
     material: Frozen,
     grant: ReadGrant,
-    requires_source: bool,
 }
 enum Frozen {
     Text(String),
@@ -86,7 +82,6 @@ impl Ingest {
             event: event.clone(),
             material,
             grant,
-            requires_source: false,
         }
     }
     pub fn image(
@@ -101,14 +96,7 @@ impl Ingest {
             event,
             material: Frozen::Image { pixels, seal },
             grant,
-            requires_source: false,
         }
-    }
-    /// This batch additionally depends on a revocable live source. Never
-    /// persist that grant or infer its validity from the library write epoch.
-    pub fn require_source(mut self) -> Self {
-        self.requires_source = true;
-        self
     }
     pub fn key(&self) -> Uuid {
         self.key
@@ -128,7 +116,6 @@ impl Ingest {
         if self.key.is_nil()
             || e.id.is_nil()
             || e.reference.version() != Some(1)
-            || self.grant.purpose() != Purpose::Acquisition
             || self.grant.retention() != Retention::Library
             || !self.grant.accepts(self.material().kind())
         {
@@ -140,7 +127,8 @@ impl Ingest {
             return Err(INVALID_ARGUMENT);
         }
         let mut hash = Sha256::new();
-        hash.update([u8::from(self.requires_source)]);
+        // Content 6 fingerprints include the legacy source-dependency byte.
+        hash.update([0]);
         hash.update(
             serde_json::to_vec(&(
                 self.grant.origin(),
@@ -187,7 +175,6 @@ impl Live {
     pub fn ingest_content(&self, plan: &Ingest, cancelled: impl Fn() -> bool) -> Result<Receipt> {
         let fingerprint = plan.fingerprint()?;
         if plan.grant.origin() != Origin::Clipboard {
-            let source_generation = plan.requires_source.then(|| self.generation());
             let receipt = self.write(|catalog| {
                 catalog.0.transaction(|| {
                     if let Some(receipt) =
@@ -198,7 +185,7 @@ impl Live {
                     if cancelled() {
                         return Err(CANCELLED);
                     }
-                    catalog.stage_acquisition(plan, source_generation)?;
+                    catalog.stage_acquisition(plan)?;
                     if cancelled() {
                         return Err(CANCELLED);
                     }
@@ -207,7 +194,7 @@ impl Live {
             })?;
             return match receipt {
                 Some(receipt) => Ok(receipt),
-                None => self.resume_staged(plan.key, source_generation, cancelled),
+                None => self.resume_publication(plan.key, cancelled),
             };
         }
         self.publish_if_changed(false, |repo| {
@@ -232,17 +219,17 @@ impl Live {
 }
 
 impl Catalog<'_> {
-    fn stage_acquisition(&self, plan: &Ingest, source_generation: Option<Uuid>) -> Result<()> {
+    fn stage_acquisition(&self, plan: &Ingest) -> Result<()> {
         let db = self.0;
         let publication = key(plan.key);
         let e = &plan.event;
-        let owner = source_generation.map(key);
         db.run(
-            c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,source_generation)
-                 VALUES(?1,?1,'acquisition','1',?2,?3) ON CONFLICT(publication) DO NOTHING",
-            &[Text(&publication), Real(e.timestamp_ms as f64 / 1000.), owner.as_deref().map_or(Null, Text)],
+            c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp)
+                 VALUES(?1,?1,'acquisition','1',?2) ON CONFLICT(publication) DO NOTHING",
+            &[Text(&publication), Real(e.timestamp_ms as f64 / 1000.)],
         )?;
         if db.changes() == 0 {
+            self.require_unbound(&publication)?;
             return self.verify_manifest(&publication);
         }
         db.run(c"INSERT INTO staged_acquisitions(publication,event,origin,stamp_ms,app,url) VALUES(?,?,?,?,?,?)",

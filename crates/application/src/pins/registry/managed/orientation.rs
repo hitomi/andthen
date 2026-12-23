@@ -173,7 +173,7 @@ impl Turn {
         pin.picture = Some(picture);
         pin.picture_dirty = true;
         pin.turning = None;
-        apply(&mut r, self.id, Command::Document);
+        save(&mut r, self.id);
         true
     }
 }

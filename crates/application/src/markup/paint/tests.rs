@@ -155,13 +155,8 @@ fn editor_preview_hides_the_active_label_but_export_waits_for_resolution() {
     .join()
     .unwrap()
     .unwrap();
-    let rendered = picture.rendered();
-    assert!(rendered.markup.is_some());
-    let size = Point::new(100., 60.);
-    assert_eq!(
-        catalog_labels(rendered.markup, size, size).unwrap(),
-        ["新段落"]
-    );
+    assert!(picture.markup.is_some());
+    assert_eq!(picture.labels().unwrap(), ["新段落"]);
 }
 
 #[test]
@@ -198,7 +193,7 @@ fn artwork_watermarks_draw_once_in_rust_and_masks_follow_the_export() {
         .unwrap()
         .export(source, |_, _| false)
         .unwrap();
-    assert_eq!(png, replay.png);
+    assert_eq!(png, replay.png.as_ref());
 }
 
 #[test]

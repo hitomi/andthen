@@ -17,7 +17,7 @@ fn paper(cx: &App) -> Div {
         .overflow_hidden()
 }
 impl Assistant {
-    fn sync_composition(&mut self, cx: &App) {
+    fn sync_composition(&mut self, cx: &mut App) {
         let Some(script) = &mut self.script else {
             return;
         };
@@ -26,7 +26,7 @@ impl Assistant {
             || script.name.read(cx).is_composing();
         if script.composing != composing {
             script.composing = composing;
-            self.cmd("composition", if composing { "true" } else { "false" });
+            self.script_command(ScriptCommand::Composition(composing), cx);
         }
     }
     pub(super) fn apply_script(
@@ -65,11 +65,11 @@ impl Assistant {
                 if matches!(e, InputEvent::Change) && id == s.data.id && !f.read(cx).is_composing()
                 {
                     s.sync_composition(cx);
-                    s.cmd("name", &f.read(cx).value());
+                    s.script_command(ScriptCommand::Name(f.read(cx).value().to_string()), cx);
                 }
             })
             .detach();
-            for (field, op) in [(&code, "code"), (&input, "input")] {
+            for (field, is_input) in [(&code, false), (&input, true)] {
                 cx.observe(field, |s, _, cx| s.sync_composition(cx))
                     .detach();
                 let id = data.id.clone();
@@ -77,10 +77,16 @@ impl Assistant {
                     if matches!(e, InputEvent::Change)
                         && id == s.data.id
                         && !f.read(cx).is_composing()
-                        && (op != "input" || !s.data.trimmed)
+                        && (!is_input || !s.data.trimmed)
                     {
                         s.sync_composition(cx);
-                        s.cmd(op, &f.read(cx).value());
+                        let value = f.read(cx).value();
+                        let command = if is_input {
+                            ScriptCommand::Input(value.as_ref().into())
+                        } else {
+                            ScriptCommand::Code(value.to_string())
+                        };
+                        s.script_command(command, cx);
                     }
                 })
                 .detach();
@@ -142,53 +148,48 @@ impl Assistant {
                 };
                 let choose = {
                     let id = id.clone();
-                    move |op, value: &str, cx: &mut App| {
-                        if chain {
-                            crate::script::output(
-                                token,
-                                op,
-                                &id,
-                                value,
-                                fragment
-                                    .as_ref()
-                                    .map(|(text, range)| (text.as_ref(), range.clone())),
-                                cx,
-                            )
-                        } else {
-                            send(token, op, &id, value)
-                        }
+                    move |command, cx: &mut App| {
+                        crate::script::command(
+                            token,
+                            &id,
+                            command,
+                            fragment
+                                .as_ref()
+                                .map(|(text, range)| (text.as_ref(), range.clone())),
+                            cx,
+                        )
                     }
                 };
                 if chain {
                     let (choose, result) = (choose.clone(), result.clone());
                     menu = menu
                         .item(
-                            PopupMenuItem::new(label("用作输入", "Use as input"))
-                                .on_click(move |_, _, cx| choose("use", &result, cx)),
+                            PopupMenuItem::new(label("用作输入", "Use as input")).on_click(
+                                move |_, _, cx| choose(ScriptCommand::Use(result.clone()), cx),
+                            ),
                         )
                         .separator();
                 }
-                for item in &items {
-                    if chain && !item.enabled {
+                for (key, name, enabled) in &items {
+                    if chain && !enabled {
                         continue;
                     }
-                    let (choose, pick) = (choose.clone(), item.id.clone());
-                    let title = if item.enabled {
-                        item.label.clone()
+                    let (choose, pick) = (choose.clone(), key.clone());
+                    let title = if *enabled {
+                        name.clone()
                     } else {
-                        format!("{} · {}", item.label, label("已停用", "Disabled"))
+                        format!("{name} · {}", label("已停用", "Disabled"))
                     };
-                    let (op, value) = if chain {
-                        (
-                            "chain",
-                            serde_json::json!({"next":pick,"output":result}).to_string(),
+                    let output = chain.then(|| result.clone());
+                    menu = menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                        choose(
+                            ScriptCommand::Choose {
+                                next: pick.clone(),
+                                output: output.clone(),
+                            },
+                            cx,
                         )
-                    } else {
-                        ("choose", pick)
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(title).on_click(move |_, _, cx| choose(op, &value, cx)),
-                    );
+                    }));
                 }
                 menu
             })
@@ -203,8 +204,9 @@ impl Assistant {
                 style::capsule(cx)
                     .child(self.script_picker(false))
                     .child(
-                        tool("new", IconName::Plus, label("新建脚本", "New script"))
-                            .on_click(cx.listener(|s, _, _, _| s.cmd("new", ""))),
+                        tool("new", IconName::Plus, label("新建脚本", "New script")).on_click(
+                            cx.listener(|s, _, _, cx| s.script_command(ScriptCommand::New, cx)),
+                        ),
                     )
                     .child(
                         tool(
@@ -232,9 +234,11 @@ impl Assistant {
                     .small()
                     .checked(d.enabled)
                     .accessibility_label(label("启用", "Enabled"))
-                    .on_change(cx.listener(|s, on, _, _| {
-                        s.cmd("enable", if *on { "true" } else { "false" })
-                    })),
+                    .on_change(
+                        cx.listener(|s, on, _, cx| {
+                            s.script_command(ScriptCommand::Enable(*on), cx)
+                        }),
+                    ),
             )
             .child(div().w(px(6.)))
             .child(
@@ -244,7 +248,7 @@ impl Assistant {
                     .label(label("保存", "Save"))
                     .disabled(d.saved && !d.dirty)
                     .tooltip(label("保存  ⌘S", "Save  ⌘S"))
-                    .on_click(cx.listener(|s, _, _, _| s.cmd("save", ""))),
+                    .on_click(cx.listener(|s, _, _, cx| s.script_command(ScriptCommand::Save, cx))),
             )
     }
 
@@ -362,7 +366,7 @@ impl Assistant {
                     IconName::Undo2,
                     label("恢复原文", "Restore input"),
                 )
-                .on_click(cx.listener(|s, _, _, _| s.cmd("restore", ""))),
+                .on_click(cx.listener(|s, _, _, cx| s.script_command(ScriptCommand::Restore, cx))),
             );
         }
         if d.trimmed {
@@ -371,7 +375,9 @@ impl Assistant {
                     .ghost()
                     .small()
                     .label(label("编辑全文", "Edit full input"))
-                    .on_click(cx.listener(|s, _, _, _| s.cmd("editInput", ""))),
+                    .on_click(
+                        cx.listener(|s, _, _, cx| s.script_command(ScriptCommand::EditInput, cx)),
+                    ),
             );
         }
         let mut right = header(label("输出", "Output"));
@@ -392,7 +398,7 @@ impl Assistant {
                 )
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.expanded = !s.expanded;
-                    s.cmd("full", &s.data.output);
+                    s.script_command(ScriptCommand::Full(s.data.output.clone()), cx);
                     cx.notify();
                 })),
             );
@@ -478,7 +484,7 @@ impl Assistant {
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.page == Page::Changes {
-            self.cmd("resolve", "cancel");
+            self.script_command(ScriptCommand::Resolve(Resolution::Cancel), cx);
         }
         self.page = Page::Main;
         self.definitions = None;
@@ -526,7 +532,9 @@ impl Assistant {
                             .small()
                             .ghost()
                             .label(label("放弃修改", "Discard Changes"))
-                            .on_click(cx.listener(|s, _, _, _| s.cmd("resolve", "discard"))),
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.script_command(ScriptCommand::Resolve(Resolution::Discard), cx)
+                            })),
                     )
                     .child(div().flex_1())
                     .child(
@@ -541,7 +549,9 @@ impl Assistant {
                             .small()
                             .primary()
                             .label(label("保存", "Save"))
-                            .on_click(cx.listener(|s, _, _, _| s.cmd("resolve", "save"))),
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.script_command(ScriptCommand::Resolve(Resolution::Save), cx)
+                            })),
                     );
             }
             Page::Parameters => {
@@ -583,7 +593,7 @@ impl Assistant {
                             .small()
                             .label(label("删除", "Delete"))
                             .on_click(cx.listener(|s, _, w, cx| {
-                                s.cmd("remove", "");
+                                s.script_command(ScriptCommand::Remove, cx);
                                 s.dismiss(w, cx);
                             })),
                     );

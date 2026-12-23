@@ -1,11 +1,11 @@
-//! Only the presenter, pixel measurement and OCR device are substituted.
+//! Only the presenter and OCR device are substituted.
 //! The frozen shot, save job, admission, library, HTTP and finalization are real.
 use super::*;
 use crate::{
     ai::presenter, capture::delivery, capture::delivery::Commit, capture::delivery::Services,
     capture::edit::Edit, capture::scene::Lease, content::ContentRef, markup, markup::Action,
     markup::gestures::Input, markup::portable::Picture, markup::portable::Restored,
-    pages::delivery::media::Image, pins::registry::managed::RasterInfo, workspace::jobs,
+    workspace::jobs,
 };
 use andthen_core::{
     Point, Rect,
@@ -63,7 +63,7 @@ fn masked() -> Picture {
 }
 
 fn open(system: Arc<Port>, picture: &Picture) -> (Runner, Uuid, Uuid) {
-    let (mut runner, id, key) = launch(system, picture, (ShotAction::Ai as u8).into());
+    let (mut runner, id, key) = launch(system, picture, ShotAction::Ai.into());
     assert!(!runner.view().tip && !runner.start(|| panic!()));
     runner.wake();
     assert!(SCANNED.take().is_empty());
@@ -81,7 +81,7 @@ fn open(system: Arc<Port>, picture: &Picture) -> (Runner, Uuid, Uuid) {
         &Uuid::from_u128(81).to_string(),
         || panic!()
     ));
-    assert_eq!(SCANNED.take(), picture.png);
+    assert_eq!(SCANNED.take(), picture.png.as_ref());
     runner.wake();
     (runner, id, key)
 }
@@ -114,28 +114,18 @@ fn launch(
     let scene = Lease::default();
     assert!(scene.activate_editor());
     assert!(scene.install_editor(Edit::default()));
-    let commit = Commit::begin(&scene, target, 5, Box::new(|_| {}), || panic!()).unwrap();
+    let commit = Commit::begin(&scene, target, Box::new(|_| {}), || panic!()).unwrap();
     let (id, key) = commit.capture_identity();
-    delivery::rendered(
-        commit,
-        5,
+    jobs::runtime().unwrap().block_on(commit.rendered(
         true,
         "local capture".into(),
-        Some(&picture.rendered()),
+        Some(picture.clone()),
         Services {
+            intent: || panic!(),
+            stamp: |_, _| panic!(),
             choose: || panic!(),
             copy: |_, _, _| panic!(),
             saved: || {},
-            measure: |png, base, marks| {
-                RasterInfo::inspect(png, base, marks, |bytes, _| {
-                    let img = image::load_from_memory(bytes).ok()?;
-                    Some(Image {
-                        width: img.width(),
-                        height: img.height(),
-                        thumbnail: bytes.to_vec(),
-                    })
-                })
-            },
             recognize: |id, version, _, marks| {
                 assert!(marks.is_some());
                 SAVED.with_borrow_mut(|saved| saved.push((id, version)));
@@ -162,7 +152,7 @@ fn launch(
                 Box::new(|| {})
             },
         },
-    );
+    ));
     presenter::install(None);
     let request = OPEN.take().unwrap();
     let scene = directory::launch(
@@ -205,18 +195,20 @@ fn published(live: &Live, id: Uuid, key: Uuid, picture: &Picture) {
             Ok(db.read_revision(target)?.unwrap())
         })
         .unwrap();
-    assert_eq!(v.markup, picture.markup);
+    assert_eq!(v.markup.as_deref(), picture.markup.as_deref());
     let art = Restored::decode(160, 90, v.markup.as_deref())
         .unwrap()
         .artwork(|_, _, _, _| Rect::default());
     assert!(art.annotated());
     assert_eq!(
-        live.image(v.original.as_deref().unwrap()).unwrap(),
-        picture.original
+        live.image(v.original.as_deref().unwrap())
+            .unwrap()
+            .as_deref(),
+        picture.original.as_deref()
     );
     assert_eq!(
         live.image(v.rendered.as_deref().unwrap()).unwrap().unwrap(),
-        picture.png
+        picture.png.as_ref()
     );
 }
 
@@ -247,7 +239,10 @@ fn capture_translation_starts_in_a_tip_and_expands_the_same_masked_conversation(
             .id
             .clone()
             .unwrap();
-        assert_eq!(base.store.image(&digest).unwrap().unwrap(), picture.png);
+        assert_eq!(
+            base.store.image(&digest).unwrap().unwrap(),
+            picture.png.as_ref()
+        );
         published(&base.store, id, key, &picture);
         assert_eq!(SAVED.take(), [(id, 1)]);
         assert!(runner.command("expand", "", || panic!()));
@@ -306,7 +301,7 @@ fn capture_waits_for_recognition_and_never_sends_the_fallback_image_on_failure_o
             FAIL_SCAN.set(!stop);
             assert!(runner.start(|| panic!()));
             assert!(runner.view().busy && queue.is_empty());
-            assert_eq!(SCANNED.take(), picture.png);
+            assert_eq!(SCANNED.take(), picture.png.as_ref());
             if stop {
                 assert!(runner.command("stop", "", || panic!()));
             }
@@ -317,7 +312,7 @@ fn capture_waits_for_recognition_and_never_sends_the_fallback_image_on_failure_o
             absent(&base.store, id, key);
             assert!(runner.view().retry);
             assert!(runner.command("retry", "", || panic!()));
-            assert_eq!(SCANNED.take(), picture.png);
+            assert_eq!(SCANNED.take(), picture.png.as_ref());
             // A different model was chosen through the shared chat editor
             // before the delayed OCR callback arrived.
             let frame = runner.view().frame;
@@ -338,7 +333,7 @@ fn capture_waits_for_recognition_and_never_sends_the_fallback_image_on_failure_o
         assert!(runner.start(|| panic!()));
         assert!(runner.view().busy && queue.is_empty());
         assert!(runner.command("expand", "", || panic!()));
-        assert_eq!(SCANNED.take(), picture.png);
+        assert_eq!(SCANNED.take(), picture.png.as_ref());
         runner.wake();
         let server = crate::ai::delivery::tests::serve(listener, 1, false);
         jobs::drive(queue.try_recv().unwrap()).unwrap();
@@ -597,7 +592,13 @@ fn ocr_popup_sends_only_the_selected_utf8_fragment_without_saving_a_capture() {
         };
         let template = runner.view().choices[0].0.clone();
         assert!(runner.command("choose", &template, || panic!()));
-        assert!(runner.command("run", r#"{"language":"日语"}"#, || panic!()));
+        let frame = runner.view().frame;
+        assert!(crate::ai::composer::tip_values(
+            frame.epoch,
+            &frame.id,
+            [("language".into(), "日语".into())].into()
+        ));
+        assert!(runner.command("run", "", || panic!()));
         drain(&mut runner, &inbox);
         assert_eq!(system.calls.load(Ordering::SeqCst), 1);
         assert!(queue.is_empty());

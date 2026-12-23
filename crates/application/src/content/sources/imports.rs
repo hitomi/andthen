@@ -14,7 +14,6 @@ pub struct Committed {
     scope: Uuid,
     key: Uuid,
     pub(crate) removed: bool,
-    rights: Option<Arc<SourceRights>>,
     // Retain the issued leases, never the writer, processor or its inputs.
     pub(crate) ready: Option<Results>,
 }
@@ -26,12 +25,8 @@ impl std::fmt::Debug for Committed {
     }
 }
 impl Committed {
-    pub(crate) fn revoked(&self) -> bool {
-        self.rights.as_ref().is_some_and(|rights| !rights.active())
-    }
     pub fn can_reread(&self) -> bool {
-        !self.revoked()
-            && !self.removed
+        !self.removed
             && self
                 .ready
                 .as_ref()
@@ -43,7 +38,6 @@ impl Committed {
             key,
             removed: error == Error::Deleted,
             ready: Some(ready),
-            rights: None,
         }
     }
 }
@@ -59,7 +53,6 @@ pub(crate) struct Imports(Arc<Mutex<HashMap<Uuid, Attempt>>>);
 struct Attempt {
     plan: Arc<Ingest>,
     writes: WriteSnapshot,
-    rights: Option<Arc<SourceRights>>,
     running: bool,
     revision: Uuid,
 }
@@ -86,9 +79,6 @@ impl Reader {
         if receipt.scope != self.scope {
             return Err(Error::Retired);
         }
-        if receipt.revoked() {
-            return Err(Error::Denied);
-        }
         #[cfg(test)]
         if FAIL_NEXT_READ.take() {
             return Err(Error::Missing);
@@ -108,7 +98,6 @@ impl Reader {
 
     pub fn reread(&self, receipt: &Committed) -> Result<Selection, Error> {
         // Both the initial read and a later retry carry proof of commit.
-        // Loss of source authority can never turn this into a failed write.
         self.read_import(receipt).map_err(|err| match err {
             Error::Retired | Error::Deleted => err,
             _ => Error::CommittedUnavailable(receipt.clone()),
@@ -136,7 +125,8 @@ impl Reader {
         {
             return Err(Error::Missing);
         }
-        self.restrict_import(selection, receipt.rights.as_deref())
+        self.check()?;
+        Ok(selection)
     }
 
     fn committed(&self, plan: &Ingest, receipt: Receipt) -> Result<(), Error> {
@@ -149,12 +139,7 @@ impl Reader {
         Ok(())
     }
 
-    pub(super) fn ingest(&self, plan: Ingest, source: &Acquisition) -> Result<Selection, Error> {
-        let plan = if source.rights.is_some() {
-            plan.require_source()
-        } else {
-            plan
-        };
+    pub(super) fn ingest(&self, plan: Ingest, writes: WriteSnapshot) -> Result<Selection, Error> {
         let key = plan.key();
         let revision = Uuid::new_v4();
         let mut entries = self.content.imports.0.lock().map_err(|_| Error::Retired)?;
@@ -165,8 +150,7 @@ impl Reader {
             key,
             Attempt {
                 plan: Arc::new(plan),
-                writes: source.writes.clone(),
-                rights: source.rights.clone(),
+                writes,
                 running: false,
                 revision,
             },
@@ -183,26 +167,21 @@ impl Reader {
         abandon: bool,
     ) -> Result<Option<Selection>, Error> {
         self.check()?;
-        let (plan, writes, rights) = {
+        let (plan, writes) = {
             let mut entries = self.content.imports.0.lock().map_err(|_| Error::Retired)?;
             let work = entries.get_mut(&key).ok_or(Error::Stale)?;
             if work.running || work.revision != revision {
                 return Err(Error::Stale);
             }
             work.running = true;
-            (work.plan.clone(), work.writes.clone(), work.rights.clone())
+            (work.plan.clone(), work.writes.clone())
         };
         // No lock on the import registry is held across storage calls.
-        let authorized = || {
-            self.active.load(Ordering::Acquire)
-                && writes.valid()
-                && rights.as_ref().is_none_or(|r| r.writable())
-        };
+        let authorized = || self.active.load(Ordering::Acquire) && writes.valid();
         let committed = || Committed {
             scope: self.scope,
             key,
             removed: false,
-            rights: rights.clone(),
             ready: None,
         };
         let outcome = (|| {

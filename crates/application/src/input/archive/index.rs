@@ -103,9 +103,10 @@ impl super::load::ClipboardFrame {
         let title = if let Some((all, outside, favorites, pinned, events, positions)) = clear {
             if all && outside > 0 {
                 lines.push(if en {
-                    format!("Includes {outside} items outside the current filter.")
+                    let event = if outside == 1 { "event" } else { "events" };
+                    format!("Includes {outside} copy {event} outside the current filter.")
                 } else {
-                    format!("包含当前筛选以外的 {outside} 条记录。")
+                    format!("包含当前筛选以外的 {outside} 次复制事件。")
                 });
             } else if !all {
                 lines.push(
@@ -124,7 +125,13 @@ impl super::load::ClipboardFrame {
             });
             lines.push(if en {
                 let counts = crate::input::DeletionReview::english_copy_counts(events, positions);
-                format!("Delete {counts}. Other events and source files will be kept.")
+                if all {
+                    format!("Delete {counts}. Source files will be kept.")
+                } else {
+                    format!("Delete {counts}. Other events and source files will be kept.")
+                }
+            } else if all {
+                format!("将移除 {events} 次复制事件中的全部 {positions} 个成员位置，源文件将保留。")
             } else {
                 format!(
                     "将移除 {events} 次复制事件中的全部 {positions} 个成员位置，未命中事件和源文件将保留。"
@@ -216,10 +223,6 @@ impl super::load::ClipboardFrame {
             return Err(MISSING);
         }
         let read = Self::selection_job(token).map_err(|_| MISSING)?;
-        let grant = crate::workspace::DesktopWorkspace::application()
-            .ok_or(MISSING)?
-            .tasks
-            .recognition_grant();
         Ok(move || {
             let selection = read().map_err(|_| MISSING)?;
             let item = selection.single().ok_or(MISSING)?;
@@ -233,11 +236,11 @@ impl super::load::ClipboardFrame {
                 db.original_for_paste(live.root(), digest, reserved)?
                     .ok_or(-601)
             })?;
-            Ok(crate::capture::recognition::Still::clipboard(
+            Ok(crate::capture::recognition::Still::history(
                 pixels.into(),
                 frame.markup.clone().map(Arc::from),
-                Some((frame, selection)),
-                grant.into(),
+                frame,
+                selection,
             ))
         })
     }
@@ -269,7 +272,6 @@ pub(crate) fn pending(
     live: &andthen_storage::live::Live,
     owner: &str,
     event: Uuid,
-    uses: Arc<[andthen_core::content::UseGrant]>,
 ) -> Result<Option<super::commit::Recognition>> {
     live.read(|db, _| {
         let mut target = None;
@@ -291,7 +293,7 @@ pub(crate) fn pending(
                     doc["imageID"].as_str().ok_or(INVALID)?,
                     row.markup,
                 )
-                .history(event, uses.clone()),
+                .history(event),
             );
             Ok(())
         })?;
@@ -342,8 +344,7 @@ pub(super) fn match_sample(
     text: &str,
     image: Option<&[u8]>,
     paths: Option<&[String]>,
-    markup: Option<&[u8]>,
-) -> Result<([u8; 16], Option<Vec<u8>>)> {
+) -> Result<[u8; 16]> {
     let paths = paths
         .map(serde_json::to_vec)
         .transpose()
@@ -352,12 +353,7 @@ pub(super) fn match_sample(
     let (id, _) = live
         .read(|db, _| db.clipboard_match(&fingerprint))?
         .unwrap_or_default();
-    if let Some(markup) = markup {
-        masks::validate(markup)?;
-    }
-    // The historical id only excludes a duplicate preview. A different
-    // observation with identical pixels does not attest to this position.
-    Ok((id, markup.map(<[u8]>::to_vec)))
+    Ok(id)
 }
 
 impl Query<'_> {
@@ -560,6 +556,94 @@ pub(in crate::input) fn apply(request: Request) -> Result<Option<Review>> {
 mod tests {
     use super::*;
     use crate::input::archive::{Content, new_record_id, tests::setup};
+
+    #[test]
+    fn history_confirmation_counts_nonmatching_copies_in_the_same_entry() {
+        use crate::{
+            input::{
+                ClipboardFrame,
+                archive::{Details, REFERENCE},
+                history::browser,
+            },
+            workspace::DesktopWorkspace,
+        };
+        use andthen_storage::live::Live;
+
+        for all in [false, true] {
+            let (root, db) = setup();
+            let mut events = vec![];
+            for source in ["Alpha", "Beta"] {
+                let event = new_record_id();
+                Content {
+                    text: "same",
+                    details: Details {
+                        source: Some(source.into()),
+                        ..Default::default()
+                    },
+                    rich: (source == "Alpha").then_some(br"{\rtf1 same}"),
+                    ..Default::default()
+                }
+                .save(&db, event.clone(), REFERENCE + 1. + events.len() as f64)
+                .unwrap();
+                events.push(Uuid::parse_str(&event).unwrap());
+            }
+            {
+                let _workspace = DesktopWorkspace::isolated(db.clone());
+                browser::history(
+                    DesktopWorkspace::worker_token().unwrap(),
+                    None,
+                    None,
+                    false,
+                    false,
+                );
+                let frame = browser::current().unwrap();
+                assert_eq!(frame.rows.len(), 1);
+                browser::command(
+                    "query",
+                    &frame.focus.to_string(),
+                    &format!("{}:Alpha", frame.serial + 1),
+                );
+                assert_eq!(browser::active().unwrap().1.event, events[0].into_bytes());
+                let review = apply(Request::Clear(all)).unwrap().unwrap();
+                let en = ClipboardFrame::deletion(review.0, true).unwrap();
+                let zh = ClipboardFrame::deletion(review.0, false).unwrap();
+                assert_eq!(en.all, all);
+                assert_eq!(en.owners.len(), 1);
+                assert_eq!(en.details.contains("Other events"), !all);
+                assert_eq!(zh.details.contains("未命中事件"), !all);
+                if all {
+                    assert!(en.details.contains("2 copy events containing 2 positions"));
+                    assert!(
+                        en.details
+                            .contains("1 copy event outside the current filter")
+                    );
+                    assert!(zh.details.contains("筛选以外的 1 次复制事件"));
+                } else {
+                    assert!(en.details.contains("1 copy event containing 1 position."));
+                    assert!(zh.details.contains("1 次复制事件中的全部 1 个成员位置"));
+                }
+                assert!(apply(Request::Remove(review.0)).unwrap().is_none());
+                assert!(ClipboardFrame::deletion(review.0, true).is_none());
+                browser::close();
+            }
+            drop(db);
+            let reopened = Live::open(&root.0, true, 4096).unwrap();
+            reopened
+                .read(|db, _| {
+                    db.rebuild_search(andthen_core::search::fields)?;
+                    assert!(db.history_event(events[0])?.is_empty());
+                    assert_eq!(db.history_event(events[1])?.len(), usize::from(!all));
+                    let remaining =
+                        db.clipboard_page("beta", "all", true, Default::default(), 2)?;
+                    assert_eq!(remaining.len(), usize::from(!all));
+                    if !all {
+                        assert_eq!(remaining[0].event, events[1].into_bytes());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 
     #[test]
     fn clearing_all_matching_pages_rechecks_repeat_without_deleting_notes() {

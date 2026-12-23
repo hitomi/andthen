@@ -1,6 +1,7 @@
 //! A platform snapshot remains on the owner thread until the last generation,
 //! permission and attribution checks pass. Only then may it enter the FIFO.
 use super::NativeSnapshot;
+use crate::input::journal::Record;
 use async_channel::Sender;
 
 use super::{Effect, Monitor, Origin, Step, board};
@@ -26,6 +27,17 @@ pub struct Header {
     pub own_bundle: Option<String>,
 }
 
+/// Lives only for the lifetime of the visible copy hint. The source and
+/// payload describe the same observed event even if a new copy arrives.
+pub struct Hint {
+    pub generation: i64,
+    pub(in crate::input) session: u64,
+    pub(in crate::input) event: Record,
+    pub(in crate::input) material: NativeSnapshot,
+    pub(in crate::input) app: Option<String>,
+    pub(in crate::input) url: Option<String>,
+}
+
 pub trait Board {
     fn generation(&self) -> i64;
     fn changed(&mut self);
@@ -38,7 +50,7 @@ pub trait Board {
     fn readable(&self) -> bool;
     fn capture(&mut self) -> Option<NativeSnapshot>;
     /// A visible image hint may subscribe to the writer's reduced image.
-    fn hint(&self, _count: i64) -> Option<Sender<Vec<u8>>> {
+    fn hint(&self, _hint: Hint) -> Option<Sender<Vec<u8>>> {
         None
     }
 }
@@ -194,8 +206,23 @@ impl Monitor {
                     if facts.save
                         && let Some(snapshot) = platform.capture()
                     {
-                        let target = facts.hint.then(|| platform.hint(generation)).flatten();
-                        snapshot.enqueue(self, (app, document), target);
+                        let event = Record::now();
+                        let target = if facts.hint
+                            && let Some(session) =
+                                crate::workspace::DesktopWorkspace::worker_token()
+                        {
+                            platform.hint(Hint {
+                                generation,
+                                session,
+                                event,
+                                material: snapshot.clone(),
+                                app: app.clone(),
+                                url: document.clone(),
+                            })
+                        } else {
+                            None
+                        };
+                        snapshot.enqueue(self, event, (app, document), target);
                     }
                     return true;
                 }

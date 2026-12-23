@@ -64,15 +64,10 @@ impl Library {
         self.publish_snapshot(
             match input {
                 ClipboardContent::Text(text) => NativeSnapshot::plain(text),
-                ClipboardContent::Png(bytes) => NativeSnapshot::Image {
-                    data: bytes.into(),
-                    masks: None,
-                    preview: |_| None,
-                },
+                ClipboardContent::Png(bytes) => NativeSnapshot::image(bytes.into(), |_| None),
             },
             Default::default(),
             crate::workspace::tasks::WriteAccess::default().snapshot(),
-            Default::default(),
         )
     }
 
@@ -81,12 +76,11 @@ impl Library {
         input: crate::input::monitor::NativeSnapshot,
         origin: (Option<String>, Option<String>),
         access: crate::workspace::tasks::WriteSnapshot,
-        uses: std::sync::Arc<[andthen_core::content::UseGrant]>,
     ) -> Result<Saved> {
         let image = matches!(input, crate::input::monitor::NativeSnapshot::Image { .. });
-        let (id, event) = input.publish_explicit(&self.live, origin, access, uses.clone())?;
+        let (id, event) = input.publish_explicit(&self.live, origin, access)?;
         let scan = if image {
-            crate::input::archive::pending_recognition(&self.live, &id, event, uses)
+            crate::input::archive::pending_recognition(&self.live, &id, event)
                 .ok()
                 .flatten()
         } else {

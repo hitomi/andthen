@@ -70,16 +70,14 @@ impl Payload {
 
 #[derive(Clone)]
 pub struct SelectionRequest {
-    owner: Uuid,
     id: Key,
-    revision: u64,
+    text_revision: Option<u64>,
     reader: Reader,
     payload: Payload,
 }
 impl SelectionRequest {
     pub fn new(window: &str) -> Result<Self, Error> {
         let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
-        let owner = app.store().ok_or(Error::Retired)?.generation();
         let id = Key::parse(window).ok_or(Error::Invalid)?;
         let registry = app.pins.borrow();
         let instance = registry
@@ -94,14 +92,16 @@ impl SelectionRequest {
                     && !p.composing
             })
             .ok_or(Error::Stale)?;
-        let (revision, payload) = if let Some(pic) = &instance.picture {
+        // The recovery timer also advances for moves, opacity and playback.
+        // Only text uses a revision here. Media already has its own identity.
+        let (text_revision, payload) = if let Some(pic) = &instance.picture {
             (
-                instance.lifecycle.generation,
+                None,
                 Payload::Image(pic.composite.clone(), pic.markup.clone()),
             )
         } else if let Some(movie) = &instance.sheet.video {
             (
-                instance.lifecycle.generation,
+                None,
                 Payload::Video(
                     movie.clone(),
                     Point::new(instance.frame.width, instance.frame.height),
@@ -109,12 +109,11 @@ impl SelectionRequest {
             )
         } else {
             let body = registry.texts.get(id).ok_or(Error::Missing)?;
-            (body.revision, Payload::Text(body.text))
+            (Some(body.revision), Payload::Text(body.text))
         };
         Ok(Self {
-            owner,
             id,
-            revision,
+            text_revision,
             reader: app.tasks.reader()?,
             payload,
         })
@@ -124,8 +123,9 @@ impl SelectionRequest {
         let Ok(now) = Self::new(&self.id.name()) else {
             return false;
         };
-        self.owner == now.owner
-            && self.revision == now.revision
+        self.reader.scope == now.reader.scope
+            && Arc::ptr_eq(&self.reader.live, &now.reader.live)
+            && self.text_revision == now.text_revision
             && match (&self.payload, &now.payload) {
                 (Payload::Image(a, m), Payload::Image(b, n)) => Arc::ptr_eq(a, b) && m == n,
                 (Payload::Text(a), Payload::Text(b)) => Arc::ptr_eq(a, b),

@@ -8,11 +8,13 @@ use crate::{
 use std::rc::Rc;
 
 pub(crate) fn capabilities(base: Capabilities) -> impl Fn(&Operation) -> Capabilities {
-    let actions = crate::ai::service::Book::desktop().and_then(|book| book.actions().ok());
+    let actions = std::cell::OnceCell::new();
     move |op| {
         let mut caps = base;
         if op.purpose() == UsePurpose::Ai
-            && let Some(actions) = &actions
+            && let Some(actions) = actions.get_or_init(|| {
+                crate::ai::service::Book::desktop().and_then(|book| book.actions().ok())
+            })
         {
             let model = match op.id() {
                 OperationId::Template(id) => {

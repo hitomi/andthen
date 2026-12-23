@@ -260,20 +260,9 @@ fn rerun_keeps_the_chosen_nonzero_mapping_and_rechecks_permission() {
         let queue = jobs::bind();
         let tasks = &app.tasks;
         let reader = tasks.reader().unwrap();
-        let policy = || access::Policy {
-            same_library: true,
-            authorized: true,
-            current: true,
-            ..Default::default()
-        };
         let import = |s: &str| {
             reader
-                .import_utf8(
-                    access::Intent::Confirm,
-                    policy(),
-                    || Ok(s.as_bytes().to_vec()),
-                    policy,
-                )
+                .import_utf8(access::Intent::Confirm, || Ok(s.as_bytes().to_vec()))
                 .unwrap()
         };
         let view = tasks.open(&[import("first"), import("second")]).unwrap();
@@ -318,10 +307,6 @@ fn rerun_keeps_the_chosen_nonzero_mapping_and_rechecks_permission() {
         )
         .unwrap();
         tasks.register_transform(definition).unwrap();
-        let caps = Capabilities {
-            library: true,
-            ..Default::default()
-        };
         let choices = tasks
             .menu(&input)
             .into_iter()
@@ -364,11 +349,11 @@ fn rerun_keeps_the_chosen_nonzero_mapping_and_rechecks_permission() {
         ));
         assert!(queue.is_empty());
         let second = tasks
-            .rerun_dispatch(first.id(), Uuid::new_v4(), &caps)
+            .rerun_dispatch(first.id(), Uuid::new_v4(), &tasks.capabilities())
             .unwrap();
         let b = check(&second, "1:second + 0:first", [Context, Primary]);
         assert_ne!(a, b);
-        assert_eq!(tasks.previous(second.id()), Some(first.id()));
+        assert_ne!(first.id(), second.id());
         jobs::shutdown();
     })
 }

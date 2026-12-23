@@ -2,9 +2,8 @@
 //! controller still has a draft, queued work, or a pending confirmation.
 //! Replacing this owner replaces the entire set, including the command targets.
 use crate::{
-    ai::directory::Conversations, editor, follow_up::Dispatcher, images::catalog::Catalog,
-    input::monitor::Monitor, management::Manager, pages::Library, pins::registry::Registry,
-    removal::Removals,
+    ai::directory::Conversations, editor, images::catalog::Catalog, input::monitor::Monitor,
+    management::Manager, pages::Library, pins::registry::Registry, removal::Removals,
 };
 use andthen_storage::live::Live;
 use std::{
@@ -32,8 +31,8 @@ pub struct Application {
     pub outputs: crate::recording::output::Outputs,
     pub batch: crate::commands::BatchSession,
     pub presets: crate::markup::presets::Presets,
-    pub follow_up: Rc<Dispatcher>,
     pub qr_target: Rc<crate::qr::Target>,
+    #[cfg(test)]
     pub(crate) imports: crate::input::incoming::Sources,
     pub tasks: Rc<crate::workspace::tasks::Tasks>,
     pub(super) editor: OnceCell<Rc<editor::Session>>,

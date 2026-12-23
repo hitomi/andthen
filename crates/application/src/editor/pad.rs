@@ -28,7 +28,7 @@ thread_local! {
 
 #[derive(Default)]
 struct Pad {
-    intent: Option<Uuid>,
+    prepared: Option<(Uuid, crate::operations::Choice)>,
     session: Option<Rc<Session>>,
     input: Option<Selection>,
     original: Option<Selection>,
@@ -60,10 +60,47 @@ struct Pad {
     saved_result: Option<(Uuid, Option<Range<usize>>)>,
 }
 
+pub enum Resolution {
+    Save,
+    Discard,
+    Cancel,
+}
+
+pub enum Command {
+    Close,
+    New,
+    Save,
+    Remove,
+    Resolve(Resolution),
+    Choose {
+        next: String,
+        output: Option<String>,
+    },
+    Expand(Values),
+    Run(Values),
+    Stop(String),
+    Retry(String),
+    Checkpoint(String),
+    Reread(String),
+    Note(String),
+    Ai(String),
+    Qr(String),
+    Pin(String),
+    Full(String),
+    Use(String),
+    Restore,
+    EditInput,
+    Composition(bool),
+    Input(Arc<str>),
+    Name(String),
+    Code(String),
+    Enable(bool),
+    Definitions(Vec<ActionParameter>),
+}
+
 struct PendingCommand {
     change: u64,
-    op: String,
-    value: String,
+    command: Command,
     range: Option<Range<usize>>,
 }
 
@@ -102,7 +139,6 @@ pub enum Effect {
     SavedClose,
     Persisted,
     Expand,
-    Copy(Selection),
     Pin(Selection),
     AI(Selection),
     Qr(Selection),
@@ -130,7 +166,9 @@ fn inline(text: &str) -> bool {
 
 impl Pad {
     fn open(session: Rc<Session>, token: u64, request: Request, input: Selection) -> Option<Self> {
-        let input = session.tasks.bind(input).ok()?;
+        if !session.tasks.owns(&input) {
+            return None;
+        }
         let text = input.single()?.text()?.to_owned();
         let mut pad = Pad {
             session: Some(session),
@@ -138,7 +176,6 @@ impl Pad {
             token,
             owner: token,
             anchor: request.anchor,
-            intent: request.intent,
             mounted: request.mounted,
             current: request.current,
             choosing: request.script.is_none(),
@@ -153,9 +190,9 @@ impl Pad {
         };
         pad.refresh(true)?;
         let scripts = &pad.editor.catalog.scripts;
-        let selection = if let Some(id) = request.script {
+        let selection = if let Some(selected) = &request.script {
             scripts.iter().find(|s| {
-                s.enabled_as(id) && request.revision.is_some() && s.revision("") == request.revision
+                s.enabled_as(selected.id) && s.revision("").as_ref() == Some(&selected.revision)
             })
         } else {
             scripts
@@ -172,15 +209,16 @@ impl Pad {
         pad.select(entry, saved);
         let draft = pad.editor.draft.as_mut()?;
         draft.input = text;
+        let arguments = request.script.and_then(|s| s.overrides);
         if andthen_script_launch(
             !pad.choosing,
             saved,
             !draft.entry.fields().is_empty(),
-            request.arguments.is_some(),
+            arguments.is_some(),
         )
         .run
         {
-            pad.initial_run = Some(request.arguments.unwrap_or_default());
+            pad.initial_run = Some(arguments.unwrap_or_default());
         }
         Some(pad)
     }
@@ -220,6 +258,7 @@ impl Pad {
         format!("pad:{}:{}", self.token, self.document)
     }
     fn select(&mut self, entry: Entry, saved: bool) {
+        self.prepared = None;
         let input = self
             .editor
             .draft
@@ -361,24 +400,29 @@ impl Pad {
 
     fn command(
         &mut self,
-        op: &str,
-        value: &str,
+        command: Command,
         range: Option<Range<usize>>,
         approved: bool,
     ) -> Option<Effect> {
+        use Command::*;
         self.refresh(false)?;
         let draft = self.editor.draft.as_ref()?;
-        let revision = value.len() == 36 && Uuid::parse_str(value).ok() == Some(draft.revision);
+        let current =
+            |value: &str| value.len() == 36 && Uuid::parse_str(value).ok() == Some(draft.revision);
         let busy = draft.running();
-        if self.pending_save() && matches!(op, "retry" | "checkpoint") {
-            if !revision {
+        if let Retry(revision) | Checkpoint(revision) = &command
+            && self.pending_save()
+        {
+            if !current(revision) {
                 return None;
             }
             self.resume_save(None)?;
             return Some(Effect::Update);
         }
-        if self.expanded && op == "composition" {
-            self.composing = value == "true";
+        if self.expanded
+            && let Composition(active) = command
+        {
+            self.composing = active;
             if self.composing {
                 self.editor.draft.as_mut()?.invalidate();
                 self.waiting = None;
@@ -388,17 +432,17 @@ impl Pad {
         if self.composing {
             return None;
         }
-        if op == "resolve" {
+        if let Resolve(resolution) = command {
             let pending = self.pending.take()?;
-            if pending.change != self.change || !matches!(value, "save" | "discard") {
+            if pending.change != self.change || matches!(resolution, Resolution::Cancel) {
                 return Some(Effect::Update);
             }
-            let saved = value == "save";
+            let saved = matches!(resolution, Resolution::Save);
             if saved && !self.commit(false) {
                 return Some(Effect::Update);
             }
             let effect = self
-                .command(&pending.op, &pending.value, pending.range, true)
+                .command(pending.command, pending.range, true)
                 .unwrap_or(Effect::Update);
             return Some(if saved {
                 if matches!(effect, Effect::Close) {
@@ -413,26 +457,22 @@ impl Pad {
         if self.expanded
             && !approved
             && draft.dirty()
-            && matches!(op, "choose" | "new" | "chain" | "close")
+            && matches!(command, Choose { .. } | New | Close)
         {
             if self.pending.is_some() {
                 return None;
             }
             self.pending = Some(PendingCommand {
                 change: self.change,
-                op: op.into(),
-                value: value.into(),
+                command,
                 range,
             });
             return Some(Effect::Confirm);
         }
-        match op {
-            "close" => return Some(Effect::Close),
-            "expand" if !self.expanded => {
-                if !busy
-                    && draft.produced.is_none()
-                    && let Ok(values) = serde_json::from_str(value)
-                {
+        match command {
+            Close => return Some(Effect::Close),
+            Expand(values) if !self.expanded => {
+                if !busy && draft.produced.is_none() {
                     self.editor.draft.as_mut()?.arguments = values;
                 }
                 self.expanded = true;
@@ -440,45 +480,41 @@ impl Pad {
                 self.publish_source = true;
                 return Some(Effect::Expand);
             }
-            "stop" if revision && busy && draft.produced.is_none() => {
-                self.editor.clear_output("stop", value);
+            Stop(revision) if current(&revision) && busy && draft.produced.is_none() => {
+                self.editor.clear_output("stop", &revision);
                 self.waiting = None;
                 self.editor.issue = self.editor.catalog.text("已停止。", "Stopped.").into();
             }
-            "run" if !busy && !self.choosing && !self.pending_save() && self.unread().is_none() => {
-                self.run(serde_json::from_str(value).ok()?)
+            Run(values)
+                if !busy && !self.choosing && !self.pending_save() && self.unread().is_none() =>
+            {
+                self.run(values)
             }
-            "reread" if revision => {
+            Reread(revision) if current(&revision) => {
                 let result = self.unread()?.reread();
                 self.editor.issue = result
                     .err()
                     .map_or_else(String::new, |e| e.message(self.editor.catalog.english));
             }
-            "retry"
+            Retry(revision)
                 if !busy
-                    && revision
+                    && current(&revision)
                     && self.unread().is_none()
                     && draft.produced.is_none()
                     && !self.editor.issue.is_empty() =>
             {
                 self.retry()
             }
-            "choose" | "chain" if self.expanded || self.choosing => {
-                let chain = op == "chain";
-                let key = if chain {
-                    let data: Values = serde_json::from_str(value).ok()?;
-                    if !self.expanded
-                        || data.get("output")? != &draft.revision.to_string()
+            Choose { next: key, output } if self.expanded || self.choosing => {
+                if let Some(revision) = &output
+                    && (!self.expanded
+                        || !current(revision)
                         || draft.produced.is_none()
-                        || draft.stale(&self.editor.catalog)
-                    {
-                        return None;
-                    }
-                    data.get("next")?.clone()
-                } else {
-                    value.to_owned()
-                };
-                let auto = self.choosing || chain;
+                        || draft.stale(&self.editor.catalog))
+                {
+                    return None;
+                }
+                let auto = self.choosing || output.is_some();
                 let Some(next) = self
                     .editor
                     .catalog
@@ -492,8 +528,8 @@ impl Pad {
                     self.editor.issue = self.editor.catalog.stale(true).into();
                     return Some(Effect::Update);
                 };
-                if chain {
-                    self.apply_output(&draft.revision.to_string(), range)?;
+                if let Some(revision) = output {
+                    self.apply_output(&revision, range)?;
                 }
                 let run = auto && next.fields().is_empty();
                 self.choosing = false;
@@ -502,60 +538,59 @@ impl Pad {
                     self.run(Values::new())
                 }
             }
-            "note" if !busy && !self.pending_save() && self.unread().is_none() => {
-                self.save_note(self.editor.result(value, range)?)?
+            Note(revision) if !busy && !self.pending_save() && self.unread().is_none() => {
+                self.save_note(self.editor.result(&revision, range)?)?
             }
-            "ai" => return Some(Effect::AI(self.editor.result(value, range)?)),
-            "qr" => return Some(Effect::Qr(self.editor.result(value, range)?)),
-            "copy" => return Some(Effect::Copy(self.editor.result(value, range)?)),
-            "pin" => return Some(Effect::Pin(self.editor.result(value, range)?)),
-            "full" if revision => {
+            Ai(revision) => return Some(Effect::AI(self.editor.result(&revision, range)?)),
+            Qr(revision) => return Some(Effect::Qr(self.editor.result(&revision, range)?)),
+            Pin(revision) => return Some(Effect::Pin(self.editor.result(&revision, range)?)),
+            Full(revision) if current(&revision) => {
                 self.full_output =
                     (self.full_output != Some(draft.revision)).then_some(draft.revision);
             }
-            "use" => self.apply_output(value, range)?,
+            Use(revision) => self.apply_output(&revision, range)?,
             _ if !self.expanded => return None,
-            "save" | "remove" => {
-                if self.commit(op == "remove") {
+            Save | Remove => {
+                if self.commit(matches!(command, Remove)) {
                     return Some(Effect::Persisted);
                 }
             }
-            "new" => self.select(Entry::blank(true, Uuid::new_v4()), false),
-            "restore" => {
+            New => self.select(Entry::blank(true, Uuid::new_v4()), false),
+            Restore => {
                 self.input = Some(self.original.take()?);
                 self.editor
                     .clear_output("restore", &draft.revision.to_string());
                 self.publish_input = true;
                 self.full_input = false;
             }
-            "editInput" => {
+            EditInput => {
                 self.publish_input = true;
                 self.full_input = true;
             }
-            "input" | "name" | "code" | "enable" | "definitions" => {
-                if op == "input" {
-                    if draft.input == value {
-                        return None;
+            Input(value) => {
+                // An explicit edit always starts a local draft. Undoing to
+                // identical bytes cannot recover the previous source.
+                self.input = Some(
+                    self.session
+                        .as_ref()?
+                        .tasks
+                        .temporary(value.clone(), Origin::Authored),
+                );
+                self.full_input = true;
+                self.editor.edit("input", &value);
+                self.waiting = None;
+            }
+            Name(_) | Code(_) | Enable(_) | Definitions(_) => {
+                let edited = match command {
+                    Name(value) => self.editor.edit("name", &value),
+                    Code(value) => self.editor.edit("body", &value),
+                    Enable(on) if matches!(&draft.entry.body,Body::Script{enabled,..} if *enabled != on) => {
+                        self.editor.edit("toggle", "")
                     }
-                    self.input = Some(
-                        self.session
-                            .as_ref()?
-                            .tasks
-                            .temporary(value, Origin::Authored),
-                    );
-                    self.full_input = true;
-                }
-                if op == "enable"
-                    && matches!(&draft.entry.body,Body::Script{enabled,..} if *enabled==(value=="true"))
-                {
-                    return None;
-                }
-                let field = match op {
-                    "code" => "body",
-                    "enable" => "toggle",
-                    _ => op,
+                    Definitions(fields) => self.editor.define_parameters(fields),
+                    _ => return None,
                 };
-                if self.editor.edit(field, value) && op != "input" {
+                if edited {
                     self.change += 1;
                 }
                 if self.editor.draft.as_ref().is_none_or(|d| !d.running()) {
@@ -611,65 +646,78 @@ pub fn request_discard(
     })
 }
 
-pub fn dispatch(owner: u64, id: &str, op: &str, value: &str) -> Option<(u64, Effect)> {
-    dispatch_output(owner, id, op, value, None)
-}
-
-/// A displayed preview is an exact prefix of one frozen script result.
-/// Never reinterpret a stale or unmappable selection as the full result.
-pub fn dispatch_output(
+/// Resolve the originating window and map byte offsets only within its exact preview.
+/// A stale or unmappable fragment must never become the entire result.
+fn with_pad<T>(
     owner: u64,
     id: &str,
-    op: &str,
-    value: &str,
     fragment: Option<(&str, Range<usize>)>,
-) -> Option<(u64, Effect)> {
+    read: impl FnOnce(&mut Pad, Option<Range<usize>>) -> Option<T>,
+) -> Option<T> {
     let (token, _) = id.strip_prefix("pad:")?.split_once(':')?;
-    let token = token.parse().ok()?;
-    WINDOWS
-        .with_borrow_mut(|all| {
-            let pad = all.get_mut(&token)?;
-            if pad.owner != owner
-                || (pad.initial_run.is_some() || pad.mounted.is_some()) && op != "close"
-                || pad.document() != id
-                || pad.opening.is_some() && !matches!(op, "close" | "copy" | "stop")
+    WINDOWS.with_borrow_mut(|all| {
+        let pad = all.get_mut(&token.parse::<u64>().ok()?)?;
+        if pad.owner != owner || pad.document() != id {
+            return None;
+        }
+        let range = if let Some((displayed, range)) = fragment {
+            let draft = pad.editor.draft.as_ref()?;
+            if range.is_empty()
+                || displayed.get(range.clone()).is_none()
+                || displayed != preview(draft.output()?, pad.full_output == Some(draft.revision))
             {
                 return None;
             }
-            let range = if let Some((displayed, range)) = fragment {
-                let draft = pad.editor.draft.as_ref()?;
-                let text = draft.output()?;
-                if !matches!(op, "note" | "ai" | "qr" | "copy" | "use" | "chain")
-                    || range.is_empty()
-                    || displayed.get(range.clone()).is_none()
-                    || displayed != preview(text, pad.full_output == Some(draft.revision))
-                {
-                    return None;
-                }
-                Some(range)
-            } else {
-                None
-            };
-            pad.command(op, value, range, false)
-        })
-        .map(|effect| (token, effect))
+            Some(range)
+        } else {
+            None
+        };
+        read(pad, range)
+    })
 }
 
-/// The short script preview is an exact prefix. Keep its byte offsets and
-/// the result's original permission when copying a selected fragment.
-pub fn copy_fragment(
+pub fn dispatch(
+    owner: u64,
+    id: &str,
+    command: Command,
+    fragment: Option<(&str, Range<usize>)>,
+) -> Option<(u64, Effect)> {
+    use Command::*;
+    with_pad(owner, id, fragment, |pad, range| {
+        if (pad.initial_run.is_some() || pad.mounted.is_some()) && !matches!(command, Close)
+            || pad.opening.is_some() && !matches!(command, Close | Stop(_))
+            || range.is_some()
+                && !matches!(
+                    command,
+                    Note(_)
+                        | Ai(_)
+                        | Qr(_)
+                        | Use(_)
+                        | Choose {
+                            output: Some(_),
+                            ..
+                        }
+                )
+        {
+            return None;
+        }
+        Some((pad.token, pad.command(command, range, false)?))
+    })
+}
+
+pub fn output_selection(
     owner: u64,
     id: &str,
     revision: &str,
-    displayed: &str,
-    range: std::ops::Range<usize>,
+    fragment: Option<(&str, Range<usize>)>,
 ) -> Option<Selection> {
-    let (_, Effect::Copy(selection)) =
-        dispatch_output(owner, id, "copy", revision, Some((displayed, range)))?
-    else {
-        return None;
-    };
-    Some(selection)
+    with_pad(owner, id, fragment, |pad, range| {
+        if pad.initial_run.is_some() || pad.mounted.is_some() || pad.composing {
+            return None;
+        }
+        pad.refresh(false)?;
+        pad.editor.result(revision, range)
+    })
 }
 
 /// An expanded pad can display a temporary result as its next input.
@@ -709,6 +757,7 @@ pub fn input_fragment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Command::*;
     use andthen_storage::live::Live;
 
     fn fixture(run: impl FnOnce(Rc<Session>, Entry)) {
@@ -725,14 +774,13 @@ mod tests {
     }
     fn request(script: &Entry) -> Request {
         Request {
-            intent: None,
-            script: Some(script.id),
-            revision: script.revision(""),
-            anchor: None,
+            script: Some(menu::Selection {
+                id: script.id,
+                revision: script.revision("").unwrap(),
+                overrides: None,
+            }),
             english: true,
-            mounted: None,
-            current: None,
-            arguments: None,
+            ..Default::default()
         }
     }
     fn mount_for_editing(pad: Pad) -> Pad {
@@ -808,7 +856,7 @@ mod tests {
             assert!(presentation(202, 202).unwrap().choosing);
 
             let doc = presentation(202, 202).unwrap().document;
-            assert!(dispatch(202, &doc, "expand", "{}").is_some());
+            assert!(dispatch(202, &doc, Expand(Values::new()), None).is_some());
             assert!(windows::transfer(202, 202, 204));
             assert_eq!(
                 presentation(202, 204).unwrap().input.as_deref(),
@@ -864,7 +912,7 @@ mod tests {
             let watch = tip.watch.take().unwrap();
             let request = || {
                 assert!(matches!(
-                    dispatch(1, &tip.document, "expand", "{}"),
+                    dispatch(1, &tip.document, Expand(Values::new()), None),
                     Some((1, Effect::Expand))
                 ));
                 expand(1, 1);
@@ -950,14 +998,20 @@ mod tests {
                     session.tasks.observe(watch.id),
                     Some(State::Running)
                 ));
-                dispatch(source, &tip.document, "expand", "{}").unwrap();
+                dispatch(source, &tip.document, Expand(Values::new()), None).unwrap();
                 assert!(windows::transfer(source, source, target));
                 let candidate = presentation(source, target).unwrap();
                 assert!(candidate.busy && candidate.watch.is_none());
-                let stop = |owner| dispatch(owner, &tip.document, "stop", &tip.revision);
+                let stop = |owner| dispatch(owner, &tip.document, Stop(tip.revision.clone()), None);
                 assert!(stop(target).is_none());
                 assert!(
-                    dispatch(source, &tip.document, "stop", &Uuid::new_v4().to_string()).is_none()
+                    dispatch(
+                        source,
+                        &tip.document,
+                        Stop(Uuid::new_v4().to_string()),
+                        None
+                    )
+                    .is_none()
                 );
                 if stop_before_ack {
                     stop(source).unwrap();
@@ -1000,15 +1054,15 @@ mod tests {
             });
             assert!(tip.code.is_none() && tip.input.is_none());
             assert!(matches!(
-                dispatch(1, &tip.document, "expand", "{}"),
+                dispatch(1, &tip.document, Expand(Values::new()), None),
                 Some((_, Effect::Expand))
             ));
             assert!(windows::transfer(token, 1, 2));
-            assert!(dispatch(2, &tip.document, "stop", &tip.revision).is_none());
+            assert!(dispatch(2, &tip.document, Stop(tip.revision.clone()), None).is_none());
             let editor = presentation(token, 2).unwrap();
             assert!(editor.busy && editor.watch.is_none() && editor.code.is_some());
             presented(2);
-            assert!(dispatch(1, &tip.document, "stop", &tip.revision).is_none());
+            assert!(dispatch(1, &tip.document, Stop(tip.revision.clone()), None).is_none());
             fixture::drive();
             WINDOWS.with_borrow_mut(|all| {
                 let pad = all.get_mut(&token).unwrap();
@@ -1018,20 +1072,17 @@ mod tests {
             });
             let output = presentation(token, 2).unwrap();
             assert_eq!(output.output.as_deref(), Some("5Lit5paH"));
-            assert!(dispatch(2, &output.document, "copy", &tip.revision).is_none());
-            assert!(dispatch(2, &output.document, "note", &tip.revision).is_none());
-            assert!(dispatch(1, &output.document, "note", &output.revision).is_none());
-            let Some((_, Effect::Copy(selection))) =
-                dispatch(2, &output.document, "copy", &output.revision)
-            else {
-                panic!("expected the current result")
-            };
+            assert!(output_selection(2, &output.document, &tip.revision, None).is_none());
+            assert!(dispatch(2, &output.document, Note(tip.revision.clone()), None).is_none());
+            assert!(dispatch(1, &output.document, Note(output.revision.clone()), None).is_none());
+            let selection = output_selection(2, &output.document, &output.revision, None)
+                .expect("expected the current result");
             assert_eq!(selection.single().unwrap().text(), Some("5Lit5paH"));
             assert!(WINDOWS.with_borrow(|all| {
                 selection.same_instance(&all[&token].editor.result(&output.revision, None).unwrap())
             }));
             let fragment = |owner, revision: &str, displayed: &str, range| {
-                copy_fragment(owner, &output.document, revision, displayed, range)
+                output_selection(owner, &output.document, revision, Some((displayed, range)))
             };
             let displayed = output.output.as_deref().unwrap();
             let part = fragment(2, &output.revision, displayed, 2..6).unwrap();
@@ -1043,10 +1094,10 @@ mod tests {
             assert!(fragment(2, &output.revision, "stale", 0..1).is_none());
             assert!(fragment(2, &output.revision, displayed, 0..0).is_none());
             assert!(
-                matches!(dispatch(2, &output.document, "pin", &output.revision),
+                matches!(dispatch(2, &output.document, Pin(output.revision.clone()), None),
                 Some((_, Effect::Pin(input))) if input.single().and_then(|s|s.text()) == Some("5Lit5paH"))
             );
-            dispatch(2, &output.document, "use", &output.revision).unwrap();
+            dispatch(2, &output.document, Use(output.revision.clone()), None).unwrap();
             let applied = presentation(token, 2).unwrap();
             assert_eq!(applied.input.as_deref(), Some("5Lit5paH"));
             let from_input = |owner, text: &str| {
@@ -1055,7 +1106,7 @@ mod tests {
             assert!(from_input(2, displayed).unwrap().same_inputs(&part));
             assert!(from_input(1, displayed).is_none());
             assert!(from_input(2, "changed!").is_none());
-            dispatch(2, &applied.document, "restore", "").unwrap();
+            dispatch(2, &applied.document, Restore, None).unwrap();
             assert!(from_input(2, displayed).is_none());
             assert_eq!(
                 presentation(token, 2).unwrap().input.as_deref(),
@@ -1076,55 +1127,67 @@ mod tests {
             presented(owner);
             fixture::drive();
             let id = presentation(owner, owner).unwrap().document;
-            dispatch(owner, &id, "expand", "{}").unwrap();
+            dispatch(owner, &id, Expand(Values::new()), None).unwrap();
             dispatch(
                 owner,
                 &id,
-                "code",
-                "return 'before双语🌱after' + 'x'.repeat(20000)",
+                Code("return 'before双语🌱after' + 'x'.repeat(20000)".into()),
+                None,
             )
             .unwrap();
-            dispatch(owner, &id, "run", "{}").unwrap();
+            dispatch(owner, &id, Run(Values::new()), None).unwrap();
             fixture::drive();
             let result = presentation(owner, owner).unwrap();
             assert!(result.shortened);
             let shown = result.output.as_deref().unwrap();
-            let selected =
-                |op| dispatch_output(owner, &id, op, &result.revision, Some((shown, 6..16)));
-            assert!(
-                dispatch_output(owner, &id, "note", &result.revision, Some((shown, 7..16)))
-                    .is_none()
-            );
-            assert!(
-                dispatch_output(
+            let selected = |command: fn(String) -> Command| {
+                dispatch(
                     owner,
                     &id,
-                    "note",
-                    &result.revision,
+                    command(result.revision.clone()),
+                    Some((shown, 6..16)),
+                )
+            };
+            assert!(
+                dispatch(
+                    owner,
+                    &id,
+                    Note(result.revision.clone()),
+                    Some((shown, 7..16))
+                )
+                .is_none()
+            );
+            assert!(
+                dispatch(
+                    owner,
+                    &id,
+                    Note(result.revision.clone()),
                     Some((shown, 0..shown.len() + 1))
                 )
                 .is_none()
             );
-            let (_, Effect::Copy(fragment)) = selected("copy").unwrap() else {
-                panic!()
-            };
+            let fragment =
+                output_selection(owner, &id, &result.revision, Some((shown, 6..16))).unwrap();
             let item = fragment.single().unwrap();
             assert_eq!(item.text(), Some("双语🌱"));
             assert_eq!(item.range(), Some(6..16));
-            selected("note").unwrap();
+            selected(Note).unwrap();
             assert!(presentation(owner, owner).unwrap().busy);
+            assert!(matches!(selected(Ai), Some((_, Effect::AI(ai))) if ai.same_inputs(&fragment)));
+            assert!(matches!(selected(Qr), Some((_, Effect::Qr(qr))) if qr.same_inputs(&fragment)));
             assert!(
-                matches!(selected("ai"), Some((_, Effect::AI(ai))) if ai.same_inputs(&fragment))
-            );
-            assert!(
-                matches!(selected("qr"), Some((_, Effect::Qr(qr))) if qr.same_inputs(&fragment))
-            );
-            assert!(
-                matches!(dispatch(owner, &id, "copy", &result.revision), Some((_, Effect::Copy(full))) if full.single().unwrap().text().unwrap().len() > PREVIEW_LIMIT)
+                output_selection(owner, &id, &result.revision, None)
+                    .unwrap()
+                    .single()
+                    .unwrap()
+                    .text()
+                    .unwrap()
+                    .len()
+                    > PREVIEW_LIMIT
             );
             fixture::drive();
             assert!(presentation(owner, owner).unwrap().note_saved);
-            assert!(selected("note").is_none());
+            assert!(selected(Note).is_none());
             let reader = session.tasks.reader().unwrap();
             let page = reader.search(&Default::default(), 5, 0).unwrap();
             assert_eq!(page.total, 1);
@@ -1137,57 +1200,124 @@ mod tests {
                     .text(),
                 Some("双语🌱")
             );
-            selected("use").unwrap();
+            selected(Use).unwrap();
             assert_eq!(
                 presentation(owner, owner).unwrap().input.as_deref(),
                 Some("双语🌱")
             );
-            assert!(selected("note").is_none());
+            assert!(selected(Note).is_none());
+            closed(owner);
+        });
+    }
+
+    #[test]
+    fn same_text_edits_keep_the_next_script_run_local_after_source_deletion() {
+        use crate::content::{Retention, access::Intent};
+        fixture(|session, entry| {
+            let tasks = &session.tasks;
+            let reader = tasks.reader().unwrap();
+            let original = reader
+                .import_utf8(Intent::Confirm, || Ok(b"input".to_vec()))
+                .unwrap();
+            let owner = 32;
+            let pad = Pad::open(session.clone(), owner, request(&entry), original.clone()).unwrap();
+            WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
+            presented(owner);
+            fixture::drive();
+            let tip = presentation(owner, owner).unwrap();
+            let command = |action| dispatch(owner, &tip.document, action, None);
+            command(Expand(Values::new())).unwrap();
+            assert!(
+                WINDOWS.with_borrow(|all| all[&owner]
+                    .input
+                    .as_ref()
+                    .unwrap()
+                    .same_instance(&original))
+            );
+            for text in ["input", "changed", "input"] {
+                command(Input(text.into())).unwrap();
+                WINDOWS.with_borrow(|all| {
+                    let input = all[&owner].input.as_ref().unwrap();
+                    assert_eq!(input.single().unwrap().text(), Some(text));
+                    assert_eq!(input.retention(), Retention::Session);
+                    assert_eq!(input.single().unwrap().origin(), Origin::Authored);
+                    assert!(!input.same_instance(&original));
+                });
+            }
+            assert!(command(Use(tip.revision.clone())).is_none());
+            let id = original.single().unwrap().reference().id();
+            {
+                let _deletion = tasks.before_delete(&[id]).unwrap();
+                tasks
+                    .live
+                    .get()
+                    .unwrap()
+                    .publish_record(false, |repo| repo.remove(&[id.to_string().to_uppercase()]))
+                    .unwrap();
+            }
+            assert!(!original.valid());
+            let count = || reader.search(&Default::default(), 10, 0).unwrap().total;
+            let previous = count();
+            command(Run(Values::new())).unwrap();
+            assert!(command(Run(Values::new())).is_none());
+            fixture::drive();
+            let result = presentation(owner, owner).unwrap();
+            assert_eq!(result.output.as_deref(), Some("aW5wdXQ="));
+            assert_eq!(count(), previous);
             closed(owner);
         });
     }
 
     #[test]
     fn a_script_committed_before_first_observation_can_only_reread_its_result() {
-        use crate::content::{
-            Retention,
-            access::{Intent, Policy},
-        };
+        use crate::content::{Retention, access::Intent};
         use std::sync::atomic::Ordering;
         fixture(|session, entry| {
             let owner = 505;
             let tasks = &session.tasks;
             let reader = tasks.reader().unwrap();
-            let policy = Policy {
-                same_library: true,
-                authorized: true,
-                current: true,
-                ..Default::default()
-            };
             let input = reader
-                .import_utf8(Intent::Confirm, policy, || Ok(b"input".to_vec()), || policy)
+                .import_utf8(Intent::Confirm, || Ok(b"input".to_vec()))
                 .unwrap();
             let pad = Pad::open(session.clone(), owner, request(&entry), input).unwrap();
             WINDOWS.with_borrow_mut(|all| all.insert(owner, pad));
-            tasks.content.fail_readback.store(true, Ordering::Release);
+            tasks
+                .content
+                .fail_certification
+                .store(true, Ordering::Release);
             presented(owner);
             fixture::drive();
             let failed = presentation(owner, owner).unwrap();
             assert!(failed.reread && !failed.busy && !failed.unsaved);
             assert_eq!(failed.output.as_deref(), Some("aW5wdXQ="));
-            let press = |op| dispatch(owner, &failed.document, op, &failed.revision);
-            assert!(press("retry").is_none() && press("checkpoint").is_none());
-            let (_, Effect::Copy(frozen)) = press("copy").unwrap() else {
-                panic!()
+            let press = |command: fn(String) -> Command| {
+                dispatch(
+                    owner,
+                    &failed.document,
+                    command(failed.revision.clone()),
+                    None,
+                )
             };
+            assert!(press(Retry).is_none() && press(Checkpoint).is_none());
+            let copy = || output_selection(owner, &failed.document, &failed.revision, None);
+            let frozen = copy().unwrap();
             assert_eq!(frozen.retention(), Retention::Session);
             let selected = || {
-                copy_fragment(owner, &failed.document, &failed.revision, "aW5wdXQ=", 1..5).unwrap()
+                output_selection(
+                    owner,
+                    &failed.document,
+                    &failed.revision,
+                    Some(("aW5wdXQ=", 1..5)),
+                )
+                .unwrap()
             };
             let marked = selected();
-            tasks.content.fail_readback.store(false, Ordering::Release);
+            tasks
+                .content
+                .fail_certification
+                .store(false, Ordering::Release);
             tasks.configure_worker(None);
-            press("reread").unwrap();
+            press(Reread).unwrap();
             fixture::drive();
             let loaded = presentation(owner, owner).unwrap();
             assert!(
@@ -1208,7 +1338,7 @@ mod tests {
                 .find(|item| item.single().unwrap().text() == frozen.single().unwrap().text())
                 .unwrap();
             assert_eq!(stored.retention(), Retention::Library);
-            assert!(press("reread").is_none());
+            assert!(press(Reread).is_none());
             let id = stored.single().unwrap().reference().id();
             {
                 let _deletion = tasks.before_delete(&[id]).unwrap();
@@ -1219,13 +1349,15 @@ mod tests {
                     .publish_record(false, |repo| repo.remove(&[id.to_string().to_uppercase()]))
                     .unwrap();
             }
-            assert!(!marked.valid() && press("copy").is_none());
+            assert!(!marked.valid() && copy().is_none());
             tasks.configure_worker(Some(fixture::worker()));
-            dispatch(owner, &loaded.document, "expand", "{}").unwrap();
-            let chain =
-                serde_json::json!({"next":entry.revision("").unwrap(),"output":loaded.revision});
-            assert!(dispatch(owner, &loaded.document, "chain", &chain.to_string()).is_none());
-            assert!(press("use").is_none());
+            dispatch(owner, &loaded.document, Expand(Values::new()), None).unwrap();
+            let chain = Choose {
+                next: entry.revision("").unwrap(),
+                output: Some(loaded.revision.clone()),
+            };
+            assert!(dispatch(owner, &loaded.document, chain, None).is_none());
+            assert!(press(Use).is_none());
             assert_eq!(
                 presentation(owner, owner).unwrap().input.as_deref(),
                 Some("input")
@@ -1257,7 +1389,7 @@ mod tests {
                     .unwrap()
             });
             assert!(!original.same_inputs(&output));
-            let save = || dispatch(owner, &result.document, "note", &result.revision);
+            let save = || dispatch(owner, &result.document, Note(result.revision.clone()), None);
             assert!(save().is_some());
             assert!(save().is_none());
             assert!(presentation(owner, owner).unwrap().watch.is_some());
@@ -1276,7 +1408,7 @@ mod tests {
                 entries.hits[0].reference().unwrap(),
                 output.single().unwrap().reference()
             );
-            dispatch(owner, &saved.document, "expand", "{}").unwrap();
+            dispatch(owner, &saved.document, Expand(Values::new()), None).unwrap();
             let next = session
                 .directory
                 .as_ref()
@@ -1288,8 +1420,11 @@ mod tests {
                 .unwrap()
                 .revision("")
                 .unwrap();
-            let args = serde_json::json!({"next":next,"output":saved.revision}).to_string();
-            dispatch(owner, &saved.document, "chain", &args).unwrap();
+            let chain = Choose {
+                next,
+                output: Some(saved.revision.clone()),
+            };
+            dispatch(owner, &saved.document, chain, None).unwrap();
             WINDOWS.with_borrow(|all| {
                 let pad = &all[&owner];
                 assert!(pad.input.as_ref().unwrap().same_inputs(&output));
@@ -1322,35 +1457,43 @@ mod tests {
             assert!(presentation(owner, owner).unwrap().watch.is_some());
             fixture::drive();
             let result = presentation(owner, owner).unwrap();
-            dispatch(owner, &result.document, "note", &result.revision).unwrap();
+            dispatch(owner, &result.document, Note(result.revision.clone()), None).unwrap();
             assert!(presentation(owner, owner).unwrap().watch.is_some());
             let away = root.with_extension("detached");
             std::fs::rename(root, &away).unwrap();
             fixture::drive();
             let unsaved = presentation(owner, owner).unwrap();
             assert!(unsaved.unsaved);
-            assert!(dispatch(owner, &unsaved.document, "discardSave", &unsaved.revision).is_none());
+            // A pending save has no direct discard command. Only the exact confirmation can remove it.
+            assert!(
+                request_discard(owner, &unsaved.document, &Uuid::new_v4().to_string()).is_none()
+            );
             let prompt = || request_discard(owner, &unsaved.document, &unsaved.revision).unwrap();
             drop(prompt());
             assert_eq!(session.tasks.pending().len(), 1);
             let stale = prompt();
-            let Some((_, Effect::Copy(copy))) =
-                dispatch(owner, &unsaved.document, "copy", &unsaved.revision)
-            else {
-                panic!("pending note hid the result")
-            };
+            let copy = output_selection(owner, &unsaved.document, &unsaved.revision, None)
+                .expect("pending note hid the result");
             assert_eq!(
                 copy.single().and_then(|s| s.text()),
                 unsaved.output.as_deref()
             );
             assert!(
-                matches!(dispatch(owner,&unsaved.document,"ai",&unsaved.revision),Some((_,Effect::AI(ai))) if ai.same_inputs(&copy))
+                matches!(dispatch(owner,&unsaved.document,Ai(unsaved.revision.clone()), None),Some((_,Effect::AI(ai))) if ai.same_inputs(&copy))
             );
             assert!(matches!(
-                dispatch(owner, &unsaved.document, "expand", ""),
+                dispatch(owner, &unsaved.document, Expand(Values::new()), None),
                 Some((_, Effect::Expand))
             ));
-            assert!(dispatch(owner, &unsaved.document, "note", &unsaved.revision).is_none());
+            assert!(
+                dispatch(
+                    owner,
+                    &unsaved.document,
+                    Note(unsaved.revision.clone()),
+                    None
+                )
+                .is_none()
+            );
             if discard {
                 let first = session.tasks.pending()[0];
                 let second = session.tasks.retry(first).unwrap().unwrap();
@@ -1393,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_worker_retry_records_the_previous_execution_without_reusing_the_button() {
+    fn failed_worker_retries_the_original_input_once_and_clears_the_error() {
         fixture(|session, entry| {
             let owner = 406;
             session
@@ -1416,16 +1559,22 @@ mod tests {
             session.tasks.configure_worker(Some(fixture::worker()));
             let failed = presentation(owner, owner).unwrap();
             assert!(!failed.issue.is_empty());
-            let retry = || dispatch(owner, &failed.document, "retry", &failed.revision);
+            let retry = || {
+                dispatch(
+                    owner,
+                    &failed.document,
+                    Retry(failed.revision.clone()),
+                    None,
+                )
+            };
             assert!(retry().is_some());
             assert!(retry().is_none());
             let retry = presentation(owner, owner).unwrap().watch.unwrap();
-            assert_eq!(session.tasks.previous(retry.id), Some(first));
+            assert_ne!(retry.id, first);
             fixture::drive();
-            assert_eq!(
-                presentation(owner, owner).unwrap().output.as_deref(),
-                Some("aW5wdXQ=")
-            );
+            let completed = presentation(owner, owner).unwrap();
+            assert!(completed.issue.is_empty() && !completed.busy);
+            assert_eq!(completed.output.as_deref(), Some("aW5wdXQ="));
             closed(owner);
             assert!(!session.tasks.blocks_close());
         });
@@ -1470,18 +1619,20 @@ mod tests {
             )
             .unwrap();
             window = mount_for_editing(window);
-            window.command("expand", "{}", None, false).unwrap();
+            window.command(Expand(Values::new()), None, false).unwrap();
             window
-                .command("code", "return 'persisted'", None, false)
+                .command(Code("return 'persisted'".into()), None, false)
                 .unwrap();
             let id = window.document();
             WINDOWS.with_borrow_mut(|all| all.insert(99, window));
             assert!(!confirm_close(99));
             assert!(presentation(99, 99).unwrap().pending);
-            dispatch(99, &id, "resolve", "cancel").unwrap();
+            dispatch(99, &id, Resolve(Resolution::Cancel), None).unwrap();
             assert!(presentation(99, 99).unwrap().dirty);
             assert!(!confirm_close(99));
-            let effect = dispatch(99, &id, "resolve", "save").unwrap().1;
+            let effect = dispatch(99, &id, Resolve(Resolution::Save), None)
+                .unwrap()
+                .1;
             assert!(matches!(effect, Effect::SavedClose));
             assert!(confirm_close(99));
             let current = session.directory.as_ref().unwrap().borrow().scripts()[0].clone();
@@ -1501,9 +1652,9 @@ mod tests {
             )
             .unwrap();
             window = mount_for_editing(window);
-            window.command("expand", "{}", None, false).unwrap();
+            window.command(Expand(Values::new()), None, false).unwrap();
             window
-                .command("code", "return 'draft'", None, false)
+                .command(Code("return 'draft'".into()), None, false)
                 .unwrap();
             let id = window.document();
             WINDOWS.with_borrow_mut(|all| all.insert(97, window));
@@ -1513,7 +1664,7 @@ mod tests {
                     2
                 },
                 || {
-                    dispatch(97, &id, "code", "return 'newer'").unwrap();
+                    dispatch(97, &id, Code("return 'newer'".into()), None).unwrap();
                     true
                 }
             ));
@@ -1521,7 +1672,7 @@ mod tests {
             assert!(windows::confirm_exit(|_| 2, || true));
             assert!(!confirm_close(97));
             assert!(matches!(
-                dispatch(97, &id, "resolve", "discard"),
+                dispatch(97, &id, Resolve(Resolution::Discard), None),
                 Some((97, Effect::Close))
             ));
             closed(97);
@@ -1546,15 +1697,16 @@ mod tests {
             .unwrap();
             left = mount_for_editing(left);
             right = mount_for_editing(right);
-            left.command("expand", "", None, false).unwrap();
-            right.command("expand", "", None, false).unwrap();
-            left.command("code", "return 'left'", None, false).unwrap();
+            left.command(Expand(Values::new()), None, false).unwrap();
+            right.command(Expand(Values::new()), None, false).unwrap();
+            left.command(Code("return 'left'".into()), None, false)
+                .unwrap();
             right
-                .command("code", "return 'right'", None, false)
+                .command(Code("return 'right'".into()), None, false)
                 .unwrap();
             assert!(left.commit(false));
             assert!(!right.commit(false));
-            right.command("run", "{}", None, false).unwrap();
+            right.command(Run(Values::new()), None, false).unwrap();
             let view = right.presentation(2).unwrap();
             assert!(view.dirty && view.watch.is_none() && !view.issue.is_empty());
             assert_eq!(view.code.as_deref(), Some("return 'right'"));
@@ -1580,34 +1732,48 @@ mod tests {
             )
             .unwrap();
             pad = mount_for_editing(pad);
-            pad.command("expand", "{}", None, false).unwrap();
-            pad.command("definitions",r#"[{"id":"","key":"a","kind":"toggle","label":"A","options":[],"defaultValue":"true"}]"#, None, false).unwrap();
+            pad.command(Expand(Values::new()), None, false).unwrap();
+            pad.command(
+                Definitions(vec![ActionParameter {
+                    id: Uuid::new_v4(),
+                    key: "a".into(),
+                    kind: andthen_core::ParameterKind::Toggle,
+                    label: "A".into(),
+                    options: vec![],
+                    default_value: "true".into(),
+                    default_source: None,
+                }]),
+                None,
+                false,
+            )
+            .unwrap();
             let state = pad.presentation(1).unwrap();
             assert_eq!(state.fields.len(), 1);
-            pad.command("run", r#"{"a":"false"}"#, None, false).unwrap();
+            pad.command(Run([("a".into(), "false".into())].into()), None, false)
+                .unwrap();
             let watch = pad.presentation(1).unwrap().watch.unwrap();
             let draft = pad.editor.draft.as_ref().unwrap();
             assert!(matches!(
                 script::arguments(draft.entry.fields(), &draft.arguments).unwrap()["a"],
                 script::Argument::Toggle(false)
             ));
-            pad.command("composition", "true", None, false).unwrap();
-            assert!(pad.command("remove", "", None, false).is_none());
+            pad.command(Composition(true), None, false).unwrap();
+            assert!(pad.command(Remove, None, false).is_none());
             fixture::drive();
             fixture::drive();
             assert!(!pad.editor.observing(watch.id));
             assert!(pad.presentation(1).unwrap().output.is_none());
-            pad.command("composition", "false", None, false).unwrap();
+            pad.command(Composition(false), None, false).unwrap();
             let generation = pad.change;
             assert!(matches!(
-                pad.command("new", "", None, false),
+                pad.command(New, None, false),
                 Some(Effect::Confirm)
             ));
-            pad.command("name", "保存该输入", None, false).unwrap();
+            pad.command(Name("保存该输入".into()), None, false).unwrap();
             assert_ne!(generation, pad.change);
             WINDOWS.with_borrow_mut(|all| all.insert(1, pad));
             assert!(!windows::save(1, generation));
-            assert!(dispatch(1, &state.document, "resolve", "discard").is_some());
+            assert!(dispatch(1, &state.document, Resolve(Resolution::Discard), None).is_some());
             assert_eq!(presentation(1, 1).unwrap().document, state.document);
             closed(1);
         })
@@ -1689,13 +1855,9 @@ mod tests {
 
     #[test]
     fn both_editors_keep_trials_private_and_an_admitted_fragment_outlives_the_draft() {
-        use crate::{
-            content::Retention, operations::Builtin, operations::OperationId,
-            workspace::tasks::State,
-        };
+        use crate::{content::Retention, operations::OperationId, workspace::tasks::State};
         fixture_at(|session, entry, root| {
             let tasks = &session.tasks;
-            let caps = tasks.capabilities();
             let id = entry.key();
             let operation = OperationId::Script(entry.id);
             let revision = entry.operation_revision().unwrap();
@@ -1710,14 +1872,21 @@ mod tests {
             let main = edit("action.run", &id, "{}").unwrap();
             let mut pad =
                 Pad::open(session.clone(), 1, Request::default(), source.clone()).unwrap();
-            pad.command("expand", "{}", None, false).unwrap();
-            pad.command("choose", &entry.revision("").unwrap(), None, false)
-                .unwrap();
+            pad.command(Expand(Values::new()), None, false).unwrap();
+            pad.command(
+                Choose {
+                    next: entry.revision("").unwrap(),
+                    output: None,
+                },
+                None,
+                false,
+            )
+            .unwrap();
             let saved_launch = pad.presentation(1).unwrap().watch.unwrap();
-            pad.command("code", "return input + '双语🌱private'", None, false)
+            pad.command(Code("return input + '双语🌱private'".into()), None, false)
                 .unwrap();
             assert!(saved_launch.wakeups.is_closed());
-            pad.command("run", "{}", None, false).unwrap();
+            pad.command(Run(Values::new()), None, false).unwrap();
             let trial = pad.presentation(1).unwrap().watch.unwrap();
             assert_ne!(main.id, trial.id);
             // The directory and globally accessible execution still use v1.
@@ -1728,23 +1897,10 @@ mod tests {
                 .find(|item| item.id == entry.id && item.script)
                 .unwrap();
             assert_eq!(Some(&saved.revision), entry.revision("").as_ref());
-            let choose = |input: &Selection, id| {
-                tasks
-                    .available(input, &caps)
-                    .into_iter()
-                    .find(|choice| choice.offer.id == id)
-                    .unwrap()
-            };
-            let official = choose(&source, operation);
+            let official = tasks.action(operation, &source).unwrap();
             assert_eq!(official.offer.revision, revision);
             let run = tasks
-                .dispatch(
-                    Uuid::new_v4(),
-                    &official,
-                    source.clone(),
-                    Values::new(),
-                    &caps,
-                )
+                .invoke(Uuid::new_v4(), &official, Values::new())
                 .unwrap();
             fixture::drive();
             fixture::drive();
@@ -1771,11 +1927,8 @@ mod tests {
             let mut part = view.row(view.rows().next().unwrap().0);
             part.range = Some(4..14);
             let fragment = tasks.pick(&[part]).unwrap();
-            let save = choose(&fragment, OperationId::Builtin(Builtin::SaveNote));
-            let save = tasks
-                .dispatch(Uuid::new_v4(), &save, fragment, Values::new(), &caps)
-                .unwrap();
-            pad.command("code", "return 'different'", None, false)
+            let save = tasks.save_note(fragment).unwrap();
+            pad.command(Code("return 'different'".into()), None, false)
                 .unwrap();
             drop(pad);
             drop(view);

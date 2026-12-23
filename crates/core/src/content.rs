@@ -2,7 +2,7 @@
 //! A Selection holds a reference-counted, immutable view of each exact input.
 pub mod access;
 mod identity;
-pub use identity::{Authority, Publication, RecognitionGrant, UseGrant, ocr_revision};
+pub use identity::{Authority, Publication, ocr_revision};
 
 use serde::{Deserialize, Serialize};
 use std::{ops::Range, path::PathBuf, sync::Arc};
@@ -82,14 +82,6 @@ pub enum Kind {
 pub enum Retention {
     Session,
     Library,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Permission {
-    Process,
-    Save,
-    Model,
-    Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -407,11 +399,7 @@ impl Selected {
         self.revision.origin
     }
     pub fn retention(&self) -> Retention {
-        if self.allows(Permission::Save) {
-            self.retention
-        } else {
-            Retention::Session
-        }
+        self.retention
     }
     /// Narrow ordinary publication without losing the exact version needed
     /// to recheck a live material. Explicit Save and AI have separate grants.
@@ -725,9 +713,6 @@ impl Selection {
     }
     pub fn valid(&self) -> bool {
         self.items.iter().all(Selected::valid)
-    }
-    pub fn allows(&self, purpose: Permission) -> bool {
-        self.items.iter().all(|item| item.allows(purpose))
     }
     pub fn same_instance(&self, other: &Self) -> bool {
         self.instance == other.instance

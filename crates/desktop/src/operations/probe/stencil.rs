@@ -5,7 +5,7 @@ mod print;
 use super::*;
 use andthen_application::{
     content::ContentRef, content::Reader, content::Representation, content::Retention,
-    content::access::Policy, operations::OperationId, operations::UsePurpose,
+    operations::OperationId, operations::UsePurpose,
 };
 use andthen_application::{
     input::{ClipboardFrame, bubbles, monitor::NativeSnapshot},
@@ -21,46 +21,44 @@ const A: [u8; 8] = [3, 0x73, 0x73, 3, 3, 0x0b, 3, 3];
 const B: [u8; 8] = [3, 3, 0x3b, 0x23, 3, 3, 3, 3];
 
 fn samples(reader: Reader) -> (Selection, NativeSnapshot, NativeSnapshot) {
-    let allow = Policy {
-        authorized: true,
-        same_library: true,
-        current: true,
-        ..Default::default()
-    };
-    let deny = Policy {
-        authorized: false,
-        ..allow
-    };
+    let connected = std::cell::Cell::new(false);
     assert!(matches!(
-        cutter::import(&reader, deny, || panic!("unauthorized read"), || allow),
+        cutter::import(&reader, &connected, || panic!("read before permission")),
         Err(Error::Denied)
     ));
+    connected.set(true);
     assert!(matches!(
-        cutter::import(&reader, allow, || A, || deny),
+        cutter::import(&reader, &connected, || {
+            connected.set(false);
+            A
+        }),
         Err(Error::Denied)
     ));
-    let read = |rows| cutter::import(&reader, allow, || rows, || allow).unwrap();
+    connected.set(true);
+    let read = |rows| cutter::import(&reader, &connected, || rows).unwrap();
     let sample = read(A);
     assert_eq!(sample.retention(), Retention::Session);
     let snapshot = |s: &Selection| {
         let frame = reader.rendered(s).unwrap();
-        NativeSnapshot::Image {
-            data: frame.pixels.to_vec().into(),
-            masks: Some(frame.markup.unwrap().to_vec()),
-            preview: |bytes| Some(("8 × 8".into(), bytes.to_vec())),
-        }
+        NativeSnapshot::image(frame.pixels.to_vec().into(), |bytes| {
+            Some(("8 × 8".into(), bytes.to_vec()))
+        })
     };
     let a = snapshot(&sample);
     (sample, a, snapshot(&read(B)))
 }
 
-fn verify(reader: &Reader, selected: &Selection, expected: [u8; 8]) {
+fn verify(reader: &Reader, selected: &Selection, expected: [u8; 8], internal: bool) {
     let frame = reader.rendered(selected).unwrap();
     assert_eq!(frame.reference, selected.single().unwrap().reference());
-    assert_eq!(
-        markup::recognition_masks(frame.markup.as_deref(), 8, 8).unwrap(),
-        [Rect::new(6., 0., 2., 8.)]
-    );
+    if internal {
+        assert_eq!(
+            markup::recognition_masks(frame.markup.as_deref(), 8, 8).unwrap(),
+            [Rect::new(6., 0., 2., 8.)]
+        );
+    } else {
+        assert!(frame.markup.is_none());
+    }
     let pixels = image::load_from_memory(&frame.pixels).unwrap().into_rgb8();
     assert_eq!(pixels.dimensions(), (8, 8));
     for (x, y, pixel) in pixels.enumerate_pixels() {
@@ -134,7 +132,12 @@ async fn operate(
     cx.background_executor()
         .spawn(async move {
             for (index, row) in rows.iter().enumerate() {
-                verify(&reader, row, if multi && index == 0 { B } else { A });
+                verify(
+                    &reader,
+                    row,
+                    if multi && index == 0 { B } else { A },
+                    !multi && keep == Retention::Library,
+                );
             }
         })
         .await;
@@ -222,7 +225,8 @@ pub(super) async fn exercise(
         .copy(cx, NativeSnapshot::Group(vec![a.clone(), b.clone()]))
         .await;
     click(cx, quick, "process-quick").await;
-    operate(cx, quick, script, "3", &["42 mm"], Retention::Session).await;
+    // The independent copy includes the 2 × 8 reference strip (20 extra edges).
+    operate(cx, quick, script, "3", &["102 mm"], Retention::Session).await;
     close_quick(cx, quick).await;
 
     let reader = app.tasks.reader().unwrap();
@@ -257,7 +261,7 @@ pub(super) async fn exercise(
         quick,
         script,
         "3",
-        &["36 mm²", "45 mm²", "0 mm²"],
+        &["180 mm²", "45 mm²", "0 mm²"],
         Retention::Library,
     )
     .await;
@@ -269,7 +273,7 @@ pub(super) async fn exercise(
         library,
         script,
         "2",
-        &["16 mm²", "20 mm²", "0 mm²"],
+        &["80 mm²", "20 mm²", "0 mm²"],
         Retention::Library,
     )
     .await;
@@ -313,13 +317,13 @@ impl History {
                     assert_eq!(references(&s), [reference]);
                     s
                 };
-                verify(&reader, &exact(self.cut.inputs[0]), A);
-                verify(&reader, &exact(self.ink[0].inputs[1]), A);
+                verify(&reader, &exact(self.cut.inputs[0]), A, true);
+                verify(&reader, &exact(self.ink[0].inputs[1]), A, false);
                 let prior = [exact(self.cut.results[0]), exact(self.ink[0].results[0])];
                 (self, prior)
             })
             .await;
-        for (selected, value) in prior.into_iter().zip(["28 mm", "36 mm²"]) {
+        for (selected, value) in prior.into_iter().zip(["28 mm", "180 mm²"]) {
             let result = show(cx, selected).await;
             script_one(cx, result, script, value, Retention::Library).await;
             close_result(cx, result).await;
@@ -340,7 +344,7 @@ impl History {
             library,
             script,
             "4",
-            &["64 mm²", "80 mm²", "0 mm²"],
+            &["320 mm²", "80 mm²", "0 mm²"],
             Retention::Library,
         )
         .await;

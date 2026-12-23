@@ -611,11 +611,8 @@ impl Runner {
                     self.state.error.clear();
                 }
             }
-            "run" if self.state.tip && idle && draft => {
+            "run" if self.state.tip && idle && draft && value.is_empty() => {
                 if !s.editor.borrow().as_ref().is_some_and(|e| e.awaiting) {
-                    return false;
-                }
-                if !value.is_empty() && !composer::tip_values(&self.view().frame.id, value) {
                     return false;
                 }
                 self.submit(None, read);

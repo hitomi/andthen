@@ -4,6 +4,15 @@ use crate::{
     input::{monitor::NativeSnapshot, output::Write},
     workspace::{Application, DesktopWorkspace},
 };
+
+fn outcome(result: Write) -> Outcome {
+    match result {
+        Write::Published { .. } => Outcome::Confirmed,
+        Write::Unknown(_) => Outcome::Unknown,
+        _ => Outcome::Failed,
+    }
+}
+
 impl Tasks {
     /// An explicit copy or paste owns a live writer (and, for paste, a
     /// captured target). Apply the same representation and device rules to
@@ -29,13 +38,20 @@ impl Tasks {
         }
         let caps = self.writer_capabilities(operation, &source);
         let choice = self
-            .available(&source, &caps)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(operation))
+            .choice_for(OperationId::Builtin(operation), &source, |_| caps)
             .ok_or(Error::Denied)?;
         let batch = self.begin_delivery(intent, &choice, source, &caps)?;
         self.release(batch.id());
         Ok(batch)
+    }
+
+    pub(crate) async fn prepare_copy(&self, input: Selection) -> Result<Transfer, Error> {
+        let batch = self.reserve_clipboard(Uuid::new_v4(), Builtin::Copy, input)?;
+        jobs::runtime()
+            .ok_or(Error::Retired)?
+            .spawn_blocking(move || batch.prepare(0))
+            .await
+            .map_err(|_| Error::Retired)?
     }
 
     pub(crate) fn copy_batch(self: &Rc<Self>, batch: Batch) -> Result<(), Error> {
@@ -58,15 +74,10 @@ impl Tasks {
                 && let Some(app) = DesktopWorkspace::application()
                 && Rc::ptr_eq(&app.tasks, &owner)
                 && let Ok((_, report)) = transfer.dispatch_many(|_, selected| {
-                    let outcome =
-                        match app.copy_materials(recordable, access, selected, items, |items| {
-                            (device.write)(&app, intent, items)
-                        }) {
-                            Write::Published { .. } => delivery::Outcome::Confirmed,
-                            Write::Unknown(_) => delivery::Outcome::Unknown,
-                            _ => delivery::Outcome::Failed,
-                        };
-                    ((), outcome)
+                    let result = app.copy_materials(recordable, access, selected, items, |items| {
+                        (device.write)(&app, intent, items)
+                    });
+                    ((), outcome(result))
                 })
             {
                 let _ = rt.spawn_blocking(move || report.settle()).await;
@@ -141,12 +152,8 @@ fn native(reader: &Reader, item: &Selected) -> Result<NativeSnapshot, Error> {
             }
         }
         Representation::RenderedImage => {
-            let (pixels, seal) = safe_frame(reader.frozen_render(&item.clone().into())?)?;
-            NativeSnapshot::Image {
-                data: Arc::new(pixels),
-                masks: seal.map(|m| m.to_vec()),
-                preview: crate::input::incoming::preview,
-            }
+            let (pixels, _) = safe_frame(reader.frozen_render(&item.clone().into())?)?;
+            NativeSnapshot::image(Arc::new(pixels), crate::local::preview_bytes)
         }
         Representation::Files | Representation::Video => NativeSnapshot::Files {
             paths: item
@@ -161,17 +168,13 @@ fn native(reader: &Reader, item: &Selected) -> Result<NativeSnapshot, Error> {
     })
 }
 
-/// A live shot or an editor can only copy from a registered position.
-/// The same Delivery ledger handles failed preparation, unknown writes and
-/// accounting repairs. No platform receipt can authorize another write.
 pub(crate) struct CaptureCopy {
     transfer: delivery::Transfer,
     snapshot: NativeSnapshot,
     access: WriteSnapshot,
 }
 impl Tasks {
-    /// Capture fixes a new copy intent after publication. The selected
-    /// revision, never an execution's latest result, is the material.
+    /// A pending publication and a saved revision both own a copy intent.
     pub(crate) fn capture_batch(
         &self,
         source: Selection,
@@ -199,29 +202,25 @@ impl Tasks {
         };
         Ok(batch)
     }
-    pub(crate) async fn capture_copy(
-        &self,
-        source: Selection,
-        intent: Uuid,
-        retry: bool,
+}
+
+impl Batch {
+    pub(crate) async fn prepare_capture(
+        self,
+        access: WriteSnapshot,
+        pixels: Arc<[u8]>,
+        preview: impl Fn(&[u8]) -> Option<(String, Vec<u8>)> + Send + Sync + 'static,
     ) -> Result<CaptureCopy, Error> {
-        let batch = self.capture_batch(source, intent, retry)?;
-        let reader = self.reader()?;
-        let access = self.history_access();
         jobs::runtime()
             .ok_or(Error::Retired)?
             .spawn_blocking(move || {
-                let transfer = batch.prepare(0)?;
+                let transfer = self.prepare_with(0, Some(&pixels))?;
                 if !transfer.recordable() {
                     return Err(Error::Denied);
                 }
-                let snapshot = native(
-                    &reader,
-                    transfer.materials().single().ok_or(Error::Invalid)?,
-                )?;
                 Ok(CaptureCopy {
                     transfer,
-                    snapshot,
+                    snapshot: NativeSnapshot::image(Arc::new(pixels.to_vec()), preview),
                     access,
                 })
             })
@@ -240,11 +239,7 @@ impl CaptureCopy {
                 app.copy_materials(true, self.access, items, vec![self.snapshot], |snapshots| {
                     write(&app, snapshots)
                 });
-            let fact = match result {
-                Write::Published { .. } => delivery::Outcome::Confirmed,
-                Write::Unknown(_) => delivery::Outcome::Unknown,
-                _ => delivery::Outcome::Failed,
-            };
+            let fact = outcome(result);
             (fact, fact)
         })
     }

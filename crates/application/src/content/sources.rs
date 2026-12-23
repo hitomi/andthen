@@ -4,7 +4,7 @@ mod file;
 pub(crate) mod imports;
 use super::*;
 
-use access::{Access, Intent, Permit, Policy};
+use access::{Access, Intent, ReadGrant};
 use andthen_storage::content::{Hit, Ingest, Query, Target, recheck_file};
 use std::ops::Range;
 
@@ -15,34 +15,31 @@ pub struct Reader {
     pub(crate) content: Content,
     active: Arc<AtomicBool>,
     writes: WriteAccess,
-    pub(crate) accepting: Arc<AtomicUsize>,
+    accepting: Arc<AtomicUsize>,
     closing: Arc<AtomicBool>,
 }
-#[derive(Debug)]
-struct SourceRights {
-    event: Uuid,
-    active: Vec<Arc<AtomicBool>>,
-    uses: Vec<(Permission, Arc<AtomicBool>)>,
-}
-impl SourceRights {
-    fn active(&self) -> bool {
-        self.active.iter().all(|flag| flag.load(Ordering::Acquire))
-    }
-    fn writable(&self) -> bool {
-        self.active()
-            && self
-                .uses
-                .iter()
-                .all(|(purpose, flag)| *purpose != Permission::Save || flag.load(Ordering::Acquire))
+
+/// Keep the workspace busy across an external read, even when the read
+/// returns early or the UI closes before the handoff.
+struct ActiveRead(Arc<AtomicUsize>);
+impl ActiveRead {
+    fn begin(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter.clone())
     }
 }
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub struct Acquisition {
+    _active: ActiveRead,
     reader: Reader,
-    permit: Option<Permit>,
+    grant: ReadGrant,
     event: Uuid,
     writes: WriteSnapshot,
-    rights: Option<Arc<SourceRights>>,
-    origin: Origin,
 }
 
 /// A search hit is scoped to the reader that observed it. Its highlight
@@ -188,30 +185,6 @@ pub(crate) fn stored(
     }
 }
 impl Reader {
-    fn restrict_import(
-        &self,
-        input: Selection,
-        rights: Option<&SourceRights>,
-    ) -> Result<Selection, Error> {
-        self.check()?;
-        let Some(rights) = rights else {
-            return Ok(input);
-        };
-        let mut item = input.single().ok_or(Error::Invalid)?.clone();
-        if item.occurrence().is_none_or(|e| e.id != rights.event) || !rights.active() {
-            return Err(Error::Stale);
-        }
-        for grant in &rights.active {
-            item = self.content.issuer.restrict_source(item, grant.clone())?;
-        }
-        for (purpose, flag) in &rights.uses {
-            item = self
-                .content
-                .issuer
-                .restrict_use(item, *purpose, flag.clone())?;
-        }
-        Ok(item.into())
-    }
     pub fn temporary_video(&self, file: FileRef, origin: Origin) -> Result<Selection, Error> {
         self.check()?;
         if file.availability != Availability::Ready {
@@ -282,15 +255,12 @@ impl Reader {
     pub fn import_utf8(
         &self,
         intent: Intent,
-        initial: Policy,
         read: impl FnOnce() -> Result<Vec<u8>, Error>,
-        current: impl FnOnce() -> Policy,
     ) -> Result<Selection, Error> {
-        let permit = self.begin(Origin::Import, intent, initial)?;
+        let input = self.begin(Origin::Import, intent)?;
         let bytes = read()?;
         let text = std::str::from_utf8(&bytes).map_err(|_| Error::Encoding)?;
-        permit.text(
-            current(),
+        input.text(
             text,
             None,
             None,
@@ -388,85 +358,57 @@ impl Reader {
         Ok(input)
     }
 
-    pub fn begin(
+    pub fn begin(&self, origin: Origin, intent: Intent) -> Result<Acquisition, Error> {
+        self.begin_event(origin, intent, Uuid::new_v4())
+    }
+
+    pub(crate) fn begin_event(
         &self,
         origin: Origin,
         intent: Intent,
-        policy: Policy,
+        event: Uuid,
     ) -> Result<Acquisition, Error> {
-        self.check()?;
-        let permit = Access::begin(origin, intent, policy).map_err(|_| Error::Denied)?;
-        let writes = self.writes.snapshot();
-        if permit.initial_retention() == Retention::Library && !writes.valid() {
-            return Err(Error::Denied);
+        if event.is_nil() {
+            return Err(Error::Invalid);
         }
-        self.accepting.fetch_add(1, Ordering::SeqCst);
-        if self.closing.load(Ordering::SeqCst) || !self.active.load(Ordering::Acquire) {
-            self.accepting.fetch_sub(1, Ordering::AcqRel);
-            return Err(Error::Retired);
-        }
-        Ok(Acquisition {
+        let input = Acquisition {
+            _active: ActiveRead::begin(&self.accepting),
             reader: self.clone(),
-            permit: Some(permit),
-            rights: None,
-            event: Uuid::new_v4(),
-            writes,
-            origin,
-        })
+            grant: Access::acquire(origin, intent).map_err(|_| Error::Denied)?,
+            event,
+            writes: self.writes.snapshot(),
+        };
+        input.check()?;
+        Ok(input)
     }
 }
 
-impl Drop for Acquisition {
-    fn drop(&mut self) {
-        self.reader.accepting.fetch_sub(1, Ordering::Release);
-    }
-}
 impl Acquisition {
+    #[cfg(test)]
     pub(crate) fn reader(&self) -> &Reader {
         &self.reader
     }
-    pub(crate) fn with_source(
-        mut self,
-        event: Uuid,
-        active: Vec<Arc<AtomicBool>>,
-        uses: Vec<(Permission, Arc<AtomicBool>)>,
-    ) -> Self {
-        self.event = event;
-        self.rights = Some(Arc::new(SourceRights {
-            event,
-            active,
-            uses,
-        }));
-        self
-    }
-    fn accept_session(&self, selected: Selected) -> Result<Selection, Error> {
-        let input = self.reader.content.accept(selected.into())?;
-        self.reader.restrict_import(input, self.rights.as_deref())
-    }
-    pub(crate) fn authorize_snapshot(&mut self, policy: Policy) -> Result<(), Error> {
+
+    fn check(&self) -> Result<(), Error> {
+        if self.reader.closing.load(Ordering::SeqCst) {
+            return Err(Error::Retired);
+        }
         self.reader.check()?;
-        let grant = self
-            .permit
-            .take()
-            .ok_or(Error::Stale)?
-            .grant(policy)
-            .map_err(|_| Error::Denied)?;
-        if grant.origin() != Origin::Snapshot
-            || grant.retention() != Retention::Library
-            || !self.writes.valid()
-        {
+        if self.grant.retention() == Retention::Library && !self.writes.valid() {
             return Err(Error::Denied);
         }
         Ok(())
     }
-    pub fn image(
-        self,
-        policy: Policy,
-        pixels: Arc<[u8]>,
-        markup: Option<Arc<[u8]>>,
-    ) -> Result<Selection, Error> {
+
+    pub(crate) fn authorize_snapshot(&self) -> Result<(), Error> {
+        self.check()?;
+        if self.grant.origin() != Origin::Snapshot || self.grant.retention() != Retention::Library {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn image(self, pixels: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> Result<Selection, Error> {
         self.image_from(
-            policy,
             pixels,
             markup,
             None,
@@ -475,25 +417,19 @@ impl Acquisition {
         )
     }
     pub fn image_from(
-        mut self,
-        policy: Policy,
+        self,
         pixels: Arc<[u8]>,
         markup: Option<Arc<[u8]>>,
         app: Option<String>,
         url: Option<String>,
         timestamp_ms: i64,
     ) -> Result<Selection, Error> {
-        self.reader.check()?;
-        let grant = self
-            .permit
-            .take()
-            .ok_or(Error::Stale)?
-            .grant(policy)
-            .map_err(|_| Error::Denied)?;
-        if !grant.accepts(Kind::Image) {
+        if !self.grant.accepts(Kind::Image) {
             return Err(Error::Denied);
         }
         let seal = media::checked_seal(&pixels, markup.as_deref())?.filter(|s| !s.is_empty());
+        self.check()?;
+        let grant = self.grant;
         let mut event = Occurrence {
             id: self.event,
             reference: reference(),
@@ -502,50 +438,45 @@ impl Acquisition {
             timestamp_ms,
         };
         if grant.retention() == Retention::Library {
-            if !self.writes.valid() || self.origin == Origin::Clipboard {
+            if grant.origin() == Origin::Clipboard {
                 return Err(Error::Denied);
             }
             event.reference = ContentRef::new(event.reference.id(), 1)?;
             let plan = Ingest::image(Uuid::new_v4(), event, pixels, seal, grant);
-            return self.reader.ingest(plan, &self);
+            return self.reader.ingest(plan, self.writes);
         }
-        let image = Revision::session_image(event.reference, self.origin, pixels, seal)?;
-        self.accept_session(image.select().with_event(event)?)
+        let image = Revision::session_image(event.reference, grant.origin(), pixels, seal)?;
+        self.reader
+            .content
+            .accept(image.select().with_event(event)?.into())
     }
 
     /// A dedicated copy supplies its verified sequence event. Both metadata
     /// fields belong to this observation, even when the body deduplicates.
     pub fn text(
         self,
-        policy: Policy,
         text: &str,
         app: Option<String>,
         url: Option<String>,
         timestamp_ms: i64,
     ) -> Result<Selection, Error> {
-        self.accept(policy, Material::Text(text), app, url, timestamp_ms)
+        self.accept(Material::Text(text), app, url, timestamp_ms)
     }
 
     /// Source adapters pass facts and material; the grant determines how
     /// the same content enters the selection, regardless of its origin.
     pub fn accept(
-        mut self,
-        policy: Policy,
+        self,
         material: Material<'_>,
         app: Option<String>,
         url: Option<String>,
         timestamp_ms: i64,
     ) -> Result<Selection, Error> {
         if let Material::Image(bytes) = material {
-            return self.image_from(policy, bytes.into(), None, app, url, timestamp_ms);
+            return self.image_from(bytes.into(), None, app, url, timestamp_ms);
         }
-        self.reader.check()?;
-        let grant = self
-            .permit
-            .take()
-            .ok_or(Error::Stale)?
-            .grant(policy)
-            .map_err(|_| Error::Denied)?;
+        self.check()?;
+        let grant = self.grant;
         if !grant.accepts(material.kind()) {
             return Err(Error::Denied);
         }
@@ -561,19 +492,16 @@ impl Acquisition {
             timestamp_ms,
         };
         if grant.retention() == Retention::Library {
-            if !self.writes.valid() {
-                return Err(Error::Denied);
-            }
             let plan = Ingest::new(Uuid::new_v4(), &event, material, grant);
-            return self.reader.ingest(plan, &self);
+            return self.reader.ingest(plan, self.writes);
         }
         let input = match material {
             Material::Text(text) => {
-                Revision::text(event.reference, self.origin, grant.retention(), text)
+                Revision::text(event.reference, grant.origin(), grant.retention(), text)
             }
             Material::Files(files) => Revision::files(
                 event.reference,
-                self.origin,
+                grant.origin(),
                 grant.retention(),
                 files.to_vec(),
             )?,
@@ -582,7 +510,7 @@ impl Acquisition {
         }
         .select()
         .with_event(event)?;
-        self.accept_session(input)
+        self.reader.content.accept(input.into())
     }
 }
 impl Tasks {
@@ -651,11 +579,9 @@ impl Reader {
     pub(crate) fn preview(
         &self,
         observation: crate::input::monitor::NativeSnapshot,
-        grants: Arc<[andthen_core::content::UseGrant]>,
     ) -> Result<Selection, Error> {
         self.preview_at(
             observation,
-            &grants,
             Occurrence {
                 id: Uuid::new_v4(),
                 reference: reference(),
@@ -672,51 +598,33 @@ impl Reader {
     pub(crate) fn preview_at(
         &self,
         observation: crate::input::monitor::NativeSnapshot,
-        grants: &[andthen_core::content::UseGrant],
         event: Occurrence,
         first: usize,
     ) -> Result<Selection, Error> {
         use crate::input::monitor::NativeSnapshot as Snapshot;
-        let policy = Policy {
-            authorized: true,
-            current: true,
-            same_library: true,
-            focused: true,
-            ..Default::default()
-        };
         let members = match observation {
             Snapshot::Group(m) => m,
             m => vec![m],
         };
-        if members.is_empty() || members.len() > 4096 || members.len() != grants.len() {
+        if members.is_empty() || members.len() > 4096 {
             return Err(Error::Invalid);
         }
         let mut positions = Vec::with_capacity(members.len());
         let mut budget = processors::Budget::default();
-        let mut acquisition = self.begin(Origin::Clipboard, Intent::Preview, policy)?;
-        let permit = acquisition
-            .permit
-            .take()
-            .ok_or(Error::Stale)?
-            .grant(policy)
-            .map_err(|_| Error::Denied)?;
-        if permit.retention() != Retention::Session {
-            return Err(Error::Denied);
-        }
-        let origin = permit.origin();
-        let retention = permit.retention();
-        for (i, (m, grant)) in members.into_iter().zip(grants).enumerate() {
+        let acquisition = self.begin_event(Origin::Clipboard, Intent::Preview, event.id)?;
+        let origin = acquisition.grant.origin();
+        let retention = acquisition.grant.retention();
+        for (i, m) in members.into_iter().enumerate() {
             let mut event = event.clone();
             if i != 0 {
                 event.reference = reference();
             }
             let selected = match m {
                 Snapshot::Group(_) => return Err(Error::Invalid),
-                Snapshot::Image { data, masks, .. } => {
+                Snapshot::Image { data, .. } => {
                     budget.image(data.len())?;
-                    let seal =
-                        media::checked_seal(&data, masks.as_deref())?.filter(|s| !s.is_empty());
-                    Revision::session_image(event.reference, origin, data.as_slice().into(), seal)?
+                    media::checked_seal(&data, None)?;
+                    Revision::session_image(event.reference, origin, data.as_slice().into(), None)?
                         .select()
                         .with_event(event)?
                 }
@@ -745,18 +653,10 @@ impl Reader {
                     }
                 }
             };
-            if !permit.accepts(selected.kind()) {
-                return Err(Error::Denied);
-            }
-            let item = selected.with_member(first.checked_add(i).ok_or(Error::Invalid)?)?;
-            let input = acquisition.accept_session(item)?;
-            positions.push(
-                self.content
-                    .preview_item(input.single().ok_or(Error::Invalid)?.clone(), grant)?,
-            );
+            positions.push(selected.with_member(first.checked_add(i).ok_or(Error::Invalid)?)?);
         }
-        self.check()?;
-        Selection::new(positions).map_err(Into::into)
+        acquisition.check()?;
+        self.content.accept(Selection::new(positions)?)
     }
 }
 
@@ -765,21 +665,15 @@ impl Reader {
 pub(crate) struct Observation {
     pub id: Uuid,
     pub revision: u64,
-    owner: Arc<AtomicUsize>,
-}
-impl Drop for Observation {
-    fn drop(&mut self) {
-        self.owner.fetch_sub(1, Ordering::Release);
-    }
+    _active: ActiveRead,
 }
 impl Tasks {
     pub(crate) fn observe_for(&self, operation: OperationId) -> Result<Observation, Error> {
         let revision = self.lookup(operation).ok_or(Error::Stale)?;
-        self.accepting.fetch_add(1, Ordering::SeqCst);
         let observation = Observation {
             id: Uuid::new_v4(),
             revision,
-            owner: self.accepting.clone(),
+            _active: ActiveRead::begin(&self.accepting),
         };
         self.check_open()?;
         Ok(observation)

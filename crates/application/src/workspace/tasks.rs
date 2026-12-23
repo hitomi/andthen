@@ -80,10 +80,6 @@ impl Error {
                 "内容已保存，之后已被删除。",
                 "The saved content was deleted.",
             ),
-            Self::CommittedUnavailable(receipt) if receipt.revoked() => (
-                "内容已保存，来源授权已失效。",
-                "Saved, but the source is no longer authorized.",
-            ),
             Self::CommittedUnavailable(receipt) if !receipt.can_reread() => {
                 return Self::Deleted.message(english);
             }
@@ -207,9 +203,7 @@ pub struct Tasks {
     incoming: async_channel::Receiver<Notice>,
 }
 impl Tasks {
-    pub(crate) fn lifetime(&self) -> Arc<AtomicBool> {
-        self.active.clone()
-    }
+    #[cfg(test)]
     pub(crate) fn single_attempt(&self, id: ExecutionId) {
         self.deliveries.borrow_mut().single_attempt(id);
     }
@@ -256,10 +250,6 @@ impl Tasks {
         values: HashMap<String, String>,
         caps: &Capabilities,
     ) -> Result<Submission, Error> {
-        self.check_open()?;
-        if !self.content.owns(&selection) {
-            return Err(Error::Retired);
-        }
         if intent.is_nil() || choice.trial().is_some_and(|t| t.intent != intent) {
             return Err(Error::Stale);
         }

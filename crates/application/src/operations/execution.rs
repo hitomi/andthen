@@ -48,15 +48,8 @@ impl Run {
         let Work::Compute(binding) = &self.work else {
             return Err(Error::Invalid);
         };
-        if self.cancel.cancelled() {
+        if self.cancel.cancelled() || !binding.selection().valid() {
             return Err(Error::Stale);
-        }
-        if !binding
-            .operation()
-            .purpose()
-            .permitted(|p| binding.selection().allows(p))
-        {
-            return Err(Error::Denied);
         }
         if self.verified.get().is_none() {
             self.content.check(&self.live, binding.selection())?;
@@ -95,11 +88,9 @@ impl Run {
         runner: Option<&Runner>,
         provided: Option<Vec<Produced>>,
     ) -> Completion {
-        let Work::Compute(binding) = &self.work else {
-            let Work::Save(save) = &self.work else {
-                unreachable!()
-            };
-            return save.clone().write(self);
+        let binding = match &self.work {
+            Work::Compute(binding) => binding,
+            Work::Save(save) => return save.clone().write(self),
         };
         if self.cancel.cancelled() {
             return self.settle(State::Cancelled);
@@ -127,15 +118,6 @@ impl Run {
                 }
             };
             self.content.frozen(&self.live, selection)?;
-            if !binding
-                .operation()
-                .purpose()
-                .permitted(|p| selection.allows(p))
-                || (grant.retention() == Retention::Library
-                    && !selection.allows(andthen_core::content::Permission::Save))
-            {
-                return Err(Error::Denied);
-            }
             if values.len() > 4096 {
                 return Err(Error::OutputLimit(4096));
             }
@@ -158,26 +140,34 @@ impl Run {
             {
                 return Err(Error::Invalid);
             }
-            if values.is_empty() {
-                return Ok(None);
-            }
-            Save::freeze(&self, binding, grant, values)
-                .map(Arc::new)
-                .map(Some)
+            Ok(values)
         })();
         if self.cancel.cancelled() {
             return self.settle(State::Cancelled);
         }
-        let save = match result {
-            Ok(Some(save)) => save,
-            Ok(None) => return self.settle(State::Complete(Results::default())),
+        let values = match result {
+            Ok(values) if values.is_empty() => {
+                return self.settle(State::Complete(Results::default()));
+            }
+            Ok(values) => values,
+            Err(e) => return self.settle(State::Failed(e)),
+        };
+        if grant.retention() == Retention::Session {
+            let state = match Produced::previews(&values)
+                .and_then(|items| self.content.accept_items(items))
+            {
+                Ok(_) if self.cancel.cancelled() => State::Cancelled,
+                Ok(input) => State::Complete(input.into()),
+                Err(error) => State::Failed(error),
+            };
+            return self.settle(state);
+        }
+        let save = match Save::freeze(&self, binding, grant, values) {
+            Ok(save) => Arc::new(save),
             Err(e) => return self.settle(State::Failed(e)),
         };
         if !self.publication.accept(save.clone(), &self.cancel) {
             return self.settle(State::Cancelled);
-        }
-        if save.transient() {
-            return self.settle(State::Complete(save.ready.clone()));
         }
         self.guard.frozen();
         save.write(self)
@@ -219,6 +209,7 @@ impl Admission {
         self.0
             .evaluate(None, Some(texts.into_iter().map(Produced::Text).collect()))
     }
+    #[cfg(test)]
     pub(crate) fn publish_image(self, encoded: media::transform::Encoded) -> Completion {
         let image = ContentRef::session(Uuid::new_v4())
             .and_then(|r| Revision::session_image(r, Origin::Operation, encoded.png, None));

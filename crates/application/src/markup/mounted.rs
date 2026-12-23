@@ -391,6 +391,29 @@ mod tests {
     }
 
     #[test]
+    fn measuring_a_press_cannot_retarget_it_to_a_replacement_using_the_same_artwork() {
+        let scene = Lease::default();
+        assert!(scene.activate_editor());
+        let weak = scene.downgrade();
+        let mut c = canvas();
+        c.import(Mark::new(TEXT, Point::new(8., 8.), c.ink()));
+        let art = Artwork::new(c, move |_, _, _, _| {
+            let scene = weak.upgrade().unwrap();
+            let old = scene.editor().unwrap();
+            scene.install_document(old.art.clone(), old.base.clone());
+            Rect::default()
+        });
+        scene.install_document(
+            art.clone(),
+            std::sync::Arc::new(image::RgbaImage::new(120, 90)),
+        );
+        assert!(scene.press_metrics(&art).is_none());
+        assert_eq!(scene.press_metrics(&art).unwrap().len(), 1);
+        scene.release_editor();
+        assert!(scene.press_metrics(&art).is_none());
+    }
+
+    #[test]
     fn native_measurement_is_shared_by_hosts_and_only_reissued_for_changed_glyphs() {
         use std::cell::Cell;
         thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }

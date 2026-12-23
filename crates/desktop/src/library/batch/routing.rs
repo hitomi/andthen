@@ -1,15 +1,18 @@
 //! Execute the same frozen selection in every library. Only choosing the
 //! destination and scheduling the host's page refresh vary by platform.
-use super::super::label;
-use andthen_application::{BrowserBatch, removal::Applied, workspace::DesktopWorkspace};
+use super::super::{label, routes};
+use andthen_application::{BrowserBatch, input::output::CopyIntent, workspace::DesktopWorkspace};
+use andthen_core::browse::{
+    batch::Submission,
+    navigation::{Mode, Section},
+};
 use gpui::AsyncApp;
-use std::path::PathBuf;
-
-pub(crate) enum Next {
-    Review(Applied),
-    Project,
-    Refresh,
-    Manage,
+pub(crate) struct Request {
+    pub op: String,
+    pub id: String,
+    pub submission: Option<Submission>,
+    pub fragment: Option<(gpui::SharedString, std::ops::Range<usize>)>,
+    pub copy: Option<CopyIntent>,
 }
 
 pub(crate) fn begin(mode: BrowserBatch, unsaved: bool) -> Result<(), &'static str> {
@@ -36,71 +39,55 @@ fn refresh(id: &str, cx: &mut AsyncApp) {
     });
 }
 
-pub(crate) fn route(
-    op: &str,
-    id: String,
-    value: String,
-    ticket: Option<andthen_application::input::output::CopyIntent>,
-    cx: &mut AsyncApp,
-    picker: impl AsyncFnOnce(&mut AsyncApp) -> Option<PathBuf> + 'static,
-) -> Option<Next> {
+pub(crate) fn route<P: routes::Presentation>(request: Request, cx: &mut AsyncApp) -> Option<()> {
+    let Request {
+        op,
+        id,
+        submission,
+        fragment,
+        copy,
+    } = request;
     let app = DesktopWorkspace::application()?;
-    let effect = app.batch.perform(op, &id, value)?;
+    let binding = routes::Binding::active()?;
+    let fragment = fragment
+        .as_ref()
+        .map(|(text, range)| (text.as_ref(), range.clone()));
+    let effect = app.batch.submit(&op, &id, submission, fragment)?;
     if let Some(decision) = effect.review {
-        return Some(Next::Review(app.removals.decide(decision)));
+        routes::review::<P>(app.removals.decide(decision), cx);
+        return Some(());
     }
     if let Some(input) = effect.copy {
-        let app = app.clone();
-        let owner = cx.update(|cx| crate::shell::with_library(cx, |_, w, _| w.window_handle()))?;
-        cx.spawn(async move |cx| {
-            let receipt = if let Some(intent) = ticket {
-                Some(
-                    app.copy_selected_text(&input, |text| {
-                        owner
-                            .update(cx, |_, w, _| {
-                                crate::platform::publish_output_checked(w, text, intent)
-                            })
-                            .unwrap_or(andthen_application::input::output::Write::Failed)
-                    })
-                    .await,
-                )
-            } else {
-                None
-            };
-            let _ = owner.update(cx, |_, w, cx| crate::platform::show_copy(receipt, w, cx));
-        })
-        .detach();
+        let ticket = copy?;
+        cx.update(|cx| {
+            crate::shell::with_library(cx, |_, w, cx| {
+                crate::platform::copy_selected_text_then(&input, ticket, w, cx, |_, _| {});
+            })
+        });
     }
     if let Some(path) = effect.directory {
         cx.update(|cx| cx.open_with_system(&path));
     }
     if effect.manage {
-        return Some(Next::Manage);
+        routes::visit::<P>(Section::FollowUps, None, cx);
+    } else if effect.closed {
+        P::publish(cx, false);
+    } else if effect.reload {
+        routes::read::<P>(Mode::Refresh, false, cx);
+    } else {
+        refresh(&id, cx);
     }
-    if effect.closed {
-        return Some(Next::Project);
-    }
-    if effect.reload {
-        return Some(Next::Refresh);
-    }
-    refresh(&id, cx);
     if let Some(ticket) = effect.choose {
-        let owner = crate::shell::library_window()?;
-        let app = std::rc::Rc::downgrade(&app);
         cx.spawn(async move |cx| {
-            if Some(owner) != crate::shell::library_window() {
+            if !binding.current() {
                 return;
             }
-            let folder = picker(cx).await;
-            if Some(owner) == crate::shell::library_window()
-                && let Some(current) = DesktopWorkspace::application()
-                && std::ptr::eq(app.as_ptr(), current.as_ref())
-                && current.batch.choose(&id, ticket, folder).is_some()
-            {
+            let folder = P::export_location(cx).await;
+            if binding.current() && app.batch.choose(&id, ticket, folder).is_some() {
                 refresh(&id, cx);
             }
         })
         .detach();
     }
-    None
+    Some(())
 }

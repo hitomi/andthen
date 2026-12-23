@@ -21,6 +21,7 @@ use gpui_component::{
     spinner::Spinner,
 };
 use gpui_kit_assets::IconName;
+use managed::Part;
 use std::sync::Arc;
 
 fn label(zh: &'static str, en: &'static str) -> &'static str {
@@ -50,10 +51,18 @@ struct Entry {
     label: String,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Text,
+    Image,
+    Video,
+}
+
 #[derive(Default, Clone)]
 struct Snapshot {
-    surface: String,
-    kind: String,
+    surface: Option<Part>,
+    kind: Kind,
     title: String,
     note: String,
     id: String,
@@ -65,8 +74,7 @@ struct Snapshot {
     reoriented: bool,
     editing: bool,
     composing: bool,
-    can_convert: bool,
-    pause_key: String,
+    pause_key: &'static str,
     speed: f32,
     mode: usize,
     custom_speed: bool,
@@ -153,13 +161,12 @@ impl Pin {
     }
 
     pub(crate) fn apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut next) = managed::snapshot(self.token) else {
+        let Some((mut next, main)) = managed::snapshot(self.token) else {
             return;
         };
-        if next.surface == "pin" || next.surface == "colors" {
+        if next.surface == Some(Part::Body) || next.surface == Some(Part::Colors) {
             let texture = if next.image {
-                let slot = managed::texture(self.token);
-                raster::take(slot.0, slot.1)
+                raster::take(main, u8::from(next.surface == Some(Part::Colors)))
             } else {
                 None
             };
@@ -176,7 +183,7 @@ impl Pin {
             self.grip = None;
             self.lens = None;
         }
-        if next.surface == "colors" {
+        if next.surface == Some(Part::Colors) {
             let selected = next.samples.get(next.selected).map(|s| s.point);
             if selected != self.data.samples.get(self.data.selected).map(|s| s.point)
                 || next.selected != self.data.selected
@@ -191,18 +198,18 @@ impl Pin {
                 }
             }
         }
-        if next.kind == "text"
+        if next.kind == Kind::Text
             && let Some(body) = andthen_application::pins::text::body(&next.id)
         {
             next.revision = body.revision;
             next.title = body.title();
-            if next.surface == "pin"
+            if next.surface == Some(Part::Body)
                 && (self.data.revision != next.revision || self.data.id != next.id)
             {
                 next.text = Some(body.text);
             }
         }
-        if next.surface == "pin" && next.kind == "text" {
+        if next.surface == Some(Part::Body) && next.kind == Kind::Text {
             self.apply_note(&mut next, w, cx);
         }
         self.sliders.sync(&next, w, cx);
@@ -217,16 +224,22 @@ impl Pin {
             return;
         }
         let op = match key {
-            "escape" if s.surface == "menu" || s.surface == "colors" || s.sampling => "escape",
+            "escape"
+                if s.surface == Some(Part::Menu)
+                    || s.surface == Some(Part::Colors)
+                    || s.sampling =>
+            {
+                "escape"
+            }
             "escape" if s.editing => "toggleEdit",
             "enter" if s.folded => "fold",
-            "space" if s.kind == "video" => "play",
+            "space" if s.kind == Kind::Video => "play",
             "backspace" | "delete" if s.ready => "delete",
             "up" | "down" | "left" | "right" if s.ready => "nudge",
             _ => return,
         };
         if !e.is_held || op == "nudge" {
-            send(self.token, op, key, "");
+            send(self.token, op, if op == "fold" { "false" } else { key }, "");
         }
         cx.stop_propagation();
     }
@@ -265,7 +278,7 @@ impl Pin {
                 .detach();
             });
         }
-        if matches!(op, "copy" | "qr" | "ai") && self.data.kind == "text" {
+        if matches!(op, "copy" | "qr" | "ai") && self.data.kind == Kind::Text {
             let pin = self.data.id.clone();
             return button.on_click(move |_, w, cx| {
                 use andthen_application::{
@@ -303,7 +316,10 @@ impl Pin {
     }
 
     fn button(&self, op: &'static str, icon: IconName, title: impl Into<SharedString>) -> Button {
-        let button = if matches!(self.data.surface.as_str(), "tools" | "close" | "menu") {
+        let button = if matches!(
+            self.data.surface,
+            Some(Part::Tools | Part::Close | Part::Menu)
+        ) {
             crate::overlay::floating_tool(op, icon, title)
         } else {
             tool(op, icon, title)
@@ -315,16 +331,15 @@ impl Pin {
 impl Render for Pin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _tips = crate::overlay::rendering_toolbar(w);
-        let body = match self.data.surface.as_str() {
-            "guide" => div().size_full().bg(cx.theme().primary.opacity(0.86)),
-            "pin" => {
+        let body = match self.data.surface {
+            Some(Part::Body) => {
                 // A native resize can synchronously draw before the queued
                 // snapshot arrives. Always use the live transition here.
                 self.transition = managed::transition(self.token);
                 let canvas = self.canvas(w, cx);
-                if (self.data.kind == "image" && self.data.ready && self.texture.is_some())
-                    || (self.data.kind == "text" && self.note.is_some())
-                    || (self.data.kind == "video"
+                if (self.data.kind == Kind::Image && self.data.ready && self.texture.is_some())
+                    || (self.data.kind == Kind::Text && self.note.is_some())
+                    || (self.data.kind == Kind::Video
                         && self.data.video_frame
                         && !self.data.folded
                         && self.transition.is_none())
@@ -333,11 +348,11 @@ impl Render for Pin {
                 }
                 canvas
             }
-            "tools" => self.tools(w, cx),
-            "menu" => self.menu(cx),
-            "colors" => self.inspector(w, cx),
-            "lens" => self.loupe(cx),
-            "close" => row()
+            Some(Part::Tools) => self.tools(w, cx),
+            Some(Part::Menu) => self.menu(cx),
+            Some(Part::Colors) => self.inspector(w, cx),
+            Some(Part::Lens) => self.loupe(cx),
+            Some(Part::Close) => row()
                 .size_full()
                 .justify_center()
                 .rounded_full()
@@ -355,7 +370,7 @@ impl Render for Pin {
                         .rounded(px(12.))
                         .when(self.hovering, |b| b.text_color(white())),
                 ),
-            _ => div(),
+            None => div(),
         };
         div()
             .id("pin-root")
@@ -367,7 +382,10 @@ impl Render for Pin {
             .on_key_down(cx.listener(Self::keyboard))
             .on_hover(cx.listener(|view, hover: &bool, _, cx| {
                 view.hovering = *hover;
-                if matches!(view.data.surface.as_str(), "pin" | "tools" | "close") {
+                if matches!(
+                    view.data.surface,
+                    Some(Part::Body | Part::Tools | Part::Close)
+                ) {
                     send(view.token, "hover", if *hover { "1" } else { "0" }, "");
                     if !hover {
                         view.lens = None

@@ -92,31 +92,34 @@ impl Driver {
             if !Rc::ptr_eq(&app.clipboard(generation), &monitor) {
                 return Err(0);
             }
-            let (material, grant) = read.verified(&app, generation).map_err(|_| 6)?;
+            let material = read.verified(&app, generation).map_err(|_| 6)?;
             if !self.live(ticket) {
                 return Err(0);
             }
-            self.state.grants.replace(Some((ticket, grant)));
-            let mut source = Reading {
-                generation,
-                ..Default::default()
-            };
-            source.facts.anchor = self.board.position();
-            match &material {
-                Port::Group(_) => (),
-                Port::Image { .. } => source.image = true,
-                Port::Text { text, rtf, html } => {
-                    source.text = Some(text.clone());
-                    source.rich = rtf.is_some() || html.is_some();
-                }
-                Port::Files { paths, .. } => source.items = paths.clone(),
-            }
+            let source = self.describe_material(generation, &material);
             Ok((source, material))
         })();
         if !self.live(ticket) {
             return Err(0);
         }
         result
+    }
+    pub(super) fn describe_material(&self, generation: i64, material: &Port) -> Reading {
+        let mut source = Reading {
+            generation,
+            ..Default::default()
+        };
+        source.facts.anchor = self.board.position();
+        match material {
+            Port::Group(_) => (),
+            Port::Image { .. } => source.image = true,
+            Port::Text { text, rtf, html } => {
+                source.text = Some(text.clone());
+                source.rich = rtf.is_some() || html.is_some();
+            }
+            Port::Files { paths, .. } => source.items = paths.clone(),
+        }
+        source
     }
     pub(super) fn read_board(self: &Rc<Self>, ticket: u64) -> Option<(Reading, Port)> {
         match self.fetch(ticket) {
@@ -128,29 +131,6 @@ impl Driver {
                 None
             }
         }
-    }
-
-    pub(super) async fn protect(
-        self: &Rc<Self>,
-        ticket: u64,
-        material: &mut Port,
-    ) -> Option<[u8; 16]> {
-        let monitor = bind(self)?;
-        let result = material.clone().protect(&monitor).await;
-        if !self.live(ticket) {
-            return None;
-        }
-        let (id, protection) = match result {
-            Ok(v) => v,
-            Err(code) => {
-                self.alert(code);
-                return None;
-            }
-        };
-        if let Port::Image { masks, .. } = material {
-            *masks = protection;
-        }
-        Some(id)
     }
 }
 

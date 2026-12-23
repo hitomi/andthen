@@ -565,6 +565,6 @@ pub(crate) fn changed(cx: &mut gpui::AsyncApp) {
         changed
     });
     if changed {
-        crate::platform::refresh_library();
+        crate::library::routes::schedule(andthen_application::library::Work::Reload);
     }
 }

@@ -80,7 +80,7 @@ impl crate::pages::Library {
             "笔记未保存，退出已取消。请检查剩余空间或将文字另存。"
         };
         *owner.alert.borrow_mut() = Some((id, message.to_owned()));
-        owner.presentation.send(id, Action::OpenCopy);
+        owner.notify(DesktopNoteEvent::Open(id));
         true
     }
 
@@ -112,7 +112,7 @@ impl crate::pages::Library {
     /// GPUI lends its immutable text buffers directly. The first edit
     /// validates the record and the existing draft owns conflict handling.
     pub fn edit_note(&self, key: &str, version: i64, base: Arc<str>, text: Arc<str>) {
-        if self.section() != "notes" || base == text {
+        if self.section() != "notes" || version < 1 || base == text {
             return;
         }
         let Some(card) = self
@@ -122,30 +122,37 @@ impl crate::pages::Library {
             return;
         };
         let id = Uuid::from_bytes(card.key);
-        self.with_editor(|notes| notes.edit_shared(id, Some(version), Some(base), text, true));
+        self.with_editor(|notes| notes.edit(id, version, base, text));
     }
 
     pub(crate) fn edit_pinned_note(&self, id: Uuid, version: i64, base: Arc<str>, text: Arc<str>) {
-        self.with_editor(|notes| notes.edit_shared(id, Some(version), Some(base), text, true));
+        self.with_editor(|notes| notes.edit(id, version, base, text));
     }
 
-    fn with_editor(&self, work: impl FnOnce(&mut Notes<'_, Adapter<'_>>)) {
+    fn with_editor(&self, work: impl FnOnce(&Controller)) {
         let Some(controller) = self.notes.controller.borrow().upgrade() else {
             return;
         };
-        controller.with_editor(self.selection().focus, work);
+        work(&controller);
+    }
+
+    pub(crate) fn flush_selected_notes(&self, chosen: &[Uuid]) -> bool {
+        let pending: std::collections::HashSet<_> = self.drafts().pending().into_iter().collect();
+        let mut selected = chosen.iter().copied().filter(|id| pending.contains(id));
+        self.with_editor(|notes| {
+            for id in selected.clone() {
+                notes.flush(Some(id));
+            }
+        });
+        !selected.any(|id| self.drafts().note(id).is_some())
     }
 
     pub(crate) fn handle_note(&self, id: Uuid, effect: &crate::commands::BrowserEffect) {
         use crate::commands::BrowserEffect::*;
         self.with_editor(|notes| match effect {
-            EditNote { value } => notes.edit_change(id, value),
             SaveNote => notes.flush(Some(id)),
-            SaveCopy | SaveOrphan => notes.copy(id),
-            PrepareBatch { flush, .. } => {
-                for key in flush.iter().filter_map(|s| Uuid::parse_str(s).ok()) {
-                    notes.flush(Some(key));
-                }
+            SaveCopy => {
+                notes.save(id, true, true);
             }
             _ => (),
         });
@@ -166,20 +173,6 @@ pub enum DesktopNoteEvent {
     Changed,
     Refresh,
     Open(Uuid),
-}
-
-impl Presentation {
-    fn send(&self, id: Uuid, action: Action) {
-        match action {
-            Action::Detach => crate::pins::registry::managed::detach(id),
-            Action::Changed => (self.notify)(self.key, DesktopNoteEvent::Changed),
-            Action::OpenCopy => (self.notify)(self.key, DesktopNoteEvent::Open(id)),
-            Action::Saved | Action::Keep | Action::Revert | Action::Alert => {
-                (self.notify)(self.key, DesktopNoteEvent::Refresh)
-            }
-            _ => (),
-        }
-    }
 }
 
 pub struct DesktopNotes {
@@ -213,8 +206,7 @@ impl DesktopNotes {
         self.session.token() == key
     }
     pub fn ready(&self) {
-        let focus = crate::workspace::DesktopWorkspace::library().and_then(|l| l.selection().focus);
-        self.owner.with_editor(focus, Controller::receive);
+        self.owner.receive();
     }
 }
 
@@ -247,17 +239,18 @@ fn commit(
         }
         // Read and create under the same writer lease, including for a note
         // that disappeared from the current page while its draft was open.
-        let original = if copy {
-            store::read_note(&db, id, true)?
+        if copy {
+            let draft = book
+                .note(id)
+                .filter(|n| n.revision == revision)
+                .ok_or(STALE)?;
+            let original = store::read_note(&db, id, true)?;
+            let id = store::create(&db, &draft.text)?;
+            Ok(((true, Some(Copy { id, original })), true))
         } else {
-            None
-        };
-        let saved = store::submit(db, Some(book), if copy { 3 } else { 2 }, id, revision, "")?;
-        let created = copy.then(|| Copy {
-            id: Uuid::from_bytes(saved.id),
-            original,
-        });
-        Ok(((saved.changed, created), saved.changed))
+            let changed = store::update(&db, book, id, revision)?;
+            Ok(((changed, None), changed))
+        }
     })
 }
 
@@ -309,75 +302,8 @@ impl Controller {
         }
     }
 
-    fn with_editor(&self, focus: Option<Uuid>, work: impl FnOnce(&mut Notes<'_, Adapter<'_>>)) {
-        self.observe(focus, |id, action| self.presentation.send(id, action), work);
-    }
-
-    fn observe(
-        &self,
-        focus: Option<Uuid>,
-        mut notify: impl FnMut(Uuid, Action),
-        work: impl FnOnce(&mut Notes<'_, Adapter<'_>>),
-    ) {
-        let port = Adapter {
-            pipeline: self,
-            notify: &mut notify,
-            copy: None,
-            changed: false,
-        };
-        let mut notes = Notes {
-            book: &self.book,
-            focus,
-            port,
-        };
-        work(&mut notes);
-        if notes.port.changed {
-            notes.emit(Uuid::nil(), 0, Action::Changed, "");
-        }
-    }
-
-    fn receive(notes: &mut Notes<'_, Adapter<'_>>) {
-        let pipeline = notes.port.pipeline;
-        let ready = std::mem::take(&mut *pipeline.mailbox.ready.lock().unwrap());
-        for Completion {
-            id,
-            revision,
-            result,
-        } in ready
-        {
-            if result == Ok(true) {
-                notes.port.changed = true;
-            }
-            if !pipeline
-                .book
-                .note(id)
-                .is_some_and(|draft| draft.revision == revision)
-            {
-                continue;
-            }
-            match result {
-                Ok(_) => {
-                    notes.finish(id, revision, NoteResult::Saved, false);
-                }
-                Err(code) => {
-                    let reason = notes.port.describe(code);
-                    notes.finish(id, revision, NoteResult::Failed(&reason), false);
-                }
-            }
-        }
-    }
-}
-
-struct Adapter<'a> {
-    pipeline: &'a Controller,
-    notify: &'a mut dyn FnMut(Uuid, Action),
-    copy: Option<Copy>,
-    changed: bool,
-}
-
-impl Adapter<'_> {
     fn describe(&self, code: i32) -> String {
-        match (code, self.pipeline.presentation.english) {
+        match (code, self.presentation.english) {
             (-1, true) => "The original note has been deleted.",
             (-1, false) => "原笔记已被删除。",
             (-3, true) => "The note changed elsewhere. Your draft is preserved.",
@@ -387,107 +313,166 @@ impl Adapter<'_> {
         }
         .to_owned()
     }
-}
+    fn notify(&self, event: DesktopNoteEvent) {
+        (self.presentation.notify)(self.presentation.key, event);
+    }
 
-impl Port for Adapter<'_> {
-    fn perform(
-        &mut self,
-        id: Uuid,
-        revision: u64,
-        action: Action,
-        text: &str,
-        delay: u32,
-    ) -> Reply {
-        use Action::*;
-        let pipeline = self.pipeline;
-        let publish = |value: &str| {
-            let mut pins = pipeline.pins.borrow_mut();
-            if pins.shows_note(id.as_bytes()) {
-                let body = pipeline
-                    .book
-                    .note(id)
-                    .filter(|n| n.revision == revision && action == Schedule)
-                    .map_or_else(|| Arc::from(value), |n| n.text);
-                pins.publish_note(id.as_bytes(), body);
+    fn clear_alert(&self, id: Uuid) {
+        self.alert.borrow_mut().take_if(|(source, _)| *source == id);
+    }
+
+    fn edit(&self, id: Uuid, version: i64, base: Arc<str>, text: Arc<str>) {
+        if self.book.note(id).is_none() {
+            let Some(live) = CatalogSession::resolve(self.presentation.key) else {
+                return;
+            };
+            // A delayed event from a closed editor must not resurrect a deleted record.
+            match live.read(|db, _| store::read_note(&db, id, false)) {
+                Ok(Some(_)) => (),
+                Ok(None) => return,
+                Err(code) => {
+                    *self.alert.borrow_mut() = Some((id, self.describe(code)));
+                    return self.notify(DesktopNoteEvent::Refresh);
+                }
+            }
+        }
+        let apply = || {
+            self.book
+                .edit(id, version, base.clone(), text.clone(), true)
+        };
+        let mut result = apply();
+        if matches!(result, Some((Effect::FlushFirst, ..))) && self.save(id, false, true) {
+            result = apply();
+        }
+        match result {
+            Some((Effect::Clean, ..)) => {
+                self.timers.borrow_mut().remove(&id);
+            }
+            Some((Effect::Pending, revision, delay)) => self.schedule(id, revision, delay),
+            _ => return,
+        }
+        self.clear_alert(id);
+        if self.pins.borrow().shows_note(id.as_bytes()) {
+            self.pins.borrow_mut().publish_note(id.as_bytes(), text);
+        }
+        if matches!(result, Some((Effect::Clean, ..))) {
+            self.notify(DesktopNoteEvent::Refresh);
+        }
+    }
+
+    fn flush(&self, only: Option<Uuid>) {
+        if let Some(id) = only {
+            self.save(id, false, false);
+        } else {
+            for id in self.book.pending() {
+                self.save(id, false, false);
+            }
+        }
+    }
+
+    fn save(&self, id: Uuid, copy: bool, alert: bool) -> bool {
+        let Some(draft) = self.book.reserve(id) else {
+            return false;
+        };
+        self.timers.borrow_mut().remove(&id);
+        let result = commit(
+            self.presentation.key,
+            &self.book,
+            id,
+            draft.revision,
+            copy,
+            &AtomicBool::new(false),
+        );
+        let changed = matches!(result, Ok((true, _)));
+        let saved = self.finish(id, draft.revision, result.map(|(_, copy)| copy), alert);
+        if changed {
+            self.notify(DesktopNoteEvent::Changed);
+        }
+        saved
+    }
+
+    fn finish(&self, id: Uuid, revision: u64, result: Result<Option<Copy>>, alert: bool) -> bool {
+        let Some(draft) = self.book.note(id).filter(|n| n.revision == revision) else {
+            return false;
+        };
+        let reason;
+        let status = match &result {
+            Ok(None) => NoteResult::Saved,
+            Ok(Some(copy)) => NoteResult::Copied {
+                original: copy.original.is_some(),
+            },
+            Err(STALE) => return false,
+            Err(code) => {
+                reason = self.describe(*code);
+                NoteResult::Failed(&reason)
             }
         };
-        if matches!(action, Saved | Schedule | Revert | Relink | Detach) {
-            pipeline
-                .alert
-                .borrow_mut()
-                .take_if(|(source, _)| *source == id);
-        }
-        match action {
-            Alert => {
-                *pipeline.alert.borrow_mut() = Some((id, text.to_owned()));
-                (self.notify)(id, Alert);
-                return Reply::Ok;
-            }
-            Validate | Load => {
-                let Some(live) = CatalogSession::resolve(pipeline.presentation.key) else {
-                    return Reply::Skip;
-                };
-                return match live.read(|db, _| store::read_note(&db, id, action == Load)) {
-                    Ok(Some((version, text))) => Reply::Loaded(version, text),
-                    Ok(None) => Reply::Skip,
-                    Err(code) => Reply::Failed(self.describe(code)),
-                };
-            }
-            Write | SaveCopy => {
-                pipeline.timers.borrow_mut().remove(&id);
-                return match commit(
-                    pipeline.presentation.key,
-                    &pipeline.book,
-                    id,
-                    revision,
-                    action == SaveCopy,
-                    &AtomicBool::new(false),
-                ) {
-                    Ok((changed, copy)) => {
-                        self.changed |= changed;
-                        let missing = copy.as_ref().is_some_and(|c| c.original.is_none());
-                        self.copy = copy;
-                        if missing { Reply::Missing } else { Reply::Ok }
-                    }
-                    Err(STALE) => Reply::Skip,
-                    Err(code) => Reply::Failed(self.describe(code)),
-                };
-            }
-            Schedule => pipeline.schedule(id, revision, delay),
-            Saved | Revert | Keep => {
-                pipeline.timers.borrow_mut().remove(&id);
-            }
-            Relink | Detach => {
-                let Some(copy) = self.copy.take() else {
-                    return Reply::Skip;
-                };
-                if let Some((version, original)) = copy.original {
-                    pipeline
-                        .pins
-                        .borrow()
-                        .note_committed(id.as_bytes(), version);
-                    publish(&original);
+        match self.book.finish(id, revision, status) {
+            Effect::Clean => {
+                self.pins
+                    .borrow()
+                    .note_committed(id.as_bytes(), draft.version);
+                if let Some(library) = crate::workspace::DesktopWorkspace::library()
+                    && std::ptr::eq(library.notes.controller.borrow().as_ptr(), self)
+                {
+                    library.note_saved(id, draft.version, draft.text);
                 }
-                (self.notify)(id, action);
-                (self.notify)(copy.id, OpenCopy);
-                return Reply::Ok;
             }
-            _ => (),
+            Effect::Keep => {
+                self.timers.borrow_mut().remove(&id);
+                let focus = crate::workspace::DesktopWorkspace::library()
+                    .and_then(|lib| lib.selection().focus);
+                if let Err(code) = result
+                    && (alert || focus != Some(id))
+                {
+                    *self.alert.borrow_mut() = Some((id, self.describe(code)));
+                }
+                self.notify(DesktopNoteEvent::Refresh);
+                return false;
+            }
+            Effect::Relink | Effect::Detach => {
+                let Ok(Some(copy)) = result else { return false };
+                self.clear_alert(id);
+                if let Some((version, original)) = copy.original {
+                    self.pins.borrow().note_committed(id.as_bytes(), version);
+                    self.pins
+                        .borrow_mut()
+                        .publish_note(id.as_bytes(), original.into());
+                } else {
+                    crate::pins::registry::managed::detach(id);
+                }
+                self.notify(DesktopNoteEvent::Open(copy.id));
+                return true;
+            }
+            _ => return false,
         }
-        if matches!(action, Schedule | Revert) {
-            publish(text);
+        self.clear_alert(id);
+        self.timers.borrow_mut().remove(&id);
+        self.notify(DesktopNoteEvent::Refresh);
+        true
+    }
+
+    fn receive(&self) {
+        let ready = std::mem::take(&mut *self.mailbox.ready.lock().unwrap());
+        let mut changed = false;
+        for Completion {
+            id,
+            revision,
+            result,
+        } in ready
+        {
+            changed |= result == Ok(true);
+            self.finish(id, revision, result.map(|_| None), false);
         }
-        (self.notify)(id, action);
-        Reply::Ok
+        if changed {
+            self.notify(DesktopNoteEvent::Changed);
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) fn create(live: &andthen_storage::live::Live, value: &str) -> Result<[u8; 16]> {
-    live.apply_change(|db| {
-        let result = store::submit(db, None, 1, Uuid::nil(), 0, value)?;
-        Ok((result.id, result.changed))
-    })
+    live.apply_change(|db| Ok((store::create(&db, value)?.into_bytes(), true)))
 }
 
 #[cfg(test)]
@@ -496,13 +481,15 @@ mod tests {
     use andthen_storage::live::Live;
     use std::sync::mpsc;
 
-    fn observe(
-        pipeline: &Controller,
-        work: impl FnOnce(&mut Notes<'_, Adapter<'_>>),
-    ) -> Vec<(Action, Uuid)> {
-        let mut actions = Vec::new();
-        pipeline.observe(None, |id, action| actions.push((action, id)), work);
-        actions
+    thread_local! {
+        static OPENED: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn text(live: &Live, id: Uuid) -> String {
+        live.read(|db, _| store::read_note(&db, id, true))
+            .unwrap()
+            .unwrap()
+            .1
     }
 
     fn session(run: impl FnOnce(&Controller, &Live, Uuid, mpsc::Receiver<()>)) {
@@ -515,7 +502,11 @@ mod tests {
                 Presentation {
                     key: generation.token(),
                     english: false,
-                    notify: |_, _| {},
+                    notify: |_, event| {
+                        if let DesktopNoteEvent::Open(id) = event {
+                            OPENED.set(Some(id));
+                        }
+                    },
                 },
                 &DraftBook::default(),
                 move || {
@@ -526,6 +517,72 @@ mod tests {
             run(&pipeline, &live, Uuid::from_bytes(saved), rx);
         }
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn delayed_editor_flushes_old_input_before_preserving_conflicting_local_draft() {
+        session(|notes, live, id, _| {
+            notes.edit(id, 1, "原文".into(), "贴窗".into());
+            let old = notes.book.note(id).unwrap().revision;
+            notes.edit(id, 1, "原文".into(), "资料库\0新内容".into());
+            assert_eq!(text(live, id), "贴窗");
+            assert!(!notes.finish(id, old, Err(INVALID), false));
+            notes.flush(None);
+            assert_eq!(notes.book.orphan(None), Some(id));
+            assert!(notes.book.note(id).unwrap().failure.is_some());
+            assert!(notes.save(id, true, true));
+            assert_eq!(text(live, OPENED.take().unwrap()), "资料库\0新内容");
+            assert!(notes.book.pending().is_empty());
+        });
+    }
+
+    #[test]
+    fn reserve_invalidates_old_timers_and_missing_sources_detach_only_after_copy() {
+        session(|notes, live, id, _| {
+            notes.edit(id, 1, "原文".into(), "新稿".into());
+            let old = notes.book.note(id).unwrap().revision;
+            CatalogSession::remove(notes.presentation.key, &[id.to_string().to_uppercase()])
+                .unwrap();
+            notes.flush(Some(id));
+            assert_eq!(
+                write(&notes.book, id, old, 1, "原文", "新稿", |_| panic!()),
+                Write::Stale
+            );
+            assert_eq!(notes.book.pending_deletion().unwrap(), [(id, true)]);
+            assert!(notes.save(id, true, true));
+            assert_eq!(text(live, OPENED.take().unwrap()), "新稿");
+        });
+    }
+
+    #[test]
+    fn rollback_admits_retry_and_reentrant_edit_inherits_committed_baseline() {
+        session(|notes, live, id, _| {
+            let book = &notes.book;
+            notes.edit(id, 1, "原文".into(), "甲".into());
+            let rev = book.note(id).unwrap().revision;
+            assert_eq!(
+                write(book, id, rev, 1, "原文", "甲", |_| false),
+                Write::RolledBack
+            );
+            let key = id.to_string().to_uppercase();
+            assert_eq!(
+                write(book, id, rev, 1, "原文", "甲", |expected| {
+                    assert_eq!(expected, Some("原文"));
+                    assert_eq!(
+                        write(book, id, rev, 1, "原文", "甲", |_| panic!()),
+                        Write::Stale
+                    );
+                    notes.edit(id, 1, "甲".into(), "乙".into());
+                    live.write(|db| db.replace_note(&key, &db.note_body(&key)?.unwrap(), "甲"))
+                        .unwrap()
+                }),
+                Write::Written
+            );
+            assert!(!notes.finish(id, rev, Ok(None), false));
+            notes.flush(None);
+            assert_eq!(text(live, id), "乙");
+            assert!(book.pending().is_empty());
+        });
     }
 
     #[test]
@@ -547,7 +604,7 @@ mod tests {
                     .unwrap()
                     .text
             };
-            observe(pipeline, |notes| notes.edit(id, None, "本地", false));
+            pipeline.edit(id, 1, "原文".into(), "本地".into());
 
             assert!(Arc::ptr_eq(&content(0), &content(1)));
             assert!(Arc::ptr_eq(
@@ -556,17 +613,16 @@ mod tests {
             ));
             live.write(|db| db.replace_note(&key, &db.note_body(&key)?.unwrap(), "其他窗口"))
                 .unwrap();
-            observe(pipeline, |notes| notes.flush(Some(id)));
+            pipeline.flush(Some(id));
             assert_eq!(
                 pipeline.book.note(id).unwrap().failure.as_deref(),
                 Some("其他窗口修改了笔记。已保留当前草稿。")
             );
-            let actions = observe(pipeline, |notes| notes.copy(id));
-            assert_eq!(actions[0], (Action::Relink, id));
+            assert!(pipeline.save(id, true, true));
+            assert!(pipeline.pins.borrow().shows_note(id.as_bytes()));
             assert_eq!(&*content(0), "其他窗口");
             assert!(Arc::ptr_eq(&content(0), &content(1)));
-            let copy = actions[1].1;
-            assert_eq!(actions[1].0, Action::OpenCopy);
+            let copy = OPENED.take().unwrap();
             assert_eq!(
                 live.read(|db, _| store::read_note(&db, copy, true))
                     .unwrap()
@@ -574,15 +630,15 @@ mod tests {
                     .as_deref(),
                 Some("本地")
             );
-            observe(pipeline, |notes| notes.edit(id, None, "恢复", false));
+            pipeline.edit(id, 2, "其他窗口".into(), "恢复".into());
             CatalogSession::remove(pipeline.presentation.key, &[key]).unwrap();
-            let actions = observe(pipeline, |notes| notes.copy(id));
-            assert_eq!(actions[0].0, Action::Detach);
+            assert!(pipeline.save(id, true, true));
+            assert!(pipeline.book.note(id).is_none());
             assert_eq!(&*content(0), "恢复");
             assert!(Arc::ptr_eq(&content(0), &content(1)));
-            assert_eq!(actions[1].0, Action::OpenCopy);
+            assert_eq!(text(live, OPENED.take().unwrap()), "恢复");
             assert!(pipeline.book.pending().is_empty());
-            observe(pipeline, |notes| notes.edit(id, None, "已删除", false));
+            pipeline.edit(id, 2, "其他窗口".into(), "已删除".into());
             assert!(pipeline.book.pending().is_empty());
         });
     }
@@ -590,7 +646,7 @@ mod tests {
     #[test]
     fn late_autosave_completion_cannot_retire_or_revert_newer_input() {
         session(|pipeline, live, id, ready| {
-            observe(pipeline, |notes| notes.edit(id, None, "第一稿", false));
+            pipeline.edit(id, 1, "原文".into(), "第一稿".into());
             ready.recv_timeout(Duration::from_secs(4)).unwrap();
             assert_eq!(
                 live.read(|db, _| store::read_note(&db, id, true))
@@ -599,11 +655,11 @@ mod tests {
                     .as_deref(),
                 Some("第一稿")
             );
-            observe(pipeline, |notes| notes.edit(id, None, "第二稿", false));
-            let actions = observe(pipeline, Controller::receive);
+            pipeline.edit(id, 2, "第一稿".into(), "第二稿".into());
+            pipeline.receive();
             assert_eq!(pipeline.book.note(id).unwrap().text.as_ref(), "第二稿");
-            assert!(!actions.iter().any(|v| v.0 == Action::Saved));
-            observe(pipeline, |notes| notes.flush(None));
+            assert!(pipeline.timers.borrow().contains_key(&id));
+            pipeline.flush(None);
             assert!(pipeline.timers.borrow().is_empty());
             assert!(pipeline.book.pending().is_empty());
             assert_eq!(
@@ -653,12 +709,20 @@ mod direct_tests {
             let library = Library::default();
             let observer = library.drafts().clone();
             let owner = library.observe_test_notes(generation.token());
-            library.handle_note(
-                id,
-                &BrowserEffect::EditNote {
-                    value: r#"{"version":1,"base":"旧稿","text":"新稿"}"#.into(),
-                },
-            );
+            use andthen_core::browse::navigation::{Mode, Section};
+            library.local_dates(|_| Default::default(), |_, _| 20261218.);
+            library.visit(Section::Notes, Some(id));
+            let ticket = library
+                .request_page(live.clone(), Mode::Refresh, false)
+                .unwrap()
+                .unwrap()
+                .recv_blocking()
+                .unwrap();
+            assert!(library.accept_page(ticket).unwrap().accepted);
+            library.edit_note(&key, 0, "旧稿".into(), "无版本".into());
+            library.edit_note(&key, 1, "旧稿".into(), "旧稿".into());
+            assert!(observer.note(id).is_none());
+            library.edit_note(&key, 1, "旧稿".into(), "新稿".into());
             assert_eq!(observer.note(id).unwrap().text.as_ref(), "新稿");
             library.handle_note(id, &BrowserEffect::SaveNote);
             assert!(observer.note(id).is_none());
@@ -670,12 +734,7 @@ mod direct_tests {
                 Some("新稿")
             );
             drop(owner);
-            library.handle_note(
-                id,
-                &BrowserEffect::EditNote {
-                    value: r#"{"version":2,"base":"新稿","text":"过期"}"#.into(),
-                },
-            );
+            library.edit_note(&key, 2, "新稿".into(), "过期".into());
             assert!(observer.note(id).is_none());
         }
         std::fs::remove_dir_all(path).unwrap();

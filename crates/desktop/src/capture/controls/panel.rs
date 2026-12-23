@@ -66,7 +66,7 @@ impl Bar {
     ) -> Self {
         let (busy, detected) = scene.toolbar();
         let editing = kind != Kind::Strip;
-        let copied = edit.is_some_and(Edit::copied_text);
+        let copied = edit.is_some_and(Edit::preserves_clipboard);
         let mut bar = Self {
             compact: !editing && bounds.width < 786.,
             narrow: !editing && bounds.width < 490.,
@@ -681,7 +681,6 @@ pub(crate) fn present(scene: &Lease, op: Operation) {
         }
         Operation::Prepare | Operation::Release => relayout(id),
         Operation::Close | Operation::PinClose => end(id),
-        _ => {}
     }
 }
 
@@ -1129,7 +1128,6 @@ pub(crate) enum Action {
             andthen_application::capture::delivery::Transfer,
         )>,
     ),
-    Render(Box<crate::capture::canvas::Render>),
     Load(u64, Edit, Arc<[u8]>),
     Resize(u64),
     Draw(u64),
@@ -1186,7 +1184,6 @@ pub(crate) fn pointer(
 impl Action {
     pub(crate) fn apply(self, cx: &mut gpui::App) {
         match self {
-            Self::Render(render) => render.start(cx),
             Self::Process(request) => {
                 let (selection, transfer) = *request;
                 let transfer = std::rc::Rc::new(transfer);
@@ -1410,7 +1407,7 @@ fn gesture(id: u64, phase: &str, pointer: Pointer) {
         return;
     }
     let metrics = if pressed {
-        let Some(bounds) = layout.art.metrics() else {
+        let Some(bounds) = layout.scene.press_metrics(&layout.art) else {
             return;
         };
         Some(bounds)
@@ -1452,7 +1449,7 @@ fn gesture(id: u64, phase: &str, pointer: Pointer) {
     // Focus, IME and repaint may dispatch new commands on this same stack.
     // No mutable borrow of the scene, artwork or registry crosses that edge.
     if result.native.command == andthen_core::graphics::keyboard::Command::Confirm as u8 {
-        submit(id, andthen_application::capture::edit::CONFIRM);
+        submit(id, Destination::Confirm);
         return;
     }
     if result.native.action == andthen_application::capture::scene::pointer::Action::Sample {
@@ -1621,10 +1618,8 @@ pub(in crate::capture) fn submit(id: u64, destination: impl Into<Destination>) {
     if viewport::cropping(id) {
         return;
     }
-    if matches!(
-        destination,
-        Destination::Command(andthen_application::capture::edit::CONFIRM)
-    ) && SURFACES.with_borrow(|m| m.get(&id).is_some_and(|s| s.kind == Kind::Pin))
+    if matches!(destination, Destination::Confirm)
+        && SURFACES.with_borrow(|m| m.get(&id).is_some_and(|s| s.kind == Kind::Pin))
     {
         crate::pin::managed::finish_edit(id);
         return;
@@ -1687,7 +1682,7 @@ pub(in crate::capture) fn keyboard(id: u64, key: u8, shape: u8, art: Option<&Art
         return false;
     }
     if key == Command::Confirm as u8 {
-        submit(id, andthen_application::capture::edit::CONFIRM);
+        submit(id, Destination::Confirm);
     } else if key == Command::Crop as u8 {
         crop(id, "applyCrop");
     } else if [
@@ -1826,14 +1821,13 @@ fn execute(token: u64, op: &str, field: &str, value: &str) {
         );
         return;
     }
-    use andthen_application::capture::edit::{ALTERNATE, CONFIRM};
-    use andthen_core::graphics::output::Action as Destination;
+    use andthen_core::graphics::output::Action as Output;
     let destination = match op {
-        "confirm" => Some(CONFIRM),
-        "alternate" => Some(ALTERNATE),
-        "ai" => Some(Destination::Ai as u8),
-        "pin" => Some(Destination::Pin as u8),
-        "export" => Some(Destination::Export as u8),
+        "confirm" => Some(Destination::Confirm),
+        "alternate" => Some(Destination::Alternate),
+        "ai" => Some(Output::Ai.into()),
+        "pin" => Some(Output::Pin.into()),
+        "export" => Some(Output::Export.into()),
         _ => None,
     };
     if let Some(destination) = destination {

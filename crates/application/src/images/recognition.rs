@@ -1,5 +1,4 @@
 use crate::{
-    content::{Permission, Selected},
     delivery::clipboard::safe_frame,
     images::vision,
     operations::execution::Admission,
@@ -18,16 +17,6 @@ pub type CodeReader =
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_RENDER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-}
-
-fn authorized(session: &Admission) -> bool {
-    !session.cancelled()
-        && session.selection().allows(Permission::Process)
-        && session
-            .selection()
-            .items()
-            .iter()
-            .all(Selected::recognition_allowed)
 }
 
 impl Tasks {
@@ -49,37 +38,33 @@ impl Tasks {
     ) -> Result<(), Error> {
         let owner = self.clone();
         let rt = jobs::runtime().ok_or(Error::Retired)?;
-        let input = session.selection().clone();
         let reader = self.reader()?;
         let device = self.devices.get().ok_or(Error::Denied)?;
         if !jobs::task(async move {
-            let Ok((session, verified)) = rt
+            let Ok((session, image)) = rt
                 .spawn_blocking(move || {
-                    let verified = session.0.verify().map(|_| ());
-                    (session, verified)
+                    let image = session
+                        .0
+                        .verify()
+                        .and_then(|binding| safe_frame(reader.frozen_render(binding.selection())?));
+                    (session, image)
                 })
                 .await
             else {
                 owner.drain();
                 return Ok(());
             };
-            if let Err(e) = verified {
-                let _ = owner.finish(session.fail(e));
-                owner.refresh();
-                return Ok(());
-            }
-            let image = rt
-                .spawn_blocking(move || safe_frame(reader.frozen_render(&input)?))
-                .await;
             #[cfg(test)]
-            if let Ok(Ok(_)) = &image
+            if image.is_ok()
                 && let Some(after) = AFTER_RENDER.take()
             {
                 after();
             }
             match image {
-                Ok(Ok((pixels, seal)))
-                    if authorized(&session) && owner.active.load(Ordering::Acquire) =>
+                Ok((pixels, seal))
+                    if !session.cancelled()
+                        && session.selection().valid()
+                        && owner.active.load(Ordering::Acquire) =>
                 {
                     let id = session.id();
                     let current = owner.clone();
@@ -113,14 +98,11 @@ impl Tasks {
                         cancel();
                     }
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     let _ = owner.finish(session.fail(error));
                 }
-                Ok(Ok(_)) => {
+                Ok(_) => {
                     let _ = owner.finish(session.fail(Error::Denied));
-                }
-                Err(_) => {
-                    let _ = owner.finish(session.fail(Error::Invalid));
                 }
             }
             owner.refresh();
@@ -138,7 +120,10 @@ impl Tasks {
         }
         let Some(rt) = jobs::runtime() else { return };
         let owner = self.clone();
-        if !authorized(&session) {
+        if session.cancelled()
+            || !session.selection().valid()
+            || !self.active.load(Ordering::Acquire)
+        {
             let _ = self.finish(session.fail(Error::Denied));
             self.refresh();
             return;

@@ -321,7 +321,6 @@ impl Session {
                 origin: Origin::Native(seed.input.origin),
                 selection: seed.input.selection,
                 text: seed.input.text,
-                text_uses: seed.input.text_uses,
                 app: seed.input.app,
                 url: seed.input.url,
                 ocr: seed.input.ocr,
@@ -549,19 +548,16 @@ pub fn route(epoch: u64, id: &str, op: &str, value: &str) -> Option<&'static str
     s.edit(Book::desktop()?.as_ref(), op, value)
 }
 
-pub fn tip_values(id: &str, json: &str) -> bool {
+pub fn tip_values(epoch: u64, id: &str, values: Values) -> bool {
     let Some(s) = owner(id) else { return false };
     if s.journal.borrow().is_some() || s.running.borrow().is_some() {
         return false;
     }
     let mut editor = s.editor.borrow_mut();
-    let Some(e) = editor.as_mut().filter(|e| e.awaiting) else {
+    let Some(e) = editor.as_mut().filter(|e| e.epoch == epoch && e.awaiting) else {
         return false;
     };
-    let Ok(args) = serde_json::from_str::<Values>(json) else {
-        return false;
-    };
-    e.arguments = args;
+    e.arguments = values;
     e.revision = e.revision.wrapping_add(1);
     true
 }
@@ -585,14 +581,11 @@ pub(super) fn install(s: &Session, value: Supplement<'_>) -> bool {
     };
     match value {
         Supplement::Paste(clip)
-            if b.text.is_none()
-                && clip.authorized()
-                && clip.text.as_deref().is_some_and(nonblank) =>
+            if b.text.is_none() && clip.text.as_deref().is_some_and(nonblank) =>
         {
             b.app = clip.app;
             b.url = None;
             b.text = clip.text;
-            b.text_uses = clip.uses;
             for key in ["app", "url", "text"] {
                 e.fields.remove(key);
             }

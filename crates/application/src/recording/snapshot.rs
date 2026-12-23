@@ -74,8 +74,7 @@ pub struct Still {
 }
 use crate::{
     content::Acquisition, content::Origin, content::Selection, content::access::Intent,
-    content::access::Policy, workspace::DesktopWorkspace, workspace::tasks::Error,
-    workspace::tasks::Tasks,
+    workspace::DesktopWorkspace, workspace::tasks::Error, workspace::tasks::Tasks,
 };
 use std::rc::Rc;
 
@@ -103,14 +102,6 @@ pub struct Saved {
     pub digest: String,
 }
 
-fn policy() -> Policy {
-    Policy {
-        same_library: true,
-        current: true,
-        authorized: true,
-        ..Default::default()
-    }
-}
 impl super::control::Active {
     pub fn request_snapshot(&self) -> Result<Frame, Error> {
         use super::control::Display;
@@ -121,9 +112,7 @@ impl super::control::Active {
             return Err(Error::Stale);
         }
         let owner = app.tasks.clone();
-        let input = owner
-            .reader()?
-            .begin(Origin::Snapshot, Intent::Confirm, policy())?;
+        let input = owner.reader()?.begin(Origin::Snapshot, Intent::Confirm)?;
         Ok(Frame {
             take: self.clone(),
             owner,
@@ -167,7 +156,7 @@ impl Acquired {
         let app = DesktopWorkspace::application()
             .filter(|app| Rc::ptr_eq(&app.tasks, &self.owner))
             .ok_or(Error::Retired)?;
-        let task = app.accept_snapshot(self.input, policy(), self.source, still, english)?;
+        let task = app.accept_snapshot(self.input, self.source, still, english)?;
         let receipt = task.ensure().await?;
         Ok(Saved {
             selection: receipt.selection,

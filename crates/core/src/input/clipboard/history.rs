@@ -171,43 +171,29 @@ pub struct Cursor {
     pub active: bool,
     pub paused: bool,
 }
-#[repr(C)]
-pub struct Transition {
-    pub cursor: Cursor,
-    pub accepted: bool,
-}
-
-pub const PREPARE: i32 = 0;
-pub const WRITTEN: i32 = 1;
-pub const PAUSE: i32 = 2;
-pub const MISSING: i32 = 3;
-const ADVANCE: i32 = 4;
-pub const FAILED: i32 = 5;
-
-/// Keep cursor state value-typed: a speculative delivery must never advance
-/// the coordinator's live queue until the original target accepts the paste.
-pub fn andthen_sequence(
-    mut cursor: Cursor,
-    op: i32,
-    count: usize,
-    current: Entry,
-    expected: Entry,
-) -> Transition {
-    let accepted = cursor.index < count
-        && current == expected
-        && match op {
-            PREPARE | MISSING | ADVANCE | PAUSE => !cursor.active,
-            WRITTEN | FAILED => cursor.active,
-            _ => false,
-        };
-    if accepted {
-        cursor.active = op == PREPARE;
-        cursor.paused = matches!(op, PAUSE | FAILED);
-        if matches!(op, WRITTEN | MISSING | ADVANCE) {
-            cursor.index += 1;
+impl Cursor {
+    /// A deferred confirmation still needs the exact event and format.
+    pub fn begin(&mut self, entries: &[Entry], expected: Entry, skip: bool) -> bool {
+        if self.active || (skip && self.index == 0) || entries.get(self.index) != Some(&expected) {
+            return false;
+        }
+        self.active = true;
+        true
+    }
+    pub fn finish(&mut self, result: Result<bool, i32>) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        match result {
+            Ok(true) => {
+                self.index += 1;
+                self.paused = false;
+            }
+            Ok(false) => (),
+            Err(_) => self.paused = true,
         }
     }
-    Transition { cursor, accepted }
 }
 
 #[cfg(test)]
@@ -269,20 +255,24 @@ mod tests {
     #[test]
     fn failed_send_cannot_advance_and_skip_requires_the_exact_pending_entry() {
         let mut cursor = Cursor::default();
-        let mut perform = |op, expected| {
-            let step = andthen_sequence(cursor, op, 2, item(1), expected);
-            cursor = step.cursor;
-            step
-        };
-        assert!(!perform(WRITTEN, item(1)).accepted);
-        assert!(perform(PREPARE, item(1)).accepted);
-        assert!(!perform(PREPARE, item(1)).accepted);
-        assert!(!perform(MISSING, item(1)).accepted);
-        assert!(perform(FAILED, item(1)).cursor.paused);
-        assert!(!perform(MISSING, item(2)).accepted);
+        let entries = [item(1), item(2)];
+        cursor.finish(Ok(true));
+        assert_eq!(cursor.index, 0);
+        assert!(cursor.begin(&entries, item(1), false));
+        assert!(!cursor.begin(&entries, item(1), false));
+        assert!(!cursor.begin(&entries, item(1), true));
+        cursor.finish(Err(-1));
+        assert!(cursor.paused);
+        assert!(!cursor.begin(&entries, item(2), true));
         let mut changed = item(1);
         changed.plain = true;
-        assert!(!perform(PREPARE, changed).accepted);
-        assert_eq!(perform(MISSING, item(1)).cursor.index, 1);
+        assert!(!cursor.begin(&entries, changed, false));
+        assert!(cursor.begin(&entries, item(1), false));
+        cursor.finish(Ok(true));
+        assert_eq!(cursor.index, 1);
+        assert!(!cursor.begin(&entries, item(1), true));
+        assert!(cursor.begin(&entries, item(2), true));
+        cursor.finish(Ok(true));
+        assert_eq!(cursor.index, 2);
     }
 }

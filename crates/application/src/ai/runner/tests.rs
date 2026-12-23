@@ -52,6 +52,7 @@ fn configured_store(root: &std::path::Path, address: String) -> Arc<Live> {
         .collect::<Vec<_>>();
     for (id, name, body) in [
         (81, "OCR only", "{{ocr}}"),
+        (87, "Text only", "{{text}}"),
         (86, "Clipboard image", "{{clipboard}} {{image}}"),
         (82, "Dual", "{{image}} {{ocr}}"),
         (83, "Image source", "{{image}} {{app}} {{url}}"),
@@ -126,10 +127,14 @@ fn translation_to_conversation_and_retry_keep_identity_and_history() {
         assert!(menu.choosing);
         assert!(r.command("choose", &menu.choices[0].0, || panic!()));
         assert_eq!(r.view().fields[0].id, "language");
-        assert!(composer::tip_values(
-            &menu.frame.id,
-            r#"{"language":"日语"}"#
+        let values = || [("language".into(), "日语".into())].into();
+        let frame = r.view().frame;
+        assert!(!composer::tip_values(
+            frame.epoch.wrapping_add(1),
+            &frame.id,
+            values()
         ));
+        assert!(composer::tip_values(frame.epoch, &frame.id, values()));
         assert!(r.command("run", "", || panic!()));
         drain(r, &inbox);
         let answer = r.view();
@@ -360,7 +365,6 @@ fn windows_start_once_only_for_an_explicit_ready_prompt() {
         assert!(new.command("chat.paste", "", || Some(Clipboard {
             text: Some("新内容".into()),
             app: None,
-            uses: None,
         })));
         assert!(!new.view().frame.can_paste);
 
@@ -380,7 +384,7 @@ fn windows_start_once_only_for_an_explicit_ready_prompt() {
 #[test]
 fn library_image_previews_cannot_undo_user_reordering_while_loading() {
     fixture("http://127.0.0.1:1/v1".into(), |r, inbox, io| {
-        use crate::ai::delivery::{Attachment, Material};
+        use crate::ai::delivery::Material;
         let dir = DesktopWorkspace::conversations().unwrap();
         let images = (1u8..=2)
             .map(|i| {
@@ -391,7 +395,7 @@ fn library_image_previews_cannot_undo_user_reordering_while_loading() {
                     inline: false,
                     link: Default::default(),
                     fields: Default::default(),
-                    attachment: Some(Attachment::Stored(None)),
+                    attachment: None,
                 }
             })
             .collect();
@@ -519,8 +523,8 @@ fn pin_shares_only_the_composite_and_removing_it_cancels_inflight_ocr() {
 fn interrupted_answer_is_usable_before_retrying_only_its_failed_save() {
     use crate::ai::archive::Status;
     use crate::{
-        content::Retention, operations::Capabilities, operations::Definition,
-        operations::OperationId, workspace::jobs, workspace::tasks::State as RunState,
+        content::Retention, operations::Definition, operations::OperationId, workspace::jobs,
+        workspace::tasks::State as RunState,
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -551,26 +555,13 @@ fn interrupted_answer_is_usable_before_retrying_only_its_failed_save() {
         };
         let run_script = |selection: &crate::content::Selection| {
             worker.as_ref()?;
-            let caps = Capabilities {
-                scripts: true,
-                library: true,
-                ..Default::default()
-            };
             let offer = app
                 .tasks
-                .available(selection, &caps)
-                .into_iter()
-                .find(|offer| offer.offer.id == OperationId::Script(script))
+                .action(OperationId::Script(script), selection)
                 .unwrap();
             let subscription = app
                 .tasks
-                .dispatch(
-                    Uuid::new_v4(),
-                    &offer,
-                    selection.clone(),
-                    Default::default(),
-                    &caps,
-                )
+                .invoke(Uuid::new_v4(), &offer, Default::default())
                 .unwrap();
             jobs::drive(jobs.try_recv().unwrap()).unwrap();
             let RunState::Complete(output) = subscription.snapshot().unwrap().state else {
@@ -764,6 +755,86 @@ fn builtin_translation_sends_an_image_in_place_of_text_for_library_images() {
 }
 
 #[test]
+fn selected_ocr_survives_attachment_edits_for_both_the_popup_and_inspector() {
+    use crate::{
+        ai::session::{LibraryInput, Origin},
+        content::{ContentRef, Representation},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = crate::ai::delivery::tests::serve(listener, 8, false);
+    fixture(address, |base, inbox, system| {
+        let app = DesktopWorkspace::application().unwrap();
+        let (link, _, _) =
+            crate::ai::delivery::tests::image_source(&base.store, Some("前甲乙　后"));
+        let reference = ContentRef::new(
+            link.record.unwrap().parse().unwrap(),
+            link.version.unwrap() as u64,
+        )
+        .unwrap();
+        let input = app
+            .tasks
+            .reader()
+            .unwrap()
+            .select(reference, None, None)
+            .unwrap();
+        let fragment = input
+            .single()
+            .unwrap()
+            .clone()
+            .restrict(Representation::OcrText)
+            .unwrap()
+            .fragment("前甲".len().."前甲乙".len())
+            .unwrap();
+        for origin in [Origin::Native("OCR".into()), Origin::Ocr] {
+            for template in [81, 87] {
+                let input =
+                    LibraryInput::selected(fragment.clone().into(), origin.clone()).unwrap();
+                let ticket = app.conversations.stage(input).to_string();
+                let scene = directory::open_text(2, &ticket, false).unwrap();
+                let mut runner = Runner::attach(&scene.id, false, false, system.clone()).unwrap();
+                assert!(runner.add_images(vec![Image {
+                    title: "unused".into(),
+                    bytes: Arc::from(b"GIF8-temp".as_slice()),
+                    thumbnail: None,
+                }]));
+                assert!(runner.command(
+                    "chat.images",
+                    r#"{"key":"0","text":"remove"}"#,
+                    || panic!()
+                ));
+                assert!(runner.command(
+                    "chat.template",
+                    &Uuid::from_u128(template).to_string(),
+                    || panic!()
+                ));
+                assert!(runner.command("chat.send", "", || panic!()));
+                drain(&mut runner, &inbox);
+                let retry = json!({"key": runner.view().frame.turns[0].id, "text": ""}).to_string();
+                assert!(runner.command("chat.retry", &retry, || panic!()));
+                drain(&mut runner, &inbox);
+                let restored = Session::new(runner.session.id);
+                assert!(restored.reopen(&base.store, false, |_| String::new()));
+                let journal = restored.journal.borrow();
+                let turns = &journal.as_ref().unwrap().turns;
+                assert_eq!(turns.len(), 2);
+                for turn in turns {
+                    assert_eq!(turn.prompt.before, "乙");
+                    assert!(turn.prompt.images.is_empty() && turn.prompt.after.is_empty());
+                    assert!(turn.sources.is_empty());
+                }
+                assert!(runner.close());
+                directory::abandon(2);
+            }
+        }
+    });
+    let requests = server.join().unwrap();
+    for request in requests {
+        assert_eq!(request["messages"][0]["content"], "乙");
+    }
+}
+
+#[test]
 fn replacing_the_only_image_drops_all_of_its_source_fields() {
     use crate::ai::session::{LibraryInput, Origin};
     fixture("http://127.0.0.1:1/v1".into(), |base, _, system| {
@@ -914,9 +985,8 @@ fn editing_attachments_freezes_only_the_final_order_before_registration() {
 }
 
 #[test]
-fn capture_ocr_grant_expires_while_recognizing_or_after_preview() {
+fn detached_capture_ignores_late_ocr_and_cannot_send_a_preview() {
     fixture("http://127.0.0.1:1/v1".into(), |_, _, system| {
-        let app = DesktopWorkspace::application().unwrap();
         for before_reply in [true, false] {
             let host = Rc::new(document::mock::Platform::default());
             let mut runner = host.open(true, system.clone());
@@ -925,12 +995,8 @@ fn capture_ocr_grant_expires_while_recognizing_or_after_preview() {
                 &Uuid::from_u128(81).to_string(),
                 || panic!()
             ));
-            let revoke = || {
-                app.tasks.set_recognition_allowed(false).unwrap();
-                app.tasks.set_recognition_allowed(true).unwrap();
-            };
             if before_reply {
-                revoke();
+                directory::abandon(2);
             }
             host.reply(false, true, "selected text");
             runner.wake();
@@ -946,13 +1012,24 @@ fn capture_ocr_grant_expires_while_recognizing_or_after_preview() {
                 !before_reply
             );
             if !before_reply {
-                revoke();
+                directory::abandon(2);
             }
-            assert!(runner.command("chat.send", "", || panic!()));
-            assert!(!runner.view().busy);
-            assert!(runner.view().frame.turns.is_empty());
+            let mut replacement = host.open(true, system.clone());
+            assert!(!runner.command("chat.send", "", || panic!()));
+            assert!(runner.session.journal.borrow().is_none());
+            assert!(
+                replacement
+                    .session
+                    .batch
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .ocr
+                    .is_none()
+            );
             assert_eq!(system.calls.load(Ordering::SeqCst), 0);
             assert!(runner.close());
+            assert!(replacement.close());
             directory::abandon(2);
         }
     });

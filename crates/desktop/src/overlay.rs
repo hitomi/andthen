@@ -31,7 +31,7 @@ pub(crate) fn send(token: u64, op: &str, id: &str, value: &str) {
         Some(Tool::Input) => crate::quick::active::command(token, op, id, value),
         Some(Tool::Pin) => crate::pin::managed::command(token, op, id, value),
         Some(Tool::Recording) => (),
-        Some(Tool::Script) => crate::script::command(token, op, id, value),
+        Some(Tool::Script) => (),
         Some(Tool::Chat) => crate::conversation::command(token, op, id, value),
         None => (),
     }
@@ -379,6 +379,9 @@ impl FirstFrame {
     }
 }
 
+pub(crate) fn script_open(token: u64) -> bool {
+    tool_owner(token) == Some(Tool::Script)
+}
 pub(crate) fn recording_open(token: u64) -> bool {
     tool_owner(token) == Some(Tool::Recording)
 }

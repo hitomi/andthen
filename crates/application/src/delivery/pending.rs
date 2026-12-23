@@ -142,7 +142,7 @@ impl Ledger {
                 Phase::Unknown if entry.clipboard_confirmed => &UNKNOWN_INSERTION,
                 Phase::Unknown => &UNKNOWN,
                 Phase::Retry if entry.clipboard_confirmed => &UNSENT,
-                Phase::Retry if !entry.source.permits(entry.op) => &RESELECT,
+                Phase::Retry if !entry.source.can_retry() => &RESELECT,
                 Phase::Retry => action(entry.op),
                 Phase::Record(Outcome::Failed) if entry.clipboard_confirmed => &UNSENT_RECEIPT,
                 Phase::Record(_) => &RECEIPT,

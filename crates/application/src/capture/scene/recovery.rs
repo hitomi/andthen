@@ -21,10 +21,7 @@ impl Lease {
                 }
                 scene.next(Phase::Ready);
             }
-            if !matches!(scene.active, Some(Session::Desktop))
-                || scene.phase != Phase::Ready
-                || scene.suspended
-            {
+            if !matches!(scene.active, Some(Session::Desktop)) || !scene.ready() {
                 return;
             }
             scene.phase = Phase::Relocating;

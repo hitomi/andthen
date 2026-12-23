@@ -1,6 +1,6 @@
 //! Machine policy is never read from a library snapshot. A restored catalog
 //! must not re-enable observation or remove excluded applications.
-use super::{Edit, Effect, Input, PinWheel, Receipt, tools::Tools, valid_bundle};
+use super::{Input, Mode, PinWheel, tools::Tools, valid_bundle};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -181,11 +181,6 @@ pub struct Profile {
     pub(super) signals: super::panel::Signals,
     pub(super) keys: super::hotkeys::Registry,
 }
-pub(super) struct Snapshot {
-    pub(super) receipt: Receipt,
-    pub(super) failed: bool,
-}
-
 impl Profile {
     /// Read before GPUI and native resources select their startup locale.
     /// No default file is created and a broken profile is never rewritten.
@@ -364,13 +359,46 @@ impl Profile {
     }
 
     pub(crate) fn set_history(&self, enabled: bool) -> bool {
-        let snapshot = self.edit(Edit {
-            tab: if enabled { "consent" } else { "tab.general" }.into(),
-            op: "history".into(),
-            value: if enabled { "1" } else { "0" }.into(),
-            ..Edit::default()
-        });
-        !snapshot.failed && snapshot.receipt.input.record == enabled
+        self.update(|settings| {
+            if enabled {
+                settings.asked = true;
+                settings.acknowledged = true;
+            }
+            settings.input.record = enabled;
+        })
+    }
+
+    pub(super) fn set_notifications(&self, enabled: bool) -> bool {
+        self.update(|settings| settings.notifications = enabled)
+    }
+
+    pub(super) fn update_input(&self, edit: impl FnOnce(&mut Input)) -> bool {
+        self.update(|settings| edit(&mut settings.input))
+    }
+
+    pub(super) fn general(&self, op: &str, value: &str, trial: bool) -> bool {
+        self.update(|settings| {
+            let input = &mut settings.input;
+            match (op, value) {
+                ("history", "0") => input.record = false,
+                ("hint", "0" | "1") if input.record => input.copy_hint = value == "1",
+                ("bubble", "0" | "1") => input.bubble = value == "1",
+                ("fold", "0" | "1") => settings.fold = value == "1",
+                ("list", "allowlist") => input.selection_app_mode = Mode::Allowlist,
+                ("list", "blocklist") => input.selection_app_mode = Mode::Blocklist,
+                ("language", _) if !trial => {
+                    if let Some(language) = Language::parse(value) {
+                        settings.language = language;
+                    }
+                }
+                ("pin.wheel", _) => {
+                    if let Some(mode) = PinWheel::ALL.into_iter().find(|mode| mode.tag() == value) {
+                        settings.pin_wheel = mode;
+                    }
+                }
+                _ => (),
+            }
+        })
     }
 
     pub(crate) fn launch(&self) -> (bool, bool) {
@@ -388,41 +416,34 @@ impl Profile {
         next.acknowledged = enable;
         state.commit(next);
     }
-    pub(super) fn edit(&self, edit: Edit) -> Snapshot {
+    fn update(&self, edit: impl FnOnce(&mut Settings)) -> bool {
         let mut state = self.settings.borrow_mut();
         let mut next = state.current.clone();
-        let flag = edit.value == "1";
-        let previous = next.input.clone();
-        let authorized = edit.tab == "consent" && edit.op == "history" && flag;
-        let notified = edit.tab == "permission" && edit.op == "notificationResult";
-        let language = Language::parse(&edit.value);
-        let mut result = next.input.edited(edit);
-        next.input = result.input;
-        if authorized {
-            next.asked = true;
-            next.acknowledged = true;
-            next.input.record = true;
-        }
-        if notified {
-            next.notifications = flag;
-        }
-        match result.effect {
-            Effect::Language => next.language = language.unwrap_or(next.language),
-            Effect::Fold => next.fold = flag,
-            Effect::Wheel(mode) => next.pin_wheel = mode,
-            Effect::DisableNotifications => next.notifications = false,
-            _ => (),
-        }
-        if next != state.current && !state.commit(next) {
-            result.effect = Effect::None;
-        }
-        result.input = state.current.input.clone();
-        let snapshot = Snapshot {
-            receipt: result,
-            failed: state.failed,
+        edit(&mut next);
+        let flags = if next == state.current {
+            0
+        } else {
+            state.commit(next)
         };
+        let saved = !state.failed;
         drop(state);
-        let input = &snapshot.receipt.input;
+        self.changed(flags);
+        saved
+    }
+}
+
+impl State {
+    fn commit(&mut self, mut next: Settings) -> u8 {
+        self.failed = self.disk.replace(&next).is_err();
+        if self.failed {
+            // Never observe a clipboard or selection after a failed privacy
+            // change. Preserve the original file for repair or a later retry.
+            next = self.current.clone();
+            next.input.record = false;
+            next.input.bubble = false;
+        }
+        let previous = std::mem::replace(&mut self.current, next).input;
+        let input = &self.current.input;
         let history = input.record != previous.record
             || input.copy_hint != previous.copy_hint
             || input.ignored_copies != previous.ignored_copies;
@@ -430,37 +451,13 @@ impl Profile {
             || input.selection_app_mode != previous.selection_app_mode
             || input.ignored_selections != previous.ignored_selections
             || input.allowed_selections != previous.allowed_selections;
-        self.changed(u8::from(history) | (u8::from(selection) << 1));
-        snapshot
-    }
-}
-impl State {
-    fn commit(&mut self, next: Settings) -> bool {
-        self.failed = self.disk.replace(&next).is_err();
-        if self.failed {
-            // Never observe a clipboard or selection after a failed privacy
-            // change. Preserve the original file for repair or a later retry.
-            self.current.input.record = false;
-            self.current.input.bubble = false;
-            false
-        } else {
-            self.current = next;
-            true
-        }
+        u8::from(history) | (u8::from(selection) << 1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn edit(tab: &str, op: &str, value: &str) -> Edit {
-        Edit {
-            tab: tab.into(),
-            op: op.into(),
-            value: value.into(),
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn screenshot_double_click_survives_reopen_and_tool_resets() {
@@ -516,7 +513,10 @@ mod tests {
 
         let profile = Profile::open(&root);
         assert_eq!(profile.pin_wheel(), PinWheel::Zoom);
-        profile.edit(edit("tab.privacy", "pin.wheel", "opacity"));
+        assert_eq!(
+            profile.panel_edit("access.pin.wheel", "", "opacity", false),
+            None
+        );
         assert_eq!(
             profile.panel_edit("pin.wheel", "", "unknown", false),
             Some("")
@@ -543,18 +543,12 @@ mod tests {
         assert_eq!(Profile::launch_language(&root), Language::System);
         assert!(!profile.launch().0);
         assert!(!root.exists());
-        assert!(
-            !profile
-                .edit(edit("tab.general", "language", "zh-Hans"))
-                .failed
-        );
-        let mut blocked = edit("tab.general", "language", "en");
-        blocked.trial = true;
-        profile.edit(blocked);
-        profile.edit(edit("tab.general", "language", "unknown"));
+        profile.panel_edit("language", "", "zh-Hans", true);
+        assert!(profile.general("language", "en", true));
+        profile.panel_edit("language", "", "unknown", true);
         assert_eq!(Profile::launch_language(&root), Language::SimplifiedChinese);
         assert!(!profile.language().english(true));
-        profile.edit(edit("tab.general", "language", "system"));
+        profile.panel_edit("language", "", "system", true);
         assert!(Profile::launch_language(&root).english(true));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -564,27 +558,65 @@ mod tests {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let profile = Profile::open(&root);
         assert_eq!(profile.launch(), (false, false));
-        let result = profile.edit(edit("tab.general", "history", "1"));
-        assert_eq!(result.receipt.effect, Effect::AuthorizeHistory);
-        assert!(!result.receipt.input.record && !root.exists());
+        assert_eq!(profile.panel_edit("history", "", "1", true), None);
+        assert!(!profile.panel().0.record && !root.exists());
         profile.remember(true);
-        profile.edit(edit("tab.general", "hint", "1"));
-        profile.edit(edit("tab.general", "list", "allowlist"));
-        profile.edit(Edit {
-            picked: Some(vec![Some("app.test".into())]),
-            id: "allowlist".into(),
-            ..edit("tab.general", "add", "")
-        });
+        profile.panel_edit("hint", "", "1", true);
+        profile.panel_edit("list", "", "allowlist", true);
+        profile.add_applications("allowlist", vec![Some("app.test".into())], true);
         let next = Profile::open(&root);
         assert_eq!(next.launch(), (true, true));
-        let value = next.edit(Edit::default()).receipt.input;
+        let value = next.panel().0;
         assert!(value.copy_hint && value.allowed_selections.contains("app.test"));
-        next.edit(edit("tab.general", "history", "0"));
-        let stale = profile.edit(edit("tab.general", "bubble", "1"));
-        assert!(stale.failed && !stale.receipt.input.record && !stale.receipt.input.bubble);
+        next.panel_edit("history", "", "0", true);
+        assert_eq!(profile.panel_edit("bubble", "", "1", true), Some(""));
+        let stale = profile.panel().0;
+        assert!(profile.invalid() && !stale.record && !stale.bubble);
         assert_eq!(Profile::open(&root).launch(), (true, false));
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn selection_lists_are_independent_of_copy_history() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let profile = Profile::open(&root);
+        let add = |id: &str| {
+            assert_eq!(
+                profile.add_applications(id, vec![Some("app.test".into())], true),
+                id == "history"
+            );
+            assert!(!profile.invalid());
+        };
+        profile.remember(true);
+        add("history");
+        assert!(!profile.allowed(false, "app.test"));
+        assert!(!profile.allowed(true, "app.test"));
+        assert_eq!(
+            profile.panel_edit("bubble", "", "1", true),
+            Some("checkControl")
+        );
+        assert!(profile.allowed(true, "app.test"));
+        add("blocklist");
+        assert!(!profile.allowed(true, "app.test"));
+        assert!(profile.allowed(true, "app.other"));
+        profile.panel_edit("list", "", "allowlist", true);
+        assert!(!profile.allowed(true, "app.test"));
+        add("allowlist");
+        assert!(profile.allowed(true, "app.test"));
+        assert!(!profile.allowed(true, ""));
+        assert!(!profile.allowed(true, "app.other"));
+        assert!(!profile.allowed(false, "app.test"));
+        assert!(profile.allowed(false, "app.other"));
+        profile.panel_edit("history", "", "0", true);
+        assert!(profile.allowed(true, "app.test"));
+        assert!(!profile.allowed(false, "app.other"));
+        profile.exclude_selection("app.test");
+        assert!(!profile.allowed(true, "app.test"));
+        profile.panel_edit("list", "", "blocklist", true);
+        profile.exclude_selection("app.other");
+        assert!(!profile.allowed(true, "app.other"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn blocking_our_application_excludes_explicit_results_from_history() {
         use crate::{
@@ -597,12 +629,8 @@ mod tests {
             .preferences
             .get_or_init(|| std::rc::Rc::new(Profile::open(&root)));
         profile.remember(true);
-        let result = profile.edit(Edit {
-            picked: Some(vec![Some("app.test".into())]),
-            id: "history".into(),
-            ..edit("tab.privacy", "add", "")
-        });
-        assert!(!result.failed && result.receipt.input.record);
+        assert!(profile.add_applications("history", vec![Some("app.test".into())], true));
+        assert!(!profile.invalid() && profile.panel().0.record);
         let copied = app.copy_output("text", |_| Write::Published {
             generation: 3,
             application: Some("app.test".into()),
@@ -619,10 +647,9 @@ mod tests {
         fs::write(&file, b"{").unwrap();
         let profile = Profile::open(&root);
         profile.remember(true);
-        let snapshot = profile.edit(edit("tab.general", "bubble", "1"));
-        assert!(
-            snapshot.failed && !snapshot.receipt.input.bubble && !snapshot.receipt.input.record
-        );
+        assert_eq!(profile.panel_edit("bubble", "", "1", true), Some(""));
+        let input = profile.panel().0;
+        assert!(profile.invalid() && !input.bubble && !input.record);
         assert_eq!(fs::read(file).unwrap(), b"{");
         fs::remove_dir_all(root).unwrap();
     }

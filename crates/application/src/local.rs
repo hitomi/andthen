@@ -56,6 +56,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     }
     image::DynamicImage::from_decoder(decoder).map_err(|_| Error::Invalid)
 }
+pub(crate) fn preview_bytes(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
+    preview(&decode(bytes).ok()?).ok()
+}
+
 pub(crate) fn preview(image: &image::DynamicImage) -> Result<(String, Vec<u8>)> {
     let (w, h) = (image.width(), image.height());
     let mut out = Cursor::new(Vec::new());

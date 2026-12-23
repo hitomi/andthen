@@ -199,11 +199,10 @@ impl Reader for Mock {
                         ..pixel
                     });
                 }
-                items.push(monitor::NativeSnapshot::Image {
-                    data: frame.data.clone(),
-                    masks: None,
-                    preview: |bytes| crate::local::preview(&crate::local::decode(bytes).ok()?).ok(),
-                });
+                items.push(monitor::NativeSnapshot::image(
+                    frame.data.clone(),
+                    |bytes| crate::local::preview(&crate::local::decode(bytes).ok()?).ok(),
+                ));
             }
             return Ok(NativeRead {
                 material: if items.len() == 1 {
@@ -457,12 +456,18 @@ fn processing_focus_preserves_only_the_frozen_frame_and_releases_the_external_ta
             mock.processing.set(Some(frame));
             let checks = mock.checks.get();
             activated(456, 456);
+            changed(active.surface.mode.get());
             assert!(ClipboardFrame::is_current(frame));
             assert_eq!(active.surface.owner(), None);
             assert_eq!(mock.checks.get(), checks);
 
-            // An interrupted receipt cannot keep validating after focus leaves.
+            // A focus gap during handoff can invalidate a live selection.
+            // Only a matching frozen copy survives until another app takes focus.
             mock.processing.set(None);
+            if special {
+                assert!(validate(frame));
+                activated(789, 456);
+            }
             assert!(!validate(frame));
             assert!(ClipboardFrame::get(frame).is_none());
 
@@ -487,7 +492,7 @@ fn processing_focus_preserves_only_the_frozen_frame_and_releases_the_external_ta
                 assert_eq!(active.surface.owner(), None);
                 mock.processing.set(None);
                 mock.lost.set(false);
-                resume_toolbar(toolbar, 42);
+                resume_toolbar(toolbar, Some(42));
             };
             collapse();
             activated(123, 456);
@@ -505,11 +510,74 @@ fn processing_focus_preserves_only_the_frozen_frame_and_releases_the_external_ta
                 mock.selection.set("另一段");
             }
             activated(123, 456);
+            if special {
+                assert!(matches!(launch(), QuickEffect::Opening(_)));
+                assert_eq!(active.surface.owner(), None);
+                assert!(shortcut("closeInput", None));
+            }
             assert!(ClipboardFrame::get(toolbar).is_none());
             assert!(matches!(launch(), QuickEffect::Stale));
             assert_eq!(mock.insertions.get(), 0);
         });
     }
+}
+
+#[test]
+fn explicit_copy_survives_a_collapsed_range_and_new_board_without_reusing_the_target() {
+    fixture(|active, mock| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let monitor = bind(&active).unwrap();
+        let copy = || runtime.block_on(active.copy(active.state.ticket(), &monitor, None));
+        mock.lost.set(true);
+        assert_eq!(copy(), Err(3));
+        assert_eq!(mock.reads.get(), 0);
+        assert_eq!(active.state.frame.get(), 0);
+
+        mock.lost.set(false);
+        copy().unwrap();
+        let token = active.state.frame.get();
+        let frame = ClipboardFrame::get(token).unwrap();
+        let toolbar = frame.toolbar(token, false);
+        // The app collapsed its range after publishing. Position validation
+        // now fails, but the user still sees the just-copied text.
+        mock.selection.set("");
+        mock.lost.set(true);
+        assert!(matches!(
+            toolbar.execute("chooseScript", "", true, |_| panic!("unexpected copy")),
+            QuickEffect::Opening(_)
+        ));
+        activated(123, 456);
+        assert_eq!(active.surface.owner(), None);
+        layout_changed();
+        assert!(validate(token));
+
+        mock.processing.set(Some(token));
+        mock.board_text.set("new copy");
+        mock.count.set(mock.count.get() + 1);
+        changed(active.surface.mode.get());
+        let input = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        assert_eq!(input.single().unwrap().text(), Some("actual browser copy"));
+        assert_eq!(mock.reads.get(), 1);
+        mock.processing.set(None);
+        mock.lost.set(false);
+        command(token, "details");
+        assert_eq!(mock.palette.get(), 2);
+        assert!(surface::command(mock.window.get(), "enter", "", "").is_none());
+        assert_eq!(mock.insertions.get(), 0);
+
+        active.close();
+        copy().unwrap();
+        let next = active.state.frame.get();
+        assert_ne!(token, next);
+        command(token, "finishPreview");
+        assert!(matches!(
+            toolbar.execute("copy", "", true, |_| panic!("stale write")),
+            QuickEffect::Stale
+        ));
+        assert_eq!(ClipboardFrame::get(next).unwrap().text, "new copy");
+    });
 }
 
 #[test]
@@ -540,10 +608,113 @@ fn changed_selection_refuses_delivery_and_closed_window_drops_frame() {
             .toolbar(token, false)
             .execute("copy", "", true, |_| panic!("no stale write"));
         assert!(matches!(effect, QuickEffect::Stale));
-        active.reset();
+        changed(active.surface.mode.get());
         assert!(ClipboardFrame::get(token).is_none());
         assert!(!frame.bubble_valid());
     })
+}
+
+#[test]
+fn accepted_selection_keeps_the_clicked_text_and_releases_it_on_close() {
+    use crate::input::output::{Receipt, Write};
+    fixture(|active, mock| {
+        let input = active.sample(selection::SCHEDULE, 0);
+        assert_eq!(
+            active.state.probe.borrow_mut().advance(input),
+            selection::Action::Wait
+        );
+        let probe = active.state.probe.borrow().ticket;
+        assert!(active.resolve_selection(active.state.ticket(), probe, None));
+        let token = active.state.frame.get();
+        let frame = ClipboardFrame::get(token).unwrap();
+        let effect = frame
+            .toolbar(token, false)
+            .execute("copy", "", true, |text| {
+                assert_eq!(text, "字词");
+                mock.selection.set("另一段文字");
+                changed(active.surface.mode.get());
+                Write::Published {
+                    generation: 101,
+                    application: None,
+                }
+            });
+        assert!(matches!(effect, QuickEffect::Copied(Receipt::Copied)));
+        let checks = mock.checks.get();
+        let input = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        assert_eq!(input.single().unwrap().text(), Some("字词"));
+        assert_eq!(mock.checks.get(), checks);
+        resume_toolbar(token, None);
+        assert!(!ClipboardFrame::is_current(token));
+        assert!(mock.checks.get() > checks);
+        active.close();
+        assert!(!ClipboardFrame::is_current(token));
+    });
+}
+
+#[test]
+fn failed_toolbar_actions_recheck_selection_without_invalidating_owned_input() {
+    use crate::input::output::{Receipt, Write};
+    fixture(|active, mock| {
+        let input = active.sample(selection::SCHEDULE, 0);
+        active.state.probe.borrow_mut().advance(input);
+        let probe = active.state.probe.borrow().ticket;
+        assert!(active.resolve_selection(active.state.ticket(), probe, None));
+        let token = active.state.frame.get();
+        let command = ClipboardFrame::get(token).unwrap().toolbar(token, false);
+        assert!(matches!(
+            command.execute("run", "invalid", true, |_| panic!("unexpected copy")),
+            QuickEffect::Stale
+        ));
+        command.resume();
+        let checks = mock.checks.get();
+        assert!(matches!(
+            command.execute("copy", "", true, |_| Write::Failed),
+            QuickEffect::Copied(Receipt::Failed)
+        ));
+        assert!(mock.checks.get() > checks);
+        let frozen = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        command.resume();
+        mock.selection.set("另一段文字");
+        assert!(matches!(
+            command.execute("copy", "", true, |_| panic!("stale write")),
+            QuickEffect::Stale
+        ));
+        changed(active.surface.mode.get());
+        assert!(ClipboardFrame::get(token).is_none());
+        assert_eq!(frozen.single().unwrap().text(), Some("字词"));
+    });
+}
+
+#[test]
+fn copy_hint_reuses_the_observed_payload_and_origin_without_reading_the_new_board() {
+    fixture(|active, mock| {
+        let queue = crate::workspace::jobs::bind();
+        let observed = Record::now();
+        let hint = monitor::Hint {
+            event: observed,
+            session: DesktopWorkspace::worker_token().unwrap(),
+            generation: 100,
+            material: monitor::NativeSnapshot::plain("first copy".into()),
+            app: Some("Source".into()),
+            url: Some("https://example.org".into()),
+        };
+        mock.count.set(101);
+        mock.board_text.set("second copy");
+        open_hint(hint);
+        paste_step(&queue);
+        let token = peek_view().unwrap().frame;
+        let selected = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        let item = selected.single().unwrap();
+        assert_eq!(item.text(), Some("first copy"));
+        let event = item.occurrence().unwrap();
+        assert_eq!(event.id.into_bytes(), observed.id);
+        assert_eq!(event.app.as_deref(), Some("Source"));
+        assert_eq!(event.url.as_deref(), Some("https://example.org"));
+        assert_eq!(mock.reads.get(), 0);
+        active.close();
+        assert!(!ClipboardFrame::is_current(token));
+        crate::workspace::jobs::shutdown();
+    });
 }
 
 #[test]
@@ -828,7 +999,16 @@ fn stale_palette_and_repeated_commit_never_paste_to_a_new_target() {
         assert_eq!(mock.insertions.get(), 0);
         surface::panel_event(current, "enter", "");
         surface::panel_event(current, "enter", "");
+        assert!(
+            DesktopWorkspace::application()
+                .unwrap()
+                .paste
+                .borrow()
+                .upgrade()
+                .is_none()
+        );
         paste_step(&jobs);
+        assert!(jobs.is_empty());
         crate::workspace::jobs::shutdown();
         assert_eq!(mock.insertions.get(), 1);
         assert_eq!(mock.palette.get(), 0);
@@ -950,7 +1130,16 @@ fn in_process_history_targets_are_native_independent_and_fail_closed_after_focus
         BOARD.set(1);
         surface::panel_event(current, "enter", "");
         surface::panel_event(current, "enter", "");
+        assert!(
+            DesktopWorkspace::application()
+                .unwrap()
+                .paste
+                .borrow()
+                .upgrade()
+                .is_none()
+        );
         paste_step(&jobs);
+        assert!(jobs.is_empty());
         crate::workspace::jobs::shutdown();
         assert_eq!(field.inserted.borrow().as_slice(), ["a\u{301} 你好\n"; 2]);
         assert_eq!(mock.native_focus.get(), 0);
@@ -1088,7 +1277,7 @@ fn temporary_preview_replay_owns_the_write_without_creating_an_event() {
         profile.remember(true);
         mock.board_text.set("local preview");
         let jobs = crate::workspace::jobs::bind();
-        peek::open(&active, false);
+        peek::open(&active, None);
         paste_step(&jobs);
         let frame = peek_view().unwrap().frame;
         assert!(ClipboardFrame::get(frame).unwrap().ephemeral);
@@ -1123,7 +1312,7 @@ fn preview_copy_does_not_replace_a_newer_copy_while_waiting_in_the_queue() {
             write: |_, _, _| panic!("a superseded preview cannot publish"),
         });
         let jobs = crate::workspace::jobs::bind();
-        peek::open(&active, false);
+        peek::open(&active, None);
         paste_step(&jobs);
         let frame = peek_view().unwrap().frame;
         assert_ne!(frame, 0);
@@ -1157,10 +1346,7 @@ mod positional_read {
             let mut raw = self.images.borrow_mut();
             assert!(raw.is_empty());
             for (index, item) in items.iter().enumerate() {
-                let Item::Image {
-                    data, masks: None, ..
-                } = item
-                else {
+                let Item::Image { data, .. } = item else {
                     panic!("expected only unannotated native image bytes")
                 };
                 raw.push(FrameBytes {
@@ -1182,13 +1368,9 @@ mod positional_read {
     fn active_fetch_rejects_native_reordering_missing_indices_and_format_conversion() {
         fixture(|active, board| {
             let app = DesktopWorkspace::application().unwrap();
-            let seals = [0., 0.5, 0.].map(|x| encode_seal(&[Rect::new(x, 0., 0.5, 1.)]).unwrap());
             {
-                let items = seals.clone().map(|seal| Item::Image {
-                    data: std::sync::Arc::new(vec![42, 43]),
-                    masks: Some(seal),
-                    preview: |_| None,
-                });
+                let items =
+                    [(); 3].map(|_| Item::image(std::sync::Arc::new(vec![42, 43]), |_| None));
                 let intent = CopyIntent::issue(board.sequence());
                 assert!(matches!(
                     app.write_clipboard(
@@ -1204,9 +1386,9 @@ mod positional_read {
                 panic!("lost image positions")
             };
             assert_eq!(items.len(), 3);
-            for (item, seal) in items.iter().zip(&seals) {
-                assert!(matches!(item,Item::Image{masks:Some(m),..} if m==seal));
-            }
+            assert!(items.iter().all(
+                |item| matches!(item, Item::Image { data, .. } if data.as_slice() == [42,43])
+            ));
             board.images.borrow_mut().swap(0, 1);
             assert!(read().is_err());
             board.images.borrow_mut().swap(0, 1);
@@ -1219,20 +1401,15 @@ mod positional_read {
             let (_, Item::Group(items)) = read().unwrap() else {
                 panic!("lost external copy")
             };
-            assert!(
-                items
-                    .iter()
-                    .all(|item| matches!(item, Item::Image { masks: None, .. }))
-            );
+            assert!(items.iter().all(
+                |item| matches!(item, Item::Image { data, .. } if data.as_slice() == [42,43])
+            ));
         });
     }
 
     #[test]
-    fn closed_preview_keeps_its_use_grant_for_retries_late_replies_and_text() {
-        use crate::{
-            capture::recognition as scan, content::Permission, input::incoming::Imported,
-            workspace::jobs,
-        };
+    fn closed_preview_can_retry_an_independent_copy_but_a_replaced_readout_rejects_late_replies() {
+        use crate::{capture::recognition as scan, input::incoming::Imported, workspace::jobs};
         use uuid::Uuid;
         fixture(|active, board| {
             let app = DesktopWorkspace::application().unwrap();
@@ -1256,7 +1433,7 @@ mod positional_read {
                 .copy(&app, board.as_ref())
                 .unwrap();
             assert!(matches!(write, Write::Published { .. }));
-            peek::open(&active, false);
+            peek::open(&active, None);
             paste_step(&queue);
             let token = peek_view().unwrap().frame;
             assert!(peek_action("qr", &token.to_string()));
@@ -1266,7 +1443,7 @@ mod positional_read {
             assert_eq!(image.pixels, pixels);
             assert!(image.current());
             let qr = scan::begin(10, true, false, Some(&image), |_| {});
-            assert!(scan::finish_native(10, qr, 0, 0, "", true));
+            assert!(scan::finish_native(10, qr, vec![], (0, 0), "", true));
             let retry = || {
                 scan::perform(
                     10,
@@ -1281,7 +1458,7 @@ mod positional_read {
             let scan::Delivery::Retry(next, 1) = retry() else {
                 panic!("missing authorized retry")
             };
-            assert!(scan::finish_native(10, next, 0, 0, "", true));
+            assert!(scan::finish_native(10, next, vec![], (0, 0), "", true));
             let pending = scan::begin(11, false, false, Some(&image), |_| {});
             let result = scan::begin(12, false, false, Some(&image), |_| {});
             let text = "transient text";
@@ -1290,32 +1467,44 @@ mod positional_read {
                 .unwrap()
                 .copy_fragment(0, text, 0..text.len())
                 .unwrap();
-            assert!(selection.allows(Permission::Save));
-            source.revoke_use(Permission::Save);
-            source.revoke_use(Permission::Model);
-            assert!(!selection.allows(Permission::Save) && !selection.allows(Permission::Model));
-            assert!(image.current());
-            source.revoke_use(Permission::Process);
-            assert!(!image.current());
-            assert!(!selection.allows(Permission::Process));
-            assert_eq!(scan::begin(13, true, false, Some(&image), |_| {}), 0);
+            source.revoke();
+            assert!(selection.valid() && image.current());
+            assert_eq!(selection.single().unwrap().text(), Some(text));
+            assert_eq!(selection.retention(), crate::content::Retention::Session);
+            let scan::Delivery::Retry(current, 2) = retry() else {
+                panic!("retiring the original sender must not retire the board copy")
+            };
+            assert!(!scan::finish_native(10, next, vec![], (0, 0), "", true));
+            assert!(scan::finish_native(10, current, vec![], (0, 0), "", true));
+            let replacement = scan::begin(11, false, false, Some(&image), |_| {});
+            assert_ne!(pending, replacement);
             assert!(!scan::finish_ocr(11, pending, "late", ""));
             assert!(scan::frame(11).unwrap().codes.is_empty());
-            assert!(matches!(retry(), scan::Delivery::Ignore));
+            assert!(scan::finish_ocr(11, replacement, "fresh", ""));
+            let stale = scan::Still::clipboard(
+                pixels.clone(),
+                DesktopWorkspace::generation().unwrap().wrapping_add(1),
+            );
+            assert_eq!(scan::begin(13, true, false, Some(&stale), |_| {}), 0);
             for token in [10, 11, 12] {
                 scan::close(token);
             }
+            assert!(!scan::finish_ocr(11, replacement, "late", ""));
+            assert!(matches!(
+                scan::perform(10, "retry", "", "", Rect::default(), true, |_| panic!()),
+                scan::Delivery::Ignore
+            ));
             jobs::shutdown();
         });
     }
 
     #[test]
     fn copy_close_reopen_and_recognize_repeated_positions_with_history_off() {
+        use crate::input::incoming::Imported;
         use crate::{
             content::Origin, content::Retention, content::Selection, input::bubbles::peek,
             operations::Builtin, operations::Devices, operations::OperationId, workspace::jobs,
         };
-        use crate::{content::Permission, input::incoming::Imported};
         use uuid::Uuid;
         thread_local! {
             static DEVICE:RefCell<Option<Rc<Mock>>>=const{RefCell::new(None)};
@@ -1340,7 +1529,11 @@ mod positional_read {
                     })
                 },
                 recognize: |pixels, seal, complete| {
-                    let seal = seal.unwrap();
+                    let Some(seal) = seal else {
+                        OBSERVED.with_borrow_mut(|seen| seen.push((pixels, Vec::new())));
+                        complete(Ok(Rc::from("both")));
+                        return Box::new(|| {});
+                    };
                     let data: plist::Value = plist::from_bytes(&seal).unwrap();
                     let masks = data.as_dictionary().unwrap()["sealedMasks"]
                         .as_array()
@@ -1376,7 +1569,6 @@ mod positional_read {
                 .into_png();
             let seals = [0., 0.5, 0.].map(|x| encode_seal(&[Rect::new(x, 0., 0.5, 1.)]).unwrap());
             let middle = app.authorize_import(Uuid::new_v4()).unwrap();
-            middle.revoke_use(Permission::Save);
             {
                 let reader = app.tasks.reader().unwrap();
                 let images = seals
@@ -1412,17 +1604,24 @@ mod positional_read {
                             .clone()
                     })
                     .collect();
-                let output = invoke(Selection::new(images).unwrap(), Builtin::Copy);
+                let internal = Selection::new(images).unwrap();
+                for (image, expected) in internal.items().iter().zip(["right", "left", "right"]) {
+                    let read = invoke(image.clone().into(), Builtin::RecognizeText);
+                    drive();
+                    let ready = read.snapshot().unwrap().ready.unwrap();
+                    assert_eq!(ready.single().unwrap().text(), Some(expected));
+                }
+                let output = invoke(internal, Builtin::Copy);
                 drive();
                 assert_eq!(output.snapshot().unwrap().deliveries.len(), 1);
             }
             assert_eq!(board.count.get(), 101);
             assert_eq!(board.reads.get(), 0);
-            peek::open(&active, false);
+            peek::open(&active, None);
             drive();
             let mut previous = None;
             let mut event = None;
-            for (i, expected) in ["right", "left", "right"].into_iter().enumerate() {
+            for i in 0..3 {
                 if i > 0 {
                     peek::move_by(1);
                 }
@@ -1437,12 +1636,11 @@ mod positional_read {
                 assert_eq!(selection.retention(), Retention::Session);
                 let member = selection.single().unwrap();
                 assert_eq!(member.member(), Some(i));
-                assert_eq!(member.allows(Permission::Save), i != 1);
-                assert!(member.allows(Permission::Model));
                 if i == 1 {
-                    middle.revoke_use(Permission::Model);
-                    assert!(!member.allows(Permission::Model));
+                    middle.revoke();
                 }
+                assert!(member.valid());
+                assert!(member.session_image().unwrap().markup.is_none());
                 assert_eq!(
                     member.event().unwrap(),
                     *event.get_or_insert(member.event().unwrap())
@@ -1450,52 +1648,49 @@ mod positional_read {
                 let job = invoke(selection, Builtin::RecognizeText);
                 drive();
                 let ready = job.snapshot().unwrap().ready.unwrap();
-                assert_eq!(ready.single().unwrap().text(), Some(expected));
+                assert_eq!(ready.single().unwrap().text(), Some("both"));
                 assert_eq!(ready.single().unwrap().retention(), Retention::Session);
             }
-            // Keep both an admitted job and a live preview while the
-            // system sequence is unchanged. Restoration cannot elevate a
-            // snapshot issued under the previous grant.
             let frame = previous.unwrap();
-            let live_selection = || {
-                let load = ClipboardFrame::selection_job(frame).unwrap();
-                std::thread::spawn(load).join().unwrap().unwrap()
-            };
-            let frozen = live_selection();
+            let load = ClipboardFrame::selection_job(frame).unwrap();
+            let frozen = std::thread::spawn(load).join().unwrap().unwrap();
             let pending = invoke(frozen.clone(), Builtin::RecognizeText);
-            app.tasks.set_recognition_allowed(false).unwrap();
+            assert!(app.tasks.cancel(pending.id()));
             drive();
             assert!(pending.snapshot().unwrap().ready.is_none());
-            let forbidden = |input: Selection| {
-                let choice = app
-                    .tasks
-                    .menu(&input)
-                    .into_iter()
-                    .find(|c| c.offer.id == OperationId::Builtin(Builtin::RecognizeText))
-                    .unwrap();
-                assert!(
-                    app.tasks
-                        .invoke(Uuid::new_v4(), &choice, Default::default())
-                        .is_err()
-                );
-            };
-            forbidden(frozen.clone());
-            forbidden(live_selection());
-            app.tasks.set_recognition_allowed(true).unwrap();
-            forbidden(frozen);
-            forbidden(live_selection());
+            assert_eq!(OBSERVED.with_borrow(Vec::len), 6);
             active.close();
-            peek::open(&active, false);
+            assert!(ClipboardFrame::selection_job(frame).is_err());
+            peek::open(&active, None);
             drive();
             let load = ClipboardFrame::selection_job(peek::peek_view().unwrap().frame).unwrap();
-            forbidden(std::thread::spawn(load).join().unwrap().unwrap());
+            let fresh = std::thread::spawn(load).join().unwrap().unwrap();
+            assert_ne!(
+                fresh.single().unwrap().event(),
+                frozen.single().unwrap().event()
+            );
+            let read = invoke(fresh, Builtin::RecognizeText);
             drive();
+            assert_eq!(
+                read.snapshot()
+                    .unwrap()
+                    .ready
+                    .unwrap()
+                    .single()
+                    .unwrap()
+                    .text(),
+                Some("both")
+            );
             active.close();
             let observed = OBSERVED.take();
-            assert_eq!(observed.len(), 3);
+            assert_eq!(observed.len(), 7);
             for ((data, mask), expected) in observed.iter().zip(&seals) {
                 assert_eq!(data.as_slice(), pixels.as_ref());
                 assert_eq!(mask, expected);
+            }
+            for (data, mask) in &observed[3..] {
+                assert_eq!(data.as_slice(), pixels.as_ref());
+                assert!(mask.is_empty());
             }
             assert_eq!(board.reads.get(), 2);
             assert_eq!(board.count.get(), 101);

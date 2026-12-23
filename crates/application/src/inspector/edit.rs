@@ -121,8 +121,8 @@ mod tests {
         let book = DraftBook::default();
         let stale = DraftBook::default();
         let edit = |book: &DraftBook, text| {
-            let input = serde_json::json!({"base":"","text":text}).to_string();
-            book.edit_inspector(id, false, "", &input);
+            use andthen_core::browse::drafts::InspectorField;
+            assert!(book.edit_inspector(id, InspectorField::Comment, "", "", text));
         };
         edit(&book, "特殊备注");
         edit(&stale, "保留我的草稿");

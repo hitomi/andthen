@@ -1,4 +1,4 @@
-//! One immutable paint tasks for editing, recognition and export.
+//! Immutable paint tasks for editing, recognition and export.
 mod backdrop;
 use super::*;
 use andthen_core::canvas::andthen_image_size_valid;
@@ -23,13 +23,13 @@ pub struct Snapshot {
     frame: Option<Sheet>,
     tile: Option<(Rect, f64)>,
 }
+#[cfg_attr(test, derive(Clone))]
 pub struct Picture {
-    #[cfg(test)]
-    source_size: Point,
-    pub png: Vec<u8>,
-    pub original: Option<Vec<u8>>,
-    pub markup: Option<Vec<u8>>,
-    pub thumbnail: Vec<u8>,
+    pub(crate) source_size: Point,
+    pub png: Arc<[u8]>,
+    pub original: Option<Arc<[u8]>>,
+    pub markup: Option<Arc<[u8]>>,
+    pub thumbnail: Arc<[u8]>,
     pub width: u32,
     pub height: u32,
 }
@@ -232,6 +232,25 @@ fn encode(image: &RgbaImage) -> Option<Vec<u8>> {
     image.write_to(&mut buf, image::ImageFormat::Png).ok()?;
     Some(buf.into_inner())
 }
+
+/// Encode only straight, visible pixels, without source metadata or layers.
+pub fn visible_png(image: &mut RgbaImage) -> Option<Vec<u8>> {
+    clear_hidden_rgb(image);
+    encode(image)
+}
+
+// Keep partial alpha exact in the full-size PNG. Only the thumbnail needs
+// premultiplication, and opaque screenshots can skip that pass entirely.
+fn clear_hidden_rgb(image: &mut RgbaImage) -> bool {
+    let mut has_alpha = false;
+    for pixel in image.pixels_mut() {
+        has_alpha |= pixel[3] != 255;
+        if pixel[3] == 0 {
+            pixel.0 = [0; 4];
+        }
+    }
+    has_alpha
+}
 fn premultiply(image: &mut RgbaImage) {
     for p in image.pixels_mut() {
         let a = u16::from(p[3]);
@@ -245,7 +264,9 @@ fn premultiply(image: &mut RgbaImage) {
 fn straight(image: &mut RgbaImage) {
     for p in image.pixels_mut() {
         let a = u16::from(p[3]);
-        if a != 0 && a != 255 {
+        if a == 0 {
+            p.0 = [0; 4];
+        } else if a != 255 {
             for c in &mut p.0[..3] {
                 *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
             }
@@ -354,53 +375,53 @@ impl Snapshot {
             return None;
         }
         Some((
-            encode(&image)?,
+            visible_png(&mut image)?,
             (!archive.is_empty()).then(|| archive.to_vec()),
         ))
     }
     pub fn export(&self, mut image: RgbaImage, draw: StampFn) -> Option<Picture> {
         let archive = self.frozen.publication.as_deref()?.archive()?;
-        let markup = (!archive.is_empty()).then(|| archive.to_vec());
+        let markup = (!archive.is_empty()).then(|| Arc::from(archive));
         let original = if markup.is_some() {
-            Some(encode(&image)?)
+            Some(encode(&image)?.into())
         } else {
             None
         };
         if !self.paint(&mut image, draw) {
             return None;
         }
-        let scale = (360. / f64::from(image.width().max(image.height()))).min(1.);
-        let dim = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
-        let thumbnail = image::imageops::thumbnail(&image, dim(image.width()), dim(image.height()));
+        let (width, height) = image.dimensions();
+        let has_alpha = clear_hidden_rgb(&mut image);
+        let png: Arc<[u8]> = encode(&image)?.into();
+        let thumbnail = if width.max(height) <= 440 {
+            png.clone()
+        } else {
+            let scale = 440. / f64::from(width.max(height));
+            let dim = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
+            if has_alpha {
+                premultiply(&mut image);
+            }
+            let mut thumb = image::imageops::thumbnail(&image, dim(width), dim(height));
+            if has_alpha {
+                straight(&mut thumb);
+            }
+            encode(&thumb)?.into()
+        };
         Some(Picture {
-            #[cfg(test)]
             source_size: self.original,
-            png: encode(&image)?,
+            png,
             original,
             markup,
-            thumbnail: encode(&thumbnail)?,
-            width: image.width(),
-            height: image.height(),
+            thumbnail,
+            width,
+            height,
         })
     }
 }
 impl Picture {
-    pub fn rendered(&self) -> crate::capture::delivery::Rendered<'_> {
-        crate::capture::delivery::Rendered {
-            base: self.original.as_deref().unwrap_or(&self.png),
-            composite: &self.png,
-            markup: self.markup.as_deref(),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn metrics(&self) -> Option<crate::pins::registry::managed::RasterInfo> {
+    pub(crate) fn labels(&self) -> Option<Vec<String>> {
         let size = Point::new(self.width.into(), self.height.into());
-        let labels = crate::markup::catalog_labels(self.markup.as_deref(), size, self.source_size)?;
-        Some(crate::pins::registry::managed::RasterInfo {
-            size,
-            labels,
-            thumbnail: self.thumbnail.clone(),
-        })
+        catalog_labels(self.markup.as_deref(), size, self.source_size)
     }
 }
 
@@ -465,6 +486,69 @@ mod tests {
     }
 
     #[test]
+    fn only_committed_frames_export_a_thumbnail_within_the_catalog_size() {
+        let doc = Restored::decode(300, 600, None).unwrap().artwork(measured);
+        let image = RgbaImage::new(300, 600);
+        let preview = doc.snapshot(true, false).unwrap();
+        assert!(preview.export(image.clone(), |_, _| false).is_none());
+        let picture = doc
+            .snapshot(false, false)
+            .unwrap()
+            .export(image, |_, _| false)
+            .unwrap();
+        let thumb = image::load_from_memory(&picture.thumbnail).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (220, 440));
+        assert!(picture.original.is_none() && picture.markup.is_none());
+        assert!(picture.labels().unwrap().is_empty());
+    }
+
+    #[test]
+    fn visible_png_discards_embedded_source_metadata_and_hidden_rgb() {
+        let mut source = Vec::new();
+        let mut encoder = png::Encoder::new(&mut source, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .add_text_chunk("Source".into(), "private-origin".into())
+            .unwrap();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[91, 72, 3, 0, 99, 111, 205, 1])
+            .unwrap();
+        let mut pixels = image::load_from_memory(&source).unwrap().into_rgba8();
+        let png = visible_png(&mut pixels).unwrap();
+        let marker = b"private-origin";
+        assert!(source.windows(marker.len()).any(|w| w == marker));
+        assert!(!png.windows(marker.len()).any(|w| w == marker));
+        let visible = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(visible.as_raw(), &[0, 0, 0, 0, 99, 111, 205, 1]);
+    }
+
+    #[test]
+    fn only_the_editable_original_keeps_hidden_rgb() {
+        let seal = crate::input::archive::encode_seal(&[Rect::new(0.5, 0., 0.5, 1.)]).unwrap();
+        let frame = Restored::decode(880, 4, Some(&seal))
+            .unwrap()
+            .artwork(measured)
+            .snapshot(false, false)
+            .unwrap();
+        let mut raw = RgbaImage::from_pixel(880, 4, image::Rgba([91, 52, 108, 0]));
+        raw.put_pixel(0, 0, image::Rgba([255, 127, 83, 1]));
+        raw.put_pixel(2, 0, image::Rgba([255; 4]));
+        let picture = frame.export(raw.clone(), |_, _| false).unwrap();
+        let decode = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgba8();
+        assert_eq!(decode(picture.original.as_deref().unwrap()), raw);
+        let full = decode(&picture.png);
+        assert_eq!(full.get_pixel(0, 0), raw.get_pixel(0, 0));
+        assert_eq!(full.get_pixel(1, 0).0, [0; 4]);
+        assert_eq!(decode(&frame.composite(raw, |_, _| false).unwrap().0), full);
+        let thumb = decode(&picture.thumbnail);
+        assert_eq!(thumb.get_pixel(0, 0).0, [0; 4]);
+        assert_eq!(thumb.get_pixel(1, 0).0, [255, 255, 255, 64]);
+        assert_eq!(thumb.get_pixel(2, 0).0, [0; 4]);
+    }
+
+    #[test]
     fn portable_capture_preserves_its_original_and_burns_in_the_mask() {
         let document = artwork();
         command(&document, "tool", "实色遮挡");
@@ -477,6 +561,7 @@ mod tests {
         command(&document, "undo", "");
         assert!(!document.annotated());
         let picture = frame.export(blank(), |_, _| false).unwrap();
+        assert!(Arc::ptr_eq(&picture.thumbnail, &picture.png));
         let original = image::load_from_memory(&picture.original.unwrap())
             .unwrap()
             .to_rgba8();
@@ -565,6 +650,8 @@ mod tests {
     #[test]
     fn reopening_and_recropping_maintains_both_editable_and_flattened_mask_coordinates() {
         use crate::pages::delivery::media::Output;
+        let flatten =
+            |p: &Picture| Output::flattened(p.png.to_vec(), p.markup.as_deref(), p.width, p.height);
         let document = artwork();
         command(&document, "tool", "实色遮挡");
         gesture(&document, Action::Press, Point::new(50., 30.), 0.);
@@ -575,16 +662,16 @@ mod tests {
             .unwrap()
             .export(blank(), |_, _| false)
             .unwrap();
-        let archive = layer.markup.clone();
-        let copy = Output::captured(layer).unwrap();
+        let copy = flatten(&layer).unwrap();
         assert!(copy.base.is_none());
-        assert!(copy.protected_key.is_some());
+        assert!(copy.original.is_none() && copy.revision.is_none());
         crate::input::archive::validate_seal(copy.markup.as_deref().unwrap()).unwrap();
         let flat = image::load_from_memory(&copy.composite).unwrap().to_rgba8();
-        for (marks, source) in [(archive, blank()), (copy.markup, flat)] {
-            let doc = Restored::decode(160, 90, marks.as_deref())
-                .unwrap()
-                .artwork(measured);
+        for (marks, source) in [
+            (layer.markup.as_deref(), blank()),
+            (copy.markup.as_deref(), flat),
+        ] {
+            let doc = Restored::decode(160, 90, marks).unwrap().artwork(measured);
             crop(&doc, 51, Point::new(970., 540.));
             viewport::release(51);
             let mut picture = doc
@@ -606,9 +693,9 @@ mod tests {
             assert_eq!(masks.len(), 1);
             assert!(masks[0].contains(Point::new(40., 18.)), "{:?}", masks[0]);
             assert!(!masks[0].contains(Point::new(60., 38.)));
-            picture.markup = Some(b"not an archive".to_vec());
-            assert!(picture.metrics().is_none());
-            assert!(Output::captured(picture).is_none());
+            picture.markup = Some(Arc::from(&b"not an archive"[..]));
+            assert!(picture.labels().is_none());
+            assert!(flatten(&picture).is_none());
         }
     }
 
@@ -633,9 +720,7 @@ mod tests {
             .unwrap()
             .export(blank(), |_, label| label.bytes == "中文".as_bytes())
             .unwrap();
-        let size = Point::new(160., 90.);
-        let labels = crate::markup::catalog_labels(picture.markup.as_deref(), size, size).unwrap();
-        assert_eq!(labels, vec!["中文"]);
+        assert_eq!(picture.labels().unwrap(), ["中文"]);
     }
 
     #[test]
@@ -656,19 +741,12 @@ mod tests {
         let frame = document.snapshot(false, false).unwrap();
         let picture = frame.export(blank(), |_, _| false).unwrap();
         assert_eq!((picture.width, picture.height), (158, 100));
+        assert!(picture.labels().is_some());
         assert_eq!(
             image::load_from_memory(&picture.original.unwrap())
                 .unwrap()
                 .to_rgba8(),
             blank()
-        );
-        assert!(
-            crate::markup::catalog_labels(
-                picture.markup.as_deref(),
-                Point::new(158., 100.),
-                Point::new(160., 90.)
-            )
-            .is_some()
         );
         command(&document, "undo", "");
         let picture = document

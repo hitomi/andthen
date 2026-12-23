@@ -63,7 +63,7 @@ impl Operation {
         selection: &Selection,
         caps: &Capabilities,
     ) -> Result<Vec<Offer>, Status> {
-        if !self.purpose.permitted(|p| selection.allows(p)) {
+        if !selection.valid() {
             return Err(Forbidden(Reason::Stale));
         }
         Ok(selection
@@ -122,7 +122,7 @@ impl Operation {
         if !self.valid() {
             return Err(Forbidden(Reason::InvalidDefinition));
         }
-        if !self.purpose.permitted(|p| selection.allows(p)) {
+        if !selection.valid() {
             return Err(Forbidden(Reason::Stale));
         }
         let items = selection.items();
@@ -277,14 +277,6 @@ impl Operation {
             }
         }
         match self.purpose {
-            UsePurpose::Recognition
-                if selection
-                    .items()
-                    .iter()
-                    .any(|item| !item.recognition_allowed()) =>
-            {
-                return Err(Forbidden(Reason::Ocr));
-            }
             UsePurpose::Ai | UsePurpose::Script if caps.automatic => {
                 return Err(Forbidden(Reason::ExplicitInvocation));
             }

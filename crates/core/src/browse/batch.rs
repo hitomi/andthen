@@ -1,9 +1,8 @@
 //! A batch is a frozen sheet, not the gallery's current selection. Only
 //! immutable row indices are handed back to the native IO adapter. Accept a
 //! receipt once, from the active attempt, for its exact expected item.
-use super::workflow::{Batch, Writes};
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const SEPARATORS: [&str; 4] = ["\n\n", "\n", " ", ""];
@@ -34,99 +33,36 @@ pub fn ready(mode: &str, count: usize, pending: usize, has_errors: bool, tags_re
         }
 }
 
-#[cfg(test)]
-#[derive(Deserialize)]
-pub(super) struct ExportName {
-    // Native segmentation keeps family emoji and composed sequences whole.
-    graphemes: Vec<String>,
-    preferred: String,
-    alias: Option<String>,
-    fallback: String,
-    start: usize,
-}
-#[cfg(test)]
-#[derive(Serialize)]
-pub(super) struct Names {
-    key: String,
-    names: Vec<String>,
-}
-#[cfg(test)]
-impl ExportName {
-    pub(super) fn plan(self) -> Option<Names> {
-        let ext = self.alias.as_ref().unwrap_or(&self.preferred);
-        if ext.is_empty() || ext.len() > 24 || !ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
-        let mut name = String::new();
-        for part in self.graphemes.into_iter().take(70) {
-            let clean: String = part
-                .chars()
-                .map(|c| {
-                    if c.is_control() || matches!(c, '/' | ':') {
-                        '-'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            if name.len() + clean.len() > 215 {
-                break;
-            }
-            name.push_str(&clean);
-        }
-        if name.is_empty() {
-            name = self.fallback;
-        }
-        if name.is_empty() || name.contains(['/', ':', '\0']) {
-            return None;
-        }
-        let key = format!("{name}.{ext}");
-        let names = (self.start.max(1)..=self.start.saturating_add(31).min(100_000))
-            .map(|i| {
-                if i == 1 {
-                    key.clone()
-                } else {
-                    format!("{name} ({i}).{ext}")
-                }
-            })
-            .collect();
-        Some(Names { key, names })
-    }
-}
-
-#[derive(Deserialize)]
 pub struct Row {
     pub id: Uuid,
     pub invalid: bool,
-    pub source: Option<String>,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
 }
-#[derive(Deserialize)]
 pub struct Frozen {
     pub id: Uuid,
     pub mode: String,
     pub rows: Vec<Row>,
     pub total: usize,
 }
-#[derive(Deserialize)]
-struct Submission {
-    ids: Vec<Uuid>,
-    separator: String,
-    tags: Vec<String>,
-    revision: String,
-    command: Option<String>,
+#[derive(Clone, Default, Deserialize)]
+pub struct Submission {
+    pub ids: Vec<Uuid>,
+    pub separator: String,
+    pub tags: Vec<String>,
+    pub revision: String,
+    pub command: Option<String>,
+    pub confirmation: Option<Uuid>,
 }
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Default)]
 pub struct Command {
     pub id: Uuid,
     pub op: String,
-    pub value: String,
+    pub submission: Option<Submission>,
     pub ticket: u64,
     pub row: Option<Uuid>,
     pub ok: bool,
 }
-#[derive(Default, Serialize)]
+#[derive(Default)]
 pub struct Reply {
     pub action: &'static str,
     pub ticket: u64,
@@ -134,8 +70,6 @@ pub struct Reply {
     pub busy: bool,
     pub ordered: Vec<usize>,
     pub tags: Vec<String>,
-    pub sources: Vec<String>,
-    pub text: String,
     pub index: usize,
     pub position: usize,
     pub count: usize,
@@ -153,6 +87,13 @@ impl Reply {
             ..Default::default()
         }
     }
+}
+
+struct Writes {
+    ordered: Vec<usize>,
+    pending: Vec<usize>,
+    tags: Vec<String>,
+    initial: usize,
 }
 
 struct Attempt {
@@ -216,6 +157,19 @@ impl Session {
         &self.frozen.mode
     }
 
+    /// Materialize a validated layout only when the caller has no result
+    /// for this revision yet.
+    pub fn merged_text(&self, revision: &str) -> Option<String> {
+        if self.mode() != "merge" || revision != self.revision || self.layout.0.is_empty() {
+            return None;
+        }
+        let (order, separator) = &self.layout;
+        Some(merged(
+            order.iter().map(|&i| self.frozen.rows[i].text.as_ref()),
+            separator,
+        ))
+    }
+
     pub fn inspecting(&self, checked: &[Uuid]) -> bool {
         let Phase::Inspect { ordered, .. } = &self.phase else {
             return false;
@@ -274,6 +228,59 @@ impl Session {
         })
     }
 
+    fn plan(&self, op: &str, submission: &Submission) -> Option<Writes> {
+        let rows = &self.frozen.rows;
+        if !SEPARATORS.contains(&submission.separator.as_str()) || submission.ids.len() > rows.len()
+        {
+            return None;
+        }
+        // Session creation checked that row IDs are unique. Taking each
+        // position once rejects both repeated IDs and IDs from another sheet.
+        let mut positions: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.id, i))
+            .collect();
+        let mut ordered = Vec::with_capacity(submission.ids.len());
+        let mut pending = Vec::new();
+        let mut initial = 0;
+        for id in &submission.ids {
+            let index = positions.remove(id)?;
+            ordered.push(index);
+            if self.completed.contains(id) {
+                initial += 1;
+            } else if !rows[index].invalid {
+                pending.push(index);
+            }
+        }
+        let tags: Vec<_> = submission
+            .tags
+            .iter()
+            .map(|s| s.trim_matches(crate::whitespace))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let full = !pending.is_empty() && pending.len() == ordered.len();
+        match (self.mode(), op) {
+            ("tag", "batch.tag")
+                if !pending.is_empty()
+                    && !tags.is_empty()
+                    && self.submitted.as_ref().is_none_or(|s| s == &tags) => {}
+            ("export", "batch.export" | "batch.confirm") if !pending.is_empty() => (),
+            ("export", "batch.directory") | ("export" | "ai", "batch.inspect") => (),
+            ("ai", "batch.ai")
+            | ("merge", "batch.copy" | "batch.note" | "batch.follow" | "batch.manage")
+                if full => {}
+            _ => return None,
+        }
+        Some(Writes {
+            ordered,
+            pending,
+            tags,
+            initial,
+        })
+    }
+
     fn begin(&mut self, c: Command) -> Option<Reply> {
         let mode = self.frozen.mode.as_str();
         if matches!(mode, "delete" | "clear") {
@@ -295,16 +302,14 @@ impl Session {
             };
         }
         let rows = &self.frozen.rows;
-        let submission = if c.op == "batch.inspect" && c.value.is_empty() {
-            Submission {
+        let submission = match c.submission {
+            Some(submission) => submission,
+            None if c.op == "batch.inspect" => Submission {
                 ids: rows.iter().map(|r| r.id).collect(),
                 revision: "0".into(),
-                tags: vec![],
-                separator: String::new(),
-                command: None,
-            }
-        } else {
-            serde_json::from_str::<Submission>(&c.value).ok()?
+                ..Default::default()
+            },
+            None => return None,
         };
         let revision = submission.revision.parse::<u64>().ok()?;
         if revision.to_string() != submission.revision
@@ -312,31 +317,15 @@ impl Session {
         {
             return None;
         }
-        let confirm = c.op == "batch.confirm" && mode == "export";
-        let plan = Batch {
-            command: if confirm {
-                "batch.export".into()
-            } else {
-                c.op.clone()
-            },
-            mode: mode.to_owned(),
-            frozen: rows.iter().map(|r| r.id).collect(),
-            requested: submission.ids,
-            invalid: rows.iter().filter(|r| r.invalid).map(|r| r.id).collect(),
-            completed: self.completed.clone(),
-            tags: submission.tags,
-            submitted: self.submitted.clone(),
-            separator: submission.separator.clone(),
-        }
-        .plan()?;
+        let plan = self.plan(&c.op, &submission)?;
         // The preview revision names an exact order and separator. Tag text
         // can still change in place until a write succeeds.
-        let layout = (plan.ordered.clone(), submission.separator.clone());
+        let layout = (plan.ordered.clone(), submission.separator);
         if self.revision == submission.revision && self.layout != layout {
             return None;
         }
-        let mut reply = match c.op.as_str() {
-            "batch.confirm" if confirm => {
+        let reply = match c.op.as_str() {
+            "batch.confirm" => {
                 let ordered = plan.ordered.clone();
                 self.phase = Phase::Inspect {
                     deliver: false,
@@ -394,20 +383,11 @@ impl Session {
                     "batch.follow" if submission.command.is_some() => Reply::new("follow"),
                     _ => return None,
                 };
-                result.text = merged(
-                    plan.ordered.iter().map(|&i| rows[i].text.as_str()),
-                    &submission.separator,
-                );
                 result.ordered = plan.ordered;
                 result
             }
             _ => return None,
         };
-        reply.sources = reply
-            .ordered
-            .iter()
-            .filter_map(|&i| rows[i].source.clone())
-            .collect();
         self.revision = submission.revision;
         self.layout = layout;
         Some(reply)
@@ -441,11 +421,6 @@ impl Session {
                 if *deliver && c.ok {
                     result.action = "deliver";
                     result.ordered = std::mem::take(ordered);
-                    result.sources = result
-                        .ordered
-                        .iter()
-                        .filter_map(|&i| self.frozen.rows[i].source.clone())
-                        .collect();
                 }
             }
             Phase::Saving if c.op == "save" => {
@@ -525,7 +500,6 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -535,8 +509,7 @@ mod tests {
         let rows = (1..=2)
             .map(|n| Row {
                 id: id(n),
-                source: Some(n.to_string()),
-                text: format!("项{n}\0"),
+                text: format!("项{n}\0").into(),
                 invalid: false,
             })
             .collect();
@@ -549,12 +522,17 @@ mod tests {
         .unwrap()
     }
 
-    fn submit(op: &str, order: [Uuid; 2]) -> Command {
-        let body = json!({"ids":order,"separator":"\n","tags":["甲"],"revision":"1"});
+    fn submit(op: &str, order: impl Into<Vec<Uuid>>) -> Command {
         Command {
             id: id(9),
             op: op.into(),
-            value: body.to_string(),
+            submission: Some(Submission {
+                ids: order.into(),
+                separator: "\n".into(),
+                tags: vec!["甲".into()],
+                revision: "1".into(),
+                ..Default::default()
+            }),
             ..Command::default()
         }
     }
@@ -568,6 +546,101 @@ mod tests {
             ok,
             ..Command::default()
         }
+    }
+
+    #[test]
+    fn retry_uses_only_frozen_pending_rows_and_original_tags() {
+        let frozen = || Frozen {
+            id: id(9),
+            mode: "tag".into(),
+            rows: (1..=4)
+                .map(|n| Row {
+                    id: id(n),
+                    text: "".into(),
+                    invalid: n == 3,
+                })
+                .collect(),
+            total: 4,
+        };
+        let mut duplicate = frozen();
+        duplicate.rows[3].id = id(1);
+        assert!(Session::new(duplicate).is_none());
+        let mut batch = Session::new(frozen()).unwrap();
+        let tag = |ids, revision: &str, name: &str| {
+            let mut cmd = submit("batch.tag", ids);
+            let input = cmd.submission.as_mut().unwrap();
+            input.revision = revision.into();
+            input.separator.clear();
+            input.tags = vec![" ".into(), name.into()];
+            cmd
+        };
+        let start = tag(vec![id(1), id(2), id(3), id(4)], "1", " 海岸 ");
+        let mut next = batch.dispatch(start).unwrap();
+        assert_eq!(next.tags, ["海岸"]);
+        for (index, ok) in [(0, true), (1, true), (3, false)] {
+            assert_eq!((next.action, next.index), ("write", index));
+            let row = batch.frozen.rows[index].id;
+            next = batch
+                .dispatch(receipt(&next, "write", Some(row), ok))
+                .unwrap();
+        }
+        assert_eq!((next.done, next.failed, next.skipped), (2, 1, 1));
+        let retry = |name| tag(vec![id(4), id(3), id(1)], "2", name);
+        assert!(batch.dispatch(retry("不同标签")).is_none());
+        assert!(
+            batch
+                .dispatch(tag(vec![id(4), id(4)], "2", "海岸"))
+                .is_none()
+        );
+        assert!(batch.dispatch(tag(vec![id(6)], "2", "海岸")).is_none());
+        let write = batch.dispatch(retry("海岸")).unwrap();
+        assert_eq!(batch.layout.0, [3, 2, 0]);
+        assert_eq!((write.index, write.count), (3, 1));
+        assert_eq!(write.tags, ["海岸"]);
+        let end = batch
+            .dispatch(receipt(&write, "write", Some(id(4)), true))
+            .unwrap();
+        assert_eq!((end.done, end.failed, end.skipped), (2, 0, 1));
+        assert!(batch.dispatch(retry("海岸")).is_none());
+    }
+
+    #[test]
+    fn export_confirmation_rechecks_classification_and_order_before_writing() {
+        let mut batch = sheet("export");
+        let order = [id(2), id(1)];
+        let choose = batch.dispatch(submit("batch.export", order)).unwrap();
+        let inspect = batch
+            .dispatch(receipt(&choose, "choose", None, true))
+            .unwrap();
+        assert!(batch.inspecting(&order));
+        assert!(batch.classify(&[true, false]).is_none());
+        batch
+            .dispatch(receipt(&inspect, "inspect", None, true))
+            .unwrap();
+        let confirm = || {
+            let mut cmd = submit("batch.confirm", order);
+            cmd.submission.as_mut().unwrap().confirmation = Some(id(10));
+            cmd
+        };
+        batch.classify(&[true, true]).unwrap();
+        assert!(batch.dispatch(confirm()).is_none());
+        batch.classify(&[true, false]).unwrap();
+        assert!(
+            batch
+                .dispatch(submit("batch.confirm", [id(1), id(2)]))
+                .is_none()
+        );
+        let check = batch.dispatch(confirm()).unwrap();
+        assert_eq!(check.ordered, [1, 0]);
+        let write = batch
+            .dispatch(receipt(&check, "inspect", None, true))
+            .unwrap();
+        assert_eq!((write.action, write.index, write.count), ("write", 1, 1));
+        let end = batch
+            .dispatch(receipt(&write, "write", Some(id(2)), true))
+            .unwrap();
+        assert_eq!((end.done, end.skipped), (1, 1));
+        assert!(batch.dispatch(confirm()).is_none());
     }
 
     #[test]
@@ -593,7 +666,7 @@ mod tests {
             .unwrap();
         assert_eq!((end.done, end.failed, end.skipped), (1, 1, 0));
         let mut changed = start();
-        changed.value = changed.value.replace("甲", "乙");
+        changed.submission.as_mut().unwrap().tags[0] = "乙".into();
         assert!(batch.dispatch(changed).is_none());
         let retry = batch.dispatch(start()).unwrap();
         assert_eq!((retry.count, retry.index), (1, 1));
@@ -614,8 +687,18 @@ mod tests {
         let plan = batch
             .dispatch(submit("batch.note", [id(2), id(1)]))
             .unwrap();
-        assert_eq!(plan.text, "项2\0\n项1\0");
-        assert_eq!(plan.sources, ["2", "1"]);
+        assert_eq!(
+            batch.merged_text(&plan.revision).as_deref(),
+            Some("项2\0\n项1\0")
+        );
+        assert!(batch.merged_text("999").is_none());
+        assert_eq!(
+            plan.ordered
+                .iter()
+                .map(|&i| batch.frozen.rows[i].id)
+                .collect::<Vec<_>>(),
+            [id(2), id(1)]
+        );
         assert!(
             batch
                 .dispatch(submit("batch.cancel", [id(1), id(2)]))

@@ -4,32 +4,22 @@ use super::{
     Card, Library,
     delivery::{ActiveSource, Job},
 };
-use crate::{
-    content::{Permission, Selected},
-    workspace::DesktopWorkspace,
-};
-use andthen_core::content::RecognitionGrant;
+use crate::{content::Selected, workspace::DesktopWorkspace};
 use std::sync::Arc;
 use uuid::Uuid;
 
 pub(super) struct Probe {
     image: Arc<Card>,
     event: Option<Uuid>,
-    grant: RecognitionGrant,
     token: Uuid,
     found: Option<Selected>,
 }
 impl Probe {
     fn matches(&self, card: &Arc<Card>, event: Option<Uuid>) -> bool {
-        self.grant.valid()
-            && self.event == event
+        self.event == event
             && (Arc::ptr_eq(card, &self.image) || self.image.same_picture(card))
-            && self.found.as_ref().is_none_or(authorized)
+            && self.found.as_ref().is_none_or(Selected::valid)
     }
-}
-
-fn authorized(item: &Selected) -> bool {
-    item.recognition_allowed() && item.allows(Permission::Process)
 }
 
 pub enum Hint {
@@ -50,22 +40,24 @@ impl Input {
     /// Recheck the actual event after the worker returns, before handing
     /// any bytes to the native reader.
     pub fn recognize<T>(&self, read: impl FnOnce(Arc<[u8]>, Option<Arc<[u8]>>) -> T) -> Option<T> {
-        (DesktopWorkspace::library()?.probe_active(self.token) && authorized(&self.item))
+        (DesktopWorkspace::library()?.probe_active(self.token) && self.item.valid())
             .then(|| read(self.bytes.clone(), self.markup.clone()))
     }
     pub fn validate(&self) -> bool {
-        authorized(&self.item) && self.job.verify_preview(true).is_ok()
+        self.item.valid() && self.job.verify_preview(true).is_ok()
     }
 }
 
 impl Library {
     pub fn code_hint(&self) -> Hint {
         let mut slot = self.probe.borrow_mut();
-        let Some((card, grant)) = self
+        let Some(card) = self
             .active_card()
             .filter(|card| card.picture && !card.offline)
-            .zip(DesktopWorkspace::application().map(|app| app.tasks.recognition_grant()))
-            .filter(|(_, grant)| grant.valid())
+            .filter(|_| {
+                DesktopWorkspace::library()
+                    .is_some_and(|active| std::ptr::eq(active.as_ref(), self))
+            })
         else {
             return if slot.take().is_some() {
                 Hint::Cancel
@@ -88,7 +80,6 @@ impl Library {
         *slot = Some(Probe {
             image: card,
             event,
-            grant,
             token,
             found: None,
         });
@@ -107,7 +98,6 @@ impl Library {
     ) -> Option<impl FnOnce() -> Option<Input> + Send + use<>> {
         let image = self.probe_current(token)?;
         let app = DesktopWorkspace::application()?;
-        let grant = self.probe.borrow().as_ref()?.grant.clone();
         let reader = app.tasks.reader().ok()?;
         let select = ActiveSource::selected(self)?
             .selection_job(None, None)
@@ -116,10 +106,7 @@ impl Library {
         Some(move || {
             let input = select().ok()?;
             let item = input.single()?;
-            if !grant.valid()
-                || !authorized(item)
-                || Some(&item.asset()?.digest) != image.payload.image.as_ref()
-            {
+            if !item.valid() || Some(&item.asset()?.digest) != image.payload.image.as_ref() {
                 return None;
             }
             // The library card is a projection of the latest copy. Load the
@@ -138,7 +125,7 @@ impl Library {
         self.probe_current(token).is_some()
     }
     pub fn mark_code(&self, input: Input) -> bool {
-        if !self.probe_active(input.token) || !authorized(&input.item) {
+        if !self.probe_active(input.token) || !input.item.valid() {
             return false;
         }
         let mut slot = self.probe.borrow_mut();

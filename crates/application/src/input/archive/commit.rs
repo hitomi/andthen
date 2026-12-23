@@ -12,16 +12,11 @@ pub enum Commit {
     },
 }
 
-pub(in crate::input) fn saved(
-    live: &Live,
-    owner: &str,
-    image: Option<uuid::Uuid>,
-    uses: Arc<[andthen_core::content::UseGrant]>,
-) -> Commit {
+pub(in crate::input) fn saved(live: &Live, owner: &str, image: Option<uuid::Uuid>) -> Commit {
     // Failure to load a scan must never report a successfully committed copy
     // as missing, or prevent the library and its focused timeline refreshing.
     let scan = if let Some(event) = image {
-        super::index::pending(live, owner, event, uses)
+        super::index::pending(live, owner, event)
     } else {
         Ok(None)
     };
@@ -111,7 +106,7 @@ mod tests {
             };
             let event = uuid::Uuid::new_v4();
             let owner = content.save(db, event.to_string().to_ascii_uppercase(), now())?;
-            Ok(saved(db, &owner, Some(event), Arc::default()))
+            Ok(saved(db, &owner, Some(event)))
         };
         submit(&monitor, db.clone(), publish);
         dispatch();

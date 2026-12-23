@@ -437,7 +437,7 @@ pub(crate) async fn navigate_prompts(cx: &AsyncApp, id: Uuid, prompt: &str) {
     })
     .unwrap();
     assert!(matches!(
-        search.resolve_library(library.browser_context(None), &library),
+        search.resolve_library(&library),
         Some(BrowserEffect::ReloadFilter)
     ));
     library::projection::request(Mode::Refresh, false, cx, project);
@@ -549,24 +549,19 @@ async fn run(
     outputs(cx, window, &["第二项"]).await;
 
     // An unknown operation registered after the first run must be callable
-    // from that result without another UI adapter.
+    // from that result. Two different commands below share a display name.
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let key: &'static str =
         Box::leak(format!("runtime_{}", Uuid::new_v4().simple()).into_boxed_str());
     let unknown = format!("native.{key}");
+    const SAME_LABEL: (&str, &str) = ("处理文字", "Process text");
     app.tasks
         .register_transform(
-            Definition::transform(
-                key,
-                1,
-                ("加后缀", "Append suffix"),
-                Quantity::One,
-                |text, cx| {
-                    CALLS.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![cx.text(format!("{text}!"))?])
-                },
-            )
+            Definition::transform(key, 1, SAME_LABEL, Quantity::One, |text, cx| {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![cx.text(format!("{text}!"))?])
+            })
             .unwrap(),
         )
         .unwrap();
@@ -698,13 +693,9 @@ async fn run(
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     app.tasks
         .register_transform(
-            Definition::transform(
-                "noMatches",
-                1,
-                ("无命中", "No matches"),
-                Quantity::ZeroOrMore,
-                |_, _| Ok(Vec::new()),
-            )
+            Definition::transform("noMatches", 1, SAME_LABEL, Quantity::ZeroOrMore, |_, _| {
+                Ok(Vec::new())
+            })
             .unwrap(),
         )
         .unwrap();
@@ -744,7 +735,7 @@ async fn search_trial(cx: &AsyncApp, session: Session) {
         cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()))
     })
     .await;
-    crate::platform::refresh_library();
+    crate::library::routes::schedule(andthen_application::library::Work::Reload);
     wait(cx, "trial catalog", || {
         (!lib.page_status().0 && !lib.frame()?.cards.is_empty()).then_some(())
     })
@@ -845,6 +836,7 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
             after_library_close(cx).await;
             chat.exercise(cx, script).await;
             after_library_close(cx).await;
+            crate::qr::probe(cx).await;
             let previous = session.application().store().unwrap();
             #[cfg(target_os = "macos")]
             search_trial(cx, session).await;
@@ -888,10 +880,7 @@ pub fn exercise_operations(worker: std::path::PathBuf) {
 /// Select the only legal branch in a real choice menu. The attached model is
 /// text-only. A disabled default image must not disable the whole control.
 pub(crate) async fn choose_ocr(cx: &AsyncApp, template: Uuid) {
-    use andthen_application::content::{
-        Origin,
-        access::{Intent, Policy},
-    };
+    use andthen_application::content::{Origin, access::Intent};
     use andthen_application::operations::OperationId;
     let app = DesktopWorkspace::application().unwrap();
     let reader = app.tasks.reader().unwrap();
@@ -899,25 +888,11 @@ pub(crate) async fn choose_ocr(cx: &AsyncApp, template: Uuid) {
     let input = cx
         .background_executor()
         .spawn(async move {
-            let policy = Policy {
-                authorized: true,
-                same_library: true,
-                current: true,
-                ..Default::default()
-            };
-            let andthen_application::input::monitor::NativeSnapshot::Image { data, masks, .. } =
-                devices::picture()
-            else {
-                unreachable!()
-            };
+            let (data, masks) = devices::picture();
             let input = reader
-                .begin(Origin::Import, Intent::Confirm, policy)
+                .begin(Origin::Import, Intent::Confirm)
                 .unwrap()
-                .image(
-                    policy,
-                    data.as_slice().into(),
-                    masks.clone().map(Into::into),
-                )
+                .image(data.into(), Some(masks.clone()))
                 .unwrap();
             let reference = input.single().unwrap().reference();
             let id = reference.id().to_string().to_uppercase();
@@ -929,7 +904,7 @@ pub(crate) async fn choose_ocr(cx: &AsyncApp, template: Uuid) {
                     repo.write_recognition(
                         &id,
                         &body,
-                        masks.as_deref(),
+                        Some(&masks),
                         &serde_json::to_vec(&doc).unwrap(),
                     )
                 })
@@ -1040,7 +1015,15 @@ pub(crate) async fn script_handoff(
     .await;
     expect_copy(cx, window, "[one tip]").await;
     overlay::discard_launch(true, || {
-        crate::script::command(tip, "expand", &result.0, "{}")
+        cx.update(|cx| {
+            crate::script::command(
+                tip,
+                &result.0,
+                pad::Command::Expand(Default::default()),
+                None,
+                cx,
+            )
+        })
     });
     assert_eq!(frame(tip), Some(result.clone()));
     click(cx, window, "expand-script").await;
@@ -1050,7 +1033,7 @@ pub(crate) async fn script_handoff(
             .then_some(owner)
     })
     .await;
-    assert!(pad::dispatch(tip, &result.0, "close", "").is_none());
+    assert!(pad::dispatch(tip, &result.0, pad::Command::Close, None).is_none());
     assert_eq!(frame(editor), Some(result));
     let (_, expanded) = overlay::probe_script(true).unwrap();
     let fragment = async || {

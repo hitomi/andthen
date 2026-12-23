@@ -1,7 +1,7 @@
 //! One inspector per live image. Sampling follows the registry's existing
 //! handoff state, but immutable color jobs never retain a display or window.
 use super::super::{Entry, Sample, label};
-use super::{Event, Part, Snapshot, get, os, pins, post, schedule};
+use super::{Event, Part, Snapshot, get, picture, pins, post, schedule};
 use andthen_application::pins::colors::{Inspector, Pixel, Raster, Rgb, strip};
 use andthen_core::{
     Point,
@@ -311,11 +311,12 @@ impl Panel {
                 let token = self.token;
                 self.cx
                     .spawn(async move |cx| {
-                        let (palette, png) = cx
+                        let (palette, output) = cx
                             .background_executor()
                             .spawn(async move {
-                                let png = strip(&palette.colors, palette.labels);
-                                (palette, png)
+                                let output = strip(&palette.colors, palette.labels)
+                                    .and_then(|pixels| picture::prepare(pixels, copy.is_some()));
+                                (palette, output)
                             })
                             .await;
                         let Some(d) = get(token) else { return };
@@ -325,7 +326,7 @@ impl Panel {
                         {
                             return;
                         }
-                        if !png.is_some_and(|image| os::output(p.parent, image, copy)) {
+                        if !output.is_some_and(|image| picture::deliver(p.parent, image, copy)) {
                             post(Event::Feedback(label(
                                 "未能输出色板图片。",
                                 "Could not output the palette image.",
@@ -349,9 +350,6 @@ impl Panel {
     }
 
     pub fn invoke(&self, op: &str, id: &str, value: &str) -> Option<bool> {
-        if op == "canSample" {
-            return Some(true);
-        }
         if matches!(
             op,
             "copyPoint" | "copyValues" | "swatch" | "copyPalette" | "exportPalette"

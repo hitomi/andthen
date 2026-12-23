@@ -27,6 +27,10 @@ pub struct MenuItem {
 pub struct Menu {
     pub items: Vec<MenuItem>,
     pub layout: actions::Layout,
+    #[serde(skip)]
+    scope: Uuid,
+    #[serde(skip)]
+    settings: Option<isize>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -66,16 +70,16 @@ impl Selection {
         input: &crate::content::Selection,
     ) -> Option<crate::operations::Choice> {
         use crate::operations::OperationId;
-        app.editor().invocation(script, self)?;
+        app.editor().invocation(script, self, |_, _| ())?;
         let id = if script {
             OperationId::Script(self.id)
         } else {
             OperationId::Template(self.id)
         };
         let revision = u64::from_str_radix(self.revision.get(..16)?, 16).ok()?;
-        app.tasks.menu(input).into_iter().find(|choice| {
-            choice.offer.id == id && choice.offer.revision == revision && choice.applies_to(input)
-        })
+        app.tasks
+            .action(id, input)
+            .filter(|choice| choice.offer.revision == revision && choice.applies_to(input))
     }
 }
 
@@ -138,6 +142,7 @@ impl directory::Directory {
         };
         let data = book.actions().ok()?;
         let mut menu = self.project(&data.templates, &data.language)?;
+        menu.settings = Some(book.revision());
         for (item, entry) in menu.items.iter_mut().zip(&data.templates) {
             if let Body::Prompt { model, .. } = entry.body {
                 item.destination = model.or(data.default).map(|id| {
@@ -173,6 +178,8 @@ impl directory::Directory {
         Some(Menu {
             items,
             layout: self.layout(templates),
+            scope: self.tasks.scope,
+            settings: None,
         })
     }
 }
@@ -186,43 +193,79 @@ impl Session {
             .menu(self.book.as_deref())
     }
 
-    pub(crate) fn invocation(
+    /// Borrow only the exact revision behind the painted command.
+    fn invocation<T>(
         &self,
         script: bool,
         selection: &Selection,
-    ) -> Option<crate::follow_up::Parameters> {
-        let resolve = |entry: &Entry, language: &str| {
-            if !entry.enabled_as(selection.id) || entry.revision(language)? != selection.revision {
-                return None;
-            }
-            let body = match &entry.body {
-                Body::Prompt { body, .. } => Some(body.clone()),
-                _ => None,
-            };
-            Some(crate::follow_up::Parameters {
-                body,
-                language: Some(language.to_owned()),
-                fields: entry.fields().to_vec(),
-                overrides: selection.overrides.clone(),
-            })
+        use_entry: impl FnOnce(&Entry, &str) -> T,
+    ) -> Option<T> {
+        let resolve = |items: &[Entry], language: &str| {
+            let entry = items.iter().find(|e| e.enabled_as(selection.id))?;
+            (entry.revision(language)? == selection.revision).then(|| use_entry(entry, language))
         };
         if script {
             let directory = self.directory.as_ref()?.try_borrow().ok()?;
-            resolve(
-                directory.scripts().iter().find(|e| e.id == selection.id)?,
-                "",
-            )
+            resolve(directory.scripts(), "")
         } else {
-            self.book.as_ref()?.inventory(|items, language| {
-                resolve(items.iter().find(|e| e.id == selection.id)?, language)
-            })?
+            self.book.as_ref()?.inventory(resolve)?
         }
+    }
+
+    pub(crate) fn template_arguments(
+        &self,
+        selected: &Selection,
+        english: bool,
+    ) -> Option<Option<Values>> {
+        self.invocation(false, selected, |entry, language| {
+            entry.arguments(language, selected.overrides.as_ref(), english)
+        })?
+        .ok()
+    }
+}
+
+impl Entry {
+    fn arguments(
+        &self,
+        language: &str,
+        overrides: Option<&Values>,
+        english: bool,
+    ) -> Result<Option<Values>, String> {
+        let fields = self.inputs(Some(language));
+        // No override opens a prompt. An explicit empty map freezes defaults.
+        match overrides {
+            Some(values) => ActionParameter::values(&fields, values, None).map(Some),
+            None => ActionParameter::validate(&fields).map(|_| None),
+        }
+        .map_err(|issue| parameter_issue(issue, &fields, english))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_defaults_are_frozen_and_error_labels_follow_original_fields() {
+        let entry = Entry {
+            id: Uuid::new_v4(),
+            name: "Translate".into(),
+            body: Body::Prompt { body: "{{param.lang}} {{text}}".into(), pinned: false, model: None },
+            parameters: Some(serde_json::from_value(serde_json::json!([
+                {"id":"00000000-0000-4000-8000-000000000001","key":"unused","label":"Other","kind":"text"},
+                {"id":"00000000-0000-4000-8000-000000000002","key":"lang","label":"Language",
+                 "kind":"choice","options":["English"],"defaultValue":"English","defaultSource":"targetLanguage"}
+            ])).unwrap()),
+        };
+        let plan = |values: Option<&Values>| entry.arguments("Français", values, true);
+        assert_eq!(plan(None), Ok(None));
+        assert_eq!(
+            plan(Some(&Values::new())),
+            Ok(Some(Values::from([("lang".into(), "Français".into())])))
+        );
+        let invalid = Values::from([("lang".into(), "invalid".into())]);
+        assert_eq!(plan(Some(&invalid)), Err("Choose Language again.".into()));
+    }
 
     #[test]
     fn menu_excludes_executable_bodies_and_a_dismissal_cannot_replace_the_selected_script() {
@@ -238,7 +281,7 @@ mod tests {
             revision: item.revision.clone(),
             overrides: None,
         };
-        assert!(editor.invocation(true, &selection).is_some());
+        assert!(editor.invocation(true, &selection, |_, _| ()).is_some());
         let original = editor.directory.as_ref().unwrap().borrow().scripts()[0].clone();
         let mut replacement = original.clone();
         replacement.body = Body::Script {
@@ -258,7 +301,7 @@ mod tests {
             .borrow_mut()
             .edit(edit)
             .unwrap();
-        assert!(editor.invocation(true, &selection).is_none());
+        assert!(editor.invocation(true, &selection, |_, _| ()).is_none());
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();
     }

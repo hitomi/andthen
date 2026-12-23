@@ -11,6 +11,16 @@ mod editor;
 
 use super::super::label;
 use super::{Event, Part, Snapshot, get, os, pins, post, sampling};
+use crate::platform::{self, DisplayCopy};
+use andthen_application::{
+    input::{
+        output::{CopyIntent, Receipt},
+        paste::native::copy_temporary_image,
+    },
+    markup::portable::visible_png,
+    pages::delivery::media::Output,
+    workspace::DesktopWorkspace,
+};
 use color::Preview;
 use editor::Edit;
 pub(crate) use editor::{changed_edit, dismiss_edit, finish_edit, sample_edit};
@@ -83,6 +93,69 @@ pub(super) fn probe_colors() -> impl Drop {
     Restore(PORT.replace(Some(Port { convert })))
 }
 
+/// Both clipboard formats come from one decoded frame. File exports need
+/// only the PNG. Never forward a pin's original container or metadata.
+pub(super) fn prepare(mut image: image::RgbaImage, _copy: bool) -> Option<DisplayCopy> {
+    let png = visible_png(&mut image)?;
+    #[cfg(windows)]
+    let bitmap = _copy.then(|| os::rgba_dib(&image));
+    #[cfg(not(windows))]
+    let bitmap = None;
+    Some(DisplayCopy { png, bitmap })
+}
+
+pub(super) fn deliver(
+    parent: AnyWindowHandle,
+    image: DisplayCopy,
+    copy: Option<CopyIntent>,
+) -> bool {
+    let Some(intent) = copy else {
+        return os::save(parent, image.png);
+    };
+    let message = if !intent.current(&platform::System) {
+        label(
+            "剪贴板已更新，未覆盖新内容。",
+            "Clipboard changed. Kept the newer contents.",
+        )
+    } else {
+        match copy_temporary_image(
+            Output::generated(image.png),
+            image.bitmap.as_deref(),
+            intent,
+        ) {
+            Receipt::Copied => label("已复制图片", "Image copied"),
+            Receipt::Unknown => label(
+                "复制结果未知，请先检查剪贴板。",
+                "Copy outcome unknown. Check the clipboard.",
+            ),
+            _ => label("无法写入剪贴板。", "Could not write to clipboard."),
+        }
+    };
+    post(Event::Feedback(message));
+    true
+}
+
+#[test]
+fn copying_and_exporting_a_pin_share_the_visible_full_size_png() {
+    let pixels =
+        image::RgbaImage::from_raw(3, 1, vec![5, 8, 13, 0, 235, 71, 144, 1, 26, 88, 130, 255])
+            .unwrap();
+    let file = prepare(pixels.clone(), false).unwrap();
+    let copy = prepare(pixels, true).unwrap();
+    assert!(file.bitmap.is_none());
+    assert_eq!(copy.png, file.png);
+    let decoded = image::load_from_memory(&copy.png).unwrap().into_rgba8();
+    assert_eq!(decoded.dimensions(), (3, 1));
+    assert_eq!(
+        decoded.as_raw(),
+        &[0, 0, 0, 0, 235, 71, 144, 1, 26, 88, 130, 255]
+    );
+    #[cfg(windows)]
+    assert_eq!(copy.bitmap.unwrap(), os::rgba_dib(&decoded));
+    #[cfg(not(windows))]
+    assert!(copy.bitmap.is_none());
+}
+
 pub(super) struct Decoder {
     port: Port,
     cx: AsyncApp,
@@ -119,24 +192,30 @@ impl Decoder {
         result.render();
         Some(result)
     }
-    #[cfg(target_os = "macos")]
-    pub fn copy(&self, image: &pins::ImageSource) -> bool {
+    pub(super) fn output(&self, image: &pins::ImageSource, copy: bool) -> bool {
+        let Some(generation) = DesktopWorkspace::generation() else {
+            return false;
+        };
+        let intent = copy.then(platform::copy_intent);
+        let (port, parent) = (self.port, self.parent);
         let pixels = image.pixels();
-        let copied = crate::platform::copy_composite(
-            &pixels,
-            image.markup().as_deref(),
-            crate::platform::copy_intent(),
-        );
-        if copied {
-            post(Event::Feedback(super::super::label(
-                "已复制图片",
-                "Image copied",
-            )));
-        }
-        copied
-    }
-    pub(super) fn export(&self, image: &pins::ImageSource) -> bool {
-        os::output(self.parent, image.pixels().to_vec(), None)
+        self.cx
+            .spawn(async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { prepare(color::composite(port, &pixels)?, copy) })
+                    .await;
+                if DesktopWorkspace::generation() == Some(generation)
+                    && !result.is_some_and(|image| deliver(parent, image, intent))
+                {
+                    post(Event::Feedback(label(
+                        "无法输出贴图。",
+                        "Could not output the pinned image.",
+                    )));
+                }
+            })
+            .detach();
+        true
     }
     pub(super) fn turn(&self, direction: pins::Direction) {
         if self.opening.get() || self.edit.borrow().is_some() {
@@ -171,11 +250,12 @@ impl Decoder {
             failure();
         }
     }
-    pub fn invoke(&self, op: &str, id: &str, value: &str, _colors: bool) -> bool {
-        if matches!(op, "canSample" | "beginSample" | "checkpoint") && !self.checkpoint() {
-            return false;
-        }
+    pub fn invoke(&self, op: &str, id: &str, value: &str) -> bool {
         if op == "beginSample" {
+            // Detaching the previous inspector can reenter the editor.
+            if !self.checkpoint() {
+                return false;
+            }
             self.profiles();
         }
         if let Some(done) = self.sampling.invoke(op, id, value) {
@@ -185,12 +265,7 @@ impl Decoder {
             return done;
         }
         match op {
-            "checkpoint" => true,
             "edit" => self.open_editor(),
-            "profiles" => {
-                self.profiles();
-                true
-            }
             "effect" | "gray" => self.effect(op, id),
             _ => false,
         }

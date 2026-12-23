@@ -2,16 +2,11 @@
 //! position can expose several formats. A file list also has inner positions.
 use super::{Application, ClipboardWrite, CopyIntent, Write};
 use crate::{
-    input::{
-        archive::validate_seal,
-        monitor::{Monitor, NativeSnapshot},
-    },
+    input::monitor::{Monitor, NativeSnapshot},
     platform::{ClipboardContent, ContentKind, ReadError, Sequence},
     workspace::DesktopWorkspace,
 };
-use andthen_core::content::{Permission, UseGrant};
-use andthen_storage::pins::digest;
-use std::{cell::Cell, sync::Arc};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layout {
@@ -60,16 +55,16 @@ pub enum ClipboardItem {
 
 impl NativeRead {
     pub(crate) fn verified(
-        mut self,
+        self,
         app: &Application,
         generation: i64,
-    ) -> Result<(NativeSnapshot, Arc<[UseGrant]>), i32> {
-        let items = match &mut self.material {
-            NativeSnapshot::Group(group) => group.as_mut_slice(),
-            one => std::slice::from_mut(one),
+    ) -> Result<NativeSnapshot, i32> {
+        let items = match &self.material {
+            NativeSnapshot::Group(group) => group.as_slice(),
+            one => std::slice::from_ref(one),
         };
-        let grant = app.verify_clipboard_read(generation, &self.positions, items)?;
-        Ok((self.material, grant))
+        app.verify_clipboard_read(generation, &self.positions, items)?;
+        Ok(self.material)
     }
 }
 
@@ -133,10 +128,8 @@ impl Layout {
                         add(Format::Html, material, None, None);
                     }
                 }
-                NativeSnapshot::Image { data, masks, .. } => {
-                    if data.is_empty()
-                        || masks.as_deref().is_some_and(|m| validate_seal(m).is_err())
-                    {
+                NativeSnapshot::Image { data, .. } => {
+                    if data.is_empty() {
                         return None;
                     }
                     add(Format::Png, material, None, None);
@@ -209,131 +202,72 @@ pub trait ClipboardDevice {
     fn write(&self, items: &[NativeSnapshot], intent: CopyIntent) -> NativeWrite;
 }
 
-#[derive(Clone)]
-struct Seal {
-    digest: String,
-    masks: Option<Arc<[u8]>>,
-}
-
-impl Seal {
-    fn new(data: &[u8], masks: Option<&[u8]>) -> Self {
-        Self {
-            digest: digest(data),
-            masks: masks.map(Into::into),
+// A file list contributes one native position per path. Other materials
+// may expose several formats, in the order reported by the device.
+fn complete(items: &[NativeSnapshot], mut positions: &[Position]) -> bool {
+    if !(1..=512).contains(&items.len()) {
+        return false;
+    }
+    for (index, item) in items.iter().enumerate() {
+        let count = positions.iter().take_while(|p| p.material == index).count();
+        if count == 0 {
+            return false;
         }
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::input) struct Proof {
-    generation: i64,
-    initial: bool,
-    positions: Vec<Position>,
-    seals: Vec<Option<Seal>>,
-    pub(super) grants: Arc<[UseGrant]>,
-}
-impl Proof {
-    // Startup and library changes cannot establish image protection. A
-    // partial write also leaves the authority of *every* position unknown.
-    pub(in crate::input) fn initial(generation: i64) -> Self {
-        Self {
-            initial: true,
-            ..Self::unknown(generation)
-        }
-    }
-    fn incomplete(&self) -> bool {
-        !self.initial && self.positions.is_empty()
-    }
-    pub(in crate::input) fn unknown(generation: i64) -> Self {
-        Self {
-            generation,
-            initial: false,
-            positions: vec![],
-            seals: vec![],
-            grants: Arc::default(),
-        }
-    }
-    pub(in crate::input) fn single(
-        generation: i64,
-        pixels: &[u8],
-        masks: Option<&[u8]>,
-        grant: UseGrant,
-    ) -> Self {
-        Self {
-            generation,
-            initial: false,
-            positions: std::iter::once(Format::Png)
-                .chain(cfg!(windows).then_some(Format::Bitmap))
-                .map(|format| Position {
-                    material: 0,
-                    file: None,
-                    item: 0,
-                    format,
-                    offset: None,
+        let (group, rest) = positions.split_at(count);
+        positions = rest;
+        if let NativeSnapshot::Files { paths, .. } = item {
+            if items.len() != 1
+                || paths.len() != count
+                || count > 512
+                || !group.iter().enumerate().all(|(i, p)| {
+                    p.file == Some(i)
+                        && p.format == group[0].format
+                        && match p.format {
+                            Format::FileUrl => p.item == i && p.offset.is_none(),
+                            Format::DropFiles => p.item == 0 && p.offset == Some(i),
+                            _ => false,
+                        }
                 })
-                .collect(),
-            seals: vec![Some(Seal::new(pixels, masks))],
-            grants: [grant].into(),
+            {
+                return false;
+            }
+            continue;
         }
-    }
-    pub(in crate::input) fn plain(generation: i64, grant: UseGrant) -> Self {
-        Self::non_image(
-            generation,
-            vec![Position {
-                material: 0,
-                file: None,
-                item: 0,
-                format: Format::Plain,
-                offset: None,
-            }],
-            grant,
-        )
-    }
-    pub(in crate::input) fn non_image(
-        generation: i64,
-        positions: Vec<Position>,
-        grant: UseGrant,
-    ) -> Self {
-        Self {
-            generation,
-            initial: false,
-            positions,
-            seals: vec![None],
-            grants: [grant].into(),
+        if group.iter().any(|p| {
+            p.item != index
+                || p.file.is_some()
+                || p.offset != (p.format == Format::ItemIndex).then_some(index)
+        }) {
+            return false;
         }
-    }
-
-    fn apply(&self, items: &mut [NativeSnapshot], positions: &[Position]) -> Result<(), i32> {
-        if self.seals.len() != items.len()
-            || self.positions != positions
-            || self.grants.len() != items.len()
-        {
-            return Err(-602);
-        }
-        for (item, expected) in items.iter().zip(&self.seals) {
-            match (item, expected) {
-                (NativeSnapshot::Image { data, masks, .. }, Some(proof)) => {
-                    if digest(data.as_slice()) != proof.digest {
-                        return Err(-602);
-                    }
-                    if let Some(seal) = proof.masks.as_deref() {
-                        validate_seal(seal)?;
-                    }
-                    if masks.is_some() && masks.as_deref() != proof.masks.as_deref() {
-                        return Err(-602);
-                    }
+        let mut formats = group.iter().map(|p| p.format).peekable();
+        match item {
+            NativeSnapshot::Text { text, rtf, html } => {
+                formats.next_if_eq(&Format::Plain);
+                if text.is_empty()
+                    || formats.next_if_eq(&Format::Rtf).is_some() != rtf.is_some()
+                    || formats.next_if_eq(&Format::Html).is_some() != html.is_some()
+                {
+                    return false;
                 }
-                (NativeSnapshot::Text { .. } | NativeSnapshot::Files { .. }, None) => (),
-                _ => return Err(-602),
             }
+            NativeSnapshot::Image { data, .. } if !data.is_empty() => match formats.next() {
+                Some(Format::Png) if items.len() == 1 => {
+                    formats.next_if_eq(&Format::Bitmap);
+                }
+                Some(Format::Png | Format::Tiff | Format::Jpeg | Format::Heic) => {
+                    formats.next_if_eq(&Format::ItemIndex);
+                }
+                Some(Format::Bitmap | Format::BitmapV5) if items.len() == 1 => (),
+                _ => return false,
+            },
+            _ => return false,
         }
-        for (item, expected) in items.iter_mut().zip(&self.seals) {
-            if let (NativeSnapshot::Image { masks, .. }, Some(proof)) = (item, expected) {
-                *masks = proof.masks.as_deref().map(<[u8]>::to_vec);
-            }
+        if formats.next().is_some() {
+            return false;
         }
-        Ok(())
     }
+    positions.is_empty()
 }
 
 pub(in crate::input) struct Writing<'a> {
@@ -361,87 +295,63 @@ impl Monitor {
             _pending: hold,
         })
     }
-    pub(in crate::input) fn remember_proof(&self, proof: Proof) {
-        let generation = proof.generation;
+    /// Only native positions survive a write. An empty receipt records an
+    /// incomplete publication until the next observed clipboard generation.
+    pub(in crate::input) fn published(&self, generation: i64, positions: Vec<Position>) {
         self.own_write(generation);
         if self.state.get().observed() == generation {
-            self.protection.replace(Some(proof));
+            self.receipt.replace(Some((generation, positions)));
         }
     }
 
-    /// A confirmed transfer supplies its live use restrictions in the same
-    /// order as the approved native representations. No payload is retained.
-    pub(in crate::input) fn restrict_write(&self, generation: i64, grants: Arc<[UseGrant]>) {
-        if let Some(proof) = self
-            .protection
-            .borrow_mut()
-            .as_mut()
-            .filter(|p| p.generation == generation)
-        {
-            proof.grants = grants;
-        }
+    pub(in crate::input) fn published_image(&self, generation: i64) {
+        let positions = std::iter::once(Format::Png)
+            .chain(cfg!(windows).then_some(Format::Bitmap))
+            .map(|format| Position {
+                material: 0,
+                file: None,
+                item: 0,
+                format,
+                offset: None,
+            })
+            .collect();
+        self.published(generation, positions);
     }
 
-    /// Used only after one explicit read has passed attribution and the
-    /// pre/post sequence checks. Never look up former protections by pixels.
-    pub(in crate::input) fn protect_read(
-        &self,
-        generation: i64,
-        items: &mut [NativeSnapshot],
-        positions: &[Position],
-    ) -> Result<(), i32> {
+    fn accepts_read(&self, generation: i64, matches: impl FnOnce(&[Position]) -> bool) -> bool {
         if self.writing.get() {
-            return Err(-602);
+            return false;
         }
-        let proof = self.protection.borrow();
-        if let Some(proof) = proof
-            .as_ref()
-            .filter(|p| p.generation == generation || p.generation < 0)
-            && (proof.incomplete()
-                || !proof.positions.is_empty()
-                || items
-                    .iter()
-                    .any(|item| matches!(item, NativeSnapshot::Image { .. })))
-        {
-            proof.apply(items, positions)?;
+        let receipt = self.receipt.borrow();
+        match receipt.as_ref() {
+            Some((g, positions)) if *g == generation || *g < 0 => {
+                !positions.is_empty() && matches(positions)
+            }
+            _ => true,
         }
-        Ok(())
     }
 }
 
 impl Application {
-    /// Neither the QR composer nor an AI template can disambiguate a
-    /// plain-text port read with more than one source position.
-    fn plain_grant(&self, expected: Sequence) -> Result<Option<UseGrant>, ReadError> {
+    fn check_plain_read(&self, expected: Sequence) -> Result<(), ReadError> {
         let generation = i64::try_from(expected.0).map_err(|_| ReadError::Changed)?;
         let monitor = self.clipboard(generation);
         if monitor.writing.get()
             || !DesktopWorkspace::application()
                 .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
+            || self.tasks.check_open().is_err()
         {
             return Err(ReadError::Changed);
         }
-        let proof = monitor.protection.borrow();
-        let Some(proof) = proof.as_ref().filter(|proof| {
-            !proof.initial && (proof.generation == generation || proof.generation < 0)
-        }) else {
-            return Ok(None);
-        };
-        let [grant] = proof.grants.as_ref() else {
-            return Err(ReadError::Unsupported);
-        };
-        if proof.incomplete()
-            || !proof.positions.contains(&Position {
-                material: 0,
-                file: None,
-                item: 0,
-                format: Format::Plain,
-                offset: None,
-            })
-        {
+        if !monitor.accepts_read(generation, |positions| {
+            positions
+                .iter()
+                .all(|p| p.material == 0 && p.item == 0 && p.file.is_none())
+                && positions.iter().any(|p| p.format == Format::Plain)
+        }) {
             return Err(ReadError::Unsupported);
         }
-        Ok(Some(grant.clone()))
+        Ok(())
     }
 
     pub fn ai_clipboard(
@@ -449,23 +359,19 @@ impl Application {
         source: &impl crate::platform::ClipboardSource,
     ) -> Option<crate::ai::delivery::Clipboard> {
         let expected = source.sequence().ok()?;
-        let mut clipboard = crate::ai::delivery::Clipboard {
-            uses: self.plain_grant(expected).ok()?,
-            ..Default::default()
-        };
-        if !clipboard.authorized() {
-            return None;
-        }
+        self.check_plain_read(expected).ok()?;
         let ClipboardContent::Text(text) = source.read(expected, ContentKind::PlainText).ok()?
         else {
             return None;
         };
-        if source.sequence().ok()? != expected || !clipboard.authorized() {
+        if source.sequence().ok()? != expected {
             return None;
         }
-        self.plain_grant(expected).ok()?;
-        clipboard.text = Some(text);
-        Some(clipboard)
+        self.check_plain_read(expected).ok()?;
+        Some(crate::ai::delivery::Clipboard {
+            text: Some(text),
+            app: None,
+        })
     }
 
     pub async fn qr_clipboard(
@@ -474,26 +380,22 @@ impl Application {
         read: impl Future<Output = Result<ClipboardContent, ReadError>>,
         sequence: impl Fn() -> Result<Sequence, ReadError>,
     ) -> Result<crate::content::Selection, ReadError> {
-        let grant = self
-            .plain_grant(expected)?
-            .unwrap_or_else(|| self.tasks.recognition_grant().into());
-        if !grant.allows(Permission::Process) {
-            return Err(ReadError::Unsupported);
-        }
+        self.check_plain_read(expected)?;
         let ClipboardContent::Text(text) = read.await? else {
             return Err(ReadError::Unsupported);
         };
         if sequence()? != expected {
             return Err(ReadError::Changed);
         }
-        self.plain_grant(expected)?;
+        self.check_plain_read(expected)?;
         let input = self
-            .preview_verified(NativeSnapshot::plain(text), [grant].into())
+            .preview_verified(NativeSnapshot::plain(text))
             .await
             .map_err(|_| ReadError::Unsupported)?;
-        if sequence()? != expected || !input.allows(Permission::Process) {
+        if sequence()? != expected {
             return Err(ReadError::Changed);
         }
+        self.check_plain_read(expected)?;
         Ok(input)
     }
 
@@ -503,40 +405,20 @@ impl Application {
         &self,
         generation: i64,
         positions: &[Position],
-        items: &mut [NativeSnapshot],
-    ) -> Result<Arc<[UseGrant]>, i32> {
+        items: &[NativeSnapshot],
+    ) -> Result<(), i32> {
         if generation < 0
             || !DesktopWorkspace::application()
                 .is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
+            || self.tasks.check_open().is_err()
+            || !complete(items, positions)
+            || !self
+                .clipboard(generation)
+                .accepts_read(generation, |expected| expected == positions)
         {
             return Err(-602);
         }
-        if items.is_empty()
-            || items.len() > 512
-            || positions.is_empty()
-            || positions.iter().any(|p| p.material >= items.len())
-            || (0..items.len()).any(|i| !positions.iter().any(|p| p.material == i))
-        {
-            return Err(-602);
-        }
-        let monitor = self.clipboard(generation);
-        monitor.protect_read(generation, items, positions)?;
-        if monitor
-            .protection
-            .borrow()
-            .as_ref()
-            .is_some_and(|proof| proof.generation != generation)
-        {
-            monitor.protection.take();
-        }
-        let grants = monitor
-            .protection
-            .borrow()
-            .as_ref()
-            .filter(|proof| !proof.positions.is_empty())
-            .map(|proof| proof.grants.clone())
-            .unwrap_or_else(|| vec![self.tasks.recognition_grant().into(); items.len()].into());
-        Ok(grants)
+        Ok(())
     }
 
     /// Both QR-or-pin shortcuts carry the sequence sampled at the gesture.
@@ -558,9 +440,6 @@ impl Application {
         }
         let one = input.single().ok_or(ReadError::Unsupported)?;
         if one.text().is_some() {
-            if !one.allows(Permission::Process) {
-                return Err(ReadError::Unsupported);
-            }
             return Ok(ClipboardItem::Qr(input));
         }
         self.pin_selection(input)
@@ -579,7 +458,7 @@ impl Application {
         if expected != current {
             return Err(ReadError::Changed);
         }
-        let (material, grant) = read
+        let material = read
             .verified(self, expected.0 as i64)
             .map_err(|_| ReadError::Unsupported)?;
         if !matches!(
@@ -588,7 +467,7 @@ impl Application {
         ) {
             return Err(ReadError::Unsupported);
         }
-        self.preview_verified(material, grant)
+        self.preview_verified(material)
             .await
             .map_err(|_| ReadError::Unsupported)
     }
@@ -596,40 +475,42 @@ impl Application {
     pub(in crate::input) async fn preview_verified(
         &self,
         material: NativeSnapshot,
-        grant: Arc<[UseGrant]>,
     ) -> Result<crate::content::Selection, crate::workspace::tasks::Error> {
         use crate::workspace::{jobs, tasks::Error};
         let reader = self.tasks.reader()?;
         let selection = jobs::runtime()
             .ok_or(Error::Retired)?
-            .spawn_blocking(move || reader.preview(material, grant))
+            .spawn_blocking(move || reader.preview(material))
             .await
             .map_err(|_| Error::Retired)??;
         self.tasks.bind(selection)
     }
 
     /// The caller owns authorization, the journal decision and any paste
-    /// continuation. This step only settles the write and hands off protection.
+    /// continuation. Keep only the actual native receipt for this sequence.
     pub fn write_clipboard(
         &self,
         intent: CopyIntent,
         board: &impl ClipboardDevice,
         materials: ClipboardWrite<'_>,
     ) -> Write {
+        self.write_clipboard_at(intent, board, materials, board.sequence())
+    }
+
+    /// A caller with a cancellable acquisition checks it immediately after
+    /// the final device sequence query, which can synchronously re-enter.
+    pub(in crate::input) fn write_clipboard_at(
+        &self,
+        intent: CopyIntent,
+        board: &impl ClipboardDevice,
+        materials: ClipboardWrite<'_>,
+        observed: Option<Sequence>,
+    ) -> Write {
         let ClipboardWrite { items, selected } = materials;
         let Some(expected) = board.layout().positions(items) else {
             return Write::Unsupported;
         };
-        let seals = items
-            .iter()
-            .map(|item| match item {
-                NativeSnapshot::Image { data, masks, .. } => {
-                    Some(Seal::new(data, masks.as_deref()))
-                }
-                _ => None,
-            })
-            .collect();
-        let Some(sequence) = board.sequence().filter(|seq| intent.accepts(Some(*seq))) else {
+        let Some(sequence) = observed else {
             return Write::Failed;
         };
         if !DesktopWorkspace::application().is_some_and(|owner| std::ptr::eq(self, owner.as_ref()))
@@ -640,28 +521,15 @@ impl Application {
         let Some(_writing) = monitor.writing() else {
             return Write::Failed;
         };
-        if !selected
-            .iter()
-            .all(|item| item.allows(Permission::Clipboard))
+        if self.tasks.check_open().is_err()
+            || selected
+                .iter()
+                .any(|item| !self.tasks.content.owns_result(item))
             || !intent.consume(Some(sequence))
         {
             return Write::Failed;
         }
-        // Only native representations cross the device boundary. The
-        // protection payload stays with the workspace even on partial writes.
-        let native = items
-            .iter()
-            .map(|item| match item {
-                NativeSnapshot::Image { data, preview, .. } => NativeSnapshot::Image {
-                    data: data.clone(),
-                    masks: None,
-                    preview: *preview,
-                },
-                other => other.clone(),
-            })
-            .collect::<Vec<_>>();
-        let grant = self.tasks.recognition_grant();
-        match board.write(&native, intent) {
+        match board.write(items, intent) {
             NativeWrite::Failed => Write::Failed,
             NativeWrite::Unsupported => Write::Unsupported,
             NativeWrite::Cleared(g) => {
@@ -674,16 +542,10 @@ impl Application {
                 positions,
             } => {
                 if positions != expected || generation < 0 || generation as u64 == sequence.0 {
-                    monitor.remember_proof(Proof::unknown(generation));
+                    monitor.published(generation, vec![]);
                     return Write::Unknown(generation);
                 }
-                monitor.remember_proof(Proof {
-                    generation,
-                    initial: false,
-                    positions,
-                    seals,
-                    grants: vec![grant.into(); items.len()].into(),
-                });
+                monitor.published(generation, positions);
                 Write::Published {
                     generation,
                     application,
@@ -698,22 +560,23 @@ mod tests {
     use super::*;
     use NativeSnapshot as Item;
     use andthen_storage::live::Live;
+    use std::sync::Arc;
 
-    fn seal(x: f64) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        plist::to_writer_binary(
-            &mut bytes,
-            &serde_json::json!({"version":1,"marks":[],"sealedMasks":[[[x,0.],[0.2,0.5]]]}),
-        )
-        .unwrap();
-        bytes
+    fn pixels() -> Arc<[u8]> {
+        crate::content::media::transform::Pool::new(&Default::default(), Default::default())
+            .png(20, 10, png::ColorType::Rgba, |_, row| row.fill(128))
+            .unwrap()
+            .png
     }
-    fn image(masks: Option<Vec<u8>>) -> Item {
-        Item::Image {
-            data: Arc::new(b"same pixels".to_vec()),
-            masks,
-            preview: |_| None,
-        }
+
+    fn seal(x: f64) -> Arc<[u8]> {
+        crate::input::archive::encode_seal(&[andthen_core::Rect::new(x, 0., 0.2, 0.5)])
+            .unwrap()
+            .into()
+    }
+
+    fn image(pixels: &[u8]) -> Item {
+        Item::image(Arc::new(pixels.to_vec()), |_| None)
     }
     struct Board {
         layout: Layout,
@@ -733,15 +596,11 @@ mod tests {
             let app = DesktopWorkspace::application().unwrap();
             let monitor = app.clipboard(0);
             assert!(monitor.writing().is_none());
-            assert!(
-                monitor
-                    .protect_read(generation, &mut [image(None)], &[])
-                    .is_err()
-            );
+            assert!(!monitor.accepts_read(generation, |_| true));
             assert!(
                 items
                     .iter()
-                    .all(|v| matches!(v, Item::Image { masks: None, .. }))
+                    .all(|v| matches!(v, Item::Image { data, .. } if !data.is_empty()))
             );
             let mut positions = self.layout.positions(items).unwrap();
             if self.incomplete.get() {
@@ -756,9 +615,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_add_preserves_seals_without_reauthorizing_old_or_pending_scans() {
+    fn explicit_add_uses_only_visible_pixels_and_rechecks_write_access_after_read() {
         use crate::{
-            content::media::transform::Pool,
             local::{Library, Session, browser::Surface},
             workspace::jobs,
         };
@@ -797,18 +655,8 @@ mod tests {
             writes: Cell::new(0),
             incomplete: Cell::new(false),
         };
-        let png = Pool::new(&Default::default(), Default::default())
-            .png(20, 10, png::ColorType::Rgba, |_, row| row.fill(128))
-            .unwrap();
-        let picture = |masks| Item::Image {
-            data: Arc::new(png.png.to_vec()),
-            masks,
-            preview: |_| None,
-        };
-        let archived =
-            crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.5, 0., 0.2, 0.5)])
-                .unwrap();
-        let source = [picture(Some(archived.clone()))];
+        let png = pixels();
+        let source = [image(&png)];
         let positions = board.layout.positions(&source).unwrap();
         let write = || {
             assert!(matches!(
@@ -821,88 +669,95 @@ mod tests {
             ))
         };
         let renew = || {
-            app.tasks.set_recognition_allowed(false).unwrap();
-            app.tasks.set_recognition_allowed(true).unwrap();
+            app.tasks.set_library_writable(false).unwrap();
+            app.tasks.set_library_writable(true).unwrap();
         };
         let port = Index(Cell::new(0));
-        for step in 0..3 {
+        for step in 0..4 {
             write();
             if step == 0 {
                 renew();
             }
             let generation = board.sequence().unwrap();
-            jobs::runtime()
-                .unwrap()
-                .block_on(session.clipboard(
-                    Ok(generation),
-                    async {
-                        if step == 1 {
-                            renew();
-                        }
-                        Ok(NativeRead {
-                            material: picture(None),
-                            positions: positions.clone(),
-                        })
-                    },
-                    || Ok(generation),
-                    &port,
-                ))
-                .unwrap();
-            assert_eq!(port.0.get(), usize::from(step == 2));
+            let before = storage.revision();
+            let result = jobs::runtime().unwrap().block_on(session.clipboard(
+                Ok(generation),
+                async {
+                    if step == 1 {
+                        renew();
+                    }
+                    Ok(NativeRead {
+                        material: image(&png),
+                        positions: positions.clone(),
+                    })
+                },
+                || {
+                    Ok(if step == 2 {
+                        Sequence(generation.0 + 1)
+                    } else {
+                        generation
+                    })
+                },
+                &port,
+            ));
+            if matches!(step, 1 | 2) {
+                assert_eq!(result, Err(ReadError::Changed));
+                assert_eq!(storage.revision(), before);
+                assert_eq!(port.0.get(), 1);
+                continue;
+            }
+            result.unwrap();
+            assert!(storage.revision() > before);
             let rows = storage
                 .read(|db, _| db.clipboard_snapshot("", "all", true))
                 .unwrap()
                 .0;
             assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].observations.len(), port.0.get());
             let saved = storage
                 .read(|db, _| db.read_revision(rows[0].observations[0].members[0]))
                 .unwrap()
                 .unwrap();
-            assert_eq!(saved.markup.as_deref(), Some(archived.as_slice()));
+            assert!(saved.markup.is_none());
         }
-        // The same pixels can arrive with independently revocable uses.
-        // Explicit retention and the optional post-save scan are separate.
-        for revoked in [Permission::Save, Permission::Process] {
-            let grant = app.authorize_import(uuid::Uuid::new_v4()).unwrap();
-            let received = app
-                .begin_import(&grant, uuid::Uuid::new_v4())
-                .unwrap()
-                .with_copy(&board)
-                .unwrap()
-                .read(|| {
-                    Ok(crate::input::incoming::Imported::Image {
-                        pixels: png.png.clone(),
-                        protection: Some(archived.clone().into()),
-                    })
+        assert_eq!(port.0.get(), 2);
+        // Retiring the sender cannot invalidate a later explicit board read.
+        let source = app.authorize_import(uuid::Uuid::new_v4()).unwrap();
+        let received = app
+            .begin_import(&source, uuid::Uuid::new_v4())
+            .unwrap()
+            .with_copy(&board)
+            .unwrap()
+            .read(|| {
+                Ok(crate::input::incoming::Imported::Image {
+                    pixels: png.clone(),
+                    protection: Some(seal(0.5)),
                 })
-                .unwrap();
-            assert!(matches!(
-                received.copy(&app, &board),
-                Ok(Write::Published { .. })
-            ));
-            let generation = board.sequence().unwrap();
-            let before = storage.revision();
-            let result = jobs::runtime().unwrap().block_on(session.clipboard(
+            })
+            .unwrap();
+        assert!(matches!(
+            received.copy(&app, &board),
+            Ok(Write::Published { .. })
+        ));
+        let generation = board.sequence().unwrap();
+        let before = storage.revision();
+        jobs::runtime()
+            .unwrap()
+            .block_on(session.clipboard(
                 Ok(generation),
                 async {
-                    grant.revoke_use(revoked);
+                    source.revoke();
                     Ok(NativeRead {
-                        material: picture(None),
-                        positions: positions.clone(),
+                        material: image(&png),
+                        positions,
                     })
                 },
                 || Ok(generation),
                 &port,
-            ));
-            if revoked == Permission::Save {
-                assert!(matches!(result, Err(ReadError::Unsupported)));
-                assert_eq!(storage.revision(), before);
-            } else {
-                result.unwrap();
-                assert!(storage.revision() > before);
-            }
-            assert_eq!(port.0.get(), 1);
-        }
+            ))
+            .unwrap();
+        assert!(storage.revision() > before);
+        assert_eq!(port.0.get(), 3);
         drop(session);
         drop(app);
         drop(storage);
@@ -911,7 +766,7 @@ mod tests {
 
     #[test]
     fn windows_preview_verifies_native_evidence_and_never_archives_the_frame() {
-        use crate::{content::media::transform::Pool, platform::ReadError, workspace::jobs};
+        use crate::{platform::ReadError, workspace::jobs};
         let path = std::env::temp_dir().join(crate::library::new_record_id());
         {
             let storage = Live::open(&path, false, 4096).unwrap();
@@ -924,22 +779,9 @@ mod tests {
                 writes: Cell::new(0),
                 incomplete: Cell::new(false),
             };
-            let png = Pool::new(&Default::default(), Default::default())
-                .png(20, 10, png::ColorType::Rgba, |_, row| row.fill(128))
-                .unwrap();
-            let png = Arc::new(png.png.to_vec());
-            let picture = |masks| Item::Image {
-                data: png.clone(),
-                masks,
-                preview: |_| None,
-            };
-            let archived =
-                crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.5, 0., 0.2, 0.5)])
-                    .unwrap();
-            let source = [picture(Some(archived.clone()))];
-            let positions = board.layout.positions(&source).unwrap();
+            let png = pixels();
+            let positions = board.layout.positions(&[image(&png)]).unwrap();
             let grant = app.authorize_import(uuid::Uuid::new_v4()).unwrap();
-            grant.revoke_use(Permission::Model);
             let received = app
                 .begin_import(&grant, uuid::Uuid::new_v4())
                 .unwrap()
@@ -947,8 +789,8 @@ mod tests {
                 .unwrap()
                 .read(|| {
                     Ok(crate::input::incoming::Imported::Image {
-                        pixels: png.as_slice().into(),
-                        protection: Some(archived.clone().into()),
+                        pixels: png.clone(),
+                        protection: Some(seal(0.5)),
                     })
                 })
                 .unwrap();
@@ -957,11 +799,10 @@ mod tests {
                 Ok(Write::Published { generation: 15, .. })
             ));
             drop(received);
-            drop(source);
             let load = |positions, expected, current| {
                 jobs::runtime().unwrap().block_on(app.clipboard_preview(
                     NativeRead {
-                        material: picture(None),
+                        material: image(&png),
                         positions,
                     },
                     Sequence(expected),
@@ -977,15 +818,16 @@ mod tests {
             wrong[1].format = Format::BitmapV5;
             assert!(load(wrong, 15, 15).is_err());
             let selected = load(positions.clone(), 15, 15).unwrap();
-            assert!(!selected.allows(Permission::Model));
-            assert!(selected.allows(Permission::Save));
-            grant.revoke_use(Permission::Save);
-            assert!(!selected.allows(Permission::Save));
+            grant.revoke();
+            assert!(selected.valid());
             let frame = selected.single().unwrap().session_image().unwrap();
-            assert_eq!(frame.pixels.as_ref(), png.as_slice());
-            assert_eq!(frame.markup.as_deref(), Some(archived.as_slice()));
+            assert_eq!(frame.pixels, png);
+            assert!(frame.markup.is_none());
             let external = load(positions, 16, 16).unwrap();
-            assert!(external.allows(Permission::Model) && external.allows(Permission::Save));
+            assert_ne!(
+                selected.single().unwrap().reference(),
+                external.single().unwrap().reference()
+            );
             assert!(
                 external
                     .single()
@@ -1015,8 +857,20 @@ mod tests {
                 writes: Cell::new(0),
                 incomplete: Cell::new(false),
             };
-            let masks = [Some(seal(0.5)), Some(seal(0.0)), Some(seal(0.5))];
-            let items = masks.clone().map(image);
+            let reader = app.tasks.reader().unwrap();
+            let png = pixels();
+            let source = |mask| {
+                reader.temporary_image(png.clone(), Some(mask), crate::content::Origin::Screenshot)
+            };
+            let masks = [seal(0.5), seal(0.), seal(0.5)];
+            let original = crate::content::Selection::new(
+                masks
+                    .iter()
+                    .map(|s| source(s.clone()).unwrap().single().unwrap().clone())
+                    .collect(),
+            )
+            .unwrap();
+            let items = reader.native_items(&original).unwrap();
             let copy = CopyIntent::fixture();
             assert!(matches!(
                 app.write_clipboard(copy, &board, ClipboardWrite::fixture(&items)),
@@ -1024,12 +878,9 @@ mod tests {
             ));
             assert_eq!(board.writes.get(), 0);
             board.layout = Layout::Mac;
+            assert!(source(Arc::from([1, 2, 3])).is_err());
             assert!(matches!(
-                app.write_clipboard(
-                    copy,
-                    &board,
-                    ClipboardWrite::fixture(&[image(Some(vec![1, 2, 3]))])
-                ),
+                app.write_clipboard(copy, &board, ClipboardWrite::fixture(&[image(&[])])),
                 Write::Unsupported
             ));
             assert_eq!(board.writes.get(), 0);
@@ -1043,43 +894,44 @@ mod tests {
             ));
             assert_eq!(board.writes.get(), 1);
             let positions = board.layout.positions(&items).unwrap();
-            let read = |monitor: &Monitor, generation, positions: &[Position]| {
-                let mut items = [image(None), image(None), image(None)];
-                monitor.protect_read(generation, &mut items, positions)?;
-                Ok::<_, i32>(items.map(|v| match v {
-                    Item::Image { masks, .. } => masks,
-                    _ => unreachable!(),
-                }))
+            let read = |generation, positions: &[Position]| {
+                app.verify_clipboard_read(generation, positions, &items)?;
+                let copy = reader.preview(Item::Group(items.clone())).unwrap();
+                assert_eq!(copy.items().len(), 3);
+                for item in copy.items() {
+                    let image = item.session_image().unwrap();
+                    assert_eq!(image.pixels, png);
+                    assert!(image.markup.is_none());
+                }
+                Ok::<_, i32>(())
             };
-            assert_eq!(read(&monitor, 15, &positions), Ok(masks));
-            let mut invalid = [image(None), image(Some(vec![0])), image(None)];
-            assert!(
-                app.verify_clipboard_read(15, &positions, &mut invalid)
-                    .is_err()
-            );
-            assert!(matches!(invalid[0], Item::Image { masks: None, .. }));
+            read(15, &positions).unwrap();
+            for (item, mask) in original.items().iter().zip(masks) {
+                assert_eq!(item.session_image().unwrap().markup.as_ref(), Some(&mask));
+            }
+            let invalid = [image(&png), image(&[]), image(&png)];
+            assert!(app.verify_clipboard_read(15, &positions, &invalid).is_err());
             let mut swapped = positions.clone();
             swapped.swap(0, 1);
-            assert!(read(&monitor, 15, &swapped).is_err());
+            assert!(read(15, &swapped).is_err());
             swapped[1].format = Format::Bitmap;
-            assert!(read(&monitor, 15, &swapped).is_err());
-            assert!(read(&Monitor::new(15), 15, &positions).is_err());
+            assert!(read(15, &swapped).is_err());
             board.incomplete.set(true);
             let copy = CopyIntent::issue(board.sequence());
             assert!(matches!(
                 app.write_clipboard(copy, &board, ClipboardWrite::fixture(&items)),
                 Write::Unknown(16)
             ));
-            assert!(read(&monitor, 16, &positions).is_err());
+            assert!(read(16, &positions).is_err());
             monitor.resume(17);
-            assert_eq!(read(&monitor, 17, &positions), Ok([None, None, None]));
+            read(17, &positions).unwrap();
             assert_eq!(storage.revision(), revision);
         }
         std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
-    fn an_incomplete_write_never_makes_a_restricted_text_member_external() {
+    fn incomplete_text_write_rejects_current_generation_but_not_the_next_copy() {
         struct Partial;
         impl ClipboardDevice for Partial {
             fn layout(&self) -> Layout {
@@ -1101,7 +953,6 @@ mod tests {
         let owner = DesktopWorkspace::isolated(Live::open(&root, false, 4096).unwrap());
         let app = DesktopWorkspace::application().unwrap();
         let grant = app.authorize_import(uuid::Uuid::new_v4()).unwrap();
-        grant.revoke_use(Permission::Save);
         let incoming = app
             .begin_import(&grant, uuid::Uuid::new_v4())
             .unwrap()
@@ -1110,9 +961,9 @@ mod tests {
             .read(|| Ok(crate::input::incoming::Imported::Text("private".into())))
             .unwrap();
         let read = |generation| {
-            let mut items = [Item::plain("private".into())];
+            let items = [Item::plain("private".into())];
             let positions = Layout::Mac.positions(&items).unwrap();
-            app.verify_clipboard_read(generation, &positions, &mut items)
+            app.verify_clipboard_read(generation, &positions, &items)
         };
         assert!(read(7).is_ok());
         assert!(matches!(
@@ -1120,17 +971,20 @@ mod tests {
             Ok(Write::Unknown(8))
         ));
         assert!(read(8).is_err());
-        assert!(read(9).unwrap()[0].allows(Permission::Save));
+        assert!(app.check_plain_read(Sequence(8)).is_err());
+        assert!(read(9).is_ok());
+        assert!(app.check_plain_read(Sequence(9)).is_ok());
         drop(app);
         drop(owner);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn same_native_generation_after_workspace_switch_and_reopen_has_no_read_proof() {
+    fn same_native_generation_remains_an_independent_picture_after_switch_and_reopen() {
         let path = std::env::temp_dir().join(crate::library::new_record_id());
         let other = path.join("other");
-        let items = [image(Some(seal(0.5)))];
+        let png = pixels();
+        let items = [image(&png)];
         let positions = Layout::Mac.positions(&items).unwrap();
         let board = Board {
             layout: Layout::Mac,
@@ -1145,19 +999,22 @@ mod tests {
                 app.write_clipboard(copy, &board, ClipboardWrite::fixture(&items)),
                 Write::Published { generation: 15, .. }
             ));
-            assert!(
-                app.verify_clipboard_read(15, &positions, &mut [image(None)])
-                    .is_ok()
-            );
+            assert!(app.verify_clipboard_read(15, &positions, &items).is_ok());
         }
         for (root, existing) in [(&other, false), (&path, true)] {
             let _owner = DesktopWorkspace::isolated(Live::open(root, existing, 4096).unwrap());
             let app = DesktopWorkspace::application().unwrap();
             app.clipboard(15).resume(15);
-            assert!(
-                app.verify_clipboard_read(15, &positions, &mut [image(None)])
-                    .is_err()
-            );
+            app.verify_clipboard_read(15, &positions, &items).unwrap();
+            let copy = app
+                .tasks
+                .reader()
+                .unwrap()
+                .preview(items[0].clone())
+                .unwrap();
+            let frame = copy.single().unwrap().session_image().unwrap();
+            assert_eq!(frame.pixels, png);
+            assert!(frame.markup.is_none());
         }
         std::fs::remove_dir_all(path).unwrap();
     }

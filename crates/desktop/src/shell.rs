@@ -7,29 +7,29 @@ use gpui_component::{
     button::{Button, ButtonVariants},
 };
 use gpui_kit_assets::IconName;
-use std::{cell::RefCell, ffi::CStr, time::Instant};
+use std::{cell::RefCell, time::Instant};
 
-struct Section(&'static CStr, &'static str, &'static str, IconName);
+struct Section(&'static str, &'static str, &'static str, IconName);
 const SECTIONS: [Section; 9] = [
-    Section(c"library", "资料库", "Library", IconName::LayoutGrid),
-    Section(c"favorites", "收藏", "Favorites", IconName::Star),
-    Section(c"images", "图片", "Images", IconName::Images),
-    Section(c"clipboard", "剪贴板", "Clipboard", IconName::Clipboard),
-    Section(c"notes", "笔记", "Notes", IconName::NotebookPen),
+    Section("library", "资料库", "Library", IconName::LayoutGrid),
+    Section("favorites", "收藏", "Favorites", IconName::Star),
+    Section("images", "图片", "Images", IconName::Images),
+    Section("clipboard", "剪贴板", "Clipboard", IconName::Clipboard),
+    Section("notes", "笔记", "Notes", IconName::NotebookPen),
     Section(
-        c"conversations",
+        "conversations",
         "AI 对话",
         "AI Chats",
         IconName::MessagesSquare,
     ),
-    Section(c"recordings", "录屏", "Recordings", IconName::MonitorPlay),
+    Section("recordings", "录屏", "Recordings", IconName::MonitorPlay),
     Section(
-        c"followUps",
+        "followUps",
         "后续操作",
         "Follow-up Actions",
         IconName::Workflow,
     ),
-    Section(c"storage", "存储管理", "Storage", IconName::HardDrive),
+    Section("storage", "存储管理", "Storage", IconName::HardDrive),
 ];
 
 #[cfg(windows)]
@@ -51,30 +51,21 @@ pub(crate) fn windows_tools() -> [(&'static str, &'static str, IconName); 4] {
     ]
 }
 
-fn dispatch(name: &'static CStr) {
-    if let Ok(op) = name.to_str() {
-        andthen_application::dispatch(
-            &platform::System,
-            andthen_application::Surface::Shell,
-            op,
-            "",
-            "",
-        );
+fn dispatch(name: &'static str) {
+    if let Some(section) = andthen_application::windows::Section::parse(name) {
+        crate::library::routes::schedule(andthen_application::library::Work::Visit(section));
+    } else {
+        platform::shell_command(name);
     }
 }
 const TABS: [Section; 6] = [
-    Section(c"tab.general", "通用", "General", IconName::Settings),
-    Section(c"tab.shortcuts", "快捷键", "Shortcuts", IconName::Keyboard),
-    Section(c"tab.capture", "截取", "Capture", IconName::Scan),
+    Section("tab.general", "通用", "General", IconName::Settings),
+    Section("tab.shortcuts", "快捷键", "Shortcuts", IconName::Keyboard),
+    Section("tab.capture", "截取", "Capture", IconName::Scan),
+    Section("tab.ai", "AI 服务", "AI Services", IconName::MessagesSquare),
+    Section("tab.privacy", "隐私", "Privacy", IconName::ShieldCheck),
     Section(
-        c"tab.ai",
-        "AI 服务",
-        "AI Services",
-        IconName::MessagesSquare,
-    ),
-    Section(c"tab.privacy", "隐私", "Privacy", IconName::ShieldCheck),
-    Section(
-        c"tab.advanced",
+        "tab.advanced",
         "高级",
         "Advanced",
         IconName::SlidersHorizontal,
@@ -97,7 +88,7 @@ impl Surface {
                 .unwrap_or_default();
             let current = TABS
                 .iter()
-                .position(|tab| tab.0.to_bytes() == last.as_bytes())
+                .position(|tab| tab.0 == last)
                 .unwrap_or_default();
             return Some((Self::Settings, current));
         }
@@ -111,10 +102,7 @@ impl Surface {
             (Self::Library, SECTIONS.as_slice()),
             (Self::Settings, TABS.as_slice()),
         ] {
-            if let Some(index) = items
-                .iter()
-                .position(|item| item.0.to_bytes() == route.as_bytes())
-            {
+            if let Some(index) = items.iter().position(|item| item.0 == route) {
                 return Some((kind, index));
             }
         }
@@ -134,10 +122,10 @@ impl Surface {
     }
     fn fallback(self) {
         dispatch(match self {
-            Self::Library => c"library-fallback",
-            Self::Settings => c"settings-fallback",
-            Self::Access => c"access-fallback",
-            Self::Pins => c"pins-fallback",
+            Self::Library => "library-fallback",
+            Self::Settings => "settings-fallback",
+            Self::Access => "access-fallback",
+            Self::Pins => "pins-fallback",
         })
     }
 }
@@ -268,8 +256,8 @@ impl Shell {
                 )
         };
         let footer = [
-            Section(c"settings", "设置", "Settings", IconName::Settings),
-            Section(c"more", "更多工具", "More tools", IconName::CircleEllipsis),
+            Section("settings", "设置", "Settings", IconName::Settings),
+            Section("more", "更多工具", "More tools", IconName::CircleEllipsis),
         ];
         let mut sections = Vec::with_capacity(SECTIONS.len() + 2);
         for (i, Section(id, zh, en, icon)) in SECTIONS.into_iter().chain(footer).enumerate() {
@@ -309,7 +297,7 @@ impl Shell {
                 );
             }
             let label = if english() { en } else { zh };
-            if id == c"more" {
+            if id == "more" {
                 use gpui_component::menu::DropdownMenu;
                 let button = Button::new("sidebar-tools")
                     .ghost()
@@ -405,14 +393,14 @@ impl Shell {
                 IconName::Eye,
                 "显示全部贴窗",
                 "Show all pins",
-                c"pins.show",
+                "pins.show",
             ),
             (
                 "hide",
                 IconName::EyeOff,
                 "隐藏全部贴窗",
                 "Hide all pins",
-                c"pins.hide",
+                "pins.hide",
             ),
         ] {
             row = row.child(
@@ -433,7 +421,7 @@ impl Shell {
                     } else {
                         "全部取消穿透"
                     })
-                    .on_click(|_, _, _| dispatch(c"pins.interactive")),
+                    .on_click(|_, _, _| dispatch("pins.interactive")),
             ),
         )
     }
@@ -631,9 +619,7 @@ pub(super) fn show(route: &str, present: bool, cx: &mut App) {
                         s.target = None;
                         w.focus(&s.focus, cx);
                         if let Content::Settings { preferences, .. } = &s.detail {
-                            preferences.update(cx, |view, cx| {
-                                view.select(TABS[current].0.to_str().unwrap(), w, cx)
-                            });
+                            preferences.update(cx, |view, cx| view.select(TABS[current].0, w, cx));
                         }
                         s.current = current;
                         cx.notify()
@@ -679,7 +665,7 @@ pub(super) fn show(route: &str, present: bool, cx: &mut App) {
             Surface::Settings => Content::Settings {
                 preferences: cx.new(|cx| {
                     let mut view = crate::preferences::Preferences::new(w, cx);
-                    view.select(TABS[current].0.to_str().unwrap(), w, cx);
+                    view.select(TABS[current].0, w, cx);
                     view
                 }),
                 services: cx.new(|cx| crate::services::Services::new(w, cx)),
@@ -747,7 +733,7 @@ pub(super) fn install(cx: &mut App) {
 pub(crate) fn settings_tab(cx: &App, tab: &str) -> Option<WindowId> {
     let (handle, state) = live(Surface::Settings)?;
     let shell = state.upgrade()?;
-    (TABS[shell.read(cx).current].0.to_bytes() == tab.as_bytes()).then(|| handle.window_id())
+    (TABS[shell.read(cx).current].0 == tab).then(|| handle.window_id())
 }
 
 pub(crate) fn library_window() -> Option<WindowId> {
@@ -782,7 +768,7 @@ pub(crate) fn apply_library(snapshot: crate::library::Snapshot, cx: &mut App) {
 pub(crate) fn section_title(route: &str) -> &'static str {
     let section = SECTIONS
         .iter()
-        .find(|s| s.0.to_bytes() == route.as_bytes())
+        .find(|s| s.0 == route)
         .unwrap_or(&SECTIONS[0]);
     if english() { section.2 } else { section.1 }
 }
@@ -822,6 +808,7 @@ pub(crate) fn services_editing(cx: &App) -> bool {
 
 pub(crate) fn services_changed(cx: &mut App) {
     crate::operations::retire(cx);
+    crate::qr::retire(cx);
     crate::overlay::retire_previous(cx);
     if let Some((handle, state)) = live(Surface::Library) {
         let _ = handle.update(cx, |_, w, cx| {

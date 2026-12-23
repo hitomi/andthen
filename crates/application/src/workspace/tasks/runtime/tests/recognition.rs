@@ -1,11 +1,8 @@
 use super::*;
-use crate::{
-    content::Permission, input::incoming::Imported, operations::Devices,
-    workspace::DesktopWorkspace,
-};
+use crate::{input::incoming::Imported, operations::Devices, workspace::DesktopWorkspace};
 
 #[test]
-fn rendered_pixels_require_process_at_dispatch_for_both_readers() {
+fn both_readers_recheck_cancellation_after_render_but_not_source_lifetime() {
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };
     }
@@ -34,7 +31,7 @@ fn rendered_pixels_require_process_at_dispatch_for_both_readers() {
     });
     let queue = jobs::bind();
     for op in [Builtin::RecognizeText, Builtin::ReadQr] {
-        for revoked in [Permission::Process, Permission::Model] {
+        for cancel in [true, false] {
             let grant = app.authorize_import(Uuid::new_v4()).unwrap();
             let input = app
                 .begin_import(&grant, Uuid::new_v4())
@@ -56,16 +53,21 @@ fn rendered_pixels_require_process_at_dispatch_for_both_readers() {
             let watch = tasks
                 .invoke(Uuid::new_v4(), &choice, HashMap::new())
                 .unwrap();
+            let id = watch.id();
+            let owner = tasks.clone();
             crate::images::recognition::AFTER_RENDER.set(Some(Box::new(move || {
                 assert_eq!(CALLS.get(), 0);
-                grant.revoke_use(revoked);
+                grant.revoke();
+                if cancel {
+                    assert!(owner.cancel(id));
+                }
             })));
             while let Ok(job) = queue.try_recv() {
                 jobs::drive(job).unwrap();
             }
-            let allowed = revoked != Permission::Process;
-            assert!(!input.allows(revoked));
-            assert_eq!(CALLS.take(), usize::from(allowed), "{op:?} {revoked:?}");
+            let allowed = !cancel;
+            assert!(tasks.owns(&input));
+            assert_eq!(CALLS.take(), usize::from(allowed), "{op:?} cancel={cancel}");
             assert_eq!(watch.snapshot().unwrap().ready.is_some(), allowed);
         }
     }

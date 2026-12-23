@@ -15,13 +15,31 @@ pub(crate) fn checked_seal(
         return Err(Error::Rejected(Status::Forbidden(Reason::TooLarge)));
     }
     let decoded = crate::local::decode(pixels).map_err(|_| Error::Invalid)?;
+    seal(markup, decoded.width(), decoded.height())
+}
+
+fn seal(markup: Option<&[u8]>, width: u32, height: u32) -> Result<Option<Arc<[u8]>>, Error> {
     markup
         .map(|m| {
-            crate::markup::flattened(m, decoded.width(), decoded.height())
+            crate::markup::flattened(m, width, height)
                 .map(Arc::from)
                 .ok_or(Error::Denied)
         })
         .transpose()
+}
+
+/// Match an in-memory composite to a selection without opening the image volume.
+pub(crate) fn matches_render(item: &Selected, pixels: &[u8]) -> Result<bool, Error> {
+    if item.representation() != Representation::RenderedImage {
+        return Err(Error::Invalid);
+    }
+    Ok(if let Some(frame) = item.session_image() {
+        std::ptr::eq(&*frame.pixels, pixels) || frame.pixels.as_ref() == pixels
+    } else {
+        let asset = item.asset().ok_or(Error::Invalid)?;
+        asset.bytes.is_none_or(|len| len == pixels.len())
+            && andthen_storage::media::Layers::new(pixels, pixels)?.image() == asset.digest
+    })
 }
 
 #[derive(Clone)]
@@ -39,7 +57,7 @@ impl Reader {
         use image::GenericImageView;
         let check = || {
             self.check()?;
-            if !self.content.owns(selection) || !selection.allows(Permission::Process) {
+            if !self.content.owns(selection) {
                 return Err(Error::Denied);
             }
             self.content.check(&self.live, selection)
@@ -84,6 +102,43 @@ impl Reader {
         Ok(frame)
     }
 
+    /// Forward an unchanged input with its identity. A new composition
+    /// exposes only the visible PNG and the exclusions needed by OCR.
+    pub(crate) fn picture_input(
+        &self,
+        photo: &crate::markup::portable::Picture,
+        input: Option<Selection>,
+        origin: Origin,
+    ) -> Result<Selection, Error> {
+        self.check()?;
+        if let Some(source) = input {
+            self.content.check(&self.live, &source)?;
+            let item = source.single().ok_or(Error::Invalid)?;
+            if matches_render(item, &photo.png)? {
+                let same_marks = if let Some(frame) = item.session_image() {
+                    frame.markup == photo.markup
+                } else {
+                    self.live.read(|db, _| {
+                        Ok(db
+                            .read_revision(item.reference())?
+                            .is_some_and(|r| r.markup.as_deref() == photo.markup.as_deref()))
+                    })?
+                };
+                if same_marks {
+                    return Ok(source);
+                }
+            }
+        }
+        let masks = seal(photo.markup.as_deref(), photo.width, photo.height)?;
+        self.session_image(photo.png.clone(), masks, origin)
+    }
+
+    /// The encoder has already checked the image dimensions and budget.
+    pub(crate) fn generated_image(&self, image: transform::Encoded) -> Result<Selection, Error> {
+        self.check()?;
+        self.session_image(image.png, None, Origin::Operation)
+    }
+
     pub fn temporary_image(
         &self,
         pixels: Arc<[u8]>,
@@ -91,9 +146,19 @@ impl Reader {
         origin: Origin,
     ) -> Result<Selection, Error> {
         self.check()?;
+        let masks = checked_seal(&pixels, markup.as_deref())?;
+        self.session_image(pixels, masks, origin)
+    }
+
+    fn session_image(
+        &self,
+        pixels: Arc<[u8]>,
+        masks: Option<Arc<[u8]>>,
+        origin: Origin,
+    ) -> Result<Selection, Error> {
         let reference = ContentRef::session(Uuid::new_v4())?;
-        let seal = checked_seal(&pixels, markup.as_deref())?.filter(|m| !m.is_empty());
-        let image = Revision::session_image(reference, origin, pixels, seal)?;
+        let image =
+            Revision::session_image(reference, origin, pixels, masks.filter(|m| !m.is_empty()))?;
         self.content.accept(Selection::one(image))
     }
 }
@@ -126,9 +191,7 @@ impl Tasks {
         caps: &Capabilities,
     ) -> Result<Admission, Error> {
         let choice = self
-            .available(input, caps)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(operation))
+            .choice_for(OperationId::Builtin(operation), input, |_| *caps)
             .ok_or(Error::Stale)?;
         if !matches!(
             choice.definition.implementation,
@@ -157,8 +220,7 @@ impl Admission {
     }
 }
 
-/// An interactive operation owns a single terminal receipt. Dropping a
-/// debounce task or closing a window retires an unsubmitted result as well.
+/// Closing the editor retires an unsubmitted operation.
 pub(crate) struct Request {
     owner: std::rc::Rc<Tasks>,
     admission: Option<Admission>,
@@ -199,13 +261,6 @@ impl Request {
         }
         let image = self.owner.published_render(result)?;
         self.settle(|admission| admission.finish_image(image))
-    }
-    pub(crate) fn pool(&self) -> transform::Pool {
-        let run = &self.authorization().0;
-        transform::Pool::new(&run.content, run.cancel.clone())
-    }
-    pub(crate) fn preview(self, image: transform::Encoded) -> Result<Selection, Error> {
-        self.settle(|admission| admission.publish_image(image))
     }
     fn settle(mut self, receipt: impl FnOnce(Admission) -> Completion) -> Result<Selection, Error> {
         let admission = self.admission.take().ok_or(Error::Stale)?;

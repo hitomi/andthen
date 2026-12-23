@@ -1,6 +1,6 @@
 //! Short, non-activating feedback for commands that have no parent window.
 use crate::platform::pin_panel::{self, Panel};
-use andthen_application::{follow_up::Failure, pins::registry::managed::Monitor};
+use andthen_application::pins::registry::managed::Monitor;
 use andthen_core::Rect;
 use gpui::{prelude::*, *};
 use gpui_component::{ActiveTheme, Root};
@@ -12,23 +12,6 @@ pub(crate) fn window_error() -> &'static str {
     } else {
         "无法打开窗口，请重试。"
     }
-}
-pub(crate) fn failure(reason: Failure) -> Option<String> {
-    let (zh, en) = match reason {
-        Failure::Superseded => return None,
-        Failure::Invalid(text) => return Some(text),
-        Failure::Deleted | Failure::Stale => (
-            "后续操作已更改，请重新选择。",
-            "The action changed. Select it again.",
-        ),
-        Failure::Files => ("此操作不支持文件。", "This action doesn’t support files."),
-        Failure::Text => ("请先选择文字。", "Select some text first."),
-        Failure::Platform => (
-            "无法完成此操作，请重试。",
-            "Couldn’t complete the action. Try again.",
-        ),
-    };
-    Some(if crate::english() { en } else { zh }.into())
 }
 
 thread_local! {

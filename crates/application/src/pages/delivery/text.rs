@@ -3,8 +3,7 @@
 //! platform clipboard write needs the resulting bytes.
 use super::*;
 use crate::{
-    BrowserEffect, delivery::Outcome, delivery::Transfer, editor::pad, input::output::Receipt,
-    input::output::Write,
+    BrowserEffect, delivery::Outcome, editor::pad, input::output::Receipt, input::output::Write,
 };
 
 enum Operation {
@@ -27,37 +26,18 @@ pub enum TextEffect {
     Opened,
 }
 
-/// A verified clipboard request or an application effect. The clipboard
-/// write runs on the foreground thread immediately after the last check.
-pub struct Prepared {
-    task: TextJob,
-    input: crate::content::Selection,
-    transfer: Armed,
-}
-
-/// Dropping a prepared write before dispatch is a definite failure,
-/// distinct from losing a receipt after calling the device.
-struct Armed(Option<Transfer>);
-impl Drop for Armed {
-    fn drop(&mut self) {
-        if let Some(transfer) = self.0.take() {
-            transfer.abandon().settle_background();
-        }
-    }
-}
-
 impl TextJob {
     pub fn is_copy(&self) -> bool {
         matches!(self.op, Operation::Copy)
     }
     /// None means that the action requires a different handler (binary
     /// content, a file path or a native rich-text representation).
-    pub fn plan(id: Uuid, effect: &BrowserEffect, rich_text: bool) -> Option<Result<Self, i32>> {
+    pub fn plan(id: Uuid, effect: &BrowserEffect) -> Option<Result<Self, i32>> {
         let (op, want) = match effect {
             BrowserEffect::CopyPaths => {
                 return Some(Self::prepare(id, Operation::Copy, Want::Paths));
             }
-            BrowserEffect::Copy | BrowserEffect::CopyPlain => (Operation::Copy, Want::Plain),
+            BrowserEffect::Copy | BrowserEffect::CopyPlain => (Operation::Copy, Want::Text),
             BrowserEffect::Script => (Operation::Script, Want::Text),
             BrowserEffect::Qr => (Operation::Qr, Want::Qr),
             BrowserEffect::AsNote => (
@@ -75,13 +55,10 @@ impl TextJob {
         {
             return None;
         }
-        if rich_text && matches!(effect, BrowserEffect::Copy) && card.kind == "clipboard" {
-            let Some(event) = library.event(card) else {
-                return Some(Err(STALE));
-            };
-            if event.is_some_and(|e| e.format.as_deref() != Some("纯文本")) {
-                return None;
-            }
+        // Original-format and multi-item history uses the native replay
+        // request on both platforms. Never substitute the display caption.
+        if matches!(op, Operation::Copy) && card.kind == "clipboard" {
+            return None;
         }
         Some(Self::prepare(id, op, want))
     }
@@ -99,140 +76,58 @@ impl TextJob {
     }
 
     // Called by a background executor with no GPUI or library owner borrowed.
-    pub fn load(self) -> Result<Prepared, i32> {
-        if self.job.draft_revision.is_some() {
-            let input = self.job.draft_input(&self.reader)?;
-            return Ok(Prepared {
-                task: self,
-                input,
-                transfer: Armed(None),
-            });
-        }
-        let item = self.job.load()?;
-        self.job.check(&item, false)?;
-        let text = if self.job.want == Want::Paths {
-            if item.paths.is_empty() {
-                return Err(STALE);
-            }
-            item.paths.join("\n")
-        } else {
-            if item.image.is_some() || !item.paths.is_empty() {
-                return Err(STALE);
-            }
-            self.job
-                .note
-                .as_deref()
-                .map(str::to_owned)
-                .unwrap_or(item.text)
-        };
-        let id = Uuid::from_bytes(self.job.card.key);
-        let event = self.job.event.as_ref().map(|ev| ev.id);
-        let version = self.job.note_version.unwrap_or(self.job.card.version);
-        let input = match self.job.want {
-            Want::Paths => {
-                let selected = self.job.selection(&self.reader)?;
-                let chosen = selected
-                    .single()
-                    .ok_or(STALE)?
-                    .clone()
-                    .represent(crate::content::Representation::FilePaths)
-                    .map_err(|_| STALE)?;
-                if chosen.text() != Some(&text) {
-                    return Err(STALE);
-                }
-                chosen.into()
-            }
-            _ => self
-                .reader
-                .stored_text(id, version, event, &text)
-                .map_err(|_| STALE)?,
-        };
-        Ok(Prepared {
-            task: self,
-            input,
-            transfer: Armed(None),
-        })
-    }
-}
-
-impl Prepared {
-    /// Submit the resolved selection on the owning event loop. The durable
-    /// intent is prepared in the background before the final focus check.
-    pub async fn arm(mut self) -> Result<Self, i32> {
-        if !self.task.is_copy() {
-            return Ok(self);
-        }
-        if self.transfer.0.is_some() {
-            return Err(STALE);
-        }
-        let app = DesktopWorkspace::application().ok_or(STALE)?;
-        if !self.task.job.is_current(&app.library, false) {
-            return Err(STALE);
-        }
-        let batch = app
-            .tasks
-            .reserve_clipboard(
-                Uuid::new_v4(),
-                crate::operations::Builtin::Copy,
-                self.input.clone(),
-            )
-            .map_err(|_| STALE)?;
-        let runtime = crate::workspace::jobs::runtime().ok_or(STALE)?;
-        self.transfer.0 = Some(
-            runtime
-                .spawn_blocking(move || batch.prepare(0))
-                .await
+    pub(in crate::pages) fn load(&self) -> Result<crate::content::Selection, i32> {
+        let mut input = self.job.selection(&self.reader)?;
+        let item = input.single().ok_or(STALE)?;
+        if self.job.want == Want::Paths {
+            input = item
+                .clone()
+                .represent(crate::content::Representation::FilePaths)
                 .map_err(|_| STALE)?
-                .map_err(|_| STALE)?,
-        );
-        Ok(self)
-    }
-    /// An accepted write continues even if its originating view has closed.
-    pub fn saving(&self) -> bool {
-        matches!(self.task.op, Operation::Save { .. })
+                .into();
+        } else if item.text().is_none() {
+            return Err(INVALID);
+        }
+        Ok(input)
     }
 
-    pub fn finish(self, write: impl FnOnce(&str) -> Write) -> Result<TextEffect, i32> {
-        let Self {
-            task: TextJob { job, op, .. },
-            input,
-            mut transfer,
-        } = self;
-        let app = DesktopWorkspace::application().ok_or(STALE)?;
-        if !app
-            .store()
-            .is_some_and(|live| Arc::ptr_eq(&live, &job.store))
-        {
-            return Err(STALE);
-        }
-        if matches!(op, Operation::Save { .. }) {
-            return app
-                .save_selection(input)
-                .map(TextEffect::Saving)
-                .map_err(|_| STALE);
-        }
-        if !job.is_current(&app.library, false) {
+    /// Only the final system write needs the originating foreground window.
+    /// An accepted save belongs to the workspace even if its view closes.
+    pub async fn execute(
+        self,
+        current: impl Fn() -> bool,
+        write: impl FnOnce(&str) -> Write,
+    ) -> Result<TextEffect, i32> {
+        let (task, input) = crate::workspace::jobs::runtime()
+            .ok_or(INVALID)?
+            .spawn_blocking(move || self.load().map(|input| (self, input)))
+            .await
+            .map_err(|_| INVALID)??;
+        let TextJob { job, op, .. } = task;
+        let app = DesktopWorkspace::application()
+            .filter(|app| {
+                app.store()
+                    .is_some_and(|live| Arc::ptr_eq(&live, &job.store))
+            })
+            .ok_or(STALE)?;
+        if !matches!(op, Operation::Save { .. }) && !current() {
             return Err(STALE);
         }
         Ok(match op {
             Operation::Copy => {
+                let transfer = app.tasks.prepare_copy(input).await.map_err(|_| STALE)?;
+                // A draft may have been saved while preparing this copy. Use the
+                // accepted text. Only file paths still depend on a live file event.
+                if !current() || (job.want == Want::Paths && !job.is_current(&app.library, false)) {
+                    transfer.abandon().settle_background();
+                    return Err(STALE);
+                }
                 let (receipt, report) = transfer
-                    .0
-                    .take()
-                    .ok_or(STALE)?
                     .dispatch(|_, source| {
                         let Some(text) = source.text() else {
                             return (Receipt::Failed, Outcome::Failed);
                         };
-                        let receipt = if job.card.kind == "clipboard" && job.want == Want::Plain {
-                            app.copy_history(
-                                text,
-                                job.card.id.clone(),
-                                job.card.version,
-                                source.event(),
-                                write,
-                            )
-                        } else if source.retention() == crate::content::Retention::Session {
+                        let receipt = if source.retention() == crate::content::Retention::Session {
                             app.copy_temporary(text, write)
                         } else {
                             app.copy_output(text, write)
@@ -246,12 +141,14 @@ impl Prepared {
             }
             Operation::Qr => TextEffect::Qr(input),
             Operation::Script => {
-                if !pad::open(pad::Request::default(), input) {
+                if pad::open(pad::Request::default(), input).is_err() {
                     return Err(INVALID);
                 }
                 TextEffect::Opened
             }
-            Operation::Save { .. } => unreachable!(),
+            Operation::Save { .. } => {
+                TextEffect::Saving(app.save_selection(input).map_err(|_| STALE)?)
+            }
         })
     }
 }

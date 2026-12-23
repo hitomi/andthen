@@ -1,27 +1,4 @@
 //! Shared command and callback policy for previews and live takes.
-wire_event! {
-    Phase {
-        Preparing,
-        Recording,
-        StopPending,
-        Stopping,
-        Checking,
-    }
-}
-
-impl Phase {
-    pub(super) fn transition(self, started: bool) -> (Self, bool) {
-        use Phase::*;
-        match (self, started) {
-            (Preparing, false) => (StopPending, false),
-            (Recording, false) | (StopPending, true) => (Stopping, true),
-            (Preparing, true) => (Recording, false),
-            (Checking, true) => (Checking, true),
-            _ => (self, false),
-        }
-    }
-}
-
 /// One toolbar belongs to one preview or live take. Completing a frame can
 /// outlive either stage without reviving its shortcuts or success indicator.
 #[repr(C)]

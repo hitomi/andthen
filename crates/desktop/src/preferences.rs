@@ -44,17 +44,7 @@ fn send(op: &str, id: &str, value: &str) {
         }
         if let Some(effect) = profile.panel_edit(op, id, value, crate::english()) {
             if !effect.is_empty() {
-                if effect == "refreshHistory" {
-                    use crate::platform::input::ClipboardSource;
-                    if let (Some(app), Ok(sequence)) = (
-                        andthen_application::workspace::DesktopWorkspace::application(),
-                        crate::platform::System.sequence(),
-                    ) {
-                        app.clipboard(sequence.0 as i64).resume(sequence.0 as i64);
-                    }
-                } else {
-                    panels::send(1, effect, "", "");
-                }
+                panels::send(1, effect, "", "");
             }
             return;
         }
@@ -66,8 +56,6 @@ pub(crate) fn choose_applications(
     cx: &mut AsyncApp,
     choose: impl FnOnce() -> Option<Vec<Option<String>>>,
 ) {
-    use crate::platform::input::ClipboardSource;
-    use andthen_application::workspace::DesktopWorkspace;
     let tab = if list == "history" {
         "tab.privacy"
     } else {
@@ -83,11 +71,20 @@ pub(crate) fn choose_applications(
     {
         return;
     }
-    if profile.add_applications(list, picked, crate::english())
-        && let (Some(app), Ok(sequence)) = (
-            DesktopWorkspace::application(),
-            crate::platform::System.sequence(),
-        )
+    if profile.add_applications(list, picked, crate::english()) {
+        resume_history(&profile);
+    }
+}
+
+fn resume_history(profile: &std::rc::Rc<andthen_application::preferences::Profile>) {
+    use crate::platform::input::ClipboardSource;
+    use andthen_application::workspace::DesktopWorkspace;
+    if let Ok(sequence) = crate::platform::System.sequence()
+        && let Some(app) = DesktopWorkspace::application()
+        && app
+            .preferences
+            .get()
+            .is_some_and(|current| std::rc::Rc::ptr_eq(current, profile))
     {
         app.clipboard(sequence.0 as i64).resume(sequence.0 as i64);
     }

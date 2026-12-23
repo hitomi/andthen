@@ -151,7 +151,12 @@ impl Filters {
         }
         let section = self.session.section().to_owned();
         if let Some(update) = self.session.edit(ticket, op, value) {
-            crate::platform::apply_filter(&section, update);
+            super::routes::schedule(andthen_application::library::Work::Filter {
+                section,
+                scope: update.scope.into(),
+                revision: update.revision,
+                values: update.values.clone(),
+            });
         }
         // A rejected end date also needs to snap the date picker back.
         if !matches!(op, "filters.source" | "filters.tag") {

@@ -111,18 +111,12 @@ fn selecting_ocr_rechecks_its_source_and_sends_no_image_even_on_retry() {
     let address = format!("http://{}/v1", listener.local_addr().unwrap());
     let mut f = Fixture::configured("http://127.0.0.1:1/v1", Some(&address), &[template()]);
     let value = "OCR: {{image}}";
-    let (source, digest, seal) = image_source(&f.io.store, Some(value));
+    let (source, _, _) = image_source(&f.io.store, Some(value));
     let mut req = request();
     req.model = Some(Uuid::from_u128(5));
-    req.source = source.clone();
+    req.images = vec![selected_image(&source)];
+    req.source = source;
     req.arguments.insert("mode".into(), "ocr".into());
-    req.images = vec![Material {
-        inline: false,
-        link: source,
-        id: Some(digest),
-        attachment: Some(Attachment::Stored(Some(seal))),
-        ..attached()
-    }];
     let mut stale = request();
     stale.arguments.clone_from(&req.arguments);
     stale.images.clone_from(&req.images);

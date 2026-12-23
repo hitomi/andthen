@@ -102,19 +102,12 @@ impl Criteria {
         let query = self.query();
         Read {
             query,
-            anchors: vec![],
+            anchor: None,
             target: None,
             needle: self.filter.query.trim().to_owned(),
             retained: self.filter.retained,
             status: self.filter.status.clone().unwrap_or_default(),
             limit: 0,
-            filtered: self.event_filter()
-                || query.tag
-                || query.status
-                || query.online != 0
-                || query.favorites_only
-                || query.images_only
-                || self.filter.kind.is_some(),
             newer: mode == Mode::Newer,
             preview: mode == Mode::Preview,
             backwards,
@@ -128,7 +121,7 @@ impl Criteria {
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         localize: LocalizeDate,
     ) -> Adapter {
-        Adapter::Live {
+        Adapter {
             store,
             cancelled,
             source: self.source.clone(),

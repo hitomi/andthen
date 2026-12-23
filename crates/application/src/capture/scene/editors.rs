@@ -4,11 +4,10 @@ use super::{EditorSession, Lease};
 use crate::{
     capture::{
         Operation,
-        delivery::{Commit, Destination},
+        delivery::{Commit, Destination, Services},
         edit::Edit,
     },
-    input::output::CopyIntent,
-    markup::{Artwork, portable::Snapshot},
+    markup::Artwork,
 };
 use image::RgbaImage;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -77,18 +76,19 @@ impl Editors {
 }
 
 impl EditorSession {
-    /// Issue the commit against this document, before dispatching any pixel
-    /// work. A retry reuses its receipt. A missing snapshot is reported to
-    /// the same commit so the failed editor remains usable.
-    pub fn prepare_delivery(
-        &self,
+    /// Freeze on the UI thread. Encoding and publication run in one task,
+    /// with the same document and destination throughout.
+    pub fn deliver(
+        self: &Rc<Self>,
         command: Destination,
-        issue: fn() -> CopyIntent,
         display: fn(&Lease, Operation),
-    ) -> Option<(Commit, Option<Snapshot>)> {
-        self.active()?;
-        let scene = self.scene.upgrade()?;
-        let revision = scene.read().revision() as i64;
+        title: String,
+        english: bool,
+        ports: Services,
+    ) -> bool {
+        let Some(scene) = self.scene.upgrade().filter(|_| self.active().is_some()) else {
+            return false;
+        };
         let weak = self.scene.clone();
         let present = Box::new(move |op| {
             if let Some(scene) = weak.upgrade()
@@ -97,14 +97,27 @@ impl EditorSession {
                 display(&scene, operation)
             }
         });
-        let commit = Commit::begin(&scene, command, revision, present, issue)?;
+        let Some(commit) = Commit::begin(&scene, command, present, ports.intent) else {
+            return false;
+        };
         display(&scene, Operation::Prepare);
         let plan = if commit.reuses_frame() {
             None
         } else {
             self.art.snapshot(false, false)
         };
-        Some((commit, plan))
+        let doc = self.clone();
+        commit.submit(english, title, ports, async move {
+            let plan = plan?;
+            let base = doc.base.clone();
+            let result = crate::workspace::jobs::runtime()?
+                .spawn_blocking(move || plan.export((*base).clone(), ports.stamp))
+                .await
+                .ok()?;
+            doc.active()?;
+            result
+        });
+        true
     }
 }
 
@@ -163,7 +176,7 @@ mod tests {
         assert!(scene.retire());
         assert!(app.has_independent());
         assert!(second.editor().unwrap().art.same(&current.art));
-        assert!(second.read().edit().unwrap().copied_text());
+        assert!(second.read().edit().unwrap().preserves_clipboard());
         second.release_editor();
         assert!(!app.has_independent());
     }

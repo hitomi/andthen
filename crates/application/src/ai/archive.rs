@@ -488,7 +488,16 @@ impl Session {
         let Ok(reference) = store.read(|db, _| answer_reference(&db, conversation, id)) else {
             return;
         };
-        let Some(content) = verified_answer(&reader, reference, &turn.answer) else {
+        // The committed turn already includes the exact answer. Only a
+        // restored archive needs to load and compare the stored text.
+        use crate::content::{Origin, Retention, Revision};
+        let answer = Revision::text(
+            reference,
+            Origin::Operation,
+            Retention::Library,
+            turn.answer.as_str(),
+        );
+        let Ok(content) = reader.content.certified(answer.select()) else {
             return;
         };
         if let Some(row) = self

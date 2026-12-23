@@ -10,7 +10,7 @@ use andthen_core::input::{
     clipboard::{self as board, Effect, Observation, Observer, andthen_board_attribution},
     poll,
 };
-pub use passive::{Board, Frontmost, Header};
+pub use passive::{Board, Frontmost, Header, Hint};
 use std::cell::{Cell, RefCell};
 
 pub struct Monitor {
@@ -19,7 +19,7 @@ pub struct Monitor {
     pub(super) state: Cell<Observer>,
     owner: RefCell<Option<Vec<u8>>>,
     source: RefCell<Option<passive::Source>>,
-    pub(super) protection: RefCell<Option<super::output::Proof>>,
+    pub(super) receipt: RefCell<Option<(i64, Vec<super::output::Position>)>>,
     pub(super) writing: Cell<bool>,
     copy: RefCell<Option<CopyJob>>,
     polling: Cell<bool>,
@@ -94,7 +94,7 @@ impl Monitor {
             state: Cell::new(Observer::new(count)),
             owner: RefCell::default(),
             source: RefCell::default(),
-            protection: RefCell::new(Some(super::output::Proof::initial(count))),
+            receipt: RefCell::default(),
             writing: Cell::default(),
             copy: RefCell::default(),
             polling: Cell::default(),
@@ -126,7 +126,7 @@ impl Monitor {
         let transition = board::andthen_board_transition(self.state.get(), op, count, flag);
         let state = transition.state;
         if op == board::WRITE || state.observed() != self.state.get().observed() {
-            self.protection.take();
+            self.receipt.take();
         }
         self.state.set(state);
         if op == board::WRITE

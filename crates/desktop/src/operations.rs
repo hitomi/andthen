@@ -219,11 +219,22 @@ impl Panel {
                         ) {
                             Some(Launch::Action(choice, args)) => (*choice, args),
                             Some(Launch::Conversation(mounted)) => {
-                                panel.page = Page::Reading;
+                                let previous = std::mem::replace(&mut panel.page, Page::Reading);
                                 panel.job = Some(cx.spawn(async move |weak, cx| {
                                     let accepted = mounted.recv().await.is_ok();
                                     let _ = weak.update(cx, |panel, cx| {
-                                        if !accepted || !panel.source_current() {
+                                        if !accepted {
+                                            panel.page = previous;
+                                            return panel.show_issue(
+                                                label(
+                                                    "未能打开操作窗口，请重试。",
+                                                    "Could not open the action window. Try again.",
+                                                )
+                                                .into(),
+                                                cx,
+                                            );
+                                        }
+                                        if !panel.source_current() {
                                             return panel.failed(Error::Stale, cx);
                                         }
                                         if let Some(done) = panel.transferred.clone() {
@@ -235,7 +246,14 @@ impl Panel {
                                 }));
                                 return;
                             }
-                            None => return panel.failed(Error::Stale, cx),
+                            None => return panel.show_issue(
+                                label(
+                                    "该操作已不可用，请重新选择操作。",
+                                    "This action is no longer available. Choose an action again.",
+                                )
+                                .into(),
+                                cx,
+                            ),
                         };
                         if !choice.can_configure() {
                             panel.failed(Error::Rejected(choice.offer.status.clone()), cx)
@@ -282,7 +300,11 @@ impl Panel {
         {
             self.page = Page::Reread(receipt.clone());
         }
-        self.issue = Some(error_message(error));
+        self.show_issue(error_message(error), cx);
+    }
+
+    fn show_issue(&mut self, message: String, cx: &mut Context<Self>) {
+        self.issue = Some(message);
         cx.notify();
     }
 

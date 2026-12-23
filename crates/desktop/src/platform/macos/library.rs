@@ -13,7 +13,7 @@ pub(super) use codes::{connect, vision_support};
 mod media;
 pub(crate) use codes::{probe_image, read_canvas, read_codes};
 pub(crate) use media::{
-    choose_capture, choose_watermark, read as read_image, recognize_image, seal_image, thumbnail,
+    choose_capture, choose_watermark, read as read_image, recognize_image, thumbnail,
 };
 pub(crate) mod player;
 pub(crate) use player::verify_pin_movie;
@@ -75,7 +75,7 @@ pub(super) fn reopen(cx: &mut gpui::AsyncApp) {
     routes::reopen::<media::Mac>(cx)
 }
 pub(super) fn opened() {
-    routes::observe::<media::Mac>();
+    routes::observe();
     watch::start();
     // Opening an action editor or storage has no page request to wake it.
     // Post once the GPUI handle exists, for both first open and reopen.
@@ -116,12 +116,12 @@ fn publish(cx: &mut gpui::AsyncApp, failed: bool) {
     )
 }
 
-pub(super) fn deliver(
+pub(super) async fn deliver(
     session: &crate::library::runtime::Connection,
     work: routes::Envelope,
     cx: &mut gpui::AsyncApp,
 ) {
-    routes::deliver(session, &media::Mac, work, cx);
+    routes::deliver(session, &media::Mac, work, cx).await;
 }
 
 pub(super) fn may_close(cx: &mut gpui::AsyncApp) -> bool {

@@ -367,7 +367,7 @@ impl Book {
         }
     }
 
-    pub(super) fn revision(&self) -> isize {
+    pub(crate) fn revision(&self) -> isize {
         self.revision.get()
     }
 

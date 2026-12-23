@@ -479,7 +479,7 @@ impl Finished {
         let next = task
             .active
             .run(signal, Evidence::default(), detail, "", 0, task.en);
-        if self.result != Status::Committed || next.job != Job::Deliver {
+        if self.result != Status::Committed || !matches!(next.job, Job::Deliver(_)) {
             return false;
         }
         if let Some(app) = DesktopWorkspace::application()

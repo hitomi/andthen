@@ -2,8 +2,8 @@
 //! generation of the desktop. Accepted pixels belong to the Rust workspace.
 pub mod bitmap;
 pub mod window;
-use super::{Effect, Lease, Phase, Request, Session, aim, event};
-use crate::capture::{edit::CONFIRM, region::Region};
+use super::{Lease, Phase, Session, aim, keyboard};
+use crate::capture::{delivery::Destination, region::Region};
 use andthen_core::{Point, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,31 +70,25 @@ impl Freeze {
         option: bool,
         windows: Vec<u32>,
     ) -> Option<Self> {
-        let request = Request {
-            event: if mode == Mode::Previous {
-                event::LAST
-            } else {
-                event::START
-            },
-            option,
-            ..Default::default()
-        };
-        let started = {
+        let (ticket, include_pins) = {
             let mut live = scene.change();
-            let started = live.drive(request);
-            if started.effect != Effect::Freeze {
+            if !live.ready() || live.active.is_some() {
                 return None;
             }
-            // Attribution belongs only to this accepted desktop, even when
-            // another shortcut was dispatched before the native frame arrives.
+            // Attribution and pin visibility belong to this acquisition.
             live.origin = origin;
-            started
+            live.aim.begin(option);
+            live.surface.pins = keyboard::include_pins();
+            live.active = Some(Session::desktop());
+            live.review = None;
+            live.next(Phase::Freezing);
+            (live.ticket, live.pins())
         };
         Some(Self {
             scene,
             mode,
-            ticket: started.ticket,
-            include_pins: started.pins,
+            ticket,
+            include_pins,
             windows: normalize(windows),
         })
     }
@@ -111,19 +105,21 @@ impl Freeze {
     /// A newer acquisition can have the same screens and workspace.
     pub fn pending(&self) -> bool {
         let live = self.scene.read();
-        live.ticket == self.ticket && matches!(live.phase, Phase::Freezing { .. })
+        live.ticket == self.ticket && live.phase == Phase::Freezing
+    }
+    fn settle(&self) -> bool {
+        if !self.pending() {
+            return false;
+        }
+        self.scene.change().phase = Phase::Ready;
+        true
     }
     fn fail(self, camera: &impl Camera, problem: Failure) -> Result<(), Failure> {
-        if self.scene.change().control(Request {
-            event: event::FAILED,
-            ticket: self.ticket,
-            ..Default::default()
-        }) == Effect::Recover
-        {
-            camera.cancel();
-            return Err(problem);
+        if !self.settle() {
+            return Ok(());
         }
-        Ok(())
+        camera.cancel();
+        Err(problem)
     }
     /// The device may call back while installing or accepting pixels. Never
     /// hold a scene borrow across a callback or continue on a replaced canvas.
@@ -151,12 +147,7 @@ impl Freeze {
         }) {
             return self.fail(camera, Failure::InvalidDisplay);
         }
-        let reply = self.scene.change().control(Request {
-            event: event::FROZEN,
-            ticket: self.ticket,
-            ..Default::default()
-        });
-        if !matches!(reply, Effect::Install | Effect::Repeat) {
+        if !self.settle() {
             return Ok(());
         }
         self.scene.change().aim(aim::Navigation {
@@ -167,7 +158,7 @@ impl Freeze {
         });
         // A missing previous area needs a mounted desktop for its notice.
         // A successful global repeat must never flash the desktop first.
-        let notice = if reply == Effect::Repeat {
+        let notice = if self.previous() {
             match restore(&self.scene, camera, previous, true) {
                 Ok(true) => return Ok(()),
                 Err(notice) => Some(notice),
@@ -178,9 +169,7 @@ impl Freeze {
         };
         let current = {
             let live = self.scene.read();
-            matches!(live.active, Some(Session::Desktop))
-                && live.phase == Phase::Ready
-                && !live.suspended
+            matches!(live.active, Some(Session::Desktop)) && live.ready()
         };
         if current {
             camera.present();
@@ -212,12 +201,9 @@ fn restore(
     let region = {
         let live = scene.read();
         if !matches!(live.active, Some(Session::Desktop))
-            || live.phase != Phase::Ready
-            || live.suspended
+            || !live.can_edit()
             || live.historical()
             || live.selection.width > 0.
-            || live.gesture_active()
-            || live.picking()
             || live.live()
         {
             return Ok(false);
@@ -398,8 +384,7 @@ impl Crop {
         {
             let live = scene.read();
             if live.ticket != self.ticket
-                || live.phase != Phase::Ready
-                || live.suspended
+                || !live.ready()
                 || !matches!(live.active, Some(Session::Desktop))
                 || live.selection != self.frame
             {
@@ -410,7 +395,7 @@ impl Crop {
             self.intent,
             Intent::Previous { repeat: true } | Intent::Display
         ) {
-            if !scene.submit(CONFIRM) {
+            if !scene.submit(Destination::Confirm) {
                 camera.present()
             }
         } else {
@@ -422,9 +407,7 @@ impl Crop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::{
-        delivery::Destination, edit::ReadIntent, region::Display, scene::EditorPort,
-    };
+    use crate::capture::{edit::ReadIntent, region::Display, scene::EditorPort};
     use std::{cell::Cell, rc::Rc};
 
     const MONITOR: Display = Display {
@@ -445,9 +428,22 @@ mod tests {
         applied: Cell<u8>,
         defer: Cell<bool>,
         pending: Cell<Option<Crop>>,
+        replace_on_install: Cell<bool>,
     }
     impl Camera for Device {
         fn install(&self, _: Frame) -> bool {
+            if self.replace_on_install.take() {
+                self.cancel();
+                Freeze::begin(
+                    self.scene.clone(),
+                    Mode::Previous,
+                    Some("new".into()),
+                    false,
+                    vec![],
+                )
+                .unwrap();
+                return !self.fail.get();
+            }
             self.scene.change().install_displays(
                 [(MONITOR, Point::new(1600., 2400.), None)],
                 false,
@@ -479,10 +475,7 @@ mod tests {
             self.shows.set(self.shows.get() + 1);
         }
         fn cancel(&self) {
-            self.scene.change().control(Request {
-                event: event::CLOSE,
-                ..Default::default()
-            });
+            assert!(self.scene.retire());
         }
         fn notice(&self, scene: &Lease, notice: Notice) {
             assert!(scene.same(&self.scene));
@@ -495,7 +488,7 @@ mod tests {
             false
         }
         fn deliver(self: Rc<Self>, command: Destination) -> bool {
-            assert!(matches!(command, Destination::Command(CONFIRM)));
+            assert!(matches!(command, Destination::Confirm));
             assert_eq!(self.scene.read().phase, Phase::Delivering);
             self.copies.set(self.copies.get() + 1);
             true
@@ -641,6 +634,28 @@ mod tests {
         assert!(!stale.pending());
         assert!(next.pending());
         assert!(scene.retire());
+    }
+
+    #[test]
+    fn a_late_freeze_cannot_replace_a_newer_request() {
+        for fail in [false, true] {
+            let camera = Device::default();
+            let scene = &camera.scene;
+            let begin = || Freeze::begin(scene.clone(), Mode::Select, None, false, vec![]);
+            let prior = begin().unwrap();
+            assert!(begin().is_none());
+            let ticket = prior.ticket();
+            camera.replace_on_install.set(true);
+            camera.fail.set(fail);
+            prior
+                .receive(&camera, Some(vec![]), Point::default(), false, None)
+                .unwrap();
+            assert_ne!(scene.read().ticket, ticket);
+            assert_eq!(scene.read().phase, Phase::Freezing);
+            assert_eq!(scene.read().origin.as_deref(), Some("new"));
+            assert_eq!(camera.shows.get(), 0);
+            assert!(scene.retire());
+        }
     }
 
     #[test]

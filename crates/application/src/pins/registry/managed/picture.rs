@@ -20,13 +20,6 @@ impl Picture {
         (w > 0 && h > 0 && w <= 16384 && h <= 16384 && u64::from(w) * u64::from(h) <= 134217728)
             .then_some(Point::new(w.into(), h.into()))
     }
-    fn composite(base: &Arc<[u8]>, value: &[u8]) -> Arc<[u8]> {
-        if value == base.as_ref() {
-            base.clone()
-        } else {
-            value.into()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -88,50 +81,29 @@ fn launch(
     )
 }
 
-/// Only prepare this on the worker if the user requested a pin. The main
-/// thread publishes the pin after the very same layers have been committed.
-#[derive(Clone)]
-pub(crate) struct PreparedPin(Picture, Uuid);
-impl PreparedPin {
-    pub(crate) fn composite(&self) -> &Arc<[u8]> {
-        &self.0.composite
-    }
-    pub(crate) fn original(&self) -> &[u8] {
-        &self.0.base
-    }
-    pub(crate) fn markup(&self) -> Option<&Arc<[u8]>> {
-        self.0.markup.as_ref()
-    }
-    pub(crate) fn from_capture(
-        data: &crate::capture::delivery::Rendered<'_>,
-        source: Uuid,
-        capture: Option<Rect>,
-    ) -> Option<Self> {
-        if data.base.is_empty() || data.composite.is_empty() {
-            return None;
-        }
-        let base: Arc<[u8]> = data.base.into();
-        let picture = Picture {
-            document: Key {
-                bytes: source.into_bytes(),
-            },
-            composite: Picture::composite(&base, data.composite),
-            base,
-            markup: data.markup.map(Arc::from),
-            capture,
-        };
-        Some(Self(picture, source))
-    }
-    pub(crate) fn present(self, receipt: impl FnOnce(bool) + 'static) -> bool {
-        launch(
-            self.0,
-            Some(self.1),
-            false,
-            false,
-            None,
-            Some(Box::new(receipt)),
-        )
-    }
+pub(crate) fn present_capture(
+    photo: &crate::markup::portable::Picture,
+    source: Uuid,
+    capture: Option<Rect>,
+    receipt: impl FnOnce(bool) + 'static,
+) -> bool {
+    let picture = Picture {
+        document: Key {
+            bytes: source.into_bytes(),
+        },
+        base: photo.original.clone().unwrap_or_else(|| photo.png.clone()),
+        composite: photo.png.clone(),
+        markup: photo.markup.clone(),
+        capture,
+    };
+    open_content(
+        Content::Image(picture, false),
+        Some(source),
+        None,
+        false,
+        Point::new(photo.width.into(), photo.height.into()),
+        Box::new(receipt),
+    )
 }
 
 pub fn colors(owner: &str) -> Option<crate::pins::colors::Inspector> {
@@ -156,14 +128,13 @@ pub fn store_colors(owner: &str, model: &crate::pins::colors::Inspector) {
 pub struct ImageSession {
     app: std::rc::Weak<Application>,
     key: Key,
-    initial: ImageSource,
+    initial: Picture,
 }
 
 impl ImageSession {
     pub fn begin(owner: &str) -> Option<Rc<Self>> {
         let app = DesktopWorkspace::application()?;
         let key = Key::parse(owner)?;
-        let initial = original(owner)?;
         let mut registry = app.pins.borrow_mut();
         let pin = registry.managed.rows.get_mut(&key)?;
         if pin.turning.is_some() || pin.picture_editor.upgrade().is_some() {
@@ -172,46 +143,80 @@ impl ImageSession {
         let editor = Rc::new(Self {
             app: Rc::downgrade(&app),
             key,
-            initial,
+            initial: pin.picture.clone()?,
         });
         pin.picture_editor = Rc::downgrade(&editor);
         Some(editor)
     }
 
-    pub fn source(&self) -> &ImageSource {
-        &self.initial
-    }
-
     pub fn original(&self) -> Arc<[u8]> {
-        self.initial.0.base.clone()
+        self.initial.base.clone()
     }
 
     pub fn markup(&self) -> Option<Arc<[u8]>> {
-        self.initial.markup()
+        self.initial.markup.clone()
     }
 
-    pub fn commit(&self, composite: &[u8], markup: Option<&[u8]>) -> bool {
-        self.commit_shared(
-            Picture::composite(&self.initial.0.base, composite),
-            markup.map(Arc::from),
-        )
-    }
-
-    /// Worker-produced PNGs and layer archives cross to the foreground by
-    /// reference. A reset still reuses the original backing storage.
-    pub fn commit_shared(&self, composite: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> bool {
-        let mut pic = self.initial.0.clone();
-        if composite.as_ref() != pic.base.as_ref() {
-            pic.composite = composite;
+    /// Display immediately. The same recovery timer as layout changes
+    /// coalesces successive previews, including a pending crop or undo.
+    pub fn preview(&self, composite: Arc<[u8]>, markup: Option<Arc<[u8]>>) -> bool {
+        let mut pic = self.initial.clone();
+        pic.composite = if composite.as_ref() == pic.base.as_ref() {
+            pic.base.clone()
         } else {
-            pic.composite = pic.base.clone();
-        }
+            composite
+        };
         pic.markup = markup;
-        self.replace(pic, false)
+        let Some(size) = pic.size() else {
+            return false;
+        };
+        let Some(app) = self.app.upgrade() else {
+            return false;
+        };
+        let mut registry = app.pins.borrow_mut();
+        let Some(pin) = self.target(&mut registry) else {
+            return false;
+        };
+        pin.image = Some(size);
+        pin.picture = Some(pic);
+        pin.picture_dirty = true;
+        changed(&mut registry, self.key);
+        true
     }
 
-    pub fn revert(&self) -> bool {
-        self.replace(self.initial.0.clone(), true)
+    /// Confirmation flushes the latest preview. Cancellation also restores
+    /// the original layers when an intermediate preview was checkpointed.
+    pub fn finish(&self, commit: bool) -> bool {
+        let Some(app) = self.app.upgrade() else {
+            return false;
+        };
+        let mut registry = app.pins.borrow_mut();
+        let Some(pin) = self.target(&mut registry) else {
+            return false;
+        };
+        if !commit
+            && pin.picture.as_ref().is_some_and(|current| {
+                !Arc::ptr_eq(&current.composite, &self.initial.composite)
+                    || current.markup != self.initial.markup
+            })
+        {
+            pin.image = self.initial.size();
+            pin.picture = Some(self.initial.clone());
+            pin.picture_dirty = true;
+        }
+        pin.picture_editor = Default::default();
+        if pin.picture_dirty {
+            save(&mut registry, self.key);
+        }
+        true
+    }
+
+    fn target<'a>(&self, registry: &'a mut Registry) -> Option<&'a mut Instance> {
+        registry
+            .managed
+            .rows
+            .get_mut(&self.key)
+            .filter(|pin| std::ptr::eq(self, pin.picture_editor.as_ptr()))
     }
 
     pub fn active(&self) -> bool {
@@ -223,29 +228,6 @@ impl ImageSession {
                 .get(&self.key)
                 .is_some_and(|pin| std::ptr::eq(self, pin.picture_editor.as_ptr()))
         })
-    }
-
-    fn replace(&self, pic: Picture, release: bool) -> bool {
-        // Application teardown may already have removed its global binding.
-        let Some(app) = self.app.upgrade() else {
-            return false;
-        };
-        let mut registry = app.pins.borrow_mut();
-        let Some(pin) = registry.managed.rows.get_mut(&self.key) else {
-            return false;
-        };
-        if !std::ptr::eq(self, pin.picture_editor.as_ptr()) {
-            return false;
-        }
-        let Some(size) = pic.size() else { return false };
-        if release {
-            pin.picture_editor = Default::default();
-        }
-        pin.image = Some(size);
-        pin.picture = Some(pic);
-        pin.picture_dirty = true;
-        apply(&mut registry, self.key, Command::Document);
-        true
     }
 }
 
@@ -375,7 +357,7 @@ pub fn thumbnail(owner: &str, data: &[u8]) {
     let (Some(app), Some(key)) = (DesktopWorkspace::application(), Key::parse(owner)) else {
         return;
     };
-    if let Some(row) = app.pins.borrow_mut().views.get_mut(&key) {
+    if let Some(row) = app.pins.borrow_mut().managed.rows.get_mut(&key) {
         row.thumbnail = (!data.is_empty()).then(|| Arc::from(data))
     }
 }

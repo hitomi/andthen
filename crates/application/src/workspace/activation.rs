@@ -1,8 +1,34 @@
 //! Menu clicks and registered shortcuts share one workspace admission gate.
 //! Only the held cycle shortcut carries a physical key into input delivery.
 use super::{ActivationPort, Application, Command, Prepare};
-use crate::{follow_up::Failure, input::bubbles, preferences::tools::Shortcut};
+use crate::{input::bubbles, preferences::tools::Shortcut};
 use std::cell::RefCell;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActivationError {
+    ActionChanged,
+    Text,
+    Platform,
+    Task(super::tasks::Error),
+}
+
+impl ActivationError {
+    pub fn message(self, english: bool) -> String {
+        let (zh, en) = match self {
+            Self::Task(error) => return error.message(english),
+            Self::ActionChanged => (
+                "后续操作已更改，请重新选择。",
+                "The action changed. Select it again.",
+            ),
+            Self::Text => ("请先选择文字。", "Select some text first."),
+            Self::Platform => (
+                "无法完成此操作，请重试。",
+                "Couldn’t complete the action. Try again.",
+            ),
+        };
+        if english { en } else { zh }.into()
+    }
+}
 
 struct Action<'a, P> {
     app: &'a Application,
@@ -10,7 +36,7 @@ struct Action<'a, P> {
     key: &'a str,
     binding: Option<Shortcut>,
     english: bool,
-    failure: RefCell<Option<Failure>>,
+    failure: RefCell<Option<ActivationError>>,
 }
 
 impl<P: ActivationPort> Action<'_, P> {
@@ -63,7 +89,7 @@ impl<P: ActivationPort> ActivationPort for Action<'_, P> {
             _ => self.port.execute(command),
         };
         if !result {
-            self.failure.replace(Some(Failure::Platform));
+            self.failure.replace(Some(ActivationError::Platform));
         }
         result
     }
@@ -76,7 +102,7 @@ impl Application {
         key: &str,
         binding: Option<Shortcut>,
         english: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), ActivationError> {
         let action = Action {
             app: self,
             port,
@@ -96,9 +122,8 @@ impl Application {
         key: &str,
         english: bool,
         observe: impl FnOnce() -> Option<(String, String, String, andthen_core::Rect)>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), ActivationError> {
         use crate::{editor::menu::Selection, editor::pad};
-        let generation = self.follow_up.begin();
         let editor = self.editor();
         // Freeze the selected revision before asking AX for anything. The
         // dispatcher checks it again after the potentially reentrant probe.
@@ -109,7 +134,7 @@ impl Application {
                     .into_iter()
                     .find(|item| item.enabled && item.key() == key)
             })
-            .ok_or(Failure::Stale)?;
+            .ok_or(ActivationError::ActionChanged)?;
         let operation = if entry.script {
             crate::operations::OperationId::Script(entry.id)
         } else {
@@ -118,22 +143,18 @@ impl Application {
         let observed = self
             .tasks
             .observe_for(operation)
-            .map_err(|_| Failure::Stale)?;
-        let verify = || {
-            self.follow_up.check(generation)?;
-            (self.tasks.lookup(operation) == Some(observed.revision))
-                .then_some(())
-                .ok_or(Failure::Stale)
-        };
+            .map_err(ActivationError::Task)?;
         let selection = Selection {
             id: entry.id,
             revision: entry.revision,
             overrides: None,
         };
-        let (text, app, url, anchor) = observe().ok_or(Failure::Stale)?;
-        verify()?;
+        let (text, app, url, anchor) = observe().ok_or(ActivationError::Text)?;
+        if self.tasks.lookup(operation) != Some(observed.revision) {
+            return Err(ActivationError::ActionChanged);
+        }
         if entry.script && text.is_empty() {
-            return Err(Failure::Text);
+            return Err(ActivationError::Text);
         }
         let input = self
             .tasks
@@ -143,40 +164,35 @@ impl Application {
                 (!app.is_empty()).then_some(app),
                 (!url.is_empty()).then_some(url),
             )
-            .map_err(|_| Failure::Stale)?;
-        verify()?;
-        selection
-            .resolve(self, entry.script, &input)
-            .map_err(|_| Failure::Stale)?;
-        let arguments = selection.overrides;
-        let opened = if entry.script {
-            pad::open(
+            .map_err(ActivationError::Task)?;
+        if entry.script {
+            return pad::open(
                 pad::Request {
                     intent: Some(observed.id),
-                    script: Some(selection.id),
-                    revision: Some(selection.revision),
+                    script: Some(selection),
                     anchor: (anchor.width > 0. && anchor.height > 0.).then_some([
                         anchor.x,
                         anchor.y,
                         anchor.width,
                         anchor.height,
                     ]),
-                    arguments,
                     ..Default::default()
                 },
                 input,
             )
-        } else {
-            self.open_shortcut(
-                input,
-                if english { "Shortcut" } else { "快捷键" },
-                selection.id,
-                arguments,
-                observed.id,
-                observed.revision,
-            )
-        };
-        opened.then_some(()).ok_or(Failure::Platform)
+            .map_err(ActivationError::Task);
+        }
+        let label = if english { "Shortcut" } else { "快捷键" };
+        self.open_shortcut(
+            input,
+            crate::ai::session::Origin::Native(label.into()),
+            selection,
+            observed.id,
+            || true,
+        )
+        .map_err(ActivationError::Task)?
+        .then_some(())
+        .ok_or(ActivationError::Platform)
     }
 }
 
@@ -210,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_freezes_before_observation_and_rejects_superseded_or_replaced_definition() {
+    fn shortcut_freezes_before_observation_and_rejects_replaced_definition() {
         let root = std::env::temp_dir().join(format!("andthen-shortcut-{}", uuid::Uuid::new_v4()));
         let app = Application::new(andthen_storage::live::Live::open(&root, false, 4096).unwrap());
         let editor = app.editor();
@@ -235,18 +251,15 @@ mod tests {
             app.run_bound("script.unknown", false, || panic!(
                 "disabled key sampled the device"
             )),
-            Err(Failure::Stale)
+            Err(ActivationError::ActionChanged)
+        );
+        assert_eq!(
+            app.run_bound(&key, false, || None),
+            Err(ActivationError::Text)
         );
         assert_eq!(
             app.run_bound(&key, false, || {
                 assert!(app.tasks.blocks_close());
-                app.follow_up.begin();
-                selection()
-            }),
-            Err(Failure::Superseded)
-        );
-        assert_eq!(
-            app.run_bound(&key, false, || {
                 for (op, value) in [
                     ("action.select", ""),
                     ("action.body", "return 'changed'"),
@@ -271,12 +284,24 @@ mod tests {
                 assert_ne!(entry.revision, next.revision);
                 selection()
             }),
-            Err(Failure::Stale)
+            Err(ActivationError::ActionChanged)
         );
         assert!(app.tasks.pending().is_empty());
         assert!(!app.tasks.blocks_close());
         drop((app, editor));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nested_shortcut_cannot_dismiss_the_first_input_or_start_another_read() {
+        let app = Application::default();
+        let port = Port::default();
+        let active = super::super::Gate::enter(&app.workspace.dispatching).unwrap();
+        app.activate(&port, "专用复制", None, false).unwrap();
+        assert!(port.commands.borrow().is_empty() && port.actions.borrow().is_empty());
+        drop(active);
+        app.activate(&port, "专用复制", None, false).unwrap();
+        assert!(!port.commands.borrow().is_empty() || !port.actions.borrow().is_empty());
     }
 
     #[test]
@@ -316,7 +341,7 @@ mod tests {
         );
         assert!(matches!(
             app.activate(&port, "截图", None, false),
-            Err(Failure::Platform)
+            Err(ActivationError::Platform)
         ));
         assert_eq!(port.actions.take(), [("closeInput".to_owned(), None)]);
         assert_eq!(port.commands.take().last(), Some(&Command::Capture));

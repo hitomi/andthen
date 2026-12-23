@@ -59,6 +59,48 @@ fn note(tasks: &Tasks) -> Run {
 }
 
 #[test]
+fn fresh_note_is_a_writable_input_even_when_readback_is_unavailable() {
+    let root = Sandbox::new();
+    let app = root.open(false);
+    let tasks = &app.tasks;
+    tasks.content.fail_readback.store(true, Ordering::Release);
+    let State::Complete(saved) = tasks.finish(note(tasks).execute_builtin()).unwrap() else {
+        panic!()
+    };
+    let item = saved.single().unwrap();
+    assert_eq!(item.text(), Some("draft"));
+    assert!(item.writable_note());
+    let input = saved.select(&[0]).unwrap();
+    assert!(
+        tasks
+            .action(OperationId::Native("removeEmptyLines"), &input)
+            .is_some()
+    );
+    let from_disk = tasks
+        .reader()
+        .unwrap()
+        .select(item.reference(), None, None)
+        .unwrap();
+    // A new load has its own instance. It must expose the same content
+    // revision and support the same next operation as the commit receipt.
+    let stored = from_disk.single().unwrap();
+    assert_eq!(item.reference(), stored.reference());
+    assert_eq!(item.origin(), stored.origin());
+    assert_eq!(item.text(), stored.text());
+    assert_eq!(item.representation(), stored.representation());
+    assert!(stored.writable_note());
+    for source in [input, from_disk] {
+        let run = submit(tasks, source, OperationId::Native("removeEmptyLines"))
+            .test_job()
+            .unwrap();
+        let State::Complete(output) = tasks.finish(run.execute_builtin()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(output.single().unwrap().text(), Some("draft"));
+    }
+}
+
+#[test]
 fn late_observer_recovers_the_committed_batch_without_reexecuting() {
     let root = Sandbox::new();
     let app = root.open(false);
@@ -67,8 +109,16 @@ fn late_observer_recovers_the_committed_batch_without_reexecuting() {
     let run = note(tasks);
     let id = run.id();
     let observer = tasks.subscribe(id).unwrap();
-    tasks.content.fail_readback.store(true, Ordering::Release);
+    tasks
+        .content
+        .fail_certification
+        .store(true, Ordering::Release);
     tasks.finish(run.execute_builtin()).unwrap();
+    tasks
+        .content
+        .fail_certification
+        .store(false, Ordering::Release);
+    tasks.content.fail_readback.store(true, Ordering::Release);
     let snapshot = observer.snapshot().unwrap();
     assert_eq!(snapshot.persistence, Persistence::Stored);
     let ready = snapshot.ready.unwrap();
@@ -99,21 +149,10 @@ fn late_observer_recovers_the_committed_batch_without_reexecuting() {
     jobs::shutdown();
 }
 fn stored(tasks: &Tasks, text: &str) -> Selection {
-    let policy = access::Policy {
-        same_library: true,
-        authorized: true,
-        current: true,
-        ..Default::default()
-    };
     tasks
         .reader()
         .unwrap()
-        .import_utf8(
-            access::Intent::Confirm,
-            policy,
-            || Ok(text.as_bytes().to_vec()),
-            || policy,
-        )
+        .import_utf8(access::Intent::Confirm, || Ok(text.as_bytes().to_vec()))
         .unwrap()
 }
 fn copy(tasks: &Tasks, input: Selection) -> Transfer {
@@ -136,7 +175,45 @@ fn settle_async(tasks: &Tasks) {
 }
 
 #[test]
-fn subscriptions_survive_rejected_handoffs_and_only_the_last_script_view_can_cancel() {
+fn closing_one_view_keeps_the_temporary_result_available_to_other_views() {
+    let root = Sandbox::new();
+    let app = root.open(false);
+    let tasks = &app.tasks;
+    let run = submit(
+        tasks,
+        tasks.temporary("two\n\n", Origin::Selection),
+        OperationId::Native("removeEmptyLines"),
+    )
+    .test_job()
+    .unwrap();
+    let id = run.id();
+    let first = tasks.subscribe(id).unwrap();
+    let remaining = tasks.subscribe(id).unwrap();
+    drop(first);
+    let state = remaining.snapshot().unwrap().state;
+    assert!(matches!(state, State::Running));
+
+    // Lose the direct completion, as when the initiating view has closed.
+    drop(run.execute_builtin());
+    let rt = jobs::runtime().unwrap();
+    let updated = rt.block_on(remaining.changed()).unwrap();
+    assert_eq!(updated.persistence, Persistence::Temporary);
+    let State::Complete(results) = updated.state else {
+        panic!("remaining view did not receive the result")
+    };
+    let item = results.single().unwrap();
+    assert_eq!(item.text(), Some("two"));
+    assert!(item.publication().is_none());
+    let late = tasks.subscribe(id).unwrap();
+    drop(remaining);
+    let output = rt.block_on(late.results()).unwrap();
+    assert_eq!(output.single().unwrap().text(), Some("two"));
+    drop(late);
+    assert!(tasks.observe(id).is_none());
+}
+
+#[test]
+fn only_closing_the_last_script_view_requests_cancellation() {
     let root = Sandbox::new();
     let app = root.open(false);
     let tasks = &app.tasks;
@@ -151,57 +228,18 @@ fn subscriptions_survive_rejected_handoffs_and_only_the_last_script_view_can_can
             true,
         )])
         .unwrap();
-    let run_script = || {
-        submit(
-            tasks,
-            tasks.temporary("one", Origin::Selection),
-            OperationId::Script(op),
-        )
-        .test_job()
-        .unwrap()
-    };
     let run = submit(
         tasks,
-        tasks.temporary("two\n\n", Origin::Selection),
-        OperationId::Native("removeEmptyLines"),
+        tasks.temporary("one", Origin::Selection),
+        OperationId::Script(op),
     )
     .test_job()
     .unwrap();
-    let id = run.id();
-    let one = tasks.subscribe(id).unwrap();
-    let two = tasks.subscribe(id).unwrap();
-    let attempt = one.handoff(21).unwrap();
-    assert!(one.handoff(22).is_err());
-    assert!(attempt.accept(22).is_err());
-    drop(one.handoff(23).unwrap());
-    assert!(matches!(one.snapshot().unwrap().state, State::Running));
-    let next = one.handoff(24).unwrap().accept(24).unwrap();
-    assert!(one.snapshot().is_err());
-    drop((one, two));
-    assert!(!run.cancel.cancelled());
-    let completion = run.execute_builtin();
-    drop(completion);
-    let updated = jobs::runtime().unwrap().block_on(next.changed()).unwrap();
-    let State::Complete(results) = updated.state else {
-        panic!()
-    };
-    assert_eq!(results.single().unwrap().text(), Some("two"));
-    let other = tasks.subscribe(id).unwrap();
-    drop(next);
-    assert!(matches!(
-        other.snapshot().unwrap().state,
-        State::Complete(_)
-    ));
-    drop(other);
-    assert!(tasks.observe(id).is_none());
-    let run = run_script();
     let source = tasks.subscribe(run.id()).unwrap();
     let other = tasks.subscribe(run.id()).unwrap();
     drop(other);
     assert!(!run.cancel.cancelled());
-    let late = source.handoff(25).unwrap();
     drop(source);
-    assert!(late.accept(25).is_err());
     assert!(run.cancel.cancelled());
     drop(run);
     assert!(!tasks.blocks_close());
@@ -275,24 +313,18 @@ fn cancellation_cannot_erase_a_commit_and_a_switch_excludes_late_work() {
     drop(receipt);
     assert!(matches!(tasks.observe(id), Some(State::Complete(_))));
     assert!(tasks.release(id));
-    let authorized = access::Policy {
-        same_library: true,
-        current: true,
-        authorized: true,
-        ..Default::default()
-    };
     let reader = tasks.reader().unwrap();
     let gate = tasks.close_vote().unwrap();
     assert!(tasks.close_vote().is_none());
     assert!(
         reader
-            .begin(Origin::Import, access::Intent::Confirm, authorized)
+            .begin(Origin::Import, access::Intent::Confirm)
             .is_err()
     );
     drop(gate);
     drop(
         reader
-            .begin(Origin::Import, access::Intent::Confirm, authorized)
+            .begin(Origin::Import, access::Intent::Confirm)
             .unwrap(),
     );
     let write = note(tasks);
@@ -394,6 +426,98 @@ fn sample_image(width: u32) -> crate::content::media::transform::Encoded {
 
 fn sample_png(width: u32) -> Arc<[u8]> {
     sample_image(width).png
+}
+
+#[test]
+fn capture_copy_rejects_the_original_and_retries_from_the_frozen_composite_offline() {
+    use crate::{
+        images::publication::Render,
+        input::{monitor::NativeSnapshot, output::Write},
+        library::new_record_id,
+    };
+    let root = Sandbox::new();
+    let live = Live::open(&root.0.join("library"), false, 1 << 28).unwrap();
+    let _desktop = DesktopWorkspace::isolated(live.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let tasks = &app.tasks;
+    let image = |shade| -> Arc<[u8]> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 32, 32);
+        encoder.set_compression(png::Compression::NoCompression);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[shade; 1024])
+            .unwrap();
+        bytes.into()
+    };
+    let (pixels, original) = (image(0), image(220));
+    assert_eq!(pixels.len(), original.len());
+    let mut render = Render::import(
+        new_record_id(),
+        "Edited".into(),
+        "32 × 32 px".into(),
+        &pixels,
+        b"thumbnail",
+    );
+    render.original = &original;
+    render.origin = Origin::Screenshot;
+    let publication = render.publish(&live).unwrap();
+    let reference = publication.selection().single().unwrap().reference();
+    let saved = tasks
+        .reader()
+        .unwrap()
+        .select(reference, None, None)
+        .unwrap();
+    let pending = tasks
+        .content
+        .pending_image(Uuid::new_v4(), pixels.clone(), Origin::Screenshot)
+        .unwrap();
+    let volume = root.0.join("library/Images-0001.sqlite");
+    fs::rename(&volume, root.0.join("offline")).unwrap();
+    let rt = jobs::runtime().unwrap();
+    for source in [pending, saved] {
+        let intent = Uuid::new_v4();
+        assert!(matches!(
+            rt.block_on(
+                tasks
+                    .capture_batch(source.clone(), intent, false)
+                    .unwrap()
+                    .prepare_capture(
+                        tasks.history_access(),
+                        original.clone(),
+                        crate::local::preview_bytes
+                    )
+            ),
+            Err(Error::Stale)
+        ));
+        let copy = rt
+            .block_on(
+                tasks
+                    .capture_batch(source, intent, true)
+                    .unwrap()
+                    .prepare_capture(
+                        tasks.history_access(),
+                        pixels.clone(),
+                        crate::local::preview_bytes,
+                    ),
+            )
+            .unwrap();
+        let (outcome, report) = copy
+            .send(|_, write| {
+                let [NativeSnapshot::Image { data, .. }] = write.items else {
+                    panic!("expected a single rendered image")
+                };
+                assert_eq!(data.as_slice(), pixels.as_ref());
+                Write::Published {
+                    generation: 1,
+                    application: None,
+                }
+            })
+            .unwrap();
+        assert_eq!(outcome, Outcome::Confirmed);
+        report.settle().unwrap();
+    }
 }
 
 fn completed_capture(tasks: &Rc<Tasks>) -> (Subscription, Completion) {
@@ -861,16 +985,7 @@ fn a_frozen_file_or_video_cannot_follow_replacement_but_explicit_paths_remain_te
     let path = root.0.join("file.txt");
     fs::write(&path, b"before").unwrap();
     let file = freeze_file(path.clone());
-    let policy = access::Policy {
-        same_library: true,
-        authorized: true,
-        current: true,
-        ..Default::default()
-    };
-    let grant = access::Access::begin(Origin::Import, access::Intent::Confirm, policy)
-        .unwrap()
-        .grant(policy)
-        .unwrap();
+    let grant = access::Access::acquire(Origin::Import, access::Intent::Confirm).unwrap();
     let event = Occurrence {
         id: Uuid::new_v4(),
         reference: ContentRef::new(Uuid::new_v4(), 1).unwrap(),
@@ -1132,7 +1247,6 @@ fn retaining_an_image_keeps_recognition_exclusions_without_its_editable_source()
 
 #[test]
 fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites() {
-    use crate::content::Permission;
     use crate::input::incoming::Imported;
     use crate::{
         input::{
@@ -1211,8 +1325,8 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     assert!(matches!(received.copy(&app, &board), Err(Error::Denied)));
     assert!(board.writes.borrow().is_empty());
     cancel_packet.cancel();
-    assert!(!use_later.valid());
-    assert!(!tasks.owns(&use_later));
+    assert!(tasks.owns(&use_later));
+    assert_eq!(use_later.single().unwrap().text(), Some("receive only"));
     board.reenter.set(true);
     let interrupted = app
         .begin_import(&grant, Uuid::new_v4())
@@ -1235,16 +1349,14 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
         .begin_import(&independent, Uuid::new_v4())
         .and_then(|r| r.with_copy(&board))
         .unwrap()
-        .read(|| {
-            independent.revoke_use(crate::content::Permission::Clipboard);
-            Ok(Imported::Text("still available".into()))
-        })
+        .read(|| Ok(Imported::Text("still available".into())))
         .unwrap();
+    independent.revoke();
     assert!(matches!(received.copy(&app, &board), Err(Error::Denied)));
     let retained = received.selection(&app).unwrap();
     assert_eq!(retained.single().unwrap().text(), Some("still available"));
-    assert!(retained.allows(crate::content::Permission::Save));
-    assert!(retained.allows(crate::content::Permission::Process));
+    assert!(tasks.owns(&retained));
+    assert_eq!(retained.retention(), Retention::Session);
     assert!(board.writes.borrow().is_empty());
     let first = app
         .begin_import(&grant, event)
@@ -1272,15 +1384,16 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
         Ok(Write::Published { generation: 1, .. })
     ));
     let read_back = |generation| {
-        let mut items = [board.writes.borrow().last().unwrap().clone()];
-        let access = app
-            .verify_clipboard_read(generation, &board.positions.borrow(), &mut items)
+        let items = [board.writes.borrow().last().unwrap().clone()];
+        app.verify_clipboard_read(generation, &board.positions.borrow(), &items)
             .unwrap();
         let [item] = items;
-        tasks.reader().unwrap().preview(item, access).unwrap()
+        tasks.reader().unwrap().preview(item).unwrap()
     };
     let text = read_back(1);
-    assert!(text.allows(Permission::Model));
+    assert!(tasks.owns(&text));
+    assert!(!text.same_inputs(&first.selection(&app).unwrap()));
+    assert_eq!(text.single().unwrap().text(), Some("手机 🌳"));
     assert!(matches!(
         app.begin_import(&grant, event)
             .and_then(|r| r.with_copy(&board)),
@@ -1318,6 +1431,7 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     assert!(matches!(denied.copy(&app, &board), Ok(Write::Failed)));
     assert!(tasks.pending().is_empty());
     assert_eq!(board.writes.borrow().len(), 1);
+    assert!(tasks.owns(&denied.selection(&app).unwrap()));
     let pending = start();
     let cancel = pending.cancellation();
     assert!(
@@ -1349,32 +1463,35 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     let selected = received.selection(&app).unwrap();
     let rendered = tasks.reader().unwrap().rendered(&selected).unwrap();
     assert_eq!(rendered.markup.as_deref(), Some(seal.as_ref()));
-    grant.revoke_use(Permission::Save);
-    grant.revoke_use(Permission::Model);
-    assert!(!text.allows(Permission::Save) && !text.allows(Permission::Model));
-    assert!(text.allows(Permission::Clipboard));
-    tasks.set_recognition_allowed(false).unwrap();
-    tasks.set_recognition_allowed(true).unwrap();
-    assert!(!selected.single().unwrap().recognition_allowed());
     assert!(matches!(
         received.copy(&app, &board),
         Ok(Write::Published { generation: 12, .. })
     ));
     let preview = read_back(12);
-    assert!(!preview.allows(Permission::Save) && !preview.allows(Permission::Model));
-    assert!(preview.allows(Permission::Clipboard));
-    assert!(preview.allows(Permission::Process));
-    assert!(!preview.single().unwrap().recognition_allowed());
-    grant.revoke_use(Permission::Process);
-    assert!(!preview.allows(Permission::Process));
-    assert!(preview.allows(Permission::Clipboard));
+    assert!(!preview.same_inputs(&selected));
+    let independent = tasks.reader().unwrap().rendered(&preview).unwrap();
+    assert_eq!(independent.pixels, rendered.pixels);
+    assert!(independent.markup.is_none());
+    let copied = preview.single().unwrap();
+    let occurrence = copied.occurrence().unwrap();
+    assert_eq!(occurrence.reference, copied.reference());
+    assert_ne!(copied.reference(), selected.single().unwrap().reference());
+    assert_ne!(copied.event(), selected.single().unwrap().event());
+    assert_ne!(copied.event(), text.single().unwrap().event());
+    assert!(occurrence.app.is_none() && occurrence.url.is_none());
+    assert_eq!(preview.retention(), Retention::Session);
     drop(start());
     let pending = start();
     let before = start().read(photo).unwrap();
     let before_revoke = before.selection(&app).unwrap();
     grant.revoke();
-    assert!(!preview.valid());
-    assert!(!before_revoke.valid());
+    assert!(tasks.owns(&preview) && tasks.owns(&text));
+    assert!(
+        before
+            .selection(&app)
+            .unwrap()
+            .same_instance(&before_revoke)
+    );
     assert!(pending.read(|| panic!("revoked read")).is_err());
     assert!(before.copy(&app, &board).is_err());
     assert!(
@@ -1403,17 +1520,13 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
     assert_eq!(writes.len(), 2);
     assert_eq!(writes[0].text(), Some("手机 🌳"));
     assert!(
-        matches!(&writes[1],NativeSnapshot::Image{data,masks,..} if data.as_slice()==pixels.as_ref() && masks.is_none())
-    );
-    let mut reread = [writes[1].clone()];
-    let original_grant = app
-        .verify_clipboard_read(12, &board.positions.borrow(), &mut reread)
-        .unwrap();
-    assert!(!original_grant[0].recognition().valid());
-    assert!(
-        matches!(&reread[0],NativeSnapshot::Image{masks,..} if masks.as_deref()==Some(seal.as_ref()))
+        matches!(&writes[1],NativeSnapshot::Image{data,..} if data.as_slice()==pixels.as_ref())
     );
     drop(writes);
+    let fresh = read_back(12);
+    let frame = fresh.single().unwrap().session_image().unwrap();
+    assert_eq!(frame.pixels, pixels);
+    assert!(frame.markup.is_none());
     let queue = jobs::bind();
     // The user may now opt into a separate save, independent of copying.
     let saved = app
@@ -1478,7 +1591,7 @@ fn asynchronous_import_is_authorized_before_read_and_never_pastes_or_overwrites(
         Ok(Write::Published { generation: 14, .. })
     ));
     assert!(last.get().unwrap().accepts(board.sequence()));
-    assert!(delayed.selection(&app).is_err());
+    assert!(tasks.owns(&delayed.selection(&app).unwrap()));
     assert_eq!(board.writes.borrow().len(), 4);
     assert_eq!(
         tasks
@@ -2097,12 +2210,6 @@ fn paste_repairs_only_the_original_steps_and_reopens_without_a_second_device_per
 fn direct_intake_reconciles_one_commit_before_reopening_the_exact_protected_source() {
     use crate::content::sources::imports::FAIL_NEXT_READ;
     let root = Sandbox::new();
-    let grant = access::Policy {
-        same_library: true,
-        current: true,
-        authorized: true,
-        ..Default::default()
-    };
     let pixels = sample_png(64);
     let seal: Arc<[u8]> =
         crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.1, 0.25, 0.4, 0.5)])
@@ -2111,10 +2218,9 @@ fn direct_intake_reconciles_one_commit_before_reopening_the_exact_protected_sour
     let (reference, event) = {
         let app = root.open(false);
         let reader = app.tasks.reader().unwrap();
-        let begin = |intent| reader.begin(Origin::Import, intent, grant).unwrap();
+        let begin = |intent| reader.begin(Origin::Import, intent).unwrap();
         let image = |intent| {
             begin(intent).image_from(
-                grant,
                 pixels.clone(),
                 Some(seal.clone()),
                 Some("Synthetic".into()),
@@ -2122,7 +2228,7 @@ fn direct_intake_reconciles_one_commit_before_reopening_the_exact_protected_sour
                 1234,
             )
         };
-        let private = image(access::Intent::Probe).unwrap();
+        let private = image(access::Intent::Preview).unwrap();
         assert_eq!(private.retention(), Retention::Session);
         assert_eq!(reader.search(&Default::default(), 10, 0).unwrap().total, 0);
         FAIL_NEXT_READ.set(true);
@@ -2165,9 +2271,9 @@ fn direct_intake_reconciles_one_commit_before_reopening_the_exact_protected_sour
     .unwrap();
     assert_eq!(frame.markup.as_deref(), Some(aligned.as_slice()));
     let source = reader
-        .begin(Origin::Import, access::Intent::Confirm, grant)
+        .begin(Origin::Import, access::Intent::Confirm)
         .unwrap();
-    let result = root.offline(|| source.text(grant, "pending text", None, None, 4567));
+    let result = root.offline(|| source.text("pending text", None, None, 4567));
     assert!(matches!(result, Err(Error::ImportPending(_))));
     let [item] = app.tasks.pending()[..] else {
         panic!()
@@ -2190,14 +2296,8 @@ fn mixed_pending_owners_block_exit_retry_independently_and_reject_old_tickets() 
     let tasks = &app.tasks;
     let reader = tasks.reader().unwrap();
     let queue = jobs::bind();
-    let policy = access::Policy {
-        same_library: true,
-        current: true,
-        authorized: true,
-        ..Default::default()
-    };
     let input = reader
-        .begin(Origin::Import, access::Intent::Confirm, policy)
+        .begin(Origin::Import, access::Intent::Confirm)
         .unwrap();
     let save = app
         .save_selection(tasks.temporary("first", Origin::Selection))
@@ -2205,7 +2305,7 @@ fn mixed_pending_owners_block_exit_retry_independently_and_reject_old_tickets() 
     root.offline(|| {
         jobs::drive(queue.try_recv().unwrap()).unwrap();
         assert!(matches!(
-            input.text(policy, "second", None, None, 7890),
+            input.text("second", None, None, 7890),
             Err(Error::ImportPending(_))
         ));
     });
@@ -2240,8 +2340,7 @@ fn mixed_pending_owners_block_exit_retry_independently_and_reject_old_tickets() 
 }
 
 #[test]
-fn asynchronous_import_can_revoke_one_purpose_and_stop_an_uncommitted_durable_retry() {
-    use crate::content::Permission;
+fn accepted_import_survives_disconnect_but_old_write_epoch_cannot_retry() {
     use crate::input::incoming::Imported;
     let root = Sandbox::new();
     let app = root.open(false);
@@ -2264,10 +2363,6 @@ fn asynchronous_import_can_revoke_one_purpose_and_stop_an_uncommitted_durable_re
     };
     let copy = OperationId::Builtin(Builtin::Copy);
     assert!(ready(copy) && ready(action));
-    grant.revoke_use(Permission::Clipboard);
-    assert!(!ready(copy) && ready(action));
-    grant.revoke_use(Permission::Model);
-    assert!(!input.allows(Permission::Model) && input.allows(Permission::Save));
     let event = Uuid::new_v4();
     let pending = app.begin_persistent_import(&grant, event).unwrap();
     assert!(matches!(
@@ -2281,18 +2376,19 @@ fn asynchronous_import_can_revoke_one_purpose_and_stop_an_uncommitted_durable_re
     let [ticket] = tasks.pending()[..] else {
         panic!()
     };
-    grant.revoke_use(Permission::Save);
-    assert!(ready(action));
-    assert!(app.begin_persistent_import(&grant, Uuid::new_v4()).is_err());
-    assert!(!ready(OperationId::Builtin(Builtin::SaveNote)));
     let processing = submit(tasks, input.clone(), action).test_job().unwrap();
-    grant.revoke_use(Permission::Process);
-    assert!(matches!(
-        tasks.finish(processing.execute_builtin()).unwrap(),
-        State::Failed(_)
-    ));
+    grant.revoke();
+    assert!(app.begin_persistent_import(&grant, Uuid::new_v4()).is_err());
+    assert!(ready(copy) && ready(action) && ready(OperationId::Builtin(Builtin::SaveNote)));
+    let State::Complete(result) = tasks.finish(processing.execute_builtin()).unwrap() else {
+        panic!("disconnect invalidated an accepted item")
+    };
+    assert_eq!(result.single().unwrap().text(), Some("Alpine"));
+    assert_eq!(result.single().unwrap().retention(), Retention::Session);
     let new_grant = app.authorize_import(source).unwrap();
-    assert!(!input.valid());
+    assert!(tasks.owns(&input));
+    tasks.set_library_writable(false).unwrap();
+    tasks.set_library_writable(true).unwrap();
     let queue = jobs::bind();
     tasks.retry(ticket).unwrap();
     let _ = jobs::drive(queue.try_recv().unwrap());
@@ -2324,17 +2420,12 @@ mod mixed;
 mod recognition;
 
 #[test]
-fn committed_import_read_failure_preserves_the_source_scope_and_each_denied_use() {
-    use crate::{
-        content::{Permission, sources::imports::FAIL_NEXT_READ},
-        input::incoming::Imported,
-    };
+fn committed_import_can_be_reread_after_disconnect_only_in_its_original_workspace() {
+    use crate::{content::sources::imports::FAIL_NEXT_READ, input::incoming::Imported};
     let root = Sandbox::new();
     let app = root.open(false);
     let reader = app.tasks.reader().unwrap();
     let grant = app.authorize_import(Uuid::new_v4()).unwrap();
-    grant.revoke_use(Permission::Model);
-    grant.revoke_use(Permission::Clipboard);
     let event = Uuid::new_v4();
     let ticket = app.begin_persistent_import(&grant, event).unwrap();
     let cancel = ticket.cancellation();
@@ -2349,23 +2440,20 @@ fn committed_import_read_failure_preserves_the_source_scope_and_each_denied_use(
         .unwrap()
         .read(|| Ok(Imported::Text("direct".into())))
         .unwrap();
-    grant.revoke_use(Permission::Save);
+    grant.revoke();
+    cancel.cancel();
+    assert!(receipt.can_reread());
     let reread = reader.reread(&receipt).unwrap();
     for input in [direct.selection(&app).unwrap(), reread.clone()] {
-        assert!(input.allows(Permission::Process));
-        assert!(!input.allows(Permission::Save));
-        assert!(!input.allows(Permission::Clipboard));
-        assert!(!input.allows(Permission::Model));
+        assert!(app.tasks.owns(&input));
+        assert_eq!(input.retention(), Retention::Library);
     }
     assert_eq!(reread.single().unwrap().event(), Some(event));
-    cancel.cancel();
-    assert!(!reread.valid());
-    assert!(!receipt.can_reread());
-    let Err(err @ Error::CommittedUnavailable(_)) = reader.reread(&receipt) else {
-        panic!("revocation cannot erase the commit or return the material");
-    };
-    assert!(err.message(false).contains("已保存，来源授权已失效"));
-    assert!(err.message(true).contains("Saved, but the source"));
+    assert_eq!(reread.single().unwrap().text(), Some("frozen"));
+    let other = Sandbox::new();
+    let other_app = other.open(false);
+    assert!(other_app.tasks.reader().unwrap().reread(&receipt).is_err());
+    assert!(!other_app.tasks.owns(&reread));
     assert_eq!(reader.search(&Default::default(), 10, 0).unwrap().total, 2);
     assert!(app.tasks.pending().is_empty());
 }

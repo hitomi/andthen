@@ -4,14 +4,14 @@ use super::*;
 use crate::input::output::{Receipt, Write};
 use crate::input::{journal::Record, monitor::Monitor};
 use crate::{workspace::Application, workspace::DesktopWorkspace, workspace::tasks::WriteSnapshot};
-use andthen_core::content::{FileRef, Permission, Retention, Selected, UseGrant};
+use andthen_core::content::{FileRef, Retention, Selected};
 use andthen_storage::content::CommitFact;
 use std::sync::Arc;
 use uuid::Uuid;
 
 /// The owner thread takes an immutable snapshot from the OS. All file I/O,
-/// thumbnail work, format serialization and protection checks run on the FIFO.
-/// Images are shared between the active quick panel and the journal.
+/// thumbnail work and format serialization run on the FIFO. Only the final
+/// image pixels are shared between the active quick panel and the journal.
 #[derive(Clone)]
 pub enum Port {
     Group(Vec<Port>),
@@ -26,12 +26,22 @@ pub enum Port {
     },
     Image {
         data: Arc<Vec<u8>>,
-        masks: Option<Vec<u8>>,
         preview: Preview,
     },
 }
-pub type Preview = fn(&[u8]) -> Option<(String, Vec<u8>)>;
+type Preview = Arc<dyn Fn(&[u8]) -> Option<(String, Vec<u8>)> + Send + Sync>;
 impl Port {
+    /// Images may already have a thumbnail. Decode external images lazily.
+    pub fn image(
+        data: Arc<Vec<u8>>,
+        preview: impl Fn(&[u8]) -> Option<(String, Vec<u8>)> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Image {
+            data,
+            preview: Arc::new(preview),
+        }
+    }
+
     pub fn plain(text: String) -> Self {
         Self::Text {
             text,
@@ -56,7 +66,7 @@ impl Port {
     }
     pub(in crate::input) fn thumbnail(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Image { data, preview, .. } => preview(data).map(|v| v.1),
+            Self::Image { data, preview } => preview(data).map(|v| v.1),
             _ => None,
         }
     }
@@ -74,37 +84,29 @@ fn active(monitor: &Monitor) -> Option<Arc<Live>> {
 type Attribution = (Option<String>, Option<String>);
 
 impl Port {
-    /// Read after older copies, including protected images not yet committed
-    /// at the time the system delivered this gesture.
-    pub(in crate::input) async fn protect(
-        self,
-        monitor: &Monitor,
-    ) -> Result<([u8; 16], Option<Vec<u8>>)> {
+    /// Exclude the current observation from quick look's history pages.
+    /// Earlier pending copies must settle first, even for identical pixels.
+    pub(in crate::input) async fn duplicate(self, monitor: &Monitor) -> Result<[u8; 16]> {
         let db = active(monitor).ok_or(INVALID)?;
-        if matches!(self, Self::Group(_)) {
-            return Ok(([0; 16], None));
-        }
         let (tx, rx) = async_channel::bounded(1);
         monitor.journal.submit(move || {
-            let (text, pixels, files, masks) = match &self {
-                Self::Group(_) => unreachable!(),
-                Self::Text { text, .. } => (text.as_str(), None, None, None),
-                Self::Image { data, masks, .. } => {
-                    ("", Some(data.as_slice()), None, masks.as_deref())
-                }
-                Self::Files { paths, .. } => ("", None, Some(paths.as_slice()), None),
+            let (text, pixels, files) = match &self {
+                Self::Group(_) => return,
+                Self::Text { text, .. } => (text.as_str(), None, None),
+                Self::Image { data, .. } => ("", Some(data.as_slice()), None),
+                Self::Files { paths, .. } => ("", None, Some(paths.as_slice())),
             };
-            let _ = tx.try_send(super::index::match_sample(&db, text, pixels, files, masks));
+            let _ = tx.try_send(super::index::match_sample(&db, text, pixels, files));
         });
         rx.recv().await.map_err(|_| INVALID)?
     }
     pub(in crate::input) fn enqueue(
         self,
         session: &Monitor,
+        event: Record,
         origin: Attribution,
         thumbnail: Option<async_channel::Sender<Vec<u8>>>,
-    ) -> Record {
-        let event = Record::now();
+    ) {
         if let Some(app) = DesktopWorkspace::application()
             && let Some(live) = active(session)
             && let Ok(grant) = history_grant(Intent::Observe, session.allowed(None))
@@ -131,7 +133,6 @@ impl Port {
                 hold.finish(db, record, false)
             });
         }
-        event
     }
     pub(crate) fn rich_formats(
         rtf: Option<Vec<u8>>,
@@ -174,11 +175,7 @@ impl Port {
                 result.value.text = Some(paths.join("\n"));
                 result.value.files = paths;
             }
-            Self::Image {
-                data,
-                masks,
-                preview,
-            } => {
+            Self::Image { data, preview } => {
                 if data.is_empty() {
                     return Err(INVALID);
                 }
@@ -187,7 +184,6 @@ impl Port {
                     result.thumbnail = (!thumbnail.is_empty()).then_some(thumbnail);
                 }
                 result.value.composite = Arc::unwrap_or_clone(data);
-                result.value.markup = masks;
             }
         }
         Ok(result)
@@ -199,18 +195,16 @@ impl Port {
         db: &Live,
         origin: Attribution,
         access: WriteSnapshot,
-        uses: Arc<[UseGrant]>,
     ) -> std::result::Result<(String, Uuid), crate::local::Error> {
         let grant = history_grant(Intent::Copy, access.valid())?;
         let mut record = Observation::new(Record::now(), origin, None, access, grant);
-        record.uses = uses;
         let items = match self {
             Self::Group(items) => items,
             one => vec![one],
         };
         for mut item in items {
             let image = if let Self::Image { preview, .. } = &mut item {
-                *preview = crate::input::incoming::preview;
+                *preview = Arc::new(crate::local::preview_bytes);
                 true
             } else {
                 false
@@ -244,7 +238,6 @@ pub(super) struct Observation {
     origin: Attribution,
     bundle: Option<String>,
     access: WriteSnapshot,
-    uses: Arc<[UseGrant]>,
     grant: Option<ReadGrant>,
     members: Vec<Member>,
     attempted: bool,
@@ -262,7 +255,6 @@ impl Observation {
             origin,
             bundle,
             access,
-            uses: Arc::default(),
             grant: Some(grant),
             members: Vec::new(),
             attempted: false,
@@ -271,13 +263,7 @@ impl Observation {
     pub(super) fn key(&self) -> Uuid {
         Uuid::from_bytes(self.event.id)
     }
-    fn can_save(&self) -> bool {
-        self.access.valid() && self.uses.iter().all(|grant| grant.allows(Permission::Save))
-    }
     fn add(&mut self, frozen: Frozen, witnesses: Option<Vec<FileRef>>) -> Result<()> {
-        if let Some(mask) = frozen.value.markup.as_deref() {
-            masks::validate(mask)?
-        }
         let files = witnesses.unwrap_or_else(|| {
             frozen
                 .value
@@ -298,7 +284,7 @@ impl Observation {
         Ok(())
     }
     pub(super) fn authorize(&mut self, monitor: &Monitor) -> Result<()> {
-        if !self.can_save() {
+        if !self.access.valid() {
             return Err(INVALID);
         }
         self.grant = Some(history_grant(
@@ -319,19 +305,14 @@ impl Observation {
         }
         self.attempted = true;
         let owner = self.publish(db)?;
-        let image = matches!(self.members.as_slice(), [one] if !one.frozen.value.composite.is_empty())
-            && self.uses.iter().all(UseGrant::can_recognize);
-        Ok(commit::saved(
-            db,
-            &owner,
-            image.then_some(event),
-            self.uses.clone(),
-        ))
+        let image =
+            matches!(self.members.as_slice(), [one] if !one.frozen.value.composite.is_empty());
+        Ok(commit::saved(db, &owner, image.then_some(event)))
     }
 
     fn publish(&mut self, db: &Live) -> Result<String> {
         let event = self.key();
-        if !self.can_save() {
+        if !self.access.valid() {
             return Err(INVALID);
         }
         let grant = self.grant.take().ok_or(INVALID)?;
@@ -355,7 +336,7 @@ impl Observation {
                 HistoryMember {
                     material,
                     rich: value.rich.as_deref(),
-                    markup: value.markup.as_deref(),
+                    markup: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -375,7 +356,7 @@ impl Observation {
             info,
             &members,
             grant,
-            || !self.can_save(),
+            || !self.access.valid(),
         )?;
         Ok(canonical(*receipt.entry.as_bytes()))
     }
@@ -395,21 +376,14 @@ impl Application {
         if selected.len() != items.len() {
             return Write::Failed;
         }
-        let Some(uses) = selected
+        if selected
             .iter()
-            .map(|s| s.use_grant().cloned())
-            .collect::<Option<Arc<[_]>>>()
-        else {
+            .any(|item| !self.tasks.content.owns_result(item))
+        {
             return Write::Failed;
-        };
-        let can_save = || {
-            access.valid()
-                && selected
-                    .iter()
-                    .all(|item| item.allows(crate::content::Permission::Save))
-        };
+        }
         let eligible = recordable
-            && can_save()
+            && access.valid()
             && selected
                 .iter()
                 .all(|item| item.retention() == Retention::Library || item.publication().is_some())
@@ -417,13 +391,8 @@ impl Application {
                 .iter()
                 .any(|item| item.origin() != Origin::Clipboard);
         let monitor = self.clipboard(0);
-        let write = |items: &[Port]| {
-            let result = write(crate::input::output::ClipboardWrite { items, selected });
-            if let Write::Published { generation, .. } = &result {
-                monitor.restrict_write(*generation, uses.clone());
-            }
-            result
-        };
+        let write =
+            |items: &[Port]| write(crate::input::output::ClipboardWrite { items, selected });
         if !eligible || !monitor.allowed(None) {
             return write(&items);
         }
@@ -436,7 +405,7 @@ impl Application {
             ..
         } = &result
             && !bundle.is_empty()
-            && can_save()
+            && access.valid()
             && active(&monitor).is_some()
         {
             let files = selected.iter().map(|s| s.files().map(<[FileRef]>::to_vec));
@@ -446,7 +415,6 @@ impl Application {
                 bundle.clone(),
                 (Some("AndThen".into()), None),
                 items.into_iter().zip(files).collect(),
-                uses,
             );
         }
         result
@@ -461,7 +429,6 @@ impl Application {
         bundle: String,
         origin: Attribution,
         materials: Vec<(Port, Option<Vec<FileRef>>)>,
-        uses: Arc<[UseGrant]>,
     ) -> Receipt {
         let allowed = !bundle.is_empty()
             && access.valid()
@@ -477,7 +444,6 @@ impl Application {
             return Receipt::Recording(rx);
         };
         let mut record = Observation::new(Record::now(), origin, Some(bundle), access, grant);
-        record.uses = uses;
         let hold = hold.accepted();
         commit::submit(&self.clipboard(0), live, move |db| {
             let saved = (|| {
@@ -577,7 +543,7 @@ mod tests {
             std::rc::Rc::new(crate::preferences::Profile::open(&root.join("prefs")))
         });
         let (tx, rx) = mpsc::channel();
-        Port::plain("excluded".into()).enqueue(&monitor, (None, None), None);
+        Port::plain("excluded".into()).enqueue(&monitor, Record::now(), (None, None), None);
         profile.remember(true);
         let mut copies = vec![];
         let unreadable = Arc::new(Vec::new());
@@ -585,13 +551,10 @@ mod tests {
             let port = if readable {
                 Port::plain("内容\0第二行".into())
             } else {
-                Port::Image {
-                    data: unreadable.clone(),
-                    masks: None,
-                    preview: |_| None,
-                }
+                Port::image(unreadable.clone(), |_| None)
             };
-            let record = port.enqueue(&monitor, (Some("test".into()), None), None);
+            let record = Record::now();
+            port.enqueue(&monitor, record, (Some("test".into()), None), None);
             if readable {
                 copies.push(canonical(record.id));
             }

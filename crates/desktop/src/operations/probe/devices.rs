@@ -33,7 +33,7 @@ pub(super) fn rich() -> NativeSnapshot {
     }
 }
 
-pub(super) fn picture() -> NativeSnapshot {
+pub(super) fn picture() -> (Vec<u8>, Arc<[u8]>) {
     let mut pixels = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_fn(2048, 1024, |x, _| {
         if x < 1024 {
@@ -53,11 +53,7 @@ pub(super) fn picture() -> NativeSnapshot {
         1024,
     )
     .unwrap();
-    NativeSnapshot::Image {
-        data: Arc::new(pixels.into_inner()),
-        masks: Some(masks),
-        preview: |bytes| Some(("2048 × 1024".into(), bytes.to_vec())),
-    }
+    (pixels.into_inner(), masks.into())
 }
 
 impl TargetPort for Board {
@@ -133,15 +129,17 @@ impl bubbles::Reader for Board {
 }
 
 fn recognize(pixels: Vec<u8>, seal: Option<Arc<[u8]>>, done: vision::Completion) -> vision::Cancel {
-    let NativeSnapshot::Image { data, masks, .. } = picture() else {
-        unreachable!()
-    };
-    assert_eq!(data.as_slice(), pixels);
-    assert_eq!(seal.as_deref(), masks.as_deref());
+    let (data, masks) = picture();
+    assert_eq!(data, pixels);
     let regions = markup::recognition_masks(seal.as_deref(), 2048, 1024).unwrap();
-    assert_eq!(regions, vec![Rect::new(0., 0., 1024., 1024.)]);
+    if SCANS.get() == 0 {
+        assert_eq!(seal, Some(masks));
+        assert_eq!(regions, [Rect::new(0., 0., 1024., 1024.)]);
+    } else {
+        assert!(seal.is_none() && regions.is_empty());
+    }
     SCANS.set(SCANS.get() + 1);
-    let visible = [(12., "excluded"), (1536., "visible")]
+    let visible = [(12., "black-"), (1536., "visible")]
         .into_iter()
         .filter(|(x, _)| !regions.iter().any(|r| r.x <= *x && *x < r.right()))
         .map(|(_, s)| s)
@@ -235,7 +233,7 @@ impl Board {
         IMAGE.get().unwrap()
     }
     pub(super) fn stop(&self) {
-        assert_eq!(SCANS.get(), 2);
+        assert_eq!(SCANS.get(), 3);
         bubbles::stop();
         TIMER.take();
     }

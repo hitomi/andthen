@@ -45,7 +45,7 @@ thread_local! {
 }
 
 fn mount(request: presenter::Request) -> bool {
-    assert_eq!(request.template, Some(TEMPLATE));
+    assert_eq!(request.template, (!request.offer).then_some(TEMPLATE));
     let scene = directory::launch(
         1,
         &request.ticket.to_string(),
@@ -62,9 +62,16 @@ fn mount(request: presenter::Request) -> bool {
     true
 }
 
-fn send(store: &Live, expected: ContentRef, event: Uuid, image: bool) {
+fn send(store: &Live, expected: ContentRef, event: Uuid, image: bool, row: bool) {
     let (mut runner, rx) = FRAME.take().unwrap();
-    assert!(runner.start(|| panic!("unexpected clipboard read")));
+    if row {
+        // The row opens the composer. Only a subsequent user gesture sends.
+        assert!(!runner.start(|| panic!("unexpected clipboard read")));
+        assert!(runner.command("chat.template", &TEMPLATE.to_string(), || panic!()));
+        assert!(runner.command("chat.send", "", || panic!()));
+    } else {
+        assert!(runner.start(|| panic!("unexpected clipboard read")));
+    }
     assert!(!runner.start(|| panic!("duplicate admission")));
     while runner.view().busy {
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -129,25 +136,9 @@ fn compare(
     library.set_selection(andthen_core::browse::navigation::Selection::single(Some(
         id,
     )));
-    let menu = app
-        .editor()
-        .menu()
-        .unwrap()
-        .items
-        .into_iter()
-        .find(|item| item.id == TEMPLATE)
-        .unwrap();
     let row = Job::prepare(library, store.clone(), id, Want::Ai).unwrap();
-    let action = Selection {
-        id: TEMPLATE,
-        revision: menu.revision,
-        overrides: None,
-    };
-    jobs::runtime()
-        .unwrap()
-        .block_on(row.ask(Some(action), false))
-        .unwrap();
-    send(&store, reference, event, image);
+    jobs::runtime().unwrap().block_on(row.ask(false)).unwrap();
+    send(&store, reference, event, image, true);
 
     let reader = app.tasks.reader().unwrap();
     let prepare = ActiveSource::selected(library)
@@ -187,7 +178,7 @@ fn compare(
             .invoke(Uuid::new_v4(), &choice, Default::default())
             .unwrap();
         assert!(matches!(action.snapshot().unwrap().state, State::HandedOff));
-        send(&store, reference, event, image);
+        send(&store, reference, event, image, false);
     }
 }
 

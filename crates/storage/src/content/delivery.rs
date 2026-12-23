@@ -2,10 +2,7 @@
 //! another attempt. Neither destinations nor source text belong in this log.
 use super::*;
 use crate::live::Live;
-use andthen_core::{
-    content::Selected,
-    operation::{Delivery, UsePurpose},
-};
+use andthen_core::{content::Selected, operation::Delivery};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -90,8 +87,7 @@ impl Live {
             return Err(INVALID_ARGUMENT);
         }
         self.check()?;
-        let purpose = UsePurpose::Deliver(op);
-        if !purpose.permitted(|p| selection.allows(p)) {
+        if !selection.valid() {
             return Err(VOLUME_STALE);
         }
         // Scope the retry to what was authorized at admission. A live
@@ -100,9 +96,7 @@ impl Live {
         let name = operation(op);
         // A linked note, local editing layers or a decoder handoff also
         // depend on a live gesture. Never reopen these as a plain pin.
-        let scoped = if requires_mount
-            || !purpose.permitted(|p| sources.iter().all(|s| !s.requires_grant(p)))
-        {
+        let scoped = if requires_mount {
             format!("{name}@{}", self.generation())
         } else if sources.iter().any(|s| s.origin() == Origin::Import) {
             format!("{name}@library")

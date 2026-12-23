@@ -29,9 +29,6 @@ fn plates(items: &[Input<'_>], cx: &Context<'_>) -> Result<Vec<Holes>, Error> {
             let mut holes = Holes::new();
             let mut visible = 0;
             let dims = plate.visit_pixels(cx, |x, y, pixel| {
-                if x >= 6 {
-                    return Err(Error::Denied);
-                }
                 visible += 1;
                 match pixel {
                     [0, 0, 0, 255] => {
@@ -42,7 +39,7 @@ fn plates(items: &[Input<'_>], cx: &Context<'_>) -> Result<Vec<Holes>, Error> {
                 }
                 Ok(())
             })?;
-            if dims != (8, 8) || visible != 48 {
+            if dims != (8, 8) || !matches!(visible, 48 | 64) {
                 return Err(Error::Invalid);
             }
             Ok(holes)

@@ -17,6 +17,9 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) type Notes =
+    std::collections::HashMap<(Uuid, Option<std::ops::Range<usize>>), crate::notes::Save>;
+
 fn uuid(id: TurnId) -> String {
     Uuid::from_bytes(id.bytes)
         .hyphenated()
@@ -59,6 +62,31 @@ pub fn selection(
         Some(range) => input.single()?.clone().fragment(range).ok()?.into(),
         None => input.clone(),
     })
+}
+
+/// A tip and an expanded window may be showing the same answer. Retry the
+/// original write when either one saves the same passage again.
+pub fn save_note(
+    id: &str,
+    turn: &str,
+    input: crate::content::Selection,
+) -> Result<crate::notes::Save, crate::workspace::tasks::Error> {
+    use crate::workspace::{DesktopWorkspace, tasks::Error};
+    let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
+    let session = app
+        .conversations
+        .get(TurnId {
+            bytes: Uuid::parse_str(id)
+                .map_err(|_| Error::Invalid)?
+                .into_bytes(),
+        })
+        .ok_or(Error::Stale)?;
+    let turn = Uuid::parse_str(turn).map_err(|_| Error::Invalid)?;
+    let key = (turn, input.single().ok_or(Error::Invalid)?.range());
+    let mut notes = session.notes.borrow_mut();
+    let save = crate::notes::Save::submit(&app.tasks, notes.get(&key), || Ok(input))?;
+    notes.insert(key, save.clone());
+    Ok(save)
 }
 
 #[derive(Clone)]

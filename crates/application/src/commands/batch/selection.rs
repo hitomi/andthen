@@ -13,7 +13,10 @@ use crate::{
     },
     workspace::DesktopWorkspace,
 };
-use andthen_core::browse::{BatchIssue, andthen_batch_check, batch::Row};
+use andthen_core::browse::{
+    BatchIssue, andthen_batch_check,
+    batch::{Row, Submission},
+};
 use andthen_storage::live::Live;
 use serde::Deserialize;
 use std::{
@@ -37,14 +40,13 @@ struct Content {
     title: String,
     text: String,
     tags: Vec<String>,
-    source: Option<String>,
 }
 
 pub struct Record {
     pub id: String,
     pub title: String,
     pub tag: String,
-    pub text: String,
+    pub text: Arc<str>,
     pub problem: String,
 }
 pub struct View {
@@ -67,7 +69,6 @@ pub(super) struct Selection {
     records: Option<Vec<Record>>,
     en: bool,
     pending: Option<Reply>,
-    save: Option<(String, crate::notes::Save)>,
     review: Option<review::Review>,
     merge: Option<Merge>,
     path: Option<PathBuf>,
@@ -80,8 +81,9 @@ pub(super) struct Selection {
     menu: Option<crate::editor::menu::Projection>,
 }
 struct Merge {
-    events: Vec<Option<Uuid>>,
-    result: Option<(String, crate::content::Selection)>,
+    revision: String,
+    content: crate::content::Selection,
+    save: Option<crate::notes::Save>,
 }
 
 impl Drop for Selection {
@@ -114,10 +116,6 @@ impl Selection {
         {
             return None;
         }
-        let merge = (check == 1).then(|| Merge {
-            events: cards.iter().map(|c| lib.copy_id(c)).collect(),
-            result: None,
-        });
         let mut rows = Vec::with_capacity(cards.len());
         let mut records = Vec::with_capacity(cards.len());
         let mut review = (check == 2).then(|| review::Review {
@@ -142,17 +140,6 @@ impl Selection {
                 BatchIssue::NoText => label(en, "没有可合并的纯文本", "No plain text to merge"),
                 BatchIssue::NoImage => label(en, "不是图片记录", "Not an image"),
             };
-            let source = if let Some(copy) = lib.selected_copy(&key) {
-                copy.app.clone()
-            } else if let Some(bytes) = &card.payload.copy {
-                #[derive(Deserialize)]
-                struct Copy {
-                    app: Option<String>,
-                }
-                serde_json::from_slice::<Copy>(bytes).ok()?.app
-            } else {
-                body.source
-            };
             let title = if !body.title.is_empty() {
                 body.title
             } else if !body.text.is_empty() {
@@ -162,7 +149,11 @@ impl Selection {
             } else {
                 label(en, "无标题", "Untitled")
             };
-            let text = if check == 1 { body.text } else { String::new() };
+            let text: Arc<str> = if check == 1 {
+                body.text.into()
+            } else {
+                Arc::default()
+            };
             let position = if let Some(review) = &mut review {
                 let id = if review.keys.contains(&key) {
                     Uuid::new_v4()
@@ -179,7 +170,6 @@ impl Selection {
             rows.push(Row {
                 id: position,
                 invalid: !problem.is_empty(),
-                source,
                 text: text.clone(),
             });
             records.push(Record {
@@ -202,13 +192,13 @@ impl Selection {
         })?);
         sheet.selection = Some(Self {
             owner: Arc::downgrade(store),
-            cards,
+            // Merge rows own their preview text. Only other modes operate on the records.
+            cards: if check == 1 { Vec::new() } else { cards },
             records: Some(records),
             en,
             pending: None,
-            save: None,
             review,
-            merge,
+            merge: None,
             path: None,
             folder: None,
             previous: 0,
@@ -220,33 +210,28 @@ impl Selection {
         });
         Some(sheet)
     }
-    fn unchanged(&self) -> bool {
+    fn review_current(&self) -> bool {
+        let Some(review) = &self.review else {
+            return true;
+        };
         let Some(app) = DesktopWorkspace::application() else {
             return false;
         };
         let Some(frame) = app.library.frame() else {
             return false;
         };
-        let events = match (&self.review, &self.merge) {
-            (Some(review), _) => &review.events,
-            (_, Some(merge)) => &merge.events,
-            _ => return true,
-        };
         let Some(ids) = app.library.chosen_ids() else {
             return false;
         };
-        ids.into_iter().eq(self.cards.iter().map(|card| card.key))
-            && self.cards.iter().zip(events).all(|(card, &event)| {
+        ids.iter().eq(self.cards.iter().map(|card| &card.key))
+            && self.cards.iter().zip(&review.events).all(|(card, &event)| {
                 let key = Uuid::from_bytes(card.key);
                 frame.lookup(key).is_some_and(|current| {
                     app.library.batch_version(current) == card.version
+                        && app.tasks.content.record_available(key)
                         && current.payload.image == card.payload.image
                         && current.payload.markup == card.payload.markup
-                        && (if self.merge.is_some() {
-                            app.library.copy_id(current)
-                        } else {
-                            app.library.selected_copy(&key).map(|item| item.event)
-                        }) == event
+                        && app.library.selected_copy(&key).map(|item| item.event) == event
                         && (card.kind != "note" || app.library.drafts().note(key).is_none())
                 })
             })
@@ -255,58 +240,36 @@ impl Selection {
         let store = DesktopWorkspace::store()?;
         self.owner.ptr_eq(&Arc::downgrade(&store)).then_some(store)
     }
-    fn merge_current(&self, revision: &str, retry_save: bool) -> bool {
-        if !self.unchanged() {
-            return false;
-        }
-        // A previously admitted save may be reconciled without starting
-        // another merge, even when that save itself advanced the library.
-        if retry_save && self.save.as_ref().is_some_and(|(r, _)| r == revision) {
-            return true;
-        }
-        let Some(app) = DesktopWorkspace::application() else {
-            return false;
-        };
-        app.store()
-            .is_some_and(|store| app.library.visible_revision() == Some(store.revision()))
-    }
-
-    fn merged(&mut self, reply: &mut Reply) -> Option<crate::content::Selection> {
+    fn merged(&mut self, core: &Session, reply: &Reply) -> Option<crate::content::Selection> {
         let app = DesktopWorkspace::application()?;
-        let merge = self.merge.as_mut()?;
         // Core bound this sheet revision to the exact ordered rows and
         // separator. All consumers borrow one immutable result for it.
-        if let Some((revision, result)) = &merge.result
-            && revision == &reply.revision
+        if let Some(merge) = &self.merge
+            && merge.revision == reply.revision
         {
-            return app.tasks.bind(result.clone()).ok();
+            return app.tasks.bind(merge.content.clone()).ok();
         }
         let result = app.tasks.temporary(
-            std::mem::take(&mut reply.text),
+            core.merged_text(&reply.revision)?,
             crate::content::Origin::Operation,
         );
-        merge.result = Some((reply.revision.clone(), result.clone()));
+        self.merge = Some(Merge {
+            revision: reply.revision.clone(),
+            content: result.clone(),
+            save: None,
+        });
         Some(result)
     }
 
-    fn schedule(&mut self, mut reply: Reply) -> Option<Effect> {
+    fn schedule(&mut self, reply: Reply) -> Option<Effect> {
         let action = reply.action;
         let ticket = reply.ticket;
-        if action == "save" {
-            self.merged(&mut reply)?;
-        }
         if matches!(action, "inspect" | "write" | "save") {
             if !reply.tags.is_empty() {
                 self.tags.clone_from(&reply.tags)
             }
             self.pending = Some(reply);
             return effect("work", ticket);
-        }
-        if action == "copy" {
-            return Some(Effect {
-                copy: Some(self.merged(&mut reply)?),
-                ..Default::default()
-            });
         }
         effect(action, ticket)
     }
@@ -334,7 +297,7 @@ fn effect(action: &str, ticket: u64) -> Option<Effect> {
 impl BatchSession {
     /// Dequeued in the application context so the selected order cannot drift
     /// between resolving a browser command and freezing its source records.
-    pub fn prepare(&self, mode: crate::BrowserBatch, en: bool) -> Option<(String, bool)> {
+    pub fn prepare(&self, mode: crate::BrowserBatch, en: bool) -> Option<String> {
         use crate::BrowserBatch::*;
         let mut state = self.0.borrow_mut();
         if state.as_ref().is_some_and(|s| s.status.busy) {
@@ -358,31 +321,11 @@ impl BatchSession {
             &app.store()?,
         )?;
         let plan = sheet.begin()?;
-        let menu = plan.action == "menu";
         if matches!(plan.action, "inspect" | "write") {
             sheet.selection.as_mut()?.pending = Some(plan);
         }
         *state = Some(sheet);
-        Some((id.to_string().to_ascii_uppercase(), menu))
-    }
-
-    pub fn perform(&self, op: &str, id: &str, value: String) -> Option<Effect> {
-        if !op.starts_with("batch.") {
-            return None;
-        }
-        let command = Command {
-            op: op.into(),
-            id: id.parse().ok()?,
-            value,
-            ..Default::default()
-        };
-        let event = Event {
-            command,
-            message: None,
-            issues: None,
-            checked: None,
-        };
-        self.event(event)
+        Some(id.to_string().to_ascii_uppercase())
     }
 
     pub fn close_window(&self) {
@@ -447,10 +390,41 @@ impl BatchSession {
         Some(())
     }
 
-    fn event(&self, event: Event) -> Option<Effect> {
+    #[cfg(test)]
+    pub(crate) fn perform(&self, op: &str, id: &str, value: String) -> Option<Effect> {
+        let submission = if value.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&value).ok()?)
+        };
+        self.submit(op, id, submission, None)
+    }
+
+    pub fn submit(
+        &self,
+        op: &str,
+        id: &str,
+        submission: Option<Submission>,
+        fragment: Option<(&str, std::ops::Range<usize>)>,
+    ) -> Option<Effect> {
+        if !op.starts_with("batch.")
+            || (fragment.is_some() && !matches!(op, "batch.follow" | "batch.copy"))
+        {
+            return None;
+        }
+        let id = Uuid::parse_str(id).ok()?;
+        let event = Event {
+            command: Command {
+                op: op.into(),
+                id,
+                submission,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let submission = event.command.submission.as_ref();
         let mut state = self.0.borrow_mut();
         if state.as_ref()?.selection.is_none() {
-            let id = event.command.id;
             let reply = super::apply_review(&mut state, event)?;
             if matches!(reply.action, "delete" | "close") {
                 return Some(Effect {
@@ -461,40 +435,20 @@ impl BatchSession {
             return effect(reply.action, reply.ticket);
         }
         let sheet = state.as_mut()?;
-        if event.command.id != sheet.core.id() {
+        if id != sheet.core.id() {
             return None;
         }
         let sel = sheet.selection.as_mut()?;
         sel.current()?;
-        match event.command.op.as_str() {
-            "batch.finished" => {
-                let action = sel.completed.take()?;
-                let reply = effect(action, sheet.notice_ticket.unwrap_or_default());
-                if action == "close" {
-                    *state = None;
-                }
-                return reply;
+        if op == "batch.finished" {
+            let action = sel.completed.take()?;
+            let reply = effect(action, 0);
+            if action == "close" {
+                *state = None;
             }
-            op if op.starts_with("batch.") => (),
-            _ => return None,
+            return reply;
         }
-        let stale = match event.command.op.as_str() {
-            "batch.export" | "batch.confirm" | "batch.ai" => !sel.unchanged(),
-            "batch.copy" | "batch.note" | "batch.follow" => {
-                #[derive(Deserialize)]
-                struct Preview {
-                    revision: String,
-                }
-                let preview: Preview = serde_json::from_str(&event.command.value).ok()?;
-                let stale = !sel.merge_current(&preview.revision, event.command.op == "batch.note");
-                if stale {
-                    sheet.status.revision = preview.revision;
-                }
-                stale
-            }
-            _ => false,
-        };
-        if stale {
+        if matches!(op, "batch.export" | "batch.confirm" | "batch.ai") && !sel.review_current() {
             sheet.status.notice = Notice::Message {
                 text: error(-202, sel.en),
             };
@@ -505,33 +459,20 @@ impl BatchSession {
             return Some(Effect::default());
         }
         if let Some(review) = &mut sel.review {
-            if event.command.op == "batch.confirm" {
-                review.authorize(&event.command.value, &sheet.status.revision)?;
-            } else if matches!(event.command.op.as_str(), "batch.inspect" | "batch.export") {
+            if op == "batch.confirm" {
+                review.authorize(submission?, &sheet.status.revision)?;
+            } else if matches!(op, "batch.inspect" | "batch.export") {
                 review.confirmation = None;
-                if event.command.op == "batch.inspect" && review.attempted.is_empty() {
+                if op == "batch.inspect" && review.attempted.is_empty() {
                     review.writer = None;
                     review.targets.clear();
                     sel.path = None;
                 }
             }
         }
-        #[derive(Deserialize)]
-        struct Follow {
-            command: String,
-        }
-        let choice = if event.command.op == "batch.follow" {
-            Some(
-                serde_json::from_str::<Follow>(&event.command.value)
-                    .ok()?
-                    .command,
-            )
-        } else {
-            None
-        };
-        let confirming = event.command.op == "batch.confirm";
-        let mut reply = sheet.apply(event)?;
-        if confirming {
+        let choice = submission.and_then(|s| s.command.clone());
+        let reply = sheet.apply(event)?;
+        if op == "batch.confirm" {
             let review = sheet.selection.as_mut()?.review.as_mut()?;
             review.confirming = true;
             review.confirmation = None;
@@ -556,24 +497,51 @@ impl BatchSession {
                 ..Default::default()
             });
         }
-        if reply.action == "follow" {
+        if matches!(reply.action, "copy" | "follow" | "save") {
             let source = sheet.selection.as_mut()?;
+            let mut content = source.merged(&sheet.core, &reply)?;
+            if reply.action == "save" {
+                return source.schedule(reply);
+            }
+            if let Some((displayed, range)) = fragment {
+                let Some(part) = content
+                    .single()
+                    .filter(|item| item.text() == Some(displayed))
+                    .and_then(|item| item.clone().fragment(range).ok())
+                else {
+                    sheet.follow_ticket = None;
+                    sheet.status.notice = Notice::Message {
+                        text: label(
+                            source.en,
+                            "请在当前预览中重新选择文字。",
+                            "Select text in the current preview again.",
+                        ),
+                    };
+                    return Some(Effect::default());
+                };
+                content = part.into();
+            }
+            if reply.action == "copy" {
+                return Some(Effect {
+                    copy: Some(content),
+                    ..Default::default()
+                });
+            }
             let (id, menu, en) = (sheet.core.id(), source.menu?, source.en);
-            let content = source.merged(&mut reply)?;
             // Opening a pad or a conversation can re-enter the workspace.
             // Consume the ticket only after re-checking the sheet identity.
             drop(state);
             let launched = delivery::follow(menu, &choice?, content, en);
             let mut state = self.0.borrow_mut();
             let sheet = state.as_mut()?;
-            if sheet.core.id() != id || sheet.notice_ticket != Some(reply.ticket) {
+            if sheet.core.id() != id || sheet.follow_ticket != Some(reply.ticket) {
                 return None;
             }
             if launched.is_some() {
                 *state = None;
                 return effect("close", reply.ticket);
             }
-            sheet.notice_ticket = None;
+            sheet.follow_ticket = None;
             sheet.status.notice = Notice::Message {
                 text: label(
                     en,
@@ -807,18 +775,15 @@ impl BatchSession {
         sel.current()?;
         sel.pending.as_ref().filter(|p| p.action == "save")?;
         let plan = sel.pending.take()?;
-        let prior = sel.save.as_ref().filter(|(rev, _)| rev == &plan.revision);
-        let result = crate::notes::Save::submit(&app, prior.map(|(_, s)| s), || {
-            let (_, content) = sel
-                .merge
-                .as_ref()
-                .and_then(|merge| merge.result.as_ref())
-                .filter(|(revision, _)| revision == &plan.revision)
-                .ok_or(crate::workspace::tasks::Error::Stale)?;
-            app.tasks.bind(content.clone())
+        let merge = sel
+            .merge
+            .as_mut()
+            .filter(|merge| merge.revision == plan.revision)?;
+        let result = crate::notes::Save::submit(&app.tasks, merge.save.as_ref(), || {
+            Ok(merge.content.clone())
         });
         if let Ok(save) = &result {
-            sel.save = Some((plan.revision, save.clone()));
+            merge.save = Some(save.clone());
         }
         let cancelled = sel.cancelled.clone();
         let en = sel.en;
@@ -916,7 +881,7 @@ impl BatchSession {
             DesktopWorkspace::application()?.tasks.release(id);
         }
         let mut draft = None;
-        let current = sel.unchanged();
+        let current = sel.review_current();
         if let Some(review) = &mut sel.review {
             if let Some(index) = result.unknown {
                 review.unknown.insert(index);

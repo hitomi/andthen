@@ -6,8 +6,11 @@ use super::{
     session::{LibraryInput, Origin},
 };
 use crate::{
-    content::Kind, content::Representation, content::Selection, editor::pad,
-    workspace::Application, workspace::DesktopWorkspace,
+    content::Kind,
+    content::Representation,
+    content::Selection,
+    editor::pad,
+    workspace::{Application, DesktopWorkspace, tasks::Error},
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -52,7 +55,6 @@ impl LibraryInput {
                         inline,
                         link,
                         fields: ImageFields {
-                            uses: None,
                             position: Some(position),
                             app: item.occurrence().and_then(|e| e.app.clone()),
                             url: item.occurrence().and_then(|e| e.url.clone()),
@@ -91,7 +93,7 @@ impl Application {
         if !DesktopWorkspace::application().is_some_and(|app| std::ptr::eq(app.as_ref(), self)) {
             return false;
         }
-        pad::open(pad::Request::default(), selection)
+        pad::open(pad::Request::default(), selection).is_ok()
     }
 
     pub fn open_ai(
@@ -119,17 +121,24 @@ impl Application {
     pub(crate) fn open_shortcut(
         &self,
         selection: Selection,
-        label: &str,
-        template: Uuid,
-        values: Option<HashMap<String, String>>,
+        origin: Origin,
+        template: crate::editor::menu::Selection,
         intent: Uuid,
-        revision: u64,
-    ) -> bool {
-        self.open_material(
-            selection,
-            Origin::Native(label.to_owned()),
-            Some((template, intent, revision)),
-            |ticket| presenter::open(ticket, Some(template), values, false),
+        mounted: impl FnOnce() -> bool + 'static,
+    ) -> Result<bool, Error> {
+        let choice = template.resolve(self, false, &selection)?;
+        let id = template.id;
+        let revision = choice.offer.revision;
+        let writes = self.tasks.writes.snapshot();
+        Ok(
+            self.open_material(selection, origin, Some((id, intent, revision)), |ticket| {
+                presenter::open_checked(ticket, Some(id), template.overrides, false, move |app| {
+                    writes.valid()
+                        && app.tasks.lookup(choice.offer.id) == Some(revision)
+                        && choice.selection.valid()
+                        && mounted()
+                })
+            }),
         )
     }
 

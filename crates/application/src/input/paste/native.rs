@@ -7,6 +7,7 @@ use crate::{
     input::archive::port, input::output::Write, pages::delivery::media::Output,
     workspace::DesktopWorkspace,
 };
+use crate::{operations::Builtin, workspace::tasks::Error};
 use std::cell::Cell;
 use uuid::Uuid;
 
@@ -23,10 +24,9 @@ pub struct Board {
     pub copied: fn(),
 }
 use crate::{
-    input::output::{ClipboardWrite, CopyIntent, Layout, Position, Proof},
+    input::output::{ClipboardWrite, CopyIntent, Layout, Position},
     platform::Sequence,
 };
-use andthen_core::content::{Permission, UseGrant};
 impl Board {
     fn intent(self) -> CopyIntent {
         CopyIntent::observe(|| Some(Sequence((self.generation)() as u64)))
@@ -37,12 +37,13 @@ pub fn install(board: Board) {
     BOARD.set(Some(board));
 }
 
-pub(in crate::input) trait Destination: Host {
+pub(in crate::input) trait Destination {
+    fn validate(&self) -> Result<(), i32>;
+    fn active(&self) -> bool;
     fn name(&self) -> &str;
     fn bundle(&self) -> Option<&str>;
     fn local(&self) -> bool;
     fn insert(&self, text: Option<&Selection>, check: &dyn Fn() -> bool) -> Fact;
-    fn reject(&self, code: i32);
 }
 const STALE: i32 = -14;
 const FAILED: i32 = -605;
@@ -50,8 +51,19 @@ const OFFLINE: i32 = -601;
 const FORMAT: i32 = -602;
 const UNKNOWN: i32 = -617;
 const UNKNOWN_INSERTION: i32 = -618;
+const CHANGED: i32 = -615;
+const COPY_ONLY: i32 = -616;
 const COPIED_STALE: i32 = -619;
 const COPIED_OFFLINE: i32 = -620;
+
+fn delivery_error(error: Error) -> i32 {
+    match error {
+        Error::Stale | Error::Retired | Error::Deleted => STALE,
+        Error::Missing | Error::UnreadableFile => OFFLINE,
+        Error::Invalid | Error::Encoding => FORMAT,
+        _ => FAILED,
+    }
+}
 
 /// Only immutable identity and thread-safe encoders cross the worker boundary.
 /// No OS handles, window or editor leases can escape the foreground task.
@@ -64,14 +76,11 @@ pub(crate) struct Request {
     entry: Entry,
     board: Option<Board>,
 }
-pub(in crate::input) struct Prepared {
+pub(in crate::input) struct Packet {
     session: u64,
-    pub(in crate::input) entry: Entry,
-    packet: Result<Packet, i32>,
-}
-struct Packet {
+    generation: Cell<Option<i64>>,
+    error: Cell<i32>,
     intent: Option<CopyIntent>,
-    delivery_id: Uuid,
     group: Vec<port::Port>,
     value: Output,
     bitmap: Option<Vec<u8>>,
@@ -86,54 +95,19 @@ impl Drop for Packet {
         }
     }
 }
-impl Prepared {
-    /// The owner admits one queue member. Disk work, including reserving
-    /// its delivery intent, precedes host target validation.
-    pub(in crate::input) async fn reserve(mut self) -> Self {
-        if let Ok(packet) = &mut self.packet {
-            match packet.reserve(crate::operations::Builtin::Paste).await {
-                Ok(permit) => packet.permit = Some(permit),
-                Err(error) => self.packet = Err(error),
-            }
-        }
-        self
-    }
-}
-impl Packet {
-    async fn reserve(&mut self, operation: crate::operations::Builtin) -> Result<Transfer, i32> {
-        let app = DesktopWorkspace::application().ok_or(STALE)?;
-        let source = self.source.clone();
-        let batch = app
-            .tasks
-            .reserve_clipboard(self.delivery_id, operation, source)
-            .map_err(|_| STALE)?;
-        if DesktopWorkspace::history_paused() {
-            batch.no_trace();
-        }
-        crate::workspace::jobs::runtime()
-            .ok_or(FAILED)?
-            .spawn_blocking(move || batch.prepare(0))
-            .await
-            .map_err(|_| FAILED)?
-            .map_err(|_| STALE)
-    }
-}
 impl Request {
     pub(crate) fn replay(entry: Entry, intent: Option<CopyIntent>) -> Self {
-        Self {
-            reader: DesktopWorkspace::application().and_then(|app| app.tasks.reader().ok()),
-            session: DesktopWorkspace::worker_token().unwrap_or_default(),
-            entry,
-            board: BOARD.get(),
-            intent: intent.or_else(|| BOARD.get().map(Board::intent)),
-            delivery_id: Uuid::new_v4(),
-        }
+        Self::new(entry, intent.or_else(|| BOARD.get().map(Board::intent)))
     }
 
     pub(in crate::input) fn selected(entry: Entry, local: bool) -> Self {
         let intent = (!local).then(|| {
             CopyIntent::observe(|| BOARD.get().map(|b| Sequence((b.generation)() as u64)))
         });
+        Self::new(entry, intent)
+    }
+
+    fn new(entry: Entry, intent: Option<CopyIntent>) -> Self {
         Self {
             reader: DesktopWorkspace::application().and_then(|app| app.tasks.reader().ok()),
             session: DesktopWorkspace::worker_token().unwrap_or_default(),
@@ -143,216 +117,162 @@ impl Request {
             delivery_id: Uuid::new_v4(),
         }
     }
-    pub(in crate::input) fn unavailable(self) -> Prepared {
-        Prepared {
-            session: self.session,
-            entry: self.entry,
-            packet: Err(FAILED),
+    pub(in crate::input) async fn prepare(self, operation: Builtin) -> Result<Packet, i32> {
+        let runtime = crate::workspace::jobs::runtime().ok_or(FAILED)?;
+        let intent = self.delivery_id;
+        let mut packet = runtime
+            .spawn_blocking(move || self.load())
+            .await
+            .map_err(|_| FAILED)??;
+        let app = DesktopWorkspace::application().ok_or(STALE)?;
+        let batch = app
+            .tasks
+            .reserve_clipboard(intent, operation, packet.source.clone())
+            .map_err(delivery_error)?;
+        if DesktopWorkspace::history_paused() {
+            batch.no_trace();
         }
+        packet.permit = Some(
+            runtime
+                .spawn_blocking(move || batch.prepare(0))
+                .await
+                .map_err(|_| FAILED)?
+                .map_err(delivery_error)?,
+        );
+        Ok(packet)
     }
-    pub(in crate::input) fn prepare(self) -> Prepared {
-        let packet = (|| {
-            let id = Uuid::from_bytes(self.entry.id);
-            let reference = crate::content::ContentRef::new(
-                id,
-                self.entry.version.try_into().map_err(|_| STALE)?,
-            )
+
+    /// History already resolves the exact copy event, including its format
+    /// and ordered members. Never re-read the current card as a second input.
+    fn load(self) -> Result<Packet, i32> {
+        use crate::content::{ContentRef, Kind, Representation};
+        let id = Uuid::from_bytes(self.entry.id);
+        let reference = ContentRef::new(id, self.entry.version.try_into().map_err(|_| STALE)?)
             .map_err(|_| STALE)?;
-            let event = self
-                .entry
-                .has_event
-                .then(|| Uuid::from_bytes(self.entry.event));
-            let reader = self.reader.ok_or(STALE)?;
-            let selection = reader.history(reference, event).map_err(|_| STALE)?;
-            let local = self.intent.is_none();
-            if local
-                && selection
-                    .single()
-                    .is_none_or(|item| item.kind() != crate::content::Kind::Text)
-            {
-                return Err(FORMAT);
-            }
-            let mut members = Vec::with_capacity(selection.items().len());
-            for item in selection.items() {
-                let representation = if !local
-                    && !self.entry.plain
-                    && item.supports(crate::content::Representation::RichText)
-                {
-                    crate::content::Representation::RichText
-                } else {
-                    item.representation()
-                };
-                members.push(item.clone().restrict(representation).map_err(|_| STALE)?);
-            }
-            let source = Selection::new(members).map_err(|_| STALE)?;
-            let mut value = Output {
-                id,
-                history_event: event,
-                version: self.entry.version,
-                ..Default::default()
-            };
-            let mut group = Vec::new();
-            let mut bitmap = None;
-            if local {
-                value.text = Some(
-                    source
-                        .single()
-                        .and_then(crate::content::Selected::text)
-                        .ok_or(FORMAT)?
-                        .into(),
-                );
+        let event = self
+            .entry
+            .has_event
+            .then(|| Uuid::from_bytes(self.entry.event));
+        let reader = self.reader.ok_or(STALE)?;
+        let selection = reader.history(reference, event).map_err(delivery_error)?;
+        let local = self.intent.is_none();
+        let original = !local && !self.entry.plain;
+        let mut members = Vec::with_capacity(selection.items().len());
+        for item in selection.items() {
+            let representation = if original && item.supports(Representation::RichText) {
+                Representation::RichText
+            } else if item.kind() == Kind::Text {
+                Representation::PlainText
             } else {
-                let board = self.board.ok_or(FAILED)?;
-                if let Some(item) = source.single() {
-                    let event = item.occurrence().ok_or(STALE)?.id;
-                    value = load::delivery(
-                        self.session,
-                        Entry {
-                            event: event.into_bytes(),
-                            has_event: true,
-                            ..self.entry
-                        },
-                        board.png,
-                    )?;
-                    if item.member() != Some(0)
-                        || value.history_event != Some(event)
-                        || item.kind() == crate::content::Kind::Text
-                            && (item.text() != value.text.as_deref()
-                                || item.rich() != value.rich.as_deref())
-                    {
-                        return Err(STALE);
-                    }
-                    if let Some(encode) = board.bitmap
-                        && !value.composite.is_empty()
-                    {
-                        bitmap = Some(encode(&value.composite).ok_or(FORMAT)?);
-                    }
-                } else {
-                    group = reader.native_items(&source).map_err(|_| FORMAT)?;
+                item.representation()
+            };
+            members.push(item.clone().restrict(representation).map_err(|_| FORMAT)?);
+        }
+        let source = Selection::new(members).map_err(|_| FORMAT)?;
+        let mut value = Output {
+            id,
+            history_event: event,
+            version: self.entry.version,
+            log_copy: true,
+            ..Default::default()
+        };
+        let mut group = Vec::new();
+        let mut bitmap = None;
+        if let Some(item) = source.single().filter(|i| i.kind() == Kind::Text) {
+            if !local {
+                value.text = Some(item.text().ok_or(FORMAT)?.to_owned());
+                value.rich = item.rich().map(<[u8]>::to_vec);
+                if original && self.entry.original && value.rich.is_none() {
+                    return Err(FORMAT);
                 }
             }
-            Ok(Packet {
-                source,
-                permit: None,
-                value,
-                bitmap,
-                group,
-                delivery_id: self.delivery_id,
-                intent: self.intent,
-            })
-        })();
-        Prepared {
+        } else if local {
+            return Err(FORMAT);
+        } else {
+            let board = self.board.ok_or(FAILED)?;
+            if source
+                .single()
+                .is_some_and(|item| item.kind() == Kind::Image)
+            {
+                // macOS history preserves TIFF, JPEG and HEIC originals. Check
+                // the seal against the PNG that will actually be published.
+                let frame = reader.frozen_render(&source).map_err(delivery_error)?;
+                crate::operations::processors::Budget::default()
+                    .image(frame.pixels.len())
+                    .map_err(delivery_error)?;
+                value.composite = frame.pixels.to_vec();
+                drop(frame.pixels);
+                load::normalize(&mut value, board.png)?;
+                crate::content::media::checked_seal(&value.composite, frame.markup.as_deref())
+                    .map_err(delivery_error)?;
+                if let Some(encode) = board.bitmap {
+                    bitmap = Some(encode(&value.composite).ok_or(FORMAT)?);
+                }
+            } else {
+                group = reader.native_items(&source).map_err(delivery_error)?;
+                if group.len() == 1 {
+                    let port::Port::Files { paths, .. } = group.pop().ok_or(FORMAT)? else {
+                        return Err(FORMAT);
+                    };
+                    value.files = paths;
+                }
+            }
+        }
+        Ok(Packet {
             session: self.session,
-            entry: self.entry,
-            packet,
-        }
-    }
-}
-
-pub(super) struct Attempt<'a> {
-    session: u64,
-    expected: Entry,
-    material: Cell<Option<Result<Packet, i32>>>,
-    port: Option<&'a dyn Destination>,
-}
-impl<'a> Attempt<'a> {
-    pub(super) fn new(prepared: Prepared, target: &'a dyn Destination) -> Self {
-        Self {
-            session: prepared.session,
-            expected: prepared.entry,
-            material: Cell::new(Some(prepared.packet)),
-            port: Some(target),
-        }
-    }
-
-    fn send(&self, mut packet: Packet) -> Result<(), i32> {
-        let permit = packet.permit.take().ok_or(STALE)?;
-        let job = Publication {
-            attempt: self,
-            packet,
             generation: Cell::new(None),
             error: Cell::new(FAILED),
-        };
-        if let Some(target) = self.port {
-            if target.local() != job.packet.intent.is_none() {
+            source,
+            permit: None,
+            value,
+            bitmap,
+            group,
+            intent: self.intent,
+        })
+    }
+}
+
+impl Packet {
+    pub(in crate::input) fn send(mut self, target: Option<&dyn Destination>) -> Result<(), i32> {
+        let permit = self.permit.take().ok_or(STALE)?;
+        if let Some(target) = target {
+            if target.local() != self.intent.is_none() {
                 return Err(STALE);
             }
-            job.paste(permit, target)
+            self.paste(permit, target)
         } else {
-            let (outcome, report) = permit
+            let (result, report) = permit
                 .dispatch_many(|_, _| {
-                    let result = job.publish();
+                    let result = self.publish();
                     (result, result)
                 })
-                .map_err(|_| STALE)?;
+                .map_err(delivery_error)?;
             report.settle_background();
-            if outcome == Fact::Confirmed {
+            if result == Fact::Confirmed {
                 Ok(())
             } else {
-                Err(job.error.get())
+                Err(self.error.get())
             }
         }
     }
-}
-
-impl Host for Attempt<'_> {
-    fn call(&self, op: Operation, cursor: Cursor) -> i32 {
-        let Some(target) = self.port else {
-            return -1;
-        };
-        let result = match op {
-            Operation::Resolve => self
-                .material
-                .take()
-                .ok_or(STALE)
-                .and_then(|result| result.map(|value| self.material.set(Some(Ok(value))))),
-            Operation::Write => self
-                .material
-                .take()
-                .ok_or(STALE)
-                .and_then(|result| self.send(result?)),
-            Operation::Missing => match load::caption(self.session, self.expected) {
-                Ok(_) => return 0,
-                Err(STALE) => return 1,
-                Err(code) => Err(code),
-            },
-            _ => return target.call(op, cursor),
-        };
-        if let Err(code) = result {
-            // A second native validation can itself supply the typed error.
-            if code != 0 {
-                target.reject(code)
-            }
-            return -1;
-        }
-        1
-    }
-}
-
-struct Publication<'a> {
-    attempt: &'a Attempt<'a>,
-    packet: Packet,
-    generation: Cell<Option<i64>>,
-    error: Cell<i32>,
-}
-impl Publication<'_> {
     fn current_board(&self) -> bool {
         BOARD
             .get()
             .is_some_and(|board| Some((board.generation)()) == self.generation.get())
-            && self.packet.intent.is_some_and(|intent| intent.latest())
+            && self.intent.is_some_and(|intent| intent.latest())
     }
     fn paste(&self, permit: Transfer, target: &dyn Destination) -> Result<(), i32> {
-        let call = |op| target.call(op, Cursor::default()) == 1;
         let local = target.local();
-        let authorized = || call(Operation::Authorized) && self.live() && self.readable();
         let result = Cell::new(Fact::Failed);
         let insert = || {
-            let check = || authorized() && (local || self.current_board());
-            let value = &self.packet.value;
-            let text =
-                (value.text.is_some() && value.files.is_empty() && value.composite.is_empty())
-                    .then_some(&self.packet.source);
+            let check = || {
+                target.active() && self.live() && self.readable() && (local || self.current_board())
+            };
+            let source = &self.source;
+            let text = source
+                .single()
+                .is_some_and(|item| item.kind() == crate::content::Kind::Text)
+                .then_some(source);
             let fact = if check() {
                 target.insert(text, &check)
             } else {
@@ -366,7 +286,11 @@ impl Publication<'_> {
         } else {
             permit.paste(
                 || {
-                    if !call(Operation::Validate) || !authorized() {
+                    if let Err(code) = target.validate() {
+                        self.error.set(code);
+                        return Fact::Failed;
+                    }
+                    if !target.active() {
                         return Fact::Failed;
                     }
                     self.publish()
@@ -374,17 +298,17 @@ impl Publication<'_> {
                 insert,
             )
         }
-        .map_err(|_| STALE)?;
+        .map_err(delivery_error)?;
         report.settle_background();
         match result.get() {
             Fact::Confirmed | Fact::Sent => {
                 if let Some(app) = DesktopWorkspace::application().filter(|_| self.live()) {
                     port::usage(
                         &app.clipboard(self.generation.get().unwrap_or(0)),
-                        &self.packet.value,
+                        &self.value,
                         target.name(),
                         target.bundle(),
-                        !self.packet.group.is_empty(),
+                        !self.group.is_empty(),
                     );
                 }
                 Ok(())
@@ -392,35 +316,16 @@ impl Publication<'_> {
             Fact::Unknown if self.generation.get().is_some() => Err(UNKNOWN_INSERTION),
             Fact::Unknown => Err(UNKNOWN),
             Fact::Failed if local || self.generation.get().is_none() => Err(self.error.get()),
-            Fact::Failed if !self.current_board() => Err(Outcome::Changed as i32),
+            Fact::Failed if !self.current_board() => Err(CHANGED),
             Fact::Failed if self.error.get() == STALE => Err(COPIED_STALE),
             Fact::Failed if self.error.get() == OFFLINE => Err(COPIED_OFFLINE),
-            Fact::Failed => Err(Outcome::CopyOnly as i32),
+            Fact::Failed => Err(COPY_ONLY),
         }
     }
     fn live(&self) -> bool {
-        let value = &self.packet.value;
-        let id = value.id.to_string().to_ascii_uppercase();
-        let valid = DesktopWorkspace::worker_token() == Some(self.attempt.session)
-            && DesktopWorkspace::store().is_some_and(|live| {
-                live.read(|db, _| {
-                    if !db.is_current_delivery(&id, value.version, "clipboard")? {
-                        return Ok(false);
-                    }
-                    let source = &self.packet.source;
-                    let Some(event) = source.items()[0].occurrence() else {
-                        return Ok(false);
-                    };
-                    Ok(source.valid()
-                        && db.clipboard_owner(&event.id.to_string().to_ascii_uppercase())?
-                            == Some(value.id.into_bytes())
-                        && db.history_event(event.id)?.iter().copied().eq(source
-                            .items()
-                            .iter()
-                            .map(crate::content::Selected::reference)))
-                })
-                .unwrap_or(false)
-            });
+        // Admission checked the persisted event. Deletion revokes the
+        // selected versions in memory before it can touch the database.
+        let valid = DesktopWorkspace::worker_token() == Some(self.session) && self.source.valid();
         if !valid {
             self.error.set(STALE)
         }
@@ -428,8 +333,8 @@ impl Publication<'_> {
     }
     fn readable(&self) -> bool {
         let readable = |p: &String| BOARD.get().is_some_and(|board| (board.readable)(p));
-        let available = self.packet.value.files.iter().all(readable)
-            && self.packet.group.iter().all(|item| match item {
+        let available = self.value.files.iter().all(readable)
+            && self.group.iter().all(|item| match item {
                 port::Port::Files { paths, .. } => paths.iter().all(readable),
                 _ => true,
             });
@@ -439,29 +344,27 @@ impl Publication<'_> {
         available
     }
     fn publish(&self) -> Fact {
-        let (Some(board), Some(intent), Some(app)) = (
-            BOARD.get(),
-            self.packet.intent,
-            DesktopWorkspace::application(),
-        ) else {
+        let (Some(board), Some(intent), Some(app)) =
+            (BOARD.get(), self.intent, DesktopWorkspace::application())
+        else {
             return Fact::Failed;
         };
         if !self.readable() || !self.live() {
             return Fact::Failed;
         }
-        let result = if self.packet.group.is_empty() {
+        let result = if self.group.is_empty() {
             publish(
-                &self.packet.value,
-                self.packet.bitmap.as_deref(),
+                &self.value,
+                self.bitmap.as_deref(),
                 board,
                 intent,
                 None,
-                || self.packet.source.allows(Permission::Clipboard),
+                || self.source.valid() && DesktopWorkspace::worker_token() == Some(self.session),
             )
         } else {
             let materials = ClipboardWrite {
-                items: &self.packet.group,
-                selected: self.packet.source.items(),
+                items: &self.group,
+                selected: self.source.items(),
             };
             match (board.group)(&app, intent, materials) {
                 Write::Published { generation, .. } => Ok(generation),
@@ -472,14 +375,6 @@ impl Publication<'_> {
         };
         match result {
             Ok(generation) => {
-                let grants = self
-                    .packet
-                    .source
-                    .items()
-                    .iter()
-                    .filter_map(|item| item.use_grant().cloned())
-                    .collect();
-                app.clipboard(generation).restrict_write(generation, grants);
                 self.generation.set(Some(generation));
                 Fact::Confirmed
             }
@@ -500,7 +395,7 @@ fn publish(
     bitmap: Option<&[u8]>,
     board: Board,
     intent: CopyIntent,
-    preview: Option<(Vec<Position>, UseGrant)>,
+    preview: Option<Vec<Position>>,
     permitted: impl FnOnce() -> bool,
 ) -> Result<i64, i32> {
     let app = DesktopWorkspace::application().ok_or(STALE)?;
@@ -508,18 +403,16 @@ fn publish(
     let monitor = app.clipboard(before);
     let _writing = monitor.writing().ok_or(STALE)?;
     if !permitted()
-        || preview
-            .as_ref()
-            .is_some_and(|(_, grant)| !grant.allows(Permission::Clipboard))
+        || !DesktopWorkspace::application().is_some_and(|owner| std::rc::Rc::ptr_eq(&owner, &app))
+        || app.tasks.check_open().is_err()
         || !intent.consume(Some(Sequence(before as u64)))
     {
         return Err(STALE);
     }
-    let grant = app.tasks.recognition_grant();
     let generation = match (board.write)(value, bitmap, intent) {
         Write::Published { generation, .. } => generation,
         Write::Unknown(count) => {
-            monitor.remember_proof(Proof::unknown(count));
+            monitor.published(count, vec![]);
             return Err(UNKNOWN);
         }
         Write::Cleared(count) => {
@@ -530,28 +423,20 @@ fn publish(
         Write::Unsupported => return Err(FORMAT),
     };
     if generation < 0 || generation == before {
-        monitor.remember_proof(Proof::unknown(generation));
+        monitor.published(generation, vec![]);
         return Err(UNKNOWN);
     }
-    if value.composite.is_empty() {
-        if let Some((positions, original)) = preview {
-            monitor.remember_proof(Proof::non_image(generation, positions, original));
-        } else {
-            monitor.own_write(generation);
-        }
+    if let Some(positions) = preview {
+        monitor.published(generation, positions);
+    } else if !value.composite.is_empty() {
+        monitor.published_image(generation);
     } else {
-        monitor.remember_proof(Proof::single(
-            generation,
-            &value.composite,
-            value.markup.as_deref(),
-            preview.map_or_else(|| grant.into(), |(_, original)| original),
-        ));
+        monitor.own_write(generation);
     }
     Ok(generation)
 }
 
-/// A pin, palette or QR preview authorizes one write, with no history
-/// observation. Keep the proof for the exact PNG even when no journal runs.
+/// A pin, palette or QR preview authorizes one write, with no history observation.
 pub fn copy_temporary_image(
     mut value: Output,
     bitmap: Option<&[u8]>,
@@ -568,6 +453,7 @@ pub fn copy_temporary_image(
     {
         return Receipt::Failed;
     }
+    value.markup = None;
     match publish(&value, bitmap, board, intent, None, || true) {
         Ok(_) => Receipt::Copied,
         Err(UNKNOWN) => Receipt::Unknown,
@@ -577,23 +463,11 @@ pub fn copy_temporary_image(
 }
 
 pub(crate) async fn copy_entry(request: Request, current: impl Fn() -> bool) -> Result<(), i32> {
-    let prepared = crate::workspace::jobs::runtime()
-        .ok_or(FAILED)?
-        .spawn_blocking(move || request.prepare())
-        .await
-        .map_err(|_| FAILED)?;
-    let mut packet = prepared.packet?;
-    packet.permit = Some(packet.reserve(crate::operations::Builtin::Copy).await?);
+    let packet = request.prepare(Builtin::Copy).await?;
     if !current() {
         return Err(STALE);
     }
-    Attempt {
-        session: prepared.session,
-        expected: prepared.entry,
-        material: Cell::default(),
-        port: None,
-    }
-    .send(packet)?;
+    packet.send(None)?;
     (BOARD.get().ok_or(FAILED)?.copied)();
     Ok(())
 }
@@ -644,17 +518,12 @@ pub(in crate::input) async fn copy_preview(
         {
             return Err(OFFLINE);
         }
-        let grant = selected
-            .transient
-            .as_ref()
-            .and_then(|source| source.grant())
-            .ok_or(STALE)?;
         publish(
             &snapshot.value,
             None,
             board,
             intent,
-            Some((positions, grant)),
+            Some(positions),
             current,
         )?;
     } else {

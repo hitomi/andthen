@@ -112,7 +112,6 @@ impl Session {
             kind: Kind::Begin,
             now,
             capture: plan.capture,
-            english: plan.journal.english,
         };
         let job = Rc::new(Driver {
             access: plan.access.clone(),
@@ -169,7 +168,6 @@ impl Session {
                 kind,
                 now,
                 capture: false,
-                english: job.en,
             },
             text,
             state,
@@ -200,10 +198,7 @@ impl Driver {
                 if !self.access.valid() {
                     return Err(-2);
                 }
-                if journal
-                    .turns
-                    .last()
-                    .is_some_and(|row| row.status == Status::Running)
+                if registering
                     && let Some(proof) = self
                         .prepared
                         .borrow()
@@ -261,7 +256,7 @@ impl Driver {
         if prepared
             .as_ref()
             .and_then(|p| p.proof.as_ref())
-            .is_some_and(|proof| !proof.authorized())
+            .is_some_and(|proof| !proof.inputs_valid())
         {
             self.inbox
                 .push(Packet::Secret(Err(errors::input_changed(self.en))));
@@ -374,7 +369,7 @@ impl Driver {
                             .borrow()
                             .as_ref()
                             .and_then(|p| p.proof.as_ref())
-                            .is_some_and(|proof| !proof.authorized()) =>
+                            .is_some_and(|proof| !proof.inputs_valid()) =>
                 {
                     value = errors::input_changed(self.en);
                     Kind::Stream(StreamEvent::Fail)
@@ -454,7 +449,8 @@ struct Execution<'a> {
     revision: isize,
 }
 impl Port for Execution<'_> {
-    fn stage(&mut self, _: &Session, _: TurnId, _: &str, _: bool) -> Option<Journal> {
+    fn prepared(&self, session: &Session) -> Option<Journal> {
+        session.admission_owner(&self.job.store)?;
         self.job
             .prepared
             .borrow()
@@ -471,9 +467,6 @@ impl Port for Execution<'_> {
         };
         match op {
             Op::Prepare => job.prepare(),
-            Op::Record if self.s.admission_owner(&job.store).is_none() => {
-                reply.ok = false;
-            }
             Op::Record | Op::Write => {
                 reply.ok = journal.is_some_and(|j| {
                     match job.save(j, op == Op::Record && job.input.first) {
@@ -548,7 +541,7 @@ impl Port for Execution<'_> {
                 "Couldn’t save this request. Nothing was sent.",
             ),
             Op::Failure => self.state.error = text.to_owned(),
-            Op::Captured | Op::ClearQuestion | Op::ClearFields | Op::RetireInput | Op::Append => {}
+            Op::Append => {}
         }
         reply
     }

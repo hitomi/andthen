@@ -1,13 +1,9 @@
-//! Validate the original selection under one catalog lease. The macOS adapter
-//! receives only the requested material. Each delivery rechecks the revision
-//! and selected copy before accessing any original-format bytes.
-use crate::follow_up::Source;
+//! Check that a local image and its editable layers still match the catalog.
 use andthen_storage::documents::Catalog;
 use serde::Deserialize;
 use uuid::Uuid;
 
 const STALE: i32 = -1901;
-const BAD_FORMAT: i32 = -1902;
 const INVALID: i32 = -2;
 
 #[derive(Deserialize)]
@@ -31,58 +27,39 @@ pub(crate) struct Copy {
     pub(crate) url: Option<String>,
     pub(crate) format: Option<String>,
 }
-pub(crate) struct Intent {
-    pub(crate) version: isize,
-    pub(crate) original: Option<String>,
-    pub(crate) attachments: Vec<String>,
-    pub(crate) event: Option<Copy>,
-    pub(crate) rich: bool,
+pub(crate) struct Intent<'a> {
+    pub record: Uuid,
+    pub version: isize,
+    pub text: Option<&'a str>,
+    pub digest: Option<&'a str>,
+    pub markup: Option<&'a [u8]>,
+    pub ocr: Option<&'a str>,
+    pub original: Option<&'a str>,
+    pub attachments: &'a [String],
+    pub event: Option<&'a Copy>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Check<'a> {
-    FollowUp(isize),
-    Delivery(&'a Intent, Option<&'a str>),
-}
-
-impl Source<'_> {
-    pub(crate) fn validate(
-        &self,
-        db: &Catalog<'_>,
-        check: Check<'_>,
-    ) -> Result<Option<Vec<u8>>, i32> {
+impl Intent<'_> {
+    pub(crate) fn validate(&self, db: &Catalog<'_>) -> Result<(), i32> {
         let id = self.record.to_string().to_ascii_uppercase();
         let mut verified = false;
         db.browse(std::slice::from_ref(&id), false, |_, row| {
             let data: Revision = serde_json::from_slice(row.body).map_err(|_| INVALID)?;
-            if data.id != self.record
-                || data.image.as_deref() != self.digest
-                || row.markup != self.markup
-            {
-                return Err(STALE);
-            }
-            verified = match check {
-                Check::FollowUp(v) => {
-                    self.digest.is_some() && data.version == v && data.ocr.as_deref() == self.ocr
-                }
-                Check::Delivery(intent, text) => {
-                    text.is_none_or(|expected| data.text == expected)
-                        && data.version == intent.version
-                        && data.original == intent.original
-                        && data.attachments == intent.attachments
-                        && self.ocr.is_none_or(|s| data.ocr.as_deref() == Some(s))
-                }
-            };
+            verified = data.id == self.record
+                && data.image.as_deref() == self.digest
+                && row.markup == self.markup
+                && self.text.is_none_or(|expected| data.text == expected)
+                && data.version == self.version
+                && data.original.as_deref() == self.original
+                && data.attachments == self.attachments
+                && self.ocr.is_none_or(|s| data.ocr.as_deref() == Some(s));
             Ok(())
         })?;
         if !verified {
             return Err(STALE);
         }
-        let Check::Delivery(intent, _) = check else {
-            return Ok(None);
-        };
-        let Some(event) = &intent.event else {
-            return Ok(None);
+        let Some(event) = self.event else {
+            return Ok(());
         };
         let key = event.id.to_string().to_ascii_uppercase();
         let mut found = false;
@@ -94,15 +71,7 @@ impl Source<'_> {
         if !found {
             return Err(STALE);
         }
-        if !intent.rich {
-            return Ok(None);
-        }
-        match db.copy_payload(&id, &key)? {
-            Some(Some(bytes)) => Ok(Some(bytes)),
-            Some(None) => Err(BAD_FORMAT),
-            None if event.format.as_deref() == Some("原格式") => Err(BAD_FORMAT),
-            None => Ok(None),
-        }
+        Ok(())
     }
 }
 
@@ -116,7 +85,7 @@ mod tests {
     use andthen_storage::live::Live;
 
     #[test]
-    fn delivery_checks_copy_identity_and_only_unpacks_requested_bytes() {
+    fn delivery_checks_copy_identity_and_revision() {
         let root = std::env::temp_dir().join(new_record_id());
         let store = Live::open(&root, false, 4096).unwrap();
         let saved = Content {
@@ -140,39 +109,52 @@ mod tests {
             .unwrap(),
             id
         );
-        let source = Source {
+        let event = Copy {
+            id: first.parse().unwrap(),
+            app: Some("浏览器".to_owned()),
+            url: None,
+            format: Some("原格式".to_owned()),
+        };
+        let mut intent = Intent {
             record: id.parse().unwrap(),
             digest: None,
             markup: None,
             ocr: None,
-        };
-        let mut intent = Intent {
+            text: Some(saved.text),
             version: 1,
             original: None,
-            attachments: vec![],
-            event: Some(Copy {
-                id: first.parse().unwrap(),
-                app: Some("浏览器".to_owned()),
-                url: None,
-                format: Some("原格式".to_owned()),
-            }),
-            rich: false,
+            attachments: &[],
+            event: Some(&event),
         };
-        let read = |selection: &Intent| {
-            store.read(|db, _| source.validate(&db, Check::Delivery(selection, None)))
+        let read = |selection: &Intent| store.read(|db, _| selection.validate(&db));
+        assert_eq!(read(&intent), Ok(()));
+        let app = crate::workspace::Application::new(store.clone());
+        let r = crate::content::ContentRef::new(intent.record, 1).unwrap();
+        let selected = app
+            .tasks
+            .reader()
+            .unwrap()
+            .history(r, Some(event.id))
+            .unwrap();
+        let text = selected.single().unwrap();
+        assert!(text.rich().is_none());
+        let rich = text
+            .clone()
+            .represent(crate::content::Representation::RichText)
+            .unwrap();
+        assert_eq!(rich.rich(), Some(b"native rtf".as_slice()));
+        let second = Copy {
+            id: second.parse().unwrap(),
+            ..event.clone()
         };
-        assert_eq!(read(&intent), Ok(None));
-        intent.rich = true;
-        assert_eq!(read(&intent), Ok(Some(b"native rtf".to_vec())));
-        intent.event.as_mut().unwrap().id = second.parse().unwrap();
+        intent.event = Some(&second);
         assert_eq!(read(&intent), Err(STALE));
         intent.event = None;
+        intent.ocr = Some("unrelated recognition");
+        assert_eq!(read(&intent), Err(STALE));
+        intent.ocr = None;
         intent.version += 1;
         assert_eq!(read(&intent), Err(STALE));
-        assert_eq!(
-            store.read(|db, _| source.validate(&db, Check::FollowUp(1))),
-            Err(STALE)
-        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

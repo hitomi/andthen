@@ -2,7 +2,7 @@
 //! selection and page when their workspace and window accept the command.
 use super::{Mutation, Write};
 use crate::{
-    BrowserCommand, BrowserEffect, Command, Destination,
+    BrowserCommand, BrowserEffect, Command,
     workspace::{Application, DesktopWorkspace},
 };
 use andthen_core::browse::navigation::{Mode, Section, Selection};
@@ -32,8 +32,13 @@ pub enum Work {
         values: crate::filters::Values,
     },
     Browser(BrowserCommand),
-    Batch(String, String, String),
     Inspector(String, String, String),
+    EditInspector {
+        id: String,
+        field: andthen_core::browse::drafts::InspectorField,
+        base: std::sync::Arc<str>,
+        text: std::sync::Arc<str>,
+    },
     Preview(String, String, String),
     Catalog(Mutation),
     Player(String, Uuid, String),
@@ -43,49 +48,72 @@ pub enum Work {
 }
 
 impl Work {
-    pub fn plan(target: Destination, cmd: Command<'_>) -> Option<Self> {
+    /// Only library controls submit work here. Panel and shell events have
+    /// separate entry points and cannot be interpreted as catalog edits.
+    pub fn plan(cmd: Command<'_>) -> Option<Self> {
+        let Command { op, id, value } = cmd;
         let parts = |build: fn(String, String, String) -> Self| {
-            Some(build(cmd.op.into(), cmd.id.into(), cmd.value.into()))
+            Some(build(op.into(), id.into(), value.into()))
         };
-        match target {
-            Destination::Browser => {
-                if let Some(section) = Section::parse(cmd.op) {
-                    return Some(Self::Visit(section));
-                }
-                if cmd.op == "revealMovie" {
-                    return Some(Self::Player(
-                        "player.finder".into(),
-                        cmd.id.parse().ok()?,
-                        String::new(),
-                    ));
-                }
-                if cmd.op == "save" {
-                    return BrowserCommand::parse(Command {
-                        op: "export",
-                        ..cmd
-                    })
-                    .map(Self::Browser);
-                }
-                if cmd.op == "delete" && cmd.id.is_empty() {
-                    let library = DesktopWorkspace::library()?;
-                    let draft = library.browser_context(None).draft?;
-                    return BrowserCommand::parse(Command { id: &draft, ..cmd }).map(Self::Browser);
-                }
-                BrowserCommand::parse(cmd).map(Self::Browser)
+        match op {
+            "note" => return Some(Self::Catalog(Mutation::new_note())),
+            "star" | "favorite" => {
+                return (!id.is_empty())
+                    .then(|| Self::Catalog(Mutation::ToggleFavorite { id: id.into() }));
             }
-            Destination::Batch => parts(Self::Batch),
-            Destination::Storage => parts(Self::Manage),
-            Destination::Player => Some(Self::Player(
-                cmd.op.into(),
-                cmd.id.parse().ok()?,
-                cmd.value.into(),
-            )),
-            Destination::Filters => None,
-            Destination::Inspector => parts(Self::Inspector),
-            Destination::Preview => parts(Self::Preview),
-            Destination::Actions => parts(Self::Edit),
+            "revealMovie" => {
+                return Some(Self::Player(
+                    "player.finder".into(),
+                    id.parse().ok()?,
+                    String::new(),
+                ));
+            }
+            "save" => {
+                return BrowserCommand::parse(Command {
+                    op: "export",
+                    ..cmd
+                })
+                .map(Self::Browser);
+            }
+            "delete" if id.is_empty() => {
+                let draft = DesktopWorkspace::library()?.focused_draft()?.to_string();
+                return BrowserCommand::parse(Command { id: &draft, ..cmd }).map(Self::Browser);
+            }
+            _ => (),
+        }
+        match op.split_once('.').map(|(prefix, _)| prefix) {
+            Some("chat" | "filters") => None,
+            Some("storage") => parts(Self::Manage),
+            Some("player") => Some(Self::Player(op.into(), id.parse().ok()?, value.into())),
+            Some("inspector") => parts(Self::Inspector),
+            Some("preview") => parts(Self::Preview),
+            Some("action") => parts(Self::Edit),
+            _ => Section::parse(op)
+                .map(Self::Visit)
+                .or_else(|| BrowserCommand::parse(cmd).map(Self::Browser)),
         }
     }
+}
+
+#[test]
+fn library_commands_scope_edits_and_preserve_the_payload() {
+    let plan = |op, id, value| Work::plan(Command { op, id, value });
+    assert!(matches!(
+        plan("note", "", ""),
+        Some(Work::Catalog(Mutation::CreateNote { .. }))
+    ));
+    for op in ["star", "favorite"] {
+        assert!(
+            matches!(plan(op,"a",""),Some(Work::Catalog(Mutation::ToggleFavorite{id})) if id=="a")
+        );
+        assert!(plan(op, "", "").is_none());
+    }
+    for op in ["chat.send", "panel.1.note", "filters.change"] {
+        assert!(plan(op, "a", "private").is_none());
+    }
+    assert!(
+        matches!(plan("inspector.edit","a","hello\0世界"), Some(Work::Inspector(_,id,value)) if id=="a" && value=="hello\0世界")
+    );
 }
 
 /// Decisions that need a presentation, a worker, or a device. All changes
@@ -94,7 +122,6 @@ pub enum Effect {
     Read(Mode, bool),
     Project,
     Playback,
-    Batch(String, String, String),
     Begin(crate::BrowserBatch, bool),
     Review(crate::removal::Applied),
     Player(String, Uuid, String),
@@ -186,7 +213,6 @@ impl Application {
                     .player_target(id, &op)
                     .then_some(Effect::Player(op, id, value));
             }
-            Work::Batch(op, id, value) => Effect::Batch(op, id, value),
             Work::Inspector(op, id, value) => {
                 use crate::inspector::Update;
                 match library.command_inspector(&op, &id, &value)? {
@@ -194,6 +220,15 @@ impl Application {
                     Update::Reload => refresh,
                     Update::Recognize(id) => Effect::Media(BrowserEffect::RepeatOcr, Some(id)),
                 }
+            }
+            Work::EditInspector {
+                id,
+                field,
+                base,
+                text,
+            } => {
+                library.edit_inspector(&id, field, &base, &text)?;
+                Effect::Project
             }
             Work::Preview(op, id, value) => {
                 use crate::pages::preview::Effect as Preview;
@@ -214,10 +249,9 @@ impl Application {
             }
             Work::Browser(job) => {
                 use BrowserEffect::*;
-                let key = job.target.as_deref().and_then(|id| id.parse().ok());
-                let context = library.browser_context(job.target.as_deref());
-                match job.resolve_library(context, library) {
-                    None | Some(ReplaceSelection { .. } | Dismiss) => Effect::Project,
+                let key = job.target;
+                match job.resolve_library(library) {
+                    None | Some(SelectionChanged | Dismiss) => Effect::Project,
                     Some(RequestClear { value }) => {
                         Effect::Review(self.removals.request(Some(&value)))
                     }
@@ -234,7 +268,7 @@ impl Application {
                         return None;
                     }
                     Some(Ai) => {
-                        crate::pages::delivery::ask(key?, None, english);
+                        crate::pages::delivery::ask(key?, english);
                         return None;
                     }
                     Some(Info) => {
@@ -266,7 +300,7 @@ impl Application {
                             refresh
                         }
                     },
-                    Some(PrepareBatch { mode, flush }) => Effect::Begin(mode, !flush.is_empty()),
+                    Some(PrepareBatch { mode, unsaved }) => Effect::Begin(mode, unsaved),
                     Some(action) => Effect::Media(action, key),
                 }
             }
@@ -290,14 +324,11 @@ fn orphan_copy_returns_the_failed_draft_on_the_original_request_only() {
         let (_, revision, _) = book.edit(id, 1, "base", "未保存的草稿", true).unwrap();
         book.finish(id, revision, NoteResult::Failed("conflict"));
         let request = |key: Uuid| {
-            Work::plan(
-                Destination::Browser,
-                Command {
-                    op: "orphan",
-                    id: &key.to_string(),
-                    value: "copy",
-                },
-            )
+            Work::plan(Command {
+                op: "orphan",
+                id: &key.to_string(),
+                value: "copy",
+            })
             .unwrap()
         };
         assert!(matches!(

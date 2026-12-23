@@ -12,7 +12,6 @@ use crate::library::{
 };
 use crate::{lifecycle::windows::Trigger, platform::input::*, qr, shell};
 use andthen_application::{
-    filters::Update,
     input::output::{CopyIntent, Write},
     library::{Decision, Question, Work},
     local::browser::Surface,
@@ -25,13 +24,6 @@ use andthen_core::browse::navigation::{Mode, Section};
 use gpui::*;
 use gpui_component::{WindowExt, notification::Notification};
 use std::{path::PathBuf, sync::OnceLock};
-
-#[derive(Default)]
-struct Command {
-    op: String,
-    id: String,
-    value: String,
-}
 
 struct Adapter {
     cx: AsyncApp,
@@ -64,8 +56,10 @@ enum Event {
     Note(u64, DesktopNoteEvent),
     Opened(AnyWindowHandle),
     Closed,
-    Close(AnyWindowHandle),
-    Command(Command),
+    Close(Binding),
+    Tool(&'static str),
+    AddApplications(String),
+    EnableHistory,
     Clipboard(Binding, Result<Sequence, ReadError>),
 }
 
@@ -79,25 +73,12 @@ pub(super) fn tray_command(op: &'static str) {
         "library" => queue(Event::Show),
         "capture" => capture_command(),
         "quit" => queue(Event::Quit),
-        _ => queue(Event::Command(Command {
-            op: op.into(),
-            ..Default::default()
-        })),
+        _ => shell_command(op),
     }
 }
 fn queue(event: Event) {
     if let Some(tx) = EVENTS.get() {
         let _ = tx.try_send(event);
-    }
-}
-
-impl From<andthen_application::Command<'_>> for Command {
-    fn from(cmd: andthen_application::Command<'_>) -> Self {
-        Self {
-            op: cmd.op.into(),
-            id: cmd.id.into(),
-            value: cmd.value.into(),
-        }
     }
 }
 
@@ -200,67 +181,42 @@ impl andthen_application::workspace::ActivationPort for Activation<'_> {
     }
 }
 
-fn schedule(work: impl Into<Envelope>) {
-    if let Some(binding) = Binding::active() {
-        queue(Event::Library(binding, Box::new(work.into())));
-    }
+pub(crate) fn queue_library(binding: Binding, work: Box<Envelope>) {
+    queue(Event::Library(binding, work));
 }
-impl andthen_application::Services for System {
-    fn submit(&self, action: andthen_application::Action<'_>) {
-        use andthen_application::Action;
-        let cmd = match action {
-            Action::Shell(op) => {
-                if let Some(section) = Section::parse(op) {
-                    if Binding::active().is_some() {
-                        return schedule(Work::Visit(section));
-                    }
-                    if let Some(generation) = DesktopWorkspace::generation() {
-                        queue(Event::Visit(generation, section, None));
-                    }
-                    return;
-                }
-                Command {
-                    op: op.into(),
-                    ..Default::default()
-                }
-            }
-            Action::Panel(panel, cmd) => Command {
-                op: format!("panel.{panel}.{}", cmd.op),
-                ..cmd.into()
-            },
-            Action::Catalog(edit) => return schedule(Work::Catalog(edit)),
-            Action::Library(destination, cmd) => match cmd.op {
-                "capture" => return capture_command(),
-                "clipboard.read" | "video.pick" => {
-                    if let Some(binding) = Binding::active() {
-                        queue(if cmd.op == "video.pick" {
-                            Event::PickMovie(binding)
-                        } else {
-                            Event::Clipboard(binding, System.sequence())
-                        });
-                    }
-                    return;
-                }
-                "snipping" => cmd.into(),
-                "qr" if cmd.id.is_empty() => cmd.into(),
-                _ => {
-                    if let Some(work) = Envelope::plan(destination, cmd) {
-                        schedule(work)
-                    }
-                    return;
-                }
-            },
-        };
-        if cmd.op == "capture" {
-            return capture_command();
-        }
-        queue(Event::Command(cmd))
+
+pub(crate) fn pick_movie() {
+    if let Some(binding) = Binding::active() {
+        queue(Event::PickMovie(binding));
     }
 }
 
-pub(crate) fn services_changed() {
-    andthen_application::editor::menu::Projection::refresh_local();
-    schedule(Work::Project);
+pub(crate) fn add_clipboard() {
+    if let Some(binding) = Binding::active() {
+        queue(Event::Clipboard(binding, System.sequence()));
+    }
+}
+
+pub(crate) fn shell_command(op: &'static str) {
+    if op == "capture" {
+        capture_command();
+    } else {
+        queue(Event::Tool(op));
+    }
+}
+
+pub(crate) fn panel_command(panel: u8, op: &str, id: &str, value: &str) {
+    match (panel, op, value) {
+        (1, "add", _) => queue(Event::AddApplications(id.into())),
+        (1, "history", "1") => queue(Event::EnableHistory),
+        _ => (),
+    }
+}
+
+pub(crate) fn manage_follow_ups() {
+    if let Some(generation) = DesktopWorkspace::generation() {
+        queue(Event::Visit(generation, Section::FollowUps, None));
+    }
 }
 
 pub(crate) fn show_conversation(request: u64) -> bool {
@@ -274,15 +230,6 @@ pub(crate) fn show_conversation(request: u64) -> bool {
             .is_ok()
         })
     })
-}
-
-pub(crate) fn apply_filter(section: &str, update: Update<'_>) {
-    schedule(Work::Filter {
-        section: section.into(),
-        scope: update.scope.into(),
-        revision: update.revision,
-        values: update.values.clone(),
-    });
 }
 
 pub(super) fn section() -> &'static str {
@@ -361,13 +308,9 @@ pub(super) fn project(cx: &AsyncApp, failed: bool) {
         &mut cx.clone(),
         false,
         failed,
-        |_| schedule(Work::RefreshStorage(true)),
+        |_| routes::schedule(Work::RefreshStorage(true)),
         |cx| project(cx, false),
     );
-}
-
-pub(crate) fn refresh_library() {
-    schedule(Work::Reload);
 }
 
 pub(crate) fn attached(surface: u8, w: &Window) {
@@ -376,9 +319,11 @@ pub(crate) fn attached(surface: u8, w: &Window) {
     }
 }
 pub(crate) fn request_library_close(owner: AnyWindowHandle) -> bool {
-    EVENTS
-        .get()
-        .is_some_and(|sender| sender.try_send(Event::Close(owner)).is_ok())
+    Binding::for_window(owner.window_id()).is_some_and(|binding| {
+        EVENTS
+            .get()
+            .is_some_and(|sender| sender.try_send(Event::Close(binding)).is_ok())
+    })
 }
 
 pub(crate) fn closed(surface: u8) {
@@ -418,10 +363,6 @@ impl Surface for Adapter {
 }
 
 impl routes::Presentation for Adapter {
-    const RICH_TEXT: bool = false;
-    fn enqueue(work: Work) {
-        schedule(work)
-    }
     fn ask(&self, question: Question<'_>) -> Decision {
         use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
         let can_discard = matches!(question, Question::Save(_));
@@ -491,12 +432,19 @@ impl routes::Presentation for Adapter {
         }
     }
     async fn save(data: Output, window: WindowId, cx: &mut AsyncApp) {
+        let Some(input) = data.selected_image else {
+            return;
+        };
         let Some(owner) = cx.update(|cx| shell::with_library(cx, |_, w, _| w.window_handle()))
         else {
             return;
         };
         if owner.window_id() == window
-            && let Err(issue) = super::enqueue_save(owner, None, data.composite)
+            && let Err(issue) = super::enqueue_save(
+                owner,
+                Some(super::SaveSource::Library(input)),
+                data.composite,
+            )
         {
             warning(owner, cx, issue);
         }
@@ -521,9 +469,9 @@ impl routes::Presentation for Adapter {
     }
     type Selection = PathBuf;
     type Grant = ();
-    async fn choose(paths: Option<Vec<String>>, cx: &mut AsyncApp) -> Vec<Self::Selection> {
+    async fn choose(paths: Option<Vec<PathBuf>>, cx: &mut AsyncApp) -> Vec<Self::Selection> {
         if let Some(paths) = paths {
-            return paths.into_iter().map(PathBuf::from).collect();
+            return paths;
         }
         let Some(dialog) = cx.update(|cx| {
             shell::with_library(cx, |_, w, _| {
@@ -620,7 +568,7 @@ pub(super) fn start(cx: &mut App) {
                 (Event::Show, _) => cx.update(|cx| shell::show(self::section(), true, cx)),
                 (Event::Opened(owner), _) => {
                     let port = Adapter::new(cx, owner);
-                    routes::observe::<Adapter>();
+                    routes::observe();
                     port.render(
                         (!matches!(section(), "followUps" | "storage")).then_some(Mode::Refresh),
                     );
@@ -633,42 +581,26 @@ pub(super) fn start(cx: &mut App) {
                     super::video::close();
                     adapter = None;
                 }
-                (Event::Command(cmd), _)
-                    if matches!(cmd.op.as_str(), "library-fallback" | "qr") =>
-                {
-                    cx.update(qr::open)
-                }
-                (Event::Command(cmd), _) if cmd.op == "warning" => {
-                    crate::feedback::recording_warning(cx);
-                }
-                (Event::Command(cmd), _) if cmd.op == "record" => {
+                (Event::Tool("library-fallback" | "qr"), _) => cx.update(qr::open),
+                (Event::Tool("warning"), _) => crate::feedback::recording_warning(cx),
+                (Event::Tool("record"), _) => {
                     super::recording::open();
                 }
-                (Event::Command(cmd), _) if cmd.op == "general" => {
-                    cx.update(|cx| shell::show("tab.general", true, cx));
+                (Event::Tool("general"), _) => cx.update(|cx| shell::show("tab.general", true, cx)),
+                (Event::Tool(op), _) if op.starts_with("pins.") => {
+                    andthen_application::pins::registry::managed::visibility(op);
                 }
-                (Event::Command(cmd), _) if cmd.op == "pins" => {
-                    cx.update(|cx| shell::show("pins", true, cx));
+                (
+                    Event::Tool(
+                        op @ ("settings" | "pins" | "tab.ai" | "tab.general" | "tab.shortcuts"
+                        | "tab.privacy" | "tab.capture" | "tab.advanced"),
+                    ),
+                    _,
+                ) => {
+                    cx.update(|cx| shell::show(op, true, cx));
                 }
-                (Event::Command(cmd), _) if cmd.op.starts_with("pins.") => {
-                    andthen_application::pins::registry::managed::visibility(&cmd.op);
-                }
-                (Event::Command(cmd), _)
-                    if matches!(
-                        cmd.op.as_str(),
-                        "settings"
-                            | "tab.ai"
-                            | "tab.general"
-                            | "tab.shortcuts"
-                            | "tab.privacy"
-                            | "tab.capture"
-                            | "tab.advanced"
-                    ) =>
-                {
-                    cx.update(|cx| shell::show(&cmd.op, true, cx));
-                }
-                (Event::Command(cmd), _) if cmd.op == "panel.1.add" => {
-                    crate::preferences::choose_applications(&cmd.id, cx, || {
+                (Event::AddApplications(id), _) => {
+                    crate::preferences::choose_applications(&id, cx, || {
                         let files = rfd::FileDialog::new()
                             .add_filter("Application", &["exe"])
                             .pick_files()?;
@@ -680,10 +612,10 @@ pub(super) fn start(cx: &mut App) {
                         )
                     });
                 }
-                (Event::Command(cmd), _) if cmd.op == "panel.1.history" && cmd.value == "1" => {
+                (Event::EnableHistory, _) => {
                     cx.update(super::startup::enable_history);
                 }
-                (Event::Command(cmd), _) if cmd.op == "snipping" => {
+                (Event::Tool("snipping"), _) => {
                     if !cx
                         .background_executor()
                         .spawn(async { capture::snipping_tool() })
@@ -694,7 +626,7 @@ pub(super) fn start(cx: &mut App) {
                         );
                     }
                 }
-                (Event::Command(_), _) => continue,
+                (Event::Tool(_), _) => continue,
                 (Event::Note(token, ev), port) => match notes::receive(token, ev, cx) {
                     Some(notes::Update::Open(id)) => {
                         if let Some(active) = DesktopWorkspace::application() {
@@ -709,12 +641,13 @@ pub(super) fn start(cx: &mut App) {
                     None => (),
                 },
                 (_, None) => continue,
-                (Event::Close(owner), Some(port)) => {
-                    if owner.window_id() == port.owner.window_id()
-                        && routes::may_close(port, cx)
+                (Event::Close(binding), Some(port)) => {
+                    if binding.current()
                         && port.active()
+                        && routes::may_close(port, cx)
+                        && binding.current()
                     {
-                        let _ = owner.update(cx, |_, w, cx| {
+                        let _ = port.owner.update(cx, |_, w, cx| {
                             if crate::lifecycle::before_close(w.window_handle().window_id(), cx) {
                                 w.remove_window();
                             }
@@ -730,7 +663,7 @@ pub(super) fn start(cx: &mut App) {
                     if !binding.current() || !port.active() {
                         continue;
                     }
-                    routes::deliver(&session, port, *work, cx);
+                    routes::deliver(&session, port, *work, cx).await;
                 }
                 (Event::Clipboard(binding, seq), Some(port)) => {
                     if !binding.current() || !port.active() {

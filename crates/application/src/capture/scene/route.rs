@@ -5,18 +5,12 @@ use super::{
     Scene,
     aim::{self, Navigation},
     keyboard,
-    pointer::{self, Action, Input},
+    pointer::{self, Action},
 };
-use crate::markup::{
-    self, Canvas, Metrics,
-    gestures::{self, Effect},
-};
+use crate::markup::{Canvas, Metrics};
 use andthen_core::{
     Point, Rect,
-    graphics::{
-        keyboard::{Command, Context, Key},
-        markup::SELECT,
-    },
+    graphics::keyboard::{Command, Context, Key},
 };
 
 pub const HOVER: u8 = 4;
@@ -55,7 +49,6 @@ pub struct Native {
     pub quick_confirm: bool,
     pub stop: bool,
     pub sync: bool,
-    pub live: bool,
     pub refresh: bool,
     pub repaint: bool,
     pub failed: bool,
@@ -68,7 +61,7 @@ pub struct Update {
 }
 
 impl Event {
-    fn navigation(self, event: u8) -> Navigation {
+    pub(super) fn navigation(self, event: u8) -> Navigation {
         Navigation {
             point: self.point,
             event,
@@ -80,11 +73,10 @@ impl Event {
 }
 
 impl Scene {
-    fn track(&mut self, input: Event, event: u8, out: &mut Update) {
+    pub(super) fn track(&mut self, input: Event, event: u8, out: &mut Update) {
         let transition = self.aim(input.navigation(event));
         let native = &mut out.native;
         native.sync |= transition.mode_changed;
-        native.live = transition.live;
         native.consume |= transition.consume;
         if transition.mode_changed {
             out.projection = Some(false);
@@ -102,44 +94,6 @@ impl Scene {
         }
     }
 
-    fn paint(
-        &self,
-        input: Event,
-        action: markup::Action,
-        canvas: &mut Canvas,
-        metrics: &[Metrics],
-        out: &mut Native,
-    ) -> Effect {
-        let selection = self.selection();
-        let size = input.pixels;
-        if selection.width <= 0. || selection.height <= 0. || size.x <= 0. || size.y <= 0. {
-            return Effect::Ignored;
-        }
-        let (frame, scale) = if self.historical() {
-            (selection, size.x / selection.width)
-        } else {
-            andthen_core::graphics::desktop::canvas_at(self.rasters(), selection, size, input.point)
-        };
-        out.frame = frame;
-        let point = Point::new(
-            (input.point.x - frame.x) * size.x / frame.width,
-            (input.point.y - frame.y) * size.y / frame.height,
-        );
-        let effect = canvas.pointer_event(
-            action,
-            gestures::Input {
-                point,
-                scale,
-                clicks: input.clicks,
-                shift: input.shift,
-                ..Default::default()
-            },
-            metrics,
-        );
-        out.art = effect as u8;
-        effect
-    }
-
     pub fn route(
         &mut self,
         input: Event,
@@ -148,7 +102,7 @@ impl Scene {
     ) -> Update {
         let canvas = art.as_ref().map(|(canvas, _)| &**canvas);
         let mut out = Update::default();
-        use pointer::{DOWN, HIT, MOVE_TO, UP};
+        use pointer::{DOWN, MOVE_TO, UP};
         let work = self.work();
         if input.phase == RELEASE {
             if input.code == b' ' {
@@ -231,78 +185,7 @@ impl Scene {
                 if input.phase == DOWN {
                     self.track(input, aim::FLAGS, &mut out);
                 }
-                let sample = Input {
-                    phase: input.phase,
-                    point: input.point,
-                    clicks: input.clicks,
-                    editor: self.historical(),
-                    drawing: canvas.is_some_and(|c| c.cursor_tool() != SELECT),
-                    option: input.option,
-                    editing_text: input.editing_text,
-                    ..Default::default()
-                };
-                let change = self.pointer(sample);
-                out.native.consume = true;
-                out.native.stop = change.stop_reading;
-                out.native.frame = change.frame;
-                out.native.sync |= change.freeze;
-                out.native.live = self.aim.live;
-                out.hide_bar = change.hide_bar;
-                match change.action {
-                    Action::AskCanvas => {
-                        let effect = if let Some((canvas, metrics)) = art {
-                            self.paint(
-                                input,
-                                markup::Action::Press,
-                                canvas,
-                                metrics,
-                                &mut out.native,
-                            )
-                        } else {
-                            Effect::Pass
-                        };
-                        let hit = self.pointer(Input {
-                            phase: HIT,
-                            serial: change.serial,
-                            consumed: !matches!(effect, Effect::Pass | Effect::Ignored),
-                            dragging_mark: effect == Effect::Preview,
-                            ..sample
-                        });
-                        if hit.action == Action::Confirm {
-                            if editor {
-                                out.native.command = Command::Confirm as u8;
-                            } else {
-                                out.native.action = Action::Confirm;
-                            }
-                        }
-                    }
-                    Action::Draw | Action::EndDraw => {
-                        if let Some((canvas, _)) = art {
-                            let op = if change.action == Action::EndDraw {
-                                markup::Action::End
-                            } else {
-                                markup::Action::Move
-                            };
-                            self.paint(input, op, canvas, &[], &mut out.native);
-                        }
-                    }
-                    Action::Highlight => out.projection = Some(false),
-                    Action::Update | Action::Reset => {
-                        if self.selection.width <= 0. {
-                            self.aim(input.navigation(aim::CLEAR));
-                        }
-                        // Only the clip changes during a drag. Keep the toolbar
-                        // layout and annotation texture until the drag ends.
-                        out.projection = Some(false);
-                        if change.action == Action::Reset {
-                            out.native.repaint = self.selection.width > 0.;
-                            out.native.refresh = true;
-                            self.track(input, aim::FLAGS, &mut out);
-                        }
-                    }
-                    Action::Confirm => out.native.command = Command::Confirm as u8,
-                    other => out.native.action = other,
-                }
+                self.pointer(input, art, editor, &mut out);
             }
             _ => {}
         }
@@ -313,7 +196,8 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::scene::{Request, event};
+    use crate::{capture::scene::Lease, markup::gestures::Effect};
+    use andthen_core::graphics::markup::SELECT;
 
     fn frozen() -> Scene {
         let mut scene = aim::live_scene();
@@ -349,7 +233,7 @@ mod tests {
             code: b' ',
             ..tab(p)
         };
-        assert!(scene.route(space, None, false).native.live);
+        assert!(scene.route(space, None, false).native.consume && scene.live());
         assert!(!scene.display_mode());
         assert!(scene.observe_live([(42, 8, window, "live".into(), false)], p, false));
         assert_eq!(scene.focus(&[], false).target, window);
@@ -580,7 +464,7 @@ mod tests {
             ..Default::default()
         };
         let down = scene.route(press, None, false);
-        assert!(down.native.live && down.native.consume);
+        assert!(scene.live() && down.native.consume);
         assert_eq!(down.projection, Some(false));
         let last = Point::new(152., 82.);
         let movement = scene.route(
@@ -592,7 +476,7 @@ mod tests {
             None,
             false,
         );
-        assert!(movement.native.sync && !movement.native.live && movement.hide_bar);
+        assert!(movement.native.sync && !scene.live() && movement.hide_bar);
         assert_eq!(movement.projection, Some(false));
         assert_eq!(movement.native.action, Action::Ignore);
         let release = scene.route(
@@ -618,11 +502,9 @@ mod tests {
 
     #[test]
     fn editor_resolves_hit_and_commits_one_scaled_stroke_without_a_return_event() {
-        let mut scene = Scene::default();
-        scene.control(Request {
-            event: event::EDITOR,
-            ..Default::default()
-        });
+        let lease = Lease::default();
+        assert!(lease.activate_editor());
+        let mut scene = lease.change();
         let selection = Rect::new(-430., -120., 240., 180.);
         scene.select_region(selection, selection.origin(), false);
         let mut canvas = Canvas::test_canvas(andthen_core::graphics::markup::PEN);
@@ -670,11 +552,9 @@ mod tests {
 
     #[test]
     fn independent_editor_does_not_enter_live_mode_or_swallow_a_composition_key() {
-        let mut scene = Scene::default();
-        scene.control(Request {
-            event: event::EDITOR,
-            ..Default::default()
-        });
+        let lease = Lease::default();
+        assert!(lease.activate_editor());
+        let mut scene = lease.change();
         let key = Event {
             phase: KEY,
             code: b' ',

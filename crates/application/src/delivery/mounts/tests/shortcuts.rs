@@ -41,7 +41,7 @@ impl ClipboardDevice for Board {
     }
     fn write(&self, items: &[Item], _: CopyIntent) -> NativeWrite {
         let positions = match items {
-            [Item::Image { masks: None, .. }] => {
+            [Item::Image { .. }] => {
                 vec![position(Format::Png), position(Format::Bitmap)]
             }
             [Item::Text { .. }] => vec![position(Format::Plain)],
@@ -67,7 +67,7 @@ impl Board {
 }
 
 #[test]
-fn qr_shortcuts_and_plain_paste_keep_the_original_use_grant() {
+fn qr_shortcut_and_plain_paste_accept_independent_copies_but_reject_a_changed_board() {
     use crate::{
         input::{
             incoming::Imported,
@@ -94,7 +94,8 @@ fn qr_shortcuts_and_plain_paste_keep_the_original_use_grant() {
         received.copy(&app, &board),
         Ok(Write::Published { .. })
     ));
-    drop(received);
+    let received = received.selection(&app).unwrap();
+    grant.revoke();
     let runtime = jobs::runtime().unwrap();
     let sequence = || board.sequence().ok_or(ReadError::Unavailable);
     let original = sequence().unwrap();
@@ -120,105 +121,54 @@ fn qr_shortcuts_and_plain_paste_keep_the_original_use_grant() {
             sequence,
         ))
         .unwrap();
-    let combined = app.tasks.qr_insert(None, "甲乙", 3..3, &pasted).unwrap();
-    assert_eq!(combined.single().unwrap().text(), Some("甲for QR乙"));
-    let independent = app.tasks.temporary("new", Origin::Authored);
-    let appended = app
-        .tasks
-        .qr_insert(Some(&combined), "甲for QR乙", 0..0, &independent)
-        .unwrap();
-    let replaced = app
-        .tasks
-        .qr_insert(Some(&input), "for QR", 0..6, &independent)
-        .unwrap();
-    // Quick paste borrows the exact history occurrence without a board write.
-    let event = Uuid::new_v4();
-    let id = crate::input::archive::Content {
-        text: "history",
-        ..Default::default()
-    }
-    .save(
-        &DesktopWorkspace::store().unwrap(),
-        event.to_string().to_ascii_uppercase(),
-        100.,
-    )
-    .unwrap();
-    let history = app
-        .tasks
-        .reader()
-        .unwrap()
-        .stored_text(Uuid::parse_str(&id).unwrap(), 1, Some(event), "history")
-        .unwrap();
-    let quick = app
-        .tasks
-        .qr_insert(Some(&input), "for QR", 6..6, &history)
-        .unwrap();
-    assert_eq!(quick.single().unwrap().text(), Some("for QRhistory"));
-    let full = app
-        .tasks
-        .qr_insert(Some(&input), "for QR", 0..6, &history)
-        .unwrap();
-    assert!(full.same_instance(&history));
-    grant.revoke_use(Permission::Clipboard);
-    for source in [&input, &pasted, &combined, &appended, &quick] {
-        let fragment = source
-            .single()
-            .unwrap()
-            .clone()
-            .fragment(3..6)
-            .unwrap()
-            .into();
-        assert!(matches!(
-            runtime.block_on(
-                app.copy_selected_text(&fragment, |_| panic!("revoked QR source copied"))
-            ),
-            Receipt::Failed
-        ));
-    }
-    let image = runtime
-        .block_on(
-            Generation::start(app.tasks.clone(), input.clone(), 256)
-                .unwrap()
-                .render(),
-        )
-        .unwrap();
-    grant.revoke_use(Permission::Process);
-    assert!(open().is_err());
-    assert!(
-        runtime
-            .block_on(app.qr_clipboard(
-                original,
-                async { panic!("revoked QR source read") },
-                sequence
-            ))
-            .is_err()
-    );
-    assert!(
-        app.tasks
-            .qr_insert(Some(&input), "for QR", 6..6, &history)
-            .is_err()
-    );
-    assert!(full.allows(Permission::Process));
-    for source in [input, pasted, combined, appended, quick] {
-        assert!(Generation::start(app.tasks.clone(), source, 512).is_err());
-    }
-    assert!(
-        image
-            .selection(&app.tasks)
-            .unwrap()
-            .allows(Permission::Process)
-    );
-    assert!(replaced.allows(Permission::Clipboard));
-    assert!(
-        runtime
+    let revision = app.store().unwrap().revision();
+    for source in [&input, &pasted] {
+        assert_eq!(source.retention(), Retention::Session);
+        let item = source.single().unwrap();
+        assert_eq!(item.text(), Some("for QR"));
+        assert_ne!(item.reference(), received.single().unwrap().reference());
+        let preview = runtime
             .block_on(
-                Generation::start(app.tasks.clone(), replaced, 512)
+                Generation::start(app.tasks.clone(), source.clone(), 256)
                     .unwrap()
-                    .render()
+                    .render(),
             )
-            .is_some()
-    );
+            .unwrap();
+        assert_eq!(
+            preview.selection(&app.tasks).unwrap().retention(),
+            Retention::Session
+        );
+        assert_eq!(
+            preview.artwork.into_png(),
+            crate::qr::Artwork::encode("for QR", 256)
+                .unwrap()
+                .into_png()
+        );
+    }
+    assert!(!input.same_instance(&pasted));
     assert_eq!(board.writes.get(), 1);
+    let changed = runtime.block_on(app.qr_clipboard(
+        original,
+        async { Ok(ClipboardContent::Text("for QR".into())) },
+        || Ok(Sequence(original.0 + 1)),
+    ));
+    assert!(matches!(changed, Err(ReadError::Changed)));
+    let fragment = pasted
+        .single()
+        .unwrap()
+        .clone()
+        .fragment(3..6)
+        .unwrap()
+        .into();
+    let copy = runtime.block_on(app.copy_selected_text(&fragment, |text| {
+        assert_eq!(text, " QR");
+        Write::Published {
+            generation: 12,
+            application: None,
+        }
+    }));
+    assert!(matches!(copy, Receipt::Copied));
+    assert_eq!(app.store().unwrap().revision(), revision);
 }
 
 #[test]
@@ -252,14 +202,12 @@ fn windows_qr_or_pin_reads_at_both_gestures_and_recognizes_only_visible_pixels()
                 };
                 assert_eq!(&pixels, data.as_ref());
             });
+            assert!(seal.is_none());
             let input = Composite::load(&pixels, seal.as_deref(), 4096).unwrap();
             assert_eq!(input.pixels.dimensions(), (64, 32));
-            for (x, y, pixel) in input.pixels.enumerate_pixels() {
-                let excluded = (8..24).contains(&x) && (8..16).contains(&y);
-                assert_eq!(pixel[0], if excluded { 255 } else { 0 });
-            }
+            assert!(input.pixels.pixels().all(|pixel| pixel[0] == 0));
             let mut lines = Lines::default();
-            for (word, x) in [("hidden", 0.2), ("visible", 0.7)] {
+            for (word, x) in [("left", 0.2), ("right", 0.7)] {
                 if input.allowed(Rect::new(x, 0.3, 0.1, 0.1)) {
                     lines.push(word);
                 }
@@ -274,6 +222,9 @@ fn windows_qr_or_pin_reads_at_both_gestures_and_recognizes_only_visible_pixels()
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let seal = encode_seal(&[Rect::new(0.125, 0.25, 0.25, 0.25)]).unwrap();
+        let internal = Composite::load(png.get_ref(), Some(&seal), 4096).unwrap();
+        assert!(!internal.allowed(Rect::new(0.2, 0.3, 0.1, 0.1)));
+        assert!(internal.allowed(Rect::new(0.7, 0.3, 0.1, 0.1)));
         let source = app
             .tasks
             .reader()
@@ -308,7 +259,7 @@ fn windows_qr_or_pin_reads_at_both_gestures_and_recognizes_only_visible_pixels()
     let mut windows = vec![];
     for trigger in [sequence().unwrap(), global] {
         let ClipboardItem::Pin(receipt) = open(trigger, BOARD.with(Board::read)).unwrap() else {
-            panic!("a protected image should mount");
+            panic!("the independent board image should mount");
         };
         pump(&queue);
         runtime.block_on(receipt.mounted()).unwrap();
@@ -318,7 +269,7 @@ fn windows_qr_or_pin_reads_at_both_gestures_and_recognizes_only_visible_pixels()
         let scan = action(&app, &input, Builtin::RecognizeText);
         pump(&queue);
         let result = scan.snapshot().unwrap().ready.unwrap();
-        assert_eq!(result.single().unwrap().text(), Some("visible"));
+        assert_eq!(result.single().unwrap().text(), Some("left\nright"));
         assert_eq!(result.single().unwrap().retention(), Retention::Session);
         windows.push(opened[0].clone());
     }

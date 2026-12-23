@@ -1,11 +1,11 @@
 //! Foreground ownership of one take. `Active` is the only recording state machine.
 //! Deadlines attach to a particular transition, never to the current toolbar.
 use super::{
-    Action, Event, Outcome, Plan,
+    Plan,
     control::Lease as Take,
     panel::{Effect, Intent, Panel},
     register::take::Finished,
-    run::{Evidence, Job, Signal},
+    run::{Evidence, Job, Outcome, Signal, Work},
 };
 use crate::capture::scene::{Lease, movie::Loan};
 use std::cell::{Cell, RefCell};
@@ -24,27 +24,16 @@ pub struct Deadline {
     pub signal: Signal,
 }
 
-/// Commands to the foreground executor. The device never receives the loan,
-/// registration capability or permission to advance a different take.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Next {
-    None,
-    Controls,
-    Construct,
-    Start,
-    Monitor,
-    Poll,
-    Save,
-    Review,
-    Exit(Exit),
+impl Outcome {
+    pub fn exit(self) -> Exit {
+        if self == Self::RetrySetup {
+            Exit::Retry
+        } else {
+            Exit::Return
+        }
+    }
 }
-pub struct Effects {
-    pub next: Next,
-    pub stop: bool,
-    pub refresh: bool,
-    pub update_pins: bool,
-    pub deadline: Option<Deadline>,
-}
+
 pub struct Foreground {
     pub take: Take,
     verification: RefCell<super::register::Finalization>,
@@ -90,8 +79,8 @@ impl Foreground {
     pub fn borrow_scene(&self, loan: Loan) {
         self.handoff.replace(Some(loan));
     }
-    pub fn settle(&self, back: bool) -> Option<Lease> {
-        self.handoff.take()?.settle(back)
+    pub fn settle(&self) -> Option<Lease> {
+        self.handoff.take()?.settle()
     }
     pub fn target(&self) -> Option<crate::capture::scene::RecordingTarget> {
         self.handoff.borrow().as_ref().map(|h| h.target)
@@ -104,7 +93,7 @@ impl Foreground {
         Some((effect, panel.bitmap() != old && panel.bitmap().is_some()))
     }
     pub fn launch(&self, plan: Plan, filename: &str, en: bool) -> Option<Deadline> {
-        if self.take.begin(plan) != Action::Capture
+        if !self.take.begin(plan)
             || self
                 .take
                 .run(Signal::Launch, Evidence::default(), filename, "", 0, en)
@@ -135,7 +124,7 @@ impl Foreground {
     }
     pub fn retire(&self) {
         self.disarm();
-        self.take.event(Event::Retire);
+        self.take.retire();
     }
     pub fn advance(
         &self,
@@ -144,42 +133,20 @@ impl Foreground {
         detail: &str,
         review: u8,
         en: bool,
-    ) -> Effects {
-        let work = self.take.run(signal, facts, detail, "", review, en);
+    ) -> Work {
+        let mut work = self.take.run(signal, facts, detail, "", review, en);
         if work.enable_snapshot {
             self.disarm();
             if let Some(p) = self.panel.borrow_mut().as_mut() {
                 p.writer_ready()
             }
         }
-        let mut deadline = None;
-        let next = match work.job {
-            Job::AwaitControls => Next::Controls,
-            Job::Construct => Next::Construct,
-            Job::Start => Next::Start,
-            Job::Monitor => Next::Monitor,
-            Job::Clock | Job::Poll => Next::Poll,
-            Job::Saving => {
-                deadline = Some(self.arm(8000, Signal::FinishDeadline));
-                Next::Save
-            }
-            Job::Review => {
-                deadline = Some(self.arm(8000, Signal::Unverified));
-                Next::Review
-            }
-            Job::SetupFailed => Next::Exit(Exit::Retry),
-            Job::Deliver if work.outcome == Outcome::RetrySetup as u8 => Next::Exit(Exit::Retry),
-            Job::Deliver | Job::NoWriter | Job::Cancelled => Next::Exit(Exit::Return),
-            // Launch is synchronous and registration requires an owned Verified file.
-            Job::Idle | Job::BindDirectory | Job::Register => Next::None,
+        work.deadline = match work.job {
+            Job::Saving => Some(self.arm(8000, Signal::FinishDeadline)),
+            Job::Review => Some(self.arm(8000, Signal::Unverified)),
+            _ => None,
         };
-        Effects {
-            next,
-            stop: work.stop,
-            update_pins: work.update_pins,
-            deadline,
-            refresh: !matches!(work.job, Job::Poll | Job::Idle) || work.enable_snapshot,
-        }
+        work
     }
 }
 
@@ -192,7 +159,9 @@ mod tests {
         let recorder = Recorder::default();
         let lease = recorder.acquire(true).unwrap();
         let session = Foreground::new(lease, None);
-        assert_eq!(session.take.event(Event::PreviewReady), Action::Present);
+        assert!(session.take.preview_pending());
+        assert!(session.take.preview_ready());
+        assert!(!session.take.preview_pending());
         let start = session.launch(Plan::default(), "movie.mp4", true).unwrap();
         let signal = |s, writer| {
             session.advance(
@@ -207,11 +176,11 @@ mod tests {
             )
         };
         use Signal::*;
-        assert_eq!(signal(Directory, false).next, Next::Controls);
-        assert_eq!(signal(Controls, false).next, Next::Construct);
-        assert_eq!(signal(Constructed, false).next, Next::Start);
-        assert_eq!(signal(Started, false).next, Next::Monitor);
-        assert_eq!(signal(Sample, true).next, Next::Poll);
+        assert_eq!(signal(Directory, false).job, Job::AwaitControls);
+        assert_eq!(signal(Controls, false).job, Job::Construct);
+        assert_eq!(signal(Constructed, false).job, Job::Start);
+        assert_eq!(signal(Started, false).job, Job::Monitor);
+        assert_eq!(signal(Sample, true).job, Job::Clock);
         assert!(!session.claim(start));
         let stop = signal(Stop, true);
         assert!(stop.stop);
@@ -222,7 +191,10 @@ mod tests {
         assert!(!session.claim(finish));
         assert!(session.claim(review));
         assert!(!session.claim(review));
-        assert_eq!(signal(review.signal, true).next, Next::Exit(Exit::Return));
+        assert_eq!(
+            signal(review.signal, true).job,
+            Job::Deliver(Outcome::Unverified)
+        );
         session.retire();
         assert_eq!(recorder.display(), Display::Idle);
         assert!(recorder.has_warning());
@@ -235,21 +207,21 @@ mod tests {
         let session = Foreground::new(first, None);
         let deadline = session.launch(Plan::default(), "first.mp4", true).unwrap();
         let signal = |s| session.advance(s, Evidence::default(), "", 0, true);
-        assert_eq!(signal(Signal::Directory).next, Next::Controls);
-        assert_eq!(signal(Signal::Controls).next, Next::Construct);
-        assert_eq!(signal(Signal::Constructed).next, Next::Start);
+        assert_eq!(signal(Signal::Directory).job, Job::AwaitControls);
+        assert_eq!(signal(Signal::Controls).job, Job::Construct);
+        assert_eq!(signal(Signal::Constructed).job, Job::Start);
         assert!(session.claim(deadline));
         let stop = signal(deadline.signal);
-        assert_eq!(stop.next, Next::Save);
+        assert_eq!(stop.job, Job::Saving);
         assert!(!stop.stop);
         let finish = stop.deadline.unwrap();
         assert!(session.claim(finish));
-        assert_eq!(signal(finish.signal).next, Next::Exit(Exit::Return));
+        assert_eq!(signal(finish.signal).job, Job::Deliver(Outcome::NoWriter));
         session.retire();
         let next = recorder.acquire(true).unwrap();
         assert!(signal(Signal::Started).stop);
         assert!(!signal(Signal::Started).stop);
         assert_eq!(recorder.display(), Display::Preview);
-        assert_eq!(next.event(Event::PreviewReady), Action::Present);
+        assert!(next.preview_ready());
     }
 }

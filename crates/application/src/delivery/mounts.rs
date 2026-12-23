@@ -9,8 +9,7 @@ use crate::{
 };
 use std::rc::Rc;
 
-// A retry repeats the requested kind of pin. Keep only the authorizing
-// gesture and re-read the backing material for every attempt.
+// A failed mount may retry with the same visible content and editing layers.
 #[derive(Clone)]
 pub(super) enum PinContext {
     Anchored(andthen_core::Rect),
@@ -123,13 +122,11 @@ impl Tasks {
         selection: Selection,
         context: Option<PinContext>,
     ) -> Result<Subscription, Error> {
-        let source = self.bind(selection)?;
         let choice = self
-            .menu(&source)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(Builtin::Pin))
+            .action(OperationId::Builtin(Builtin::Pin), &selection)
             .ok_or(Error::Missing)?;
-        let batch = self.begin_delivery(Uuid::new_v4(), &choice, source, &self.capabilities())?;
+        let batch =
+            self.begin_delivery(Uuid::new_v4(), &choice, selection, &self.capabilities())?;
         let subscription = self.subscribe(batch.id())?;
         self.mount_batch(batch, context)?;
         Ok(subscription)
@@ -159,7 +156,7 @@ impl Tasks {
     ) -> Result<(), Error> {
         enum Mount {
             Selection(Payload, Option<Uuid>),
-            Editable(crate::pages::delivery::Editable),
+            Editable(Arc<LibraryPin>),
         }
         self.check_open()?;
         if batch.len() != 1 {
@@ -196,10 +193,7 @@ impl Tasks {
                             .payload(transfer.materials())
                             .map(|value| Mount::Selection(value, verified.source))
                     } else if let Some(details) = details {
-                        details
-                            .authorized(transfer.materials())
-                            .map(Mount::Editable)
-                            .map_err(|_| Error::Stale)
+                        Ok(Mount::Editable(details))
                     } else {
                         reader
                             .pin_value(transfer.materials(), video)

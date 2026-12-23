@@ -1,14 +1,11 @@
 use super::*;
-use crate::assistant::{
-    Choice, Field,
-    definitions::{ArgumentHost, Definition, DefinitionEditor, DefinitionHost, populate},
-};
+use crate::assistant::definitions::{ArgumentHost, DefinitionEditor, DefinitionHost, populate};
 
 use andthen_application::{
-    editor::{Action, View},
+    editor::{Field, View},
     workspace::DesktopWorkspace,
 };
-use andthen_core::ParameterKind;
+use andthen_core::ActionParameter;
 use gpui_component::ElementExt;
 
 fn insert_text(editor: &Entity<TextareaState>, text: &str, w: &mut Window, cx: &mut App) {
@@ -19,94 +16,8 @@ fn insert_text(editor: &Entity<TextareaState>, text: &str, w: &mut Window, cx: &
     editor.update(cx, |field, cx| field.replace(text.to_owned(), w, cx));
 }
 
-#[derive(Default)]
-pub(super) struct ActionsSnapshot {
-    definitions: Vec<Definition>,
-    fields: Vec<Field>,
-    targets: Vec<Choice>,
-    model: String,
-    preview: String,
-    parameter_issue: String,
-    items: Vec<Action>,
-    variables: Vec<String>,
-    id: String,
-    name: String,
-    body: String,
-    input: String,
-    output: Option<String>,
-    script_state: Option<String>,
-    can_restore: bool,
-    issue: String,
-    dirty: bool,
-    enabled: bool,
-    script: bool,
-    saved: bool,
-    running: bool,
-    pinned: bool,
-}
-
-impl From<View> for ActionsSnapshot {
-    fn from(view: View) -> Self {
-        let choice = |(id, label)| Choice {
-            id,
-            label,
-            enabled: true,
-        };
-        Self {
-            items: view.items,
-            definitions: view
-                .definitions
-                .into_iter()
-                .map(|field| Definition {
-                    id: field.id.to_string(),
-                    key: field.key,
-                    label: field.label,
-                    kind: match field.kind {
-                        ParameterKind::Choice => "choice",
-                        ParameterKind::Text => "text",
-                        ParameterKind::Toggle => "toggle",
-                    }
-                    .into(),
-                    options: field.options,
-                    default_value: field.default_value,
-                    default_source: field.default_source.map(|_| "targetLanguage".into()),
-                })
-                .collect(),
-            fields: view
-                .fields
-                .into_iter()
-                .map(|field| Field {
-                    id: field.key,
-                    label: field.label,
-                    value: field.value,
-                    options: field.options.into_iter().map(choice).collect(),
-                })
-                .collect(),
-            targets: view.targets.into_iter().map(choice).collect(),
-            model: view.model,
-            preview: view.preview,
-            parameter_issue: view.parameter_issue,
-            variables: view.variables,
-            id: view.id,
-            name: view.name,
-            body: view.body,
-            input: view.input,
-            output: view.output,
-            script_state: view.script_state,
-            can_restore: view.can_restore,
-            issue: view.issue,
-            dirty: view.dirty,
-            enabled: view.enabled,
-            script: view.script,
-            saved: view.saved,
-            running: view.running,
-            pinned: view.pinned,
-        }
-    }
-}
-
 pub(super) struct Actions {
-    data: ActionsSnapshot,
+    data: View,
     name: Entity<InputState>,
     body: Entity<TextareaState>,
     input: Entity<TextareaState>,
@@ -155,7 +66,7 @@ impl Actions {
             .detach();
         }
         Self {
-            data: ActionsSnapshot::default(),
+            data: View::default(),
             name,
             body,
             input,
@@ -185,7 +96,7 @@ impl Actions {
         }
     }
 
-    pub(super) fn apply(&mut self, data: ActionsSnapshot, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply(&mut self, data: View, w: &mut Window, cx: &mut Context<Self>) {
         if data.id.is_empty() && self.data.id.is_empty() && data.items.is_empty() {
             return;
         }
@@ -923,8 +834,8 @@ impl Actions {
             let current = d
                 .targets
                 .iter()
-                .find(|target| target.id == d.model)
-                .map(|t| t.label.clone())
+                .find(|(id, _)| *id == d.model)
+                .map(|(_, title)| title.clone())
                 .unwrap_or_else(|| label("模型不可用", "Model unavailable").into());
             let targets = d.targets.clone();
             let selected = d.model.clone();
@@ -942,10 +853,10 @@ impl Actions {
                                 .label(current)
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu, _, _| {
-                                    for target in &targets {
-                                        let (model, id) = (target.id.clone(), id.clone());
+                                    for (model, title) in &targets {
+                                        let (model, id) = (model.clone(), id.clone());
                                         menu = menu.item(
-                                            PopupMenuItem::new(target.label.clone())
+                                            PopupMenuItem::new(title.clone())
                                                 .checked(selected == model)
                                                 .on_click(move |_, _, _| {
                                                     send("action.target", &id, &model)
@@ -1008,7 +919,7 @@ impl DefinitionHost for Actions {
     }
     fn save_definitions(
         &mut self,
-        values: Vec<Definition>,
+        values: Vec<ActionParameter>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1227,7 +1138,7 @@ fn redraw(editor: &andthen_application::editor::Session, cx: &mut AsyncApp) {
             if library.data.section == "followUps" {
                 library
                     .actions
-                    .update(cx, |actions, cx| actions.apply(editor.view().into(), w, cx));
+                    .update(cx, |actions, cx| actions.apply(editor.view(), w, cx));
             }
         });
     });

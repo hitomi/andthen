@@ -14,7 +14,7 @@ use andthen_application::{
 };
 use andthen_application::{
     input::output::{CopyIntent, Write},
-    pages::delivery::media::{self, Intent, Output},
+    pages::delivery::media::{self, Output},
 };
 use andthen_core::browse::navigation::{Mode, Section};
 use gpui::{AsyncApp, WindowId};
@@ -24,46 +24,67 @@ use uuid::Uuid;
 
 /// Freeze user intent while dispatching the click. A native panel can keep
 /// the platform event queue busy even before any background decoding begins.
-pub(crate) struct Envelope {
-    work: Work,
-    copy: Option<CopyIntent>,
+pub(crate) enum Envelope {
+    Library(Work, Option<CopyIntent>),
+    Batch(batch::Request),
 }
 impl From<Work> for Envelope {
     fn from(work: Work) -> Self {
-        Self { work, copy: None }
-    }
-}
-impl Envelope {
-    pub(crate) fn plan(
-        target: andthen_application::Destination,
-        cmd: andthen_application::Command<'_>,
-    ) -> Option<Self> {
-        Self::issue(target, cmd, crate::platform::copy_intent)
-    }
-    fn issue(
-        target: andthen_application::Destination,
-        cmd: andthen_application::Command<'_>,
-        issue: impl FnOnce() -> CopyIntent,
-    ) -> Option<Self> {
-        let copying = matches!(cmd.op, "copy" | "paths" | "preview.copy" | "batch.copy")
-            || (cmd.op == "orphan" && cmd.value == "copy");
-        let work = Work::plan(target, cmd)?;
-        Some(Self {
-            work,
-            copy: copying.then(issue),
-        })
+        Self::Library(work, None)
     }
 }
 
+pub(super) fn send(cmd: andthen_application::Command<'_>) {
+    if let Some(binding) = Binding::active()
+        && let Some(work) = Work::plan(cmd)
+    {
+        let copy = copy_for(cmd.op, cmd.value, crate::platform::copy_intent);
+        crate::platform::queue_library(binding, Box::new(Envelope::Library(work, copy)));
+    }
+}
+
+fn copy_for(op: &str, value: &str, issue: impl FnOnce() -> CopyIntent) -> Option<CopyIntent> {
+    let copying = matches!(op, "copy" | "paths" | "preview.copy" | "batch.copy")
+        || (op == "orphan" && value == "copy");
+    copying.then(issue)
+}
+
+pub(super) fn batch(
+    op: &str,
+    id: &str,
+    submission: Option<andthen_core::browse::batch::Submission>,
+    fragment: Option<(gpui::SharedString, std::ops::Range<usize>)>,
+) {
+    if let Some(binding) = Binding::active() {
+        let request = batch::Request {
+            op: op.into(),
+            id: id.into(),
+            submission,
+            fragment,
+            copy: copy_for(op, "", crate::platform::copy_intent),
+        };
+        crate::platform::queue_library(binding, Box::new(Envelope::Batch(request)));
+    }
+}
+
+pub(crate) fn schedule(work: impl Into<Envelope>) {
+    if let Some(binding) = Binding::active() {
+        crate::platform::queue_library(binding, Box::new(work.into()));
+    }
+}
+
+pub(crate) fn services_changed() {
+    andthen_application::editor::menu::Projection::refresh_local();
+    schedule(Work::Project);
+}
+
 pub(crate) trait Presentation: 'static {
-    const RICH_TEXT: bool;
-    fn enqueue(work: Work);
     fn ask(&self, question: Question<'_>) -> Decision;
     fn publish(cx: &mut AsyncApp, failed: bool);
     async fn export_location(cx: &mut AsyncApp) -> Option<PathBuf>;
     type Selection;
     type Grant;
-    async fn choose(paths: Option<Vec<String>>, cx: &mut AsyncApp) -> Vec<Self::Selection>;
+    async fn choose(paths: Option<Vec<PathBuf>>, cx: &mut AsyncApp) -> Vec<Self::Selection>;
     fn access(file: Self::Selection) -> Option<(PathBuf, Self::Grant)>;
     fn import(file: File) -> Result<Imported, String>;
     fn encode(image: &[u8]) -> Option<Vec<u8>>;
@@ -87,12 +108,25 @@ impl Binding {
             shell::library_window()?,
         ))
     }
+    pub(crate) fn for_window(id: WindowId) -> Option<Self> {
+        Self::active().filter(|binding| binding.1 == id)
+    }
     pub(super) fn attached(self) -> bool {
         DesktopWorkspace::generation() == Some(self.0) && shell::library_window().is_some()
     }
     pub(crate) fn current(self) -> bool {
         Self::active() == Some(self)
     }
+}
+
+/// A save panel may outlive the selected record or the workspace that
+/// decoded its pixels. Changing rows alone does not revoke an accepted export.
+pub(crate) fn export_current(
+    window: WindowId,
+    input: &andthen_application::content::Selection,
+) -> bool {
+    shell::library_window() == Some(window)
+        && DesktopWorkspace::application().is_some_and(|app| app.tasks.owns(input))
 }
 
 pub(super) fn notice(message: impl Into<String>, ok: bool, cx: &mut AsyncApp) {
@@ -109,7 +143,7 @@ pub(super) fn notice(message: impl Into<String>, ok: bool, cx: &mut AsyncApp) {
     });
 }
 
-fn read<P: Presentation>(mode: Mode, backwards: bool, cx: &mut AsyncApp) {
+pub(super) fn read<P: Presentation>(mode: Mode, backwards: bool, cx: &mut AsyncApp) {
     projection::request(mode, backwards, cx, P::publish);
 }
 pub(crate) fn visit<P: Presentation>(section: Section, selected: Option<Uuid>, cx: &mut AsyncApp) {
@@ -119,7 +153,7 @@ pub(crate) fn visit<P: Presentation>(section: Section, selected: Option<Uuid>, c
     }
 }
 
-fn review<P: Presentation>(result: Applied, cx: &mut AsyncApp) {
+pub(super) fn review<P: Presentation>(result: Applied, cx: &mut AsyncApp) {
     match result {
         Applied::Changed(items) => {
             cx.update(|cx| crate::quick::removed(&items, cx));
@@ -137,13 +171,16 @@ fn review<P: Presentation>(result: Applied, cx: &mut AsyncApp) {
     }
 }
 
-pub(crate) fn deliver<P: Presentation>(
+pub(crate) async fn deliver<P: Presentation>(
     session: &Connection,
     port: &P,
     envelope: Envelope,
     cx: &mut AsyncApp,
 ) -> Option<()> {
-    let Envelope { work, copy } = envelope;
+    let (work, copy) = match envelope {
+        Envelope::Library(work, copy) => (work, copy),
+        Envelope::Batch(request) => return batch::route::<P>(request, cx),
+    };
     let app = DesktopWorkspace::application()?;
     match app.resolve_library(work, crate::english())? {
         Effect::Read(mode, backwards) => read::<P>(mode, backwards, cx),
@@ -151,14 +188,6 @@ pub(crate) fn deliver<P: Presentation>(
         Effect::Player(op, id, value) => {
             crate::playback::perform(&op, id, &value, cx);
             P::publish(cx, false);
-        }
-        Effect::Batch(op, id, value) => {
-            match batch::route(&op, id, value, copy, cx, P::export_location)? {
-                batch::Next::Review(result) => review::<P>(result, cx),
-                batch::Next::Manage => visit::<P>(Section::FollowUps, None, cx),
-                batch::Next::Project => P::publish(cx, false),
-                batch::Next::Refresh => read::<P>(Mode::Refresh, false, cx),
-            }
         }
         Effect::Begin(mode, unsaved) => match batch::begin(mode, unsaved) {
             Ok(()) => P::publish(cx, false),
@@ -290,16 +319,13 @@ pub(crate) fn deliver<P: Presentation>(
                 .detach();
                 return None;
             }
-            if let Some(job) = key.and_then(|key| TextJob::plan(key, &effect, P::RICH_TEXT)) {
+            if let Some(job) = key.and_then(|key| TextJob::plan(key, &effect)) {
                 cx.update(|cx| super::text::submit(job, copy, cx));
                 return None;
             }
             match effect {
                 BrowserEffect::Edit => edit_image(key?, Binding::active()?, cx),
-                BrowserEffect::Import => import::<P>(None, Binding::active()?, cx),
-                BrowserEffect::ImportFiles { paths } => {
-                    import::<P>(Some(paths), Binding::active()?, cx)
-                }
+                BrowserEffect::Import(paths) => import::<P>(paths, Binding::active()?, cx),
                 BrowserEffect::PinVideo | BrowserEffect::PinRecording => {
                     crate::playback::perform("player.pin", key?, "", cx);
                 }
@@ -371,7 +397,7 @@ fn edit_image(key: Uuid, owner: Binding, cx: &mut AsyncApp) {
         if !owner.current() {
             return;
         }
-        match prepared.and_then(|(ready, image)| ready.finish(en).map(|(_, data)| (data, image))) {
+        match prepared.and_then(|(ready, image)| ready.finish(en).map(|data| (data, image))) {
             Ok((data, image)) => {
                 if !image.open(Edit::library(&data)) {
                     notice(
@@ -390,7 +416,7 @@ fn edit_image(key: Uuid, owner: Binding, cx: &mut AsyncApp) {
     .detach()
 }
 
-fn import<P: Presentation>(paths: Option<Vec<String>>, owner: Binding, cx: &mut AsyncApp) {
+fn import<P: Presentation>(paths: Option<Vec<PathBuf>>, owner: Binding, cx: &mut AsyncApp) {
     let picker = if paths.is_none() {
         let Some(lease) = DesktopWorkspace::library().and_then(|l| l.reserve_import_picker())
         else {
@@ -544,8 +570,8 @@ fn transfer<P: Presentation>(
             return;
         }
         match ready.finish(en) {
-            Ok((Intent::Export, data)) => P::save(data, owner.1, cx).await,
-            Ok((Intent::Scan, data)) => {
+            Ok(data) if action == BrowserEffect::Export => P::save(data, owner.1, cx).await,
+            Ok(data) if action == BrowserEffect::Qr => {
                 if crate::recognition::library_codes(data) {
                     return;
                 }
@@ -659,21 +685,21 @@ async fn copy<P: Presentation>(
     }
 }
 
-pub(crate) fn observe<P: Presentation>() {
+pub(crate) fn observe() {
     if let Some(library) = DesktopWorkspace::library() {
         library.observe_changes(
             || {
-                P::enqueue(Work::Reload);
+                schedule(Work::Reload);
                 if DesktopWorkspace::management().is_some_and(|manager| manager.visible()) {
-                    P::enqueue(Work::RefreshStorage(false));
+                    schedule(Work::RefreshStorage(false));
                 }
             },
-            || P::enqueue(Work::Project),
+            || schedule(Work::Project),
         );
     }
 }
 pub(crate) fn reopen<P: Presentation>(cx: &mut AsyncApp) {
-    observe::<P>();
+    observe();
     if let Some(library) = DesktopWorkspace::library() {
         cx.update(|cx| shell::show(library.section(), true, cx));
         read::<P>(Mode::Refresh, false, cx);
@@ -682,28 +708,28 @@ pub(crate) fn reopen<P: Presentation>(cx: &mut AsyncApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use andthen_application::{Command, Destination::*, platform::Sequence};
+    use andthen_application::platform::Sequence;
     #[test]
     fn only_copy_commands_reserve_the_board_before_enqueue() {
-        for (target, op, value, copy) in [
-            (Browser, "copy", "", true),
-            (Browser, "copy", "plain", true),
-            (Browser, "paths", "", true),
-            (Browser, "orphan", "copy", true),
-            (Preview, "preview.copy", "", true),
-            (Batch, "batch.copy", "", true),
-            (Browser, "export", "", false),
-            (Browser, "orphan", "", false),
-            (Preview, "preview.export", "", false),
-            (Batch, "batch.export", "", false),
+        for (op, value, copy) in [
+            ("copy", "", true),
+            ("copy", "plain", true),
+            ("paths", "", true),
+            ("orphan", "copy", true),
+            ("preview.copy", "", true),
+            ("batch.copy", "", true),
+            ("export", "", false),
+            ("orphan", "", false),
+            ("preview.export", "", false),
+            ("batch.export", "", false),
         ] {
-            let id = "11111111-1111-1111-1111-111111111111";
-            let item = Envelope::issue(target, Command { op, id, value }, || {
-                CopyIntent::issue(Some(Sequence(44)))
-            })
-            .unwrap();
+            let item = copy_for(op, value, || CopyIntent::issue(Some(Sequence(44))));
+            if !op.starts_with("batch.") {
+                let id = "11111111-1111-1111-1111-111111111111";
+                assert!(Work::plan(andthen_application::Command { op, id, value }).is_some());
+            }
             assert_eq!(
-                item.copy.and_then(CopyIntent::sequence),
+                item.and_then(CopyIntent::sequence),
                 copy.then_some(Sequence(44)),
                 "{op}"
             );

@@ -287,11 +287,10 @@ fn extract_item(
                         Some(u32::from_le_bytes(encoded) as usize),
                     );
                 }
-                return Ok(Payload::Image {
-                    data: std::sync::Arc::new(data),
-                    masks: None,
-                    preview: library::thumbnail,
-                });
+                return Ok(Payload::image(
+                    std::sync::Arc::new(data),
+                    library::thumbnail,
+                ));
             }
         }
     }
@@ -314,11 +313,7 @@ mod tests {
             .write_to(&mut encoded, image::ImageFormat::Png)
             .unwrap();
         let pixels = std::sync::Arc::new(encoded.into_inner());
-        let image = || Payload::Image {
-            data: pixels.clone(),
-            masks: None,
-            preview: library::thumbnail,
-        };
+        let image = || Payload::image(pixels.clone(), library::thumbnail);
         let expected = Layout::Mac.positions(&[image(), image(), image()]).unwrap();
         let native = |i| {
             super::super::super::clipboard::image_item(&pixels, i)

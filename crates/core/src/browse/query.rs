@@ -1,8 +1,7 @@
 //! One filter for regular pages, verified anchors, and adjacent previews.
 //! Rows are hydrated on demand. The adapter only supplies calendar bounds,
 //! localized comparisons, and the requested data from storage.
-use super::{ANY, CLIPBOARD, page_start};
-use std::collections::HashSet;
+use super::{ANY, CLIPBOARD};
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -133,87 +132,6 @@ impl Query {
     }
 }
 
-#[repr(C)]
-pub struct Preview {
-    pub total: usize,
-    pub cursor: usize,
-    pub remaining: usize,
-    pub backwards: bool,
-    pub can_wrap: bool,
-    pub needs_page: bool,
-}
-
-impl Preview {
-    pub fn advance(&mut self, indices: &mut [usize]) -> usize {
-        if self.needs_page || self.cursor >= self.total || self.remaining >= self.total {
-            return 0;
-        }
-        let limit = self.remaining.min(indices.len());
-        for (index, slot) in indices[..limit].iter_mut().enumerate() {
-            let boundary = if self.backwards {
-                self.cursor == 0
-            } else {
-                self.cursor + 1 == self.total
-            };
-            if boundary && !self.can_wrap {
-                self.needs_page = true;
-                return index;
-            }
-            self.cursor = match (self.backwards, boundary) {
-                (true, true) => self.total - 1,
-                (true, false) => self.cursor - 1,
-                (false, true) => 0,
-                (false, false) => self.cursor + 1,
-            };
-            *slot = self.cursor;
-            self.remaining -= 1;
-        }
-        // A partially loaded page with a single image must still fetch.
-        if !self.can_wrap && self.total == 1 {
-            self.needs_page = true;
-        }
-        limit
-    }
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct Placement {
-    pub start: usize,
-    pub verify: usize,
-}
-
-type Id = [u8; 16];
-
-pub fn placement(
-    ids: &[Id],
-    limit: usize,
-    selected: &[Id],
-    cancelled: impl Fn() -> bool,
-) -> Placement {
-    if selected.is_empty() || ids.len() <= limit {
-        return Placement::default();
-    }
-    let mut anchors: HashSet<_> = selected.iter().copied().collect();
-    let (mut first, mut last) = (ids.len(), 0);
-    for (index, id) in ids.iter().enumerate() {
-        if index.is_multiple_of(1024) && cancelled() {
-            return Placement::default();
-        }
-        if anchors.remove(id) {
-            first = first.min(index);
-            last = index;
-            if anchors.is_empty() {
-                break;
-            }
-        }
-    }
-    Placement {
-        start: page_start(ids.len(), limit, first, last),
-        verify: last,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,72 +219,6 @@ mod tests {
             }
             .evaluate(row),
             Skip
-        );
-    }
-
-    #[test]
-    fn adjacent_preview_batches_wrap_once_and_never_revisit_the_start() {
-        for backwards in [false, true] {
-            let mut walk = Preview {
-                total: 202,
-                cursor: 5,
-                remaining: 201,
-                backwards,
-                can_wrap: true,
-                needs_page: false,
-            };
-            let mut indices = [0; 100];
-            let mut out = vec![];
-            loop {
-                let n = walk.advance(&mut indices);
-                if n == 0 {
-                    break;
-                }
-                out.extend_from_slice(&indices[..n]);
-            }
-            assert_eq!(out.len(), 201);
-            for (step, index) in out.iter().enumerate() {
-                assert_eq!(
-                    *index,
-                    if backwards {
-                        (206 - step) % 202
-                    } else {
-                        (6 + step) % 202
-                    }
-                );
-            }
-            for total in [1, 10] {
-                let mut partial = Preview {
-                    total,
-                    cursor: if backwards { 0 } else { total - 1 },
-                    remaining: total - 1,
-                    can_wrap: false,
-                    ..walk
-                };
-                assert_eq!(partial.advance(&mut indices[..1]), 0);
-                assert!(partial.needs_page);
-            }
-        }
-    }
-
-    #[test]
-    fn preserve_anchors_but_ignore_missing_records_and_cancelled_scans() {
-        let ids: Vec<_> = (0u128..500).map(u128::to_be_bytes).collect();
-        let anchors = [ids[4], ids[103], [255; 16]];
-        assert_eq!(
-            placement(&ids, 100, &anchors, || false),
-            Placement {
-                start: 4,
-                verify: 103
-            }
-        );
-        assert_eq!(
-            placement(&ids, 100, &anchors, || true),
-            Placement::default()
-        );
-        assert_eq!(
-            placement(&ids, 100, &anchors[2..], || false),
-            Placement::default()
         );
     }
 }

@@ -11,7 +11,7 @@ use andthen_core::{
     content::{
         Availability, ContentRef, Occurrence, Origin, Representation, Retention,
         Revision as Payload, Selection,
-        access::{Access, History, Intent, Policy, Purpose, ReadGrant},
+        access::{Access, Intent, Purpose, ReadGrant},
     },
     operation::Delivery,
     search::fields,
@@ -32,45 +32,35 @@ fn observation() -> Occurrence {
 
 #[test]
 fn staged_save_rechecks_every_source_and_preserves_local_recovery() {
-    use andthen_core::content::{Authority, Permission};
+    use andthen_core::content::Authority;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     };
 
     let (fixture, live) = Fixture::create();
     let reference = note(&live, "source");
     let issuer = Authority::default();
-    let item = issuer
-        .issue(
-            Payload::note(reference, Origin::Authored, "source", reference).select(),
-            None,
-        )
-        .unwrap();
-    let selection = |purpose, active| {
-        Selection::new(vec![
-            item.clone(),
-            issuer.restrict_use(item.clone(), purpose, active).unwrap(),
-        ])
-        .unwrap()
-    };
-    let active = Arc::new(AtomicBool::new(true));
-    let restricted = selection(Permission::Save, active.clone());
-    let permitted = selection(Permission::Model, Arc::new(AtomicBool::new(false)));
+    let item = Payload::note(reference, Origin::Authored, "source", reference).select();
+    let state = Arc::new(AtomicU8::new(0));
+    let second = issuer.issue_version(item.clone(), state.clone()).unwrap();
+    let selected = Selection::new(vec![issuer.issue(item, None).unwrap(), second]).unwrap();
     let outputs = [Output::Rendered {
         input: None,
         id: Uuid::new_v4(),
         bytes: b"restricted",
         seal: None,
     }];
-    let bound = plan(&restricted, &outputs);
-    let swapped = Publication {
-        grant: plan(&permitted, &outputs).grant,
-        ..bound
-    };
+    let bound = plan(&selected, &outputs);
     live.reserve_publication(&bound).unwrap();
+    state.store(1, Ordering::Release);
+    assert_eq!(live.publish_content(&bound, || false), Err(CANCELLED));
+    assert_eq!(live.authorize_batch(&bound, true, || true), Err(CANCELLED));
+    state.store(0, Ordering::Release);
+    live.authorize_batch(&bound, true, || true).unwrap();
+    live.simulate_legacy_batch(bound.key).unwrap();
     assert_eq!(
-        live.authorize_batch(&swapped, true, || true),
+        live.authorize_batch(&bound, true, || true),
         Err(VOLUME_STALE)
     );
     assert_eq!(
@@ -81,10 +71,7 @@ fn staged_save_rechecks_every_source_and_preserves_local_recovery() {
         live.authorize_recovery(bound.key, live.generation(), || true),
         Err(VOLUME_STALE)
     );
-    live.authorize_batch(&bound, true, || true).unwrap();
-    active.store(false, Ordering::Release);
-    assert_eq!(live.publish_content(&bound, || false), Err(CANCELLED));
-    assert_eq!(live.authorize_batch(&bound, true, || true), Err(CANCELLED));
+    assert_eq!(live.abandon_publication(bound.key), Err(VOLUME_STALE));
 
     let local_outputs = [Output::Rendered {
         input: None,
@@ -92,7 +79,7 @@ fn staged_save_rechecks_every_source_and_preserves_local_recovery() {
         bytes: b"local",
         seal: None,
     }];
-    let local = plan(&permitted, &local_outputs);
+    let local = plan(&selected, &local_outputs);
     live.reserve_publication(&local).unwrap();
     drop(live);
     let live = fixture.reopen();
@@ -101,19 +88,11 @@ fn staged_save_rechecks_every_source_and_preserves_local_recovery() {
         [(bound.key, VOLUME_STALE)]
     );
     assert_eq!(live.commit_fact(local.key), Ok(CommitFact::Committed));
-    let fresh = selection(Permission::Save, Arc::new(AtomicBool::new(true)));
-    let replacement = Publication {
-        grant: plan(&fresh, &outputs).grant,
-        ..bound
-    };
     assert_eq!(
-        live.authorize_batch(&replacement, true, || true),
+        live.authorize_batch(&bound, true, || true),
         Err(VOLUME_STALE)
     );
-    assert_eq!(
-        live.publish_content(&replacement, || false),
-        Err(VOLUME_STALE)
-    );
+    assert_eq!(live.publish_content(&bound, || false), Err(VOLUME_STALE));
     assert_eq!(live.pending_publications().unwrap(), [bound.key]);
 }
 
@@ -140,13 +119,16 @@ fn staged_import_recovery_respects_the_original_source_and_write_epochs() {
         assert!(db.pending_publications().unwrap().contains(&plan.key()));
     };
     let local = request(Uuid::new_v4(), &observation());
-    let bound = request(Uuid::new_v4(), &observation()).require_source();
-    let resumed = request(Uuid::new_v4(), &observation()).require_source();
+    let bound = request(Uuid::new_v4(), &observation());
+    let resumed = request(Uuid::new_v4(), &observation());
     for plan in [&local, &bound, &resumed] {
         stage(&live, plan);
     }
     let id = bound.key();
     let generation = live.generation();
+    // Keep the matching request fingerprint. The legacy generation alone
+    // must prevent ordinary retry, reauthorization and abandonment.
+    live.simulate_legacy_batch(id).unwrap();
     assert_eq!(live.resume_publication(id, || false), Err(VOLUME_STALE));
     assert_eq!(live.ingest_content(&bound, || true), Err(CANCELLED));
     assert_eq!(
@@ -157,10 +139,21 @@ fn staged_import_recovery_respects_the_original_source_and_write_epochs() {
         live.discard_interrupted_save(id, generation, || true),
         Err(VOLUME_STALE)
     );
+    assert_eq!(live.reauthorize_publication(id), Err(VOLUME_STALE));
+    assert_eq!(live.abandon_publication(id), Err(VOLUME_STALE));
+    let mut different = resumed.event().clone();
+    different.id = Uuid::new_v4();
     assert_eq!(
-        live.ingest_content(&resumed, || false).unwrap().event(),
-        Some(resumed.event().id)
+        live.ingest_content(&request(resumed.key(), &different), || false),
+        Err(VOLUME_STALE)
     );
+    let receipt = live.ingest_content(&resumed, || false).unwrap();
+    assert_eq!(receipt.event(), Some(resumed.event().id));
+    assert!(!receipt.replayed());
+    let replay = live.ingest_content(&resumed, || true).unwrap();
+    assert!(replay.replayed());
+    assert_eq!(replay.event(), receipt.event());
+    assert_eq!(replay.outputs(), receipt.outputs());
     drop(live);
     let live = fixture.reopen();
     assert_eq!(live.recover_publications().unwrap(), [(id, VOLUME_STALE)]);
@@ -193,6 +186,11 @@ fn staged_import_recovery_respects_the_original_source_and_write_epochs() {
         live.discard_interrupted_save(id, generation, || true),
         Err(VOLUME_STALE)
     );
+    assert_eq!(live.abandon_publication(id), Err(VOLUME_STALE));
+    assert_eq!(
+        live.discard_interrupted_save(id, live.generation(), || false),
+        Err(VOLUME_STALE)
+    );
     assert_eq!(live.commit_fact(id), Ok(CommitFact::Uncommitted));
     live.discard_interrupted_save(id, live.generation(), || true)
         .unwrap();
@@ -205,18 +203,7 @@ fn staged_import_recovery_respects_the_original_source_and_write_epochs() {
 }
 
 pub(super) fn grant(origin: Origin, intent: Intent) -> ReadGrant {
-    let policy = Policy {
-        authorized: true,
-        same_library: true,
-        focused: true,
-        current: true,
-        history: History::Enabled,
-        ..Policy::default()
-    };
-    Access::begin(origin, intent, policy)
-        .unwrap()
-        .grant(policy)
-        .unwrap()
+    Access::acquire(origin, intent).unwrap()
 }
 
 #[test]
@@ -457,7 +444,8 @@ fn native_text_and_clipboard_share_a_read_path_without_sharing_identity() {
                     .collect::<Vec<_>>(),
                 [rows[0].id]
             );
-            assert_eq!(db.clipboard_snapshot("absent", "text", true)?.1, 1);
+            let (all, outside) = db.clipboard_snapshot("absent", "text", true)?;
+            assert_eq!((all.len(), outside), (1, 2));
             assert_eq!(db.clipboard_owner(&key(event.id))?, None);
             Ok(())
         })
@@ -729,9 +717,6 @@ fn a_fragment_grant_cannot_publish_the_whole_input_or_an_equal_fragment_elsewher
 
 #[test]
 fn only_proven_local_imports_can_reopen_a_failed_delivery() {
-    use andthen_core::content::Authority;
-    use std::sync::{Arc, atomic::AtomicBool};
-
     let (fixture, live) = Fixture::create();
     let event = observation();
     live.ingest_content(
@@ -748,17 +733,14 @@ fn only_proven_local_imports_can_reopen_a_failed_delivery() {
         .select()
         .with_event(event)
         .unwrap();
-    let issuer = Authority::default();
-    let restricted = issuer
-        .restrict_source(
-            issuer.issue(item.clone(), None).unwrap(),
-            Arc::new(AtomicBool::new(true)),
-        )
-        .unwrap();
     let intent = Uuid::new_v4();
-    for (index, source) in [(0, &item), (1, &item), (2, &restricted)] {
-        live.prepare_delivery(intent, index, 1, Delivery::Paste, source)
-            .unwrap();
+    let input = Selection::from(item.clone());
+    for index in 0..3 {
+        // The last delivery also depended on a specific live receiver.
+        assert!(
+            live.prepare_materials(intent, index, 1, Delivery::Paste, &input, index == 2)
+                .unwrap()
+        );
         live.begin_insertion(intent, index, 1).unwrap();
         live.finish_delivery(intent, index, 1, Outcome::Failed)
             .unwrap();
@@ -778,9 +760,9 @@ fn only_proven_local_imports_can_reopen_a_failed_delivery() {
     assert!(pending.iter().all(|p| p.outcome == Outcome::Failed));
     assert!(!pending[0].requires_source);
     assert!(pending[1].requires_source && pending[2].requires_source);
-    for (index, source) in [(1, &item), (2, &item), (2, &restricted)] {
+    for index in [1, 2] {
         assert_eq!(
-            live.prepare_delivery(intent, index, 2, Delivery::Paste, source),
+            live.prepare_delivery(intent, index, 2, Delivery::Paste, &item),
             Err(VOLUME_STALE)
         );
     }

@@ -251,6 +251,28 @@ pub(crate) enum Produced {
     },
 }
 impl Produced {
+    pub(crate) fn previews(values: &[Self]) -> Result<Vec<Selected>, Error> {
+        values.iter().map(Self::preview).collect()
+    }
+    fn preview(&self) -> Result<Selected, Error> {
+        let r = ContentRef::session(Uuid::new_v4())?;
+        let origin = Origin::Operation;
+        Ok(match self {
+            Self::Text(text) => Revision::text(r, origin, Retention::Session, text.clone()),
+            Self::Image { pixels, seal, .. } => Revision::session_image(
+                r,
+                origin,
+                pixels.clone(),
+                seal.clone().filter(|v| !v.is_empty()),
+            )?,
+            Self::Files { files } => {
+                Revision::files(r, origin, Retention::Session, files.to_vec())?
+            }
+            Self::Video { file } => Revision::video(r, origin, Retention::Session, file.clone()),
+        }
+        .select())
+    }
+
     pub(crate) fn kind(&self) -> Kind {
         match self {
             Self::Text(_) => Kind::Text,

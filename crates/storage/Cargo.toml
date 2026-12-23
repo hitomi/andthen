@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+legacy-fixtures = []
+
 [dependencies]
 parking_lot = "0.12"
 sha2 = "0.11"

@@ -558,20 +558,29 @@ mod tests {
             .unwrap();
         let editor = managed::ImageSession::begin(&id).unwrap();
         assert!(managed::ImageSession::begin(&id).is_none());
-        assert!(!editor.commit(b"corrupt", None));
-        assert!(editor.commit(&painted, None));
-        assert!(editor.commit(&painted, Some(b"hidden region")));
+        assert!(!editor.preview(b"corrupt".as_slice().into(), None));
+        assert!(editor.preview(painted.as_slice().into(), None));
+        let pending = managed::view(&id).unwrap().pending.unwrap();
+        let markup = Some(std::sync::Arc::from(b"hidden region".as_slice()));
+        assert!(editor.preview(painted.as_slice().into(), markup.clone()));
+        managed::expire(&id, pending);
+        let latest = managed::view(&id).unwrap().pending.unwrap();
+        assert_ne!(pending, latest);
+        managed::expire(&id, latest);
+        assert!(managed::view(&id).unwrap().pending.is_none());
         assert_eq!(
             managed::original(&id).unwrap().editable_layers().0.as_ptr(),
             mounted.pixels().as_ptr()
         );
         // Cancelling a checkpointed edit restores the exact original layers.
-        assert!(editor.revert());
+        assert!(editor.finish(false));
         assert!(managed::original(&id).unwrap().markup().is_none());
         let next = managed::ImageSession::begin(&id).unwrap();
-        assert!(next.commit(&painted, Some(b"hidden region")));
-        assert!(!editor.commit(&png, None));
-        assert!(!editor.revert());
+        assert!(next.preview(painted.as_slice().into(), markup));
+        assert!(!editor.preview(png.as_slice().into(), None));
+        assert!(!editor.finish(false));
+        assert!(next.finish(true));
+        assert!(managed::view(&id).unwrap().pending.is_none());
         drop(next);
         managed::set_effect(&id, Some("/profiles/print.icc"));
         let mut colors = managed::colors(&id).unwrap();

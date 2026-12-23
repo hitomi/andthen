@@ -46,15 +46,6 @@ pub(crate) fn preview_pixels(input: &[u8], limit: u32, _: bool) -> Option<Bitmap
 
 pub(crate) mod scan;
 pub(crate) use scan::{probe_image, read as read_image, read_codes};
-pub(crate) fn manage_follow_ups() {
-    andthen_application::dispatch(
-        &System,
-        andthen_application::Surface::Library,
-        "followUps",
-        "",
-        "",
-    );
-}
 mod bubbles;
 pub(super) use bubbles::NativeBoard;
 pub(crate) mod clipboard;
@@ -66,8 +57,8 @@ pub(crate) mod video;
 pub(crate) use startup::{movies_directory, recording_picker};
 mod workspace;
 pub(crate) use workspace::{
-    apply_filter, attached, closed, refresh_library, request_library_close, services_changed,
-    show_conversation,
+    add_clipboard, attached, closed, manage_follow_ups, panel_command, pick_movie, queue_library,
+    request_library_close, shell_command, show_conversation,
 };
 mod commands;
 mod hotkey;
@@ -145,15 +136,14 @@ pub fn qr_state(token: Option<u64>, revision: u64) {
 }
 
 use andthen_application::input::output::CopyIntent;
-enum ImageAction {
-    Copy(clipboard_image::Source, CopyIntent),
-    Save(Vec<u8>),
+enum SaveSource {
+    Qr(u64),
+    Library(andthen_application::content::Selection),
 }
 struct Delivery {
     owner: AnyWindowHandle,
-    // Pinned images outlive the composer and carry their own immutable bytes.
-    revision: Option<u64>,
-    action: ImageAction,
+    source: Option<SaveSource>,
+    image: Vec<u8>,
 }
 type Pending = (Weak<Workspace>, Delivery);
 thread_local! {
@@ -166,35 +156,20 @@ impl ImageOutput for System {
         let owner = COMPOSER
             .get()
             .ok_or_else(|| label("窗口已关闭。", "Window closed."))?;
-        enqueue_save(owner, Some(QR_REVISION.get()), image)
+        enqueue_save(owner, Some(SaveSource::Qr(QR_REVISION.get())), image)
     }
 }
 
 fn enqueue_save(
     owner: AnyWindowHandle,
-    revision: Option<u64>,
+    source: Option<SaveSource>,
     image: Vec<u8>,
 ) -> Result<(), String> {
-    submit(Delivery {
+    let request = Delivery {
         owner,
-        revision,
-        action: ImageAction::Save(image),
-    })
-}
-
-fn enqueue_copy(
-    owner: AnyWindowHandle,
-    source: clipboard_image::Source,
-    ticket: CopyIntent,
-) -> Result<(), String> {
-    submit(Delivery {
-        owner,
-        revision: None,
-        action: ImageAction::Copy(source, ticket),
-    })
-}
-
-fn submit(request: Delivery) -> Result<(), String> {
+        source,
+        image,
+    };
     let session = DesktopWorkspace::application()
         .ok_or_else(|| label("资料库已关闭。", "Library closed."))?;
     REQUESTS
@@ -222,86 +197,54 @@ pub fn start(cx: &mut App) {
             session,
             Delivery {
                 owner,
-                revision,
-                action,
+                source,
+                image,
             },
         )) = rx.recv().await
         {
             let current = || {
                 DesktopWorkspace::application()
                     .is_some_and(|active| Weak::ptr_eq(&session, &Rc::downgrade(&active)))
-                    && revision.is_none_or(|id| {
-                        id != 0 && COMPOSER.get() == Some(owner) && QR_REVISION.get() == id
-                    })
             };
             if !current() {
                 continue;
             }
-            let result = match action {
-                ImageAction::Save(image) => {
-                    let Ok(dialog) = owner.update(cx, |_, w, _| {
-                        rfd::AsyncFileDialog::new()
-                            .set_parent(w)
-                            .add_filter("PNG", &["png"])
-                            .set_file_name(super::output_name(revision.is_some()))
-                    }) else {
-                        continue;
-                    };
-                    let Some(file) = dialog.save_file().await else {
-                        continue;
-                    };
-                    if !current() {
-                        continue;
-                    }
-                    file.write(&image)
-                        .await
-                        .map_err(|_| label("无法保存图片。", "Could not save image."))
+            let attached = || match &source {
+                Some(SaveSource::Qr(id)) => {
+                    *id != 0 && COMPOSER.get() == Some(owner) && QR_REVISION.get() == *id
                 }
-                ImageAction::Copy(source, ticket) => {
-                    let en = crate::english();
-                    let prepared = cx
-                        .background_executor()
-                        .spawn(async move { source.prepare(en) })
-                        .await;
-                    if !current() {
-                        continue;
-                    }
-                    let (output, bitmap) = match prepared.and_then(|work| work.finish(en)) {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            workspace::feedback(error);
-                            continue;
-                        }
-                    };
-                    if owner.update(cx, |_, _, _| ()).is_err() {
-                        continue;
-                    }
-                    if !ticket.current(&System) {
-                        workspace::feedback(
-                            label(
-                                "剪贴板已更新，未覆盖新内容。",
-                                "Clipboard changed. Kept the newer contents.",
-                            )
-                            .into(),
-                        );
-                        continue;
-                    }
-                    let receipt = andthen_application::input::paste::native::copy_temporary_image(
-                        output,
-                        Some(&bitmap),
-                        ticket,
-                    );
-                    let _ = owner.update(cx, |_, w, cx| super::show_copy(Some(receipt), w, cx));
-                    continue;
+                Some(SaveSource::Library(input)) => {
+                    crate::library::routes::export_current(owner.window_id(), input)
                 }
+                // A pin exports its independent immutable snapshot.
+                None => true,
             };
-            let notice = match result {
-                Err(error) => Notification::error(error),
-                Ok(()) => continue,
+            if !attached() {
+                continue;
+            }
+            let Ok(dialog) = owner.update(cx, |_, w, _| {
+                rfd::AsyncFileDialog::new()
+                    .set_parent(w)
+                    .add_filter("PNG", &["png"])
+                    .set_file_name(super::output_name(matches!(
+                        source,
+                        Some(SaveSource::Qr(_))
+                    )))
+            }) else {
+                continue;
             };
-            let _ = owner.update(cx, |_, w, cx| {
-                w.push_notification(notice, cx);
-            });
+            let Some(file) = dialog.save_file().await else {
+                continue;
+            };
+            if !current() || !attached() {
+                continue;
+            }
+            if file.write(&image).await.is_err() {
+                let notice = Notification::error(label("无法保存图片。", "Could not save image."));
+                let _ = owner.update(cx, |_, w, cx| {
+                    w.push_notification(notice, cx);
+                });
+            }
         }
     })
     .detach();

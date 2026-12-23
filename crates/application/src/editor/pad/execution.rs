@@ -26,7 +26,7 @@ impl Execution {
 /// This observer belongs to the result revision that requested a note. Its
 /// write continues in the workspace even if a later script replaces the draft.
 pub(super) struct Note {
-    subscription: Subscription,
+    save: crate::notes::Save,
     revision: Uuid,
     range: Option<Range<usize>>,
     sequence: Option<u64>,
@@ -46,7 +46,7 @@ impl Watch {
                     || pad
                         .note
                         .as_ref()
-                        .is_some_and(|n| n.subscription.id() == self.id))
+                        .is_some_and(|n| n.save.subscription().id() == self.id))
                 .then(|| pad.sync_execution())
             });
             match changed {
@@ -158,7 +158,7 @@ impl Editor {
         &mut self,
         tasks: &Rc<Tasks>,
         input: Option<&Selection>,
-        intent: Option<Uuid>,
+        prepared: Option<(Uuid, crate::operations::Choice)>,
         args: Values,
     ) -> Option<Watch> {
         let draft = self.draft.as_mut()?;
@@ -204,8 +204,16 @@ impl Editor {
             if selection.single().and_then(|it| it.text()) != Some(&draft.input) {
                 return Err(Error::Stale);
             }
-            let intent = intent.unwrap_or_else(Uuid::new_v4);
-            let caps = tasks.capabilities();
+            let id = OperationId::Script(draft.entry.id);
+            if !private
+                && let Some((intent, choice)) = prepared
+                && choice.offer.id == id
+                && choice.applies_to(&selection)
+                && Some(choice.offer.revision) == draft.entry.operation_revision()
+            {
+                return tasks.invoke(intent, &choice, draft.arguments.clone());
+            }
+            let intent = Uuid::new_v4();
             let choice = if private {
                 let trial = Trial {
                     instance: draft.instance,
@@ -214,16 +222,12 @@ impl Editor {
                     intent,
                 };
                 let definition = draft.entry.definition("").ok_or(Error::Invalid)?;
-                tasks.trial(trial, definition, &selection, &caps)?
+                tasks.trial(trial, definition, &selection, &tasks.capabilities())?
             } else {
                 let revision = draft.entry.operation_revision().ok_or(Error::Invalid)?;
                 tasks
-                    .menu(&selection)
-                    .into_iter()
-                    .find(|c| {
-                        c.offer.id == OperationId::Script(draft.entry.id)
-                            && c.offer.revision == revision
-                    })
+                    .action(id, &selection)
+                    .filter(|c| c.offer.revision == revision)
                     .ok_or(Error::Stale)?
             };
             tasks.invoke(intent, &choice, draft.arguments.clone())
@@ -247,7 +251,7 @@ impl Pad {
             self.note = None;
             return changed;
         }
-        let Ok(snapshot) = note.subscription.snapshot() else {
+        let Ok(snapshot) = note.save.subscription().snapshot() else {
             self.note = None;
             return true;
         };
@@ -262,16 +266,13 @@ impl Pad {
                 self.editor.issue = e.message(self.editor.catalog.english);
                 return true;
             }
-            State::Complete(results) => {
-                if results
-                    .items()
-                    .iter()
-                    .any(|v| v.retention() == crate::content::Retention::Library)
-                {
+            State::Complete(results) => match crate::notes::Save::reference(results) {
+                Ok(_) => {
                     self.note_saved = true;
                     self.saved_result = Some((note.revision, note.range.clone()));
                 }
-            }
+                Err(error) => self.editor.issue = error.message(self.editor.catalog.english),
+            },
             State::CommittedUnavailable(receipt) => {
                 self.editor.issue = Error::CommittedUnavailable(receipt.clone())
                     .message(self.editor.catalog.english);
@@ -289,7 +290,7 @@ impl Pad {
 
     fn publication(&self) -> Option<&Subscription> {
         if let Some(note) = &self.note {
-            return Some(&note.subscription);
+            return Some(note.save.subscription());
         }
         Some(&self.editor.draft.as_ref()?.execution.as_ref()?.subscription)
     }
@@ -368,7 +369,7 @@ impl Pad {
         if !self.composing {
             self.waiting =
                 self.editor
-                    .run_script(&session.tasks, Some(input), self.intent.take(), args);
+                    .run_script(&session.tasks, Some(input), self.prepared.take(), args);
         }
     }
 
@@ -384,9 +385,10 @@ impl Pad {
             return None;
         }
         let tasks = &self.session.as_ref()?.tasks;
-        let result = tasks.save_note(selection);
+        let result = crate::notes::Save::submit(tasks, None, || Ok(selection));
         match result {
-            Ok(subscription) => {
+            Ok(save) => {
+                let subscription = save.subscription();
                 self.waiting = Some(Watch {
                     id: subscription.id(),
                     wakeups: subscription.wakeups(),
@@ -394,7 +396,7 @@ impl Pad {
                 self.note = Some(Note {
                     revision,
                     range,
-                    subscription,
+                    save,
                     sequence: None,
                 });
                 self.editor.issue.clear();

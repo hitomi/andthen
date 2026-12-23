@@ -2,18 +2,18 @@
 //! Import the swatch temporarily, with the reference excluded from sampling.
 use super::*;
 use andthen_application::markup;
-use andthen_application::{
-    content::Origin, content::Reader, content::access::Intent, content::access::Policy,
-};
+use andthen_application::{content::Origin, content::Reader, content::access::Intent};
 use std::io::Cursor;
 
 pub(super) fn read(
     reader: &Reader,
-    initial: Policy,
+    connected: &std::cell::Cell<bool>,
     sample: impl FnOnce() -> [[u8; 3]; 2],
-    current: impl FnOnce() -> Policy,
 ) -> Result<Selection, Error> {
-    let permit = reader.begin(Origin::Import, Intent::Preview, initial)?;
+    if !connected.get() {
+        return Err(Error::Denied);
+    }
+    let permit = reader.begin(Origin::Import, Intent::Preview)?;
     let pair = sample();
     let swatch = image::RgbImage::from_fn(64, 64, |x, y| {
         image::Rgb(if y < 32 {
@@ -35,5 +35,8 @@ pub(super) fn read(
         64,
     )
     .ok_or(Error::Invalid)?;
-    permit.image(current(), bytes.into_inner().into(), Some(seal.into()))
+    if !connected.get() {
+        return Err(Error::Denied);
+    }
+    permit.image(bytes.into_inner().into(), Some(seal.into()))
 }

@@ -2,7 +2,7 @@
 //! work, stage just the approved result bytes and the durable input edges.
 use super::*;
 use crate::{CANCELLED, live::Live, media::hex};
-use andthen_core::content::{FileRef, Permission, access::Purpose};
+use andthen_core::content::{FileRef, access::Purpose};
 use sha2::{Digest, Sha256};
 
 pub(super) fn file_bytes(files: &[FileRef]) -> Result<Vec<u8>> {
@@ -40,6 +40,33 @@ pub struct PendingPublication {
 }
 
 impl Live {
+    /// Reproduce a source-bound Content 6 batch in an isolated test catalog.
+    /// Current production writers never issue a source generation.
+    #[cfg(any(test, feature = "legacy-fixtures"))]
+    pub fn simulate_legacy_batch(&self, id: Uuid) -> Result<()> {
+        self.write(|catalog| {
+            let db = catalog.0;
+            let publication = key(id);
+            db.transaction(|| {
+                catalog.verify_manifest(&publication)?;
+                db.run(
+                    c"UPDATE publish_jobs SET source_generation=? WHERE publication=?
+                      AND source_generation IS NULL AND EXISTS(SELECT 1 FROM commits
+                      WHERE publication=publish_jobs.publication AND state='pending')",
+                    &[Text(&key(self.generation())), Text(&publication)],
+                )?;
+                if db.changes() != 1 {
+                    return Err(VOLUME_STALE);
+                }
+                let manifest = catalog.manifest(&publication)?;
+                db.run(
+                    c"UPDATE publish_jobs SET manifest=? WHERE publication=?",
+                    &[Blob(&manifest), Text(&publication)],
+                )
+            })
+        })
+    }
+
     pub fn reserve_publication(&self, plan: &Publication<'_>) -> Result<()> {
         self.authorize_batch(plan, false, || true)
     }
@@ -55,7 +82,7 @@ impl Live {
             return Err(INVALID_ARGUMENT);
         }
         self.stage_publication(plan, &plan.fingerprint()?, retry, || {
-            allowed() && plan.grant.inputs().allows(Permission::Save)
+            allowed() && plan.grant.inputs().valid()
         })
         .map(|_| ())
     }
@@ -66,7 +93,6 @@ impl Live {
         retry: bool,
         allowed: impl Fn() -> bool,
     ) -> Result<Option<Receipt>> {
-        let source_generation = plan.requires_source().then(|| self.generation());
         self.write(|catalog|{
             self.check()?;
             let db=catalog.0;
@@ -76,12 +102,12 @@ impl Live {
                     return catalog.reserve(plan.key,"publication",hash,plan.outputs.len())
                 }
                 if !allowed(){return Err(CANCELLED)}
-                if retry {catalog.reauthorize(plan.key,Some((hash, source_generation)))?}
+                if retry {catalog.reauthorize(plan.key,Some(hash))?}
                 if let Some(receipt)=catalog.reserve(plan.key,"publication",hash,plan.outputs.len())? {return Ok(Some(receipt))}
                 catalog.record_inputs(plan, true)?;
                 if plan.staged(){
-                    catalog.stage_outputs(plan,&publication,source_generation)?;
-                    if source_generation.is_some() && !allowed(){return Err(CANCELLED)}
+                    catalog.stage_outputs(plan,&publication)?;
+                    if !allowed(){return Err(CANCELLED)}
                 }
                 Ok(None)
             })
@@ -200,17 +226,6 @@ impl Live {
     }
 
     pub fn resume_publication(&self, id: Uuid, cancelled: impl Fn() -> bool) -> Result<Receipt> {
-        self.resume_staged(id, None, cancelled)
-    }
-
-    /// Only the original intake or publication can supply the live grant,
-    /// after matching the immutable request and its source requirement by key.
-    pub(super) fn resume_staged(
-        &self,
-        id: Uuid,
-        source_generation: Option<Uuid>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Receipt> {
         let publication = key(id);
         if let Some(receipt) = self.receipt(id)? {
             return Ok(receipt);
@@ -219,7 +234,7 @@ impl Live {
             let catalog=repo.catalog();
             if let Some(receipt)=catalog.read_receipt(id)? {return Ok(receipt);}
             let db=catalog.0;
-            let job=catalog.job(&publication, source_generation)?;
+            let job=catalog.job(&publication)?;
             let mut digests=std::collections::HashSet::new();
             for (position,kind) in job.kinds.iter().enumerate(){
                 if cancelled(){return Err(CANCELLED)}
@@ -238,7 +253,7 @@ impl Live {
             }
             db.transaction(||{
                 if cancelled(){return Err(CANCELLED)}
-                let job=catalog.job(&publication, source_generation)?;
+                let job=catalog.job(&publication)?;
                 for digest in digests{
                     if !repo.original_available(&digest)?{return Err(VOLUME_STALE)}
                 }
@@ -382,21 +397,16 @@ impl Catalog<'_> {
         )
     }
 
-    fn stage_outputs(
-        &self,
-        plan: &Publication<'_>,
-        publication: &str,
-        source_generation: Option<Uuid>,
-    ) -> Result<()> {
+    fn stage_outputs(&self, plan: &Publication<'_>, publication: &str) -> Result<()> {
         let db = self.0;
-        let owner = source_generation.map(key);
-        db.run(c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,frame_seconds,source_generation) VALUES(?,?,?,?,?,?,?)
-              ON CONFLICT(publication) DO NOTHING",&[Text(publication),Text(&key(plan.execution)),Text(plan.operation),Text(&plan.definition.to_string()),Real(plan.time),plan.frame_seconds.map_or(Null, Real),owner.as_deref().map_or(Null, Text)])?;
+        db.run(
+            c"INSERT INTO publish_jobs(publication,execution,operation,definition,stamp,frame_seconds)
+              VALUES(?,?,?,?,?,?) ON CONFLICT(publication) DO NOTHING",
+            &[Text(publication), Text(&key(plan.execution)), Text(plan.operation),
+              Text(&plan.definition.to_string()), Real(plan.time), plan.frame_seconds.map_or(Null, Real)],
+        )?;
         if db.changes() == 0 {
-            if self.source_generation(publication)? != source_generation {
-                return Err(VOLUME_STALE);
-            }
-            return Ok(());
+            return self.require_unbound(publication);
         }
         for (position, &output) in plan.outputs.iter().enumerate() {
             let bytes;
@@ -469,14 +479,19 @@ impl Catalog<'_> {
         }
         Ok(hash.finalize().to_vec())
     }
-    fn job(&self, publication: &str, source_generation: Option<Uuid>) -> Result<Job> {
+    fn job(&self, publication: &str) -> Result<Job> {
         authority::check(self.0, publication)?;
-        if self.source_generation(publication)? != source_generation {
-            return Err(VOLUME_STALE);
-        }
+        self.require_unbound(publication)?;
         self.verified_job(publication)
     }
-    pub(super) fn source_generation(&self, publication: &str) -> Result<Option<Uuid>> {
+    // Only discard_interrupted_save may retire a legacy source-bound batch.
+    pub(super) fn require_unbound(&self, publication: &str) -> Result<()> {
+        if self.source_generation(publication)?.is_some() {
+            return Err(VOLUME_STALE);
+        }
+        Ok(())
+    }
+    fn source_generation(&self, publication: &str) -> Result<Option<Uuid>> {
         let mut generation = None;
         self.0.query(
             c"SELECT source_generation FROM publish_jobs WHERE publication=? AND source_generation IS NOT NULL",

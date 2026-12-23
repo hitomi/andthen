@@ -332,6 +332,61 @@ fn closing_during_filter_delay_drops_ignored_and_pending_completions() {
 }
 
 #[test]
+fn escaped_limit_size_imports_page_in_both_directions_and_reopen_with_full_text() {
+    use crate::{pages::delivery::ActiveSource, workspace::DesktopWorkspace};
+    let mut fixture = Fixture::new();
+    let path = fixture.root.join("sample.txt");
+    let sample = |suffix: &str| format!("A\n{}", suffix.repeat(4 * 1024 * 1024 - 2));
+    let plain = sample("!");
+    let escaped = sample("\\");
+    let import = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let app = DesktopWorkspace::application().unwrap();
+        let selection = app
+            .tasks
+            .reader()
+            .unwrap()
+            .import_confirmed_text_file(path.clone())
+            .unwrap();
+        let item = selection.single().unwrap();
+        assert!(item.text() == Some(text));
+        item.reference().id()
+    };
+    let check = |fixture: &Fixture, mode: &str, search: &str, id, text: &str, more, newer| {
+        let library = DesktopWorkspace::library().unwrap();
+        let generation = released(fixture.submit(&library, mode, search)).unwrap();
+        assert!(deliver(&library, generation));
+        let frame = library.frame().unwrap();
+        assert_eq!(frame.cards.len(), 1);
+        assert_eq!(Uuid::from_bytes(frame.cards[0].key), id);
+        assert_eq!((frame.more, frame.newer), (more, newer));
+        library.set_selection(Selection::single(Some(id)));
+        let source = ActiveSource::selected(&library).unwrap();
+        let selected = source.selection_job(None, None).unwrap()().unwrap();
+        assert!(selected.single().unwrap().text() == Some(text));
+    };
+    let (first, middle, last) = {
+        let _desktop = DesktopWorkspace::isolated(fixture.live.clone().unwrap());
+        let last = import(&plain);
+        let middle = import(&escaped);
+        check(&fixture, "refresh", "", middle, &escaped, true, false);
+        check(&fixture, "older", "", last, &plain, false, true);
+        (import("first"), middle, last)
+    };
+    std::fs::remove_file(&path).unwrap();
+    fixture.live.take();
+    fixture.live = Some(Live::open(&fixture.root, false, 1 << 20).unwrap());
+    let _desktop = DesktopWorkspace::isolated(fixture.live.clone().unwrap());
+    check(&fixture, "refresh", "", first, "first", true, false);
+    check(&fixture, "older", "", middle, &escaped, true, true);
+    check(&fixture, "older", "", last, &plain, false, true);
+    check(&fixture, "newer", "", middle, &escaped, true, true);
+    check(&fixture, "newer", "", first, "first", true, false);
+    check(&fixture, "filter", "A", middle, &escaped, true, false);
+    check(&fixture, "older", "A", last, &plain, false, true);
+}
+
+#[test]
 fn paging_uses_the_live_revision_and_rebuilds_after_writes() {
     let fixture = Fixture::new();
     let library = Library::default();
@@ -400,8 +455,8 @@ fn batch_freezes_visible_order_and_never_applies_late_work_to_a_new_sheet() {
     choose(vec![ids[0], Uuid::new_v4()]);
     assert!(open().is_none());
     choose(vec![ids[2], ids[0]]);
-    let (id, menu) = open().unwrap();
-    assert!(!id.contains("测试") && !menu);
+    let id = open().unwrap();
+    assert!(!id.contains("测试") && app.batch.menu(&id).is_none());
     assert_eq!(
         app.batch.current(&app.removals),
         Some((id.clone(), "tag".into(), false))
@@ -428,7 +483,7 @@ fn batch_freezes_visible_order_and_never_applies_late_work_to_a_new_sheet() {
     let result = next.execute().unwrap();
     app.batch.close_window();
     choose(vec![ids[2], ids[0]]);
-    let (new_id, _) = open().unwrap();
+    let new_id = open().unwrap();
     assert_ne!(new_id, id);
     assert!(command(&id).is_none());
     let id = new_id;
@@ -460,6 +515,7 @@ fn batch_freezes_visible_order_and_never_applies_late_work_to_a_new_sheet() {
 
 #[test]
 fn committed_note_edit_is_shared_and_cannot_retarget_after_selection_changes() {
+    use crate::pages::delivery::ActiveSource;
     use crate::workspace::{CatalogSession, DesktopWorkspace};
     let fixture = Fixture::new();
     fixture.insert(1, 2);
@@ -489,8 +545,14 @@ fn committed_note_edit_is_shared_and_cannot_retarget_after_selection_changes() {
             .text
     };
     let initial = detail();
+    let original = ActiveSource::freeze().unwrap();
     let typed: Arc<str> = "内容".repeat(1024).into();
     library.edit_note(&key, 1, initial.clone(), typed.clone());
+    assert!(!original.is_current());
+    let draft = ActiveSource::freeze().unwrap();
+    let copy = crate::pages::delivery::TextJob::plan(id, &crate::BrowserEffect::Copy)
+        .unwrap()
+        .unwrap();
     assert!(Arc::ptr_eq(&typed, &detail()));
     library.set_selection(Selection::single(Some(Uuid::from_u128(2))));
     library.edit_note(&key, 1, typed.clone(), "late".into());
@@ -502,12 +564,35 @@ fn committed_note_edit_is_shared_and_cannot_retarget_after_selection_changes() {
     assert!(library.drafts().note(id).is_none());
     library.set_selection(Selection::single(Some(id)));
     assert!(Arc::ptr_eq(&typed, &detail()));
+    assert!(!original.is_current() && !draft.is_current());
+    assert!(draft.is_selected());
+    // Autosave retired the draft. The original copy still owns the exact text.
+    let result = crate::workspace::jobs::runtime()
+        .unwrap()
+        .block_on(copy.execute(
+            || true,
+            |text| {
+                assert_eq!(text, typed.as_ref());
+                crate::input::output::Write::Published {
+                    generation: 82,
+                    application: None,
+                }
+            },
+        ));
+    assert!(matches!(
+        result,
+        Ok(crate::pages::delivery::TextEffect::Copied(
+            crate::input::output::Receipt::Copied
+        ))
+    ));
+    let saved = ActiveSource::freeze().unwrap();
     // The page still contains v1. A script requested now must see v2.
-    let script = crate::pages::delivery::TextJob::plan(id, &crate::BrowserEffect::Script, false)
+    let script = crate::pages::delivery::TextJob::plan(id, &crate::BrowserEffect::Script)
         .unwrap()
         .unwrap();
     assert!(script.load().is_ok());
     read();
+    assert!(saved.is_current());
     assert_eq!(detail(), typed);
 }
 
@@ -814,28 +899,27 @@ fn unknown_library_copy_cannot_be_retried_even_after_reopening() {
     fixture.insert(1, 1);
     let mut writes = 0;
     exercise_unknown_library_copy(fixture, Uuid::from_u128(1), |_, _| {
-        let job = TextJob::plan(Uuid::from_u128(1), &BrowserEffect::Copy, true)
+        let job = TextJob::plan(Uuid::from_u128(1), &BrowserEffect::Copy)
             .unwrap()
             .unwrap();
-        let armed = jobs::runtime()
-            .unwrap()
-            .block_on(job.load().unwrap().arm())
-            .unwrap();
-        let effect = armed.finish(|text| {
-            writes += 1;
-            let expected = Layout::Mac
-                .positions(&[NativeSnapshot::plain(text.to_owned())])
-                .unwrap();
-            // writeObjects returned false after taking ownership of the board.
-            let result = NativeWrite::Written {
-                generation: 105,
-                application: Some("org.example.test".into()),
-                positions: vec![],
-            }
-            .settle(&expected);
-            assert!(matches!(result, Write::Unknown(105)));
-            result
-        });
+        let effect = jobs::runtime().unwrap().block_on(job.execute(
+            || true,
+            |text| {
+                writes += 1;
+                let expected = Layout::Mac
+                    .positions(&[NativeSnapshot::plain(text.to_owned())])
+                    .unwrap();
+                // writeObjects returned false after taking ownership of the board.
+                let result = NativeWrite::Written {
+                    generation: 105,
+                    application: Some("org.example.test".into()),
+                    positions: vec![],
+                }
+                .settle(&expected);
+                assert!(matches!(result, Write::Unknown(105)));
+                result
+            },
+        ));
         assert!(matches!(effect, Ok(TextEffect::Copied(Receipt::Unknown))));
     });
     assert_eq!(writes, 1);
@@ -949,13 +1033,10 @@ fn saved_file_card_copies_in_order_and_rejects_a_replaced_member() {
     let files = tasks
         .reader()
         .unwrap()
-        .preview(
-            NativeSnapshot::Files {
-                paths: paths.to_vec(),
-                describe: |_| None,
-            },
-            [tasks.recognition_grant().into()].into(),
-        )
+        .preview(NativeSnapshot::Files {
+            paths: paths.to_vec(),
+            describe: |_| None,
+        })
         .unwrap();
     let save = tasks
         .menu(&files)
@@ -1013,11 +1094,8 @@ fn saved_file_card_copies_in_order_and_rejects_a_replaced_member() {
 fn library_keeps_plain_copies_qr_and_note_conversion_out_of_the_native_record_bridge() {
     use crate::{
         BrowserEffect,
-        input::{
-            archive::Content,
-            output::{Receipt, Write},
-        },
-        pages::delivery::{TextEffect, TextJob},
+        input::{archive::Content, output::Write, paste::native},
+        pages::delivery::{HistoryCopy, TextEffect, TextJob},
         workspace::DesktopWorkspace,
     };
     let fixture = Fixture::new();
@@ -1037,39 +1115,45 @@ fn library_keeps_plain_copies_qr_and_note_conversion_out_of_the_native_record_br
         lib,
         released(fixture.submit(lib, "refresh", "")).unwrap()
     ));
-    let plan = |effect| TextJob::plan(id, &effect, true);
+    let plan = |effect| TextJob::plan(id, &effect);
     assert!(
         plan(BrowserEffect::Copy).is_none(),
         "rich data must go to the native writer"
     );
-    let load = |effect| {
-        crate::workspace::jobs::runtime()
-            .unwrap()
-            .block_on(plan(effect).unwrap().unwrap().load().unwrap().arm())
-            .unwrap()
-    };
-    let mut copies = 0;
-    let copied = load(BrowserEffect::CopyPlain).finish(|text| {
-        assert_eq!(text, " 复用原文🫠\n");
-        copies += 1;
-        Write::Published {
-            generation: 105,
-            application: None,
-        }
+    let load = |effect| plan(effect).unwrap().unwrap();
+    let runtime = crate::workspace::jobs::runtime().unwrap();
+    assert!(plan(BrowserEffect::CopyPlain).is_none());
+    thread_local! { static COPIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    native::install(native::Board {
+        bitmap: None,
+        png: |_| panic!(),
+        generation: || 104,
+        readable: |_| true,
+        copied: || {},
+        write: |output, _, _| {
+            assert_eq!(output.text.as_deref(), Some(" 复用原文🫠\n"));
+            assert!(output.rich.is_none() && output.app.is_none());
+            COPIES.set(COPIES.get() + 1);
+            Write::Published {
+                generation: 105,
+                application: None,
+            }
+        },
+        group: |_, _, _| panic!(),
     });
-    assert!(matches!(copied, Ok(TextEffect::Copied(Receipt::Copied))));
-    assert_eq!(copies, 1);
+    let replay = || HistoryCopy::plan(id, &BrowserEffect::CopyPlain, None).unwrap();
+    runtime.block_on(replay().execute(|| true)).unwrap();
+    assert_eq!(COPIES.get(), 1);
     assert!(
-        matches!(load(BrowserEffect::Qr).finish(|_|unreachable!()),Ok(TextEffect::Qr(text)) if text.single().unwrap().text()==Some(" 复用原文🫠\n"))
+        matches!(runtime.block_on(load(BrowserEffect::Qr).execute(||true, |_|unreachable!())),Ok(TextEffect::Qr(text)) if text.single().unwrap().text()==Some(" 复用原文🫠\n"))
     );
     assert!(!lib.transferring());
     let write = plan(BrowserEffect::AsNote).unwrap().unwrap();
     assert!(lib.transferring());
-    let saved = write.load().unwrap();
-    assert!(saved.saving());
-    assert!(lib.transferring());
     let jobs = crate::workspace::jobs::bind();
-    let Ok(TextEffect::Saving(receipt)) = saved.finish(|_| unreachable!()) else {
+    let Ok(TextEffect::Saving(receipt)) =
+        runtime.block_on(write.execute(|| false, |_| unreachable!()))
+    else {
         panic!()
     };
     assert!(!lib.transferring());
@@ -1083,7 +1167,7 @@ fn library_keeps_plain_copies_qr_and_note_conversion_out_of_the_native_record_br
         .unwrap();
     assert!(result.single().unwrap().writable_note());
     crate::workspace::jobs::shutdown();
-    let late = load(BrowserEffect::CopyPlain);
+    let late = replay();
     lib.visit(andthen_core::browse::navigation::Section::Notes, None);
     assert!(deliver(
         lib,
@@ -1092,10 +1176,93 @@ fn library_keeps_plain_copies_qr_and_note_conversion_out_of_the_native_record_br
     let frame = lib.frame().unwrap();
     assert_eq!(frame.cards.len(), 1);
     assert_eq!(frame.cards[0].kind, "note");
+    assert!(runtime.block_on(late.execute(|| true)).is_err());
+    assert_eq!(COPIES.get(), 1);
+}
+
+#[test]
+fn merge_only_uses_submitted_rows_and_the_selected_utf8_fragment() {
+    use crate::{BrowserBatch, ai::presenter, workspace::DesktopWorkspace};
+    use andthen_core::browse::{batch::Submission, navigation::Selection};
+    let fixture = Fixture::new();
+    fixture.insert(1, 3);
+    let store = fixture.live.as_ref().unwrap();
+    let _desktop = DesktopWorkspace::isolated(store.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let lib = &app.library;
+    assert!(deliver(
+        lib,
+        released(fixture.submit(lib, "refresh", "")).unwrap()
+    ));
+    let ids = [1, 2, 3].map(Uuid::from_u128);
+    lib.set_selection(Selection {
+        chosen: ids.to_vec(),
+        focus: None,
+        anchor: None,
+    });
+    let id = app.batch.prepare(BrowserBatch::Merge, false).unwrap();
+    let payload = Submission {
+        ids: ids[..2].to_vec(),
+        revision: "1".into(),
+        separator: "\n".into(),
+        command: Some("ai".into()),
+        ..Default::default()
+    };
+    // The first row is in the preview and the third has been removed.
+    // Neither source is needed after the sheet has frozen its rows.
+    store
+        .publish_record(false, |repo| {
+            repo.remove(&[ids[0], ids[2]].map(|id| id.to_string().to_uppercase()))
+        })
+        .unwrap();
+    let preview = "测试 Ｌｉｖｅ-1\n测试 Ｌｉｖｅ-2";
+    let submit = |op, text, range| {
+        app.batch
+            .submit(op, &id, Some(payload.clone()), Some((text, range)))
+            .unwrap()
+    };
+    let input = submit("batch.copy", preview, 0..6).copy.unwrap();
+    assert_eq!(input.single().unwrap().text(), Some("测试"));
+    assert!(submit("batch.copy", preview, 1..6).copy.is_none());
+    assert!(submit("batch.copy", "different", 0..6).copy.is_none());
+    let mut wrong = payload.clone();
+    wrong.ids.reverse();
     assert!(
-        late.finish(|_| panic!("a late delivery must not change the clipboard"))
-            .is_err()
+        app.batch
+            .submit("batch.copy", &id, Some(wrong), None)
+            .is_none()
     );
+    let mut stale = payload.clone();
+    stale.revision = "0".into();
+    assert!(
+        app.batch
+            .submit("batch.copy", &id, Some(stale), None)
+            .is_none()
+    );
+
+    thread_local! {static ROUTED: RefCell<Option<String>> = const {RefCell::new(None)};}
+    presenter::install(Some(presenter::Present {
+        dismiss: || {},
+        open: |request| {
+            let staged = DesktopWorkspace::application()
+                .unwrap()
+                .conversations
+                .take_staged_input(request.ticket)
+                .unwrap();
+            assert_eq!(
+                staged.selection.unwrap().single().unwrap().text(),
+                Some("测试")
+            );
+            ROUTED.replace(staged.text);
+            true
+        },
+    }));
+    assert!(!submit("batch.follow", preview, 1..6).closed);
+    assert!(ROUTED.take().is_none());
+    let accepted = submit("batch.follow", preview, 0..6);
+    presenter::install(None);
+    assert!(accepted.closed);
+    assert_eq!(ROUTED.take().as_deref(), Some("测试"));
 }
 
 #[test]
@@ -1118,12 +1285,16 @@ fn merge_preserves_the_preview_order_and_revokes_replaced_action_menus() {
         focus: None,
         anchor: None,
     });
-    let _editor = app.editor();
+    let editor = app.editor();
+    assert!(editor.prepare_local(false));
     Projection::refresh_local();
-    let (id, merge) = app.batch.prepare(BrowserBatch::Merge, false).unwrap();
-    assert!(merge);
+    let id = app.batch.prepare(BrowserBatch::Merge, false).unwrap();
     let menu = app.batch.menu(&id).unwrap();
-    assert!(menu.selected("0:2").is_some());
+    let (_, option) = menu.selected("0:2").unwrap();
+    assert_eq!(option.overrides.unwrap()["language"], "日语");
+    for invalid in ["0", "0:99999", "0:1:2", "99999", "-1", ""] {
+        assert!(menu.selected(invalid).is_none());
+    }
     let send = |op| {
         app.batch
             .perform(
@@ -1141,23 +1312,40 @@ fn merge_preserves_the_preview_order_and_revokes_replaced_action_menus() {
     );
     assert!(result.choose.is_none());
     let first = result.copy.unwrap();
+    Projection::refresh_local();
+    let Some(crate::editor::menu::Launch::Action(_, arguments)) =
+        menu.shortcut(Some("0:2"), &first, false, || true)
+    else {
+        panic!("a refresh must keep the original translation option");
+    };
+    assert_eq!(arguments["language"], "日语");
+    // No refresh yet. An unrelated write must not retire this exact preview.
+    fixture.insert(3, 3);
     let repeated = send("batch.copy").copy.unwrap();
     assert!(first.same_instance(&repeated));
     lib.set_selection(Selection::single(Some(ids[1])));
-    assert!(send("batch.copy").copy.is_none());
-    assert!(send("batch.note").copy.is_none());
-    assert!(app.batch.take_save(&id).is_none());
-    assert!(app.batch.view(&id).unwrap().message.contains("重新选择"));
-    lib.set_selection(Selection {
-        chosen: ids.to_vec(),
-        focus: None,
-        anchor: None,
-    });
-    Projection::refresh_local();
+    assert!(first.same_instance(&send("batch.copy").copy.unwrap()));
+    editor.edit_local(
+        crate::Command {
+            op: "action.move",
+            id: &editor.view().id,
+            value: "down",
+        },
+        |_, _| panic!(),
+    );
     assert!(menu.selected("0:2").is_none());
     let refused = send("batch.follow");
     assert!(refused.choose.is_none() && refused.copy.is_none());
     assert!(app.batch.view(&id).unwrap().message.contains("重新选择"));
+    fixture
+        .live
+        .as_ref()
+        .unwrap()
+        .publish_record(false, |repo| {
+            repo.remove(&[ids[0].to_string().to_ascii_uppercase()])
+        })
+        .unwrap();
+    assert!(first.same_instance(&send("batch.copy").copy.unwrap()));
     let closed = send("batch.manage");
     assert!(closed.manage);
     assert!(app.batch.menu(&id).is_none());
@@ -1240,7 +1428,13 @@ fn review_only_commits_the_frozen_selection_after_its_own_page_has_loaded() {
 
 #[test]
 fn inspector_owns_the_copy_cursor_and_pending_fields_across_selection_changes() {
-    use crate::{input::archive::Content, inspector::Update, workspace::DesktopWorkspace};
+    use crate::{
+        input::archive::Content,
+        inspector::Update,
+        library::{Effect, Work},
+        workspace::DesktopWorkspace,
+    };
+    use andthen_core::browse::drafts::InspectorField::{Comment, Tags};
     let fixture = Fixture::new();
     fixture.insert(1, 1);
     let store = fixture.live.clone().unwrap();
@@ -1274,18 +1468,39 @@ fn inspector_owns_the_copy_cursor_and_pending_fields_across_selection_changes() 
     let controls = lib.inspector_view(false).unwrap().controls;
     assert_eq!(controls.events.len(), 2);
     assert_eq!(controls.events[1].id(), first);
+    assert_eq!(lib.command_inspector("inspector.loaded", &id, "42"), None);
+    assert_eq!(
+        lib.command_inspector("inspector.select", &id, "forged"),
+        None
+    );
+    assert_eq!(lib.command_inspector("inspector.more", &id, ""), None);
     assert_eq!(
         lib.command_inspector("inspector.select", &id, &first),
         Some(Update::Project)
     );
     assert_eq!(lib.inspection(None).unwrap().selected, first);
-    let update = |text: &str| serde_json::json!({"base":"","text":text}).to_string();
-    assert_eq!(
-        lib.command_inspector("inspector.comment", &id, &update("保留草稿")),
-        Some(Update::Project)
-    );
+    let app = DesktopWorkspace::application().unwrap();
+    let edit = |field, base: &str, text: &str| {
+        app.resolve_library(
+            Work::EditInspector {
+                id: id.clone(),
+                field,
+                base: base.into(),
+                text: text.into(),
+            },
+            false,
+        )
+    };
+    assert!(matches!(edit(Comment, "", "保留"), Some(Effect::Project)));
+    assert!(matches!(
+        edit(Comment, "保留", "保留草稿"),
+        Some(Effect::Project)
+    ));
+    assert!(edit(Comment, "保留", "迟到").is_none());
+    assert!(matches!(edit(Tags, "", "甲,乙"), Some(Effect::Project)));
     assert!(lib.inspection(Some(lib.drafts())).unwrap().dirty);
     lib.reveal_inspector(Uuid::from_u128(1));
+    assert!(edit(Comment, "保留草稿", "迟到").is_none());
     assert!(lib.inspector_view(true).is_some());
     assert_eq!(lib.command_inspector("inspector.save", &id, ""), None);
     lib.reveal_inspector(key);
@@ -1294,13 +1509,86 @@ fn inspector_owns_the_copy_cursor_and_pending_fields_across_selection_changes() 
         lib.inspection(Some(lib.drafts())).unwrap().comment,
         "保留草稿"
     );
+    assert_eq!(lib.inspection(Some(lib.drafts())).unwrap().tags, "甲,乙");
     assert_eq!(
         lib.command_inspector("inspector.save", &id, ""),
         Some(Update::Reload)
     );
     load();
     assert_eq!(lib.inspection(None).unwrap().comment, "保留草稿");
+    assert_eq!(lib.inspection(None).unwrap().tags, "甲，乙");
     assert!(!lib.inspection(Some(lib.drafts())).unwrap().dirty);
+    assert!(lib.inspector_view(false).is_some());
+    assert!(matches!(
+        edit(Comment, "保留草稿", ""),
+        Some(Effect::Project)
+    ));
+    assert_eq!(lib.inspection(Some(lib.drafts())).unwrap().comment, "");
+    assert!(matches!(
+        edit(Comment, "", "保留草稿"),
+        Some(Effect::Project)
+    ));
+    assert!(!lib.inspection(Some(lib.drafts())).unwrap().dirty);
+    content
+        .save(&store, crate::library::new_record_id(), 30.)
+        .unwrap();
+    load();
+    assert_eq!(lib.command_inspector("inspector.reset", &id, ""), None);
+    assert!(lib.inspector_view(false).unwrap().controls.requested);
+    assert_eq!(
+        lib.command_inspector("inspector.reset", &id, ""),
+        Some(Update::Project)
+    );
+    assert_eq!(
+        lib.command_inspector("inspector.close", &id, ""),
+        Some(Update::Project)
+    );
+    assert!(edit(Tags, "甲，乙", "迟到").is_none());
+    assert!(!lib.inspection(Some(lib.drafts())).unwrap().dirty);
+}
+
+#[test]
+fn inspector_requires_an_online_picture_before_starting_recognition() {
+    use crate::{
+        images::publication::Render, inspector::Update, pages::delivery::ActiveSource,
+        workspace::DesktopWorkspace,
+    };
+    let fixture = Fixture::new();
+    let store = fixture.live.clone().unwrap();
+    let id = crate::library::new_record_id();
+    let key = id.parse().unwrap();
+    Render::import(
+        id.clone(),
+        "sample".into(),
+        "1 × 1 px".into(),
+        b"pixels",
+        b"thumb",
+    )
+    .publish(&store)
+    .unwrap();
+    let _desktop = DesktopWorkspace::isolated(store);
+    let lib = DesktopWorkspace::library().unwrap();
+    let load = || {
+        assert!(deliver(
+            &lib,
+            released(fixture.submit(&lib, "refresh", "")).unwrap()
+        ));
+        lib.reveal_inspector(key);
+        assert!(ActiveSource::toolbar(&lib).is_none());
+        lib.inspector_view(true).unwrap()
+    };
+    assert!(load().offline.is_empty());
+    assert_eq!(
+        lib.command_inspector("inspector.recognize", &id, ""),
+        Some(Update::Recognize(key))
+    );
+    let volume = fixture.root.join("Images-0001.sqlite");
+    let away = fixture.root.join("detached.sqlite");
+    std::fs::rename(&volume, &away).unwrap();
+    assert!(!load().offline.is_empty());
+    assert_eq!(lib.command_inspector("inspector.recognize", &id, ""), None);
+    std::fs::rename(&away, &volume).unwrap();
+    assert!(load().offline.is_empty());
 }
 
 #[test]
@@ -1460,7 +1748,7 @@ fn library_code_probe_uses_the_selected_copy_seal_and_rechecks_before_dispatch()
     assert!(latest.recognize(|_, _| panic!("changed event")).is_none());
     assert!(!lib.mark_code(latest));
     let earlier = probe();
-    let (_, output) = Work::plan(owner, &crate::BrowserEffect::Qr)
+    let output = Work::plan(owner, &crate::BrowserEffect::Qr)
         .unwrap()
         .load(true, |_, marks| Some(marks.to_vec()), |_| unreachable!())
         .unwrap()
@@ -1487,14 +1775,13 @@ fn library_code_probe_uses_the_selected_copy_seal_and_rechecks_before_dispatch()
     earlier.recognize(check).unwrap();
     manual.recognize(check).unwrap();
     assert!(earlier.validate());
-    app.tasks.set_recognition_allowed(false).unwrap();
-    app.tasks.set_recognition_allowed(true).unwrap();
-    assert!(earlier.recognize(|_, _| panic!("revoked")).is_none());
+    lib.choose_event(owner, None);
+    assert!(earlier.recognize(|_, _| panic!("changed event")).is_none());
     assert!(!lib.mark_code(earlier));
     assert!(lib.mark_code(probe()));
     assert!(matches!(lib.code_hint(), Hint::Detected(_)));
-    lib.choose_event(owner, None);
-    assert!(matches!(lib.code_hint(), Hint::Inspect(_)));
+    lib.set_selection(Selection::single(None));
+    assert!(matches!(lib.code_hint(), Hint::Cancel));
 }
 
 #[test]
@@ -1533,7 +1820,7 @@ fn typed_batch_picker_rejects_stale_answers_and_replaced_export_directories() {
         focus: None,
         anchor: None,
     });
-    let (id, _) = app.batch.prepare(BrowserBatch::Export, false).unwrap();
+    let id = app.batch.prepare(BrowserBatch::Export, false).unwrap();
     let perform = |op| {
         let confirmation = app.batch.view(&id).unwrap().confirmation;
         app.batch
@@ -1584,7 +1871,7 @@ fn typed_batch_picker_rejects_stale_answers_and_replaced_export_directories() {
 fn imported_media_keeps_originals_and_rechecks_the_source_after_conversion() {
     use crate::{
         BrowserEffect,
-        pages::delivery::media::{Image, Import, Intent, Work},
+        pages::delivery::media::{Image, Import, Work},
         workspace::DesktopWorkspace,
     };
     let fixture = Fixture::new();
@@ -1621,12 +1908,12 @@ fn imported_media_keeps_originals_and_rechecks_the_source_after_conversion() {
         released(fixture.submit(&lib, "refresh", "")).unwrap()
     ));
     let job = Work::plan(inserted.id, &BrowserEffect::Edit).unwrap();
-    let (intent, p) = job
+    let p = job
         .load(false, |_, _| panic!(), |_| panic!())
         .unwrap()
         .finish(false)
         .unwrap();
-    assert!(intent == Intent::Edit && p.edit_existing && p.base.is_none());
+    assert!(p.edit_existing && p.base.is_none());
     assert_eq!(p.composite, b"profile and orientation");
     assert_eq!(p.image.as_deref(), Some(inserted.digest.as_str()));
     let export = Work::plan(inserted.id, &BrowserEffect::Export)
@@ -1640,9 +1927,24 @@ fn imported_media_keeps_originals_and_rechecks_the_source_after_conversion() {
             },
         )
         .unwrap();
-    let (intent, p) = export.finish(false).unwrap();
-    assert!(intent == Intent::Export && p.title.as_deref() == Some("参考.HEIC"));
+    let p = export.finish(false).unwrap();
+    assert!(p.title.as_deref() == Some("参考.HEIC"));
     assert_eq!(p.composite, b"converted");
+    // The save panel keeps this exact selection while it waits for a URL.
+    let input = p.selected_image.unwrap();
+    let app = DesktopWorkspace::application().unwrap();
+    assert_eq!(input.single().unwrap().reference().id(), inserted.id);
+    assert!(app.tasks.owns(&input));
+    assert!(
+        !crate::workspace::Application::new(store.clone())
+            .tasks
+            .owns(&input)
+    );
+    {
+        let _pending = app.tasks.before_delete(&[inserted.id]).unwrap();
+        assert!(!app.tasks.owns(&input));
+    }
+    assert!(app.tasks.owns(&input));
     let stale = Work::plan(inserted.id, &BrowserEffect::Export)
         .unwrap()
         .load(
@@ -1662,14 +1964,21 @@ fn imported_media_keeps_originals_and_rechecks_the_source_after_conversion() {
             },
         );
     assert!(stale.is_err());
+    let pending = app.tasks.before_delete(&[inserted.id]).unwrap();
+    store
+        .publish_record(false, |repo| {
+            repo.remove(&[inserted.id.to_string().to_ascii_uppercase()])
+        })
+        .unwrap();
+    drop(pending);
+    assert!(!input.valid());
+    assert!(!app.tasks.owns(&input));
 }
 
 #[test]
 fn only_editing_can_receive_underlying_unmasked_pixels() {
     use crate::{
-        BrowserEffect,
-        images::publication::Render,
-        pages::delivery::media::{Intent, Work},
+        BrowserEffect, images::publication::Render, pages::delivery::media::Work,
         workspace::DesktopWorkspace,
     };
     let fixture = Fixture::new();
@@ -1692,7 +2001,7 @@ fn only_editing_can_receive_underlying_unmasked_pixels() {
         released(fixture.submit(&lib, "refresh", "")).unwrap()
     ));
     for effect in [BrowserEffect::Qr, BrowserEffect::Copy, BrowserEffect::Edit] {
-        let (intent, output) = Work::plan(id, &effect)
+        let output = Work::plan(id, &effect)
             .unwrap()
             .load(
                 true,
@@ -1712,20 +2021,13 @@ fn only_editing_can_receive_underlying_unmasked_pixels() {
             .unwrap()
             .finish(true)
             .unwrap();
-        if intent == Intent::Copy {
+        if effect == BrowserEffect::Copy {
             assert_eq!(output.composite, b"masked-png");
-            assert_eq!(
-                output.protected_key,
-                Some(
-                    andthen_storage::clipboard::index::match_key("", Some(b"masked-png"), None)
-                        .unwrap()
-                )
-            );
+            assert!(output.text.is_none() && output.rich.is_none());
         } else {
             assert_eq!(output.composite, b"masked");
-            assert!(output.protected_key.is_none());
         }
-        if intent == Intent::Edit {
+        if effect == BrowserEffect::Edit {
             assert_eq!(output.base.unwrap(), b"private");
             assert_eq!(output.markup.unwrap(), b"layers");
         } else {
@@ -1733,7 +2035,7 @@ fn only_editing_can_receive_underlying_unmasked_pixels() {
             assert_eq!(output.markup.unwrap(), b"sealed");
             assert_eq!(
                 output.revision,
-                (intent == Intent::Scan).then(|| b"layers".to_vec())
+                (effect == BrowserEffect::Qr).then(|| b"layers".to_vec())
             );
         }
     }
@@ -1742,13 +2044,14 @@ fn only_editing_can_receive_underlying_unmasked_pixels() {
 #[test]
 fn video_lease_rechecks_the_file_and_active_row_before_relink_and_pin() {
     use crate::{
+        library::Work,
         recording::{
             media::playback::{Access, Action, Decode, Job, Lease, Player, Sample},
             register::register,
         },
         workspace::DesktopWorkspace,
     };
-    use andthen_core::browse::navigation::Selection;
+    use andthen_core::browse::{drafts::InspectorField, navigation::Selection};
     use std::fs;
     let fixture = Fixture::new();
     let store = fixture.live.clone().unwrap();
@@ -1766,6 +2069,23 @@ fn video_lease_rechecks_the_file_and_active_row_before_relink_and_pin() {
         released(fixture.submit(&lib, "refresh", "")).unwrap()
     ));
     let id = Uuid::from_bytes(lib.frame().unwrap().cards[0].key);
+    lib.reveal_inspector(id);
+    assert!(!lib.inspector_view(true).unwrap().controls.editable);
+    let recording = id.to_string().to_ascii_uppercase();
+    let app = DesktopWorkspace::application().unwrap();
+    for field in [InspectorField::Tags, InspectorField::Comment] {
+        let edit = Work::EditInspector {
+            id: recording.clone(),
+            field,
+            base: "".into(),
+            text: "禁止写入".into(),
+        };
+        assert!(app.resolve_library(edit, true).is_none());
+    }
+    assert!(lib.drafts().inspector(id).is_none());
+    for op in ["inspector.save", "inspector.discard"] {
+        assert_eq!(lib.command_inspector(op, &recording, ""), None);
+    }
     assert!(lib.player_target(id, "player.play"));
     let lease = Lease::acquire(id).unwrap();
     assert!(lease.current());
@@ -1962,7 +2282,7 @@ fn mixed_batch_rejects_group_ai_then_confirms_and_retries_only_the_failed_export
             .unwrap();
         stages
     };
-    let (chat, _) = app.batch.prepare(BrowserBatch::Ai, true).unwrap();
+    let chat = app.batch.prepare(BrowserBatch::Ai, true).unwrap();
     let records = app.batch.view(&chat).unwrap().records.unwrap();
     assert_eq!(records[1].problem, "Not an image");
     assert_eq!(run(&chat), 1);
@@ -1981,7 +2301,7 @@ fn mixed_batch_rejects_group_ai_then_confirms_and_retries_only_the_failed_export
     app.batch.close_window();
 
     let choose = |folder: &std::path::Path| {
-        let (id, _) = app.batch.prepare(BrowserBatch::Export, true).unwrap();
+        let id = app.batch.prepare(BrowserBatch::Export, true).unwrap();
         assert_eq!(run(&id), 1);
         let ticket = app
             .batch
@@ -2117,11 +2437,11 @@ fn search_combines_source_and_literal_on_one_copy_before_paging() {
         group = Some(key);
     }
     library.visit(andthen_core::browse::navigation::Section::Clipboard, None);
-    let read = |source| {
+    let read = |source, query| {
         let token = released(submit_with_source(
             &library,
             "refresh",
-            "旧页",
+            query,
             Some(store.clone()),
             Some("clipboard"),
             source,
@@ -2130,8 +2450,8 @@ fn search_combines_source_and_literal_on_one_copy_before_paging() {
         assert!(deliver(&library, token));
         library.frame().unwrap()
     };
-    assert!(read("Browser B").cards.is_empty());
-    let page = read("Browser A");
+    assert!(read("Browser B", "旧页").cards.is_empty());
+    let page = read("Browser A", "旧页");
     assert_eq!(page.cards.len(), 1);
     let id = Uuid::parse_str(&group.unwrap()).unwrap();
     library.set_selection(Selection::single(Some(id)));
@@ -2149,7 +2469,12 @@ fn search_combines_source_and_literal_on_one_copy_before_paging() {
     assert_eq!(input.single().unwrap().event(), Some(first));
     assert_eq!(input.single().unwrap().text(), Some("同文"));
     assert_eq!(input.single().unwrap().range(), None);
-    read("Browser B");
+    read("Browser A", "旧页");
+    assert!(selected.is_current());
+    read("Browser A", "旧");
+    assert_eq!(library.active_card().unwrap().key, *id.as_bytes());
+    assert!(!selected.is_current());
+    read("Browser B", "旧页");
     assert!(selected.selection_job(None, None).is_err());
 }
 
@@ -2176,7 +2501,7 @@ fn merge_saves_the_frozen_preview_once_even_when_retried_from_pending() {
     });
     let _editor = app.editor();
     crate::editor::menu::Projection::refresh_local();
-    let (id, _) = app.batch.prepare(crate::BrowserBatch::Merge, true).unwrap();
+    let id = app.batch.prepare(crate::BrowserBatch::Merge, true).unwrap();
     let run = |op| {
         app.batch.perform(
             op,
@@ -2191,6 +2516,12 @@ fn merge_saves_the_frozen_preview_once_even_when_retried_from_pending() {
     assert_eq!(copy.retention(), Retention::Session);
     let text = "测试 Ｌｉｖｅ-1\n测试 Ｌｉｖｅ-2";
     assert_eq!(copy.single().unwrap().text(), Some(text));
+    lib.set_selection(Selection::single(None));
+    store
+        .publish_record(false, |repo| {
+            repo.remove(&[chosen[0].to_string().to_uppercase()])
+        })
+        .unwrap();
     run("batch.note").unwrap();
     let save = app.batch.take_save(&id).unwrap();
     assert!(app.batch.take_save(&id).is_none());

@@ -5,7 +5,7 @@ use crate::{
     overlay,
     platform::{self, pin_panel::Panel},
 };
-use andthen_application::input::{ClipboardFrame, bubbles};
+use andthen_application::input::{ClipboardFrame, bubbles, monitor::Hint};
 use andthen_core::{
     Point as Pt, Rect,
     input::placement::{Metrics, andthen_input_fit, andthen_input_panel},
@@ -29,7 +29,7 @@ pub(super) enum Content {
     Progress,
     Toolbar(u64),
     Menu(u64),
-    Hint(i64),
+    Hint,
 }
 pub(super) struct Surface {
     pub(super) id: u64,
@@ -41,6 +41,7 @@ pub(super) struct Surface {
     #[cfg(target_os = "macos")]
     pub(super) keys: Option<platform::PaletteKeys>,
     content: Content,
+    hint: Option<Hint>,
     pub(super) bounds: Rect,
     pub(super) panel: Option<Panel>,
 }
@@ -80,7 +81,7 @@ impl Windows {
             Content::Preview(_) => &mut self.preview,
             Content::Progress => &mut self.progress,
             Content::Menu(_) => &mut self.menu,
-            Content::Hint(_) => &mut self.hint,
+            Content::Hint => &mut self.hint,
         }
     }
 }
@@ -197,6 +198,7 @@ pub(super) fn mount(content: Content, bounds: Rect, state: State) -> Option<u64>
             expansion_anchor: None,
             processing: None,
             receiving: None,
+            hint: None,
             content,
             bounds,
             panel: None,
@@ -367,14 +369,13 @@ pub(super) fn expand(token: u64, processing: Option<EntityId>, cx: &mut App) {
         panel.input_panel(key || expanded);
         panel.place(frame);
         panel.show(true, 1., false, key || expanded);
-        #[cfg(windows)]
-        if !expanded
-            && let Content::Toolbar(frame) = content
-            && let Some(number) = window_number(&panel)
-            && number != 0
-            && platform::pin_panel::foreground() as i64 == number
-        {
-            bubbles::resume_toolbar(frame, number);
+        if !expanded && let Content::Toolbar(frame) = content {
+            #[cfg(windows)]
+            let restore = window_number(&panel)
+                .filter(|n| *n != 0 && platform::pin_panel::foreground() as i64 == *n);
+            #[cfg(target_os = "macos")]
+            let restore = None;
+            bubbles::resume_toolbar(frame, restore);
         }
     })
     .detach();
@@ -624,10 +625,14 @@ pub(crate) fn command(token: u64, op: &str, id: &str, value: &str) {
     };
     let frame = match content {
         Content::Preview(_) => return,
-        Content::Hint(generation) => {
+        Content::Hint => {
             if op == "peek" {
-                cancel_hint();
-                bubbles::open_hint(generation);
+                let mut window = LIVE.with_borrow_mut(|m| m.hint.take_if(|s| s.id == token));
+                let hint = window.as_mut().and_then(|s| s.hint.take());
+                hide(window);
+                if let Some(hint) = hint {
+                    bubbles::open_hint(hint);
+                }
             }
             return;
         }
@@ -699,7 +704,7 @@ pub(crate) fn pointer_hit(number: i64, dismiss: bool) -> bool {
 }
 
 pub(crate) fn hint(
-    generation: i64,
+    hint: Hint,
     kind: i32,
     reserved: Rect,
 ) -> Option<async_channel::Sender<Vec<u8>>> {
@@ -725,11 +730,11 @@ pub(crate) fn hint(
         kind: kind.into(),
         ..Default::default()
     };
-    let id = mount(
-        Content::Hint(generation),
-        andthen_input_fit(frame, area),
-        snapshot,
-    )?;
+    let id = mount(Content::Hint, andthen_input_fit(frame, area), snapshot)?;
+    LIVE.with_borrow_mut(|m| {
+        m.hint.as_mut().filter(|s| s.id == id)?.hint = Some(hint);
+        Some(())
+    })?;
     let scheduled = andthen_application::workspace::jobs::task(async move {
         platform::input_delay(Duration::from_secs(5)).await;
         let old = LIVE.with_borrow_mut(|m| m.hint.take_if(|s| s.id == id));

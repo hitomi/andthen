@@ -11,15 +11,14 @@ mod orientation;
 pub use orientation::{Direction, orient};
 mod picture;
 mod publication;
-use super::{Action, Key, Member, Registry, close, manager::Row, open};
+use super::{Key, Registry, manager::Row};
 pub use crate::pins::layout::Monitor;
 pub use crate::pins::recovery::BytesRef;
 use crate::{
     pins::{
-        Command, Editor, Settings, Window, Write,
         layout::{Anchors, Placement},
         recovery::journal::Journal,
-        travel::{Sample, andthen_pin_travel},
+        travel::{Sample, Travel, andthen_pin_travel},
     },
     recording::media::playback::MovieStamp,
     workspace::{Application, DesktopWorkspace},
@@ -35,12 +34,12 @@ pub use picture::{
     ImageSession, ImageSource, colors, effect, original, set_effect, set_grayscale, store_colors,
     thumbnail,
 };
-pub(crate) use picture::{PreparedPin, from_library};
+pub(crate) use picture::{from_library, present_capture};
 pub use publication::RasterInfo;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, mpsc},
 };
 use uuid::Uuid;
@@ -65,7 +64,7 @@ pub fn attach(port: Host) {
 #[derive(Default)]
 pub(super) struct Sessions {
     pub(super) journal: Option<Arc<Journal>>,
-    rows: HashMap<Key, Instance>,
+    pub(super) rows: HashMap<Key, Instance>,
     writer: Option<mpsc::Sender<WriteJob>>,
     thread: Option<std::thread::JoinHandle<()>>,
     copies: Copies,
@@ -115,37 +114,44 @@ pub fn checkpoint_workspace() -> bool {
 /// Shutdown cuts off public workspace lookup before it drains native work.
 /// Do not reacquire the application from a UI session at this boundary.
 pub(crate) fn checkpoint(app: &Application) -> bool {
-    let mut ready = true;
-    super::Driver {
-        registry: &app.pins,
-        deliver: |event: super::Event| {
-            ready &= !matches!(
-                event.action,
-                Action::Composition | Action::Markup | Action::WriteFailed
-            );
-            true
-        },
-    }
-    .run(1, &[]);
-    ready && app.pins.borrow().managed.copies.lock().unwrap().is_empty()
+    flush(&app.pins, None)
 }
 
 pub fn visibility(op: &str) -> bool {
     let Some(app) = DesktopWorkspace::application() else {
         return false;
     };
-    let code = match op {
-        "pins.hide" => 4,
-        "pins.show" => 5,
-        "pins.toggle" => 6,
-        "pins.interactive" => 7,
+    let mut r = app.pins.borrow_mut();
+    let hidden = match op {
+        "pins.hide" => Some(true),
+        "pins.show" => Some(false),
+        "pins.toggle" => Some(r.managed.rows.values().any(|p| !p.sheet.hidden)),
+        "pins.interactive" => None,
         _ => return false,
     };
-    super::Driver {
-        registry: &app.pins,
-        deliver: |_| true,
+    let mut changed = Vec::new();
+    // Showing each window brings it forward. Queue updates in presentation order.
+    let Registry {
+        windows, managed, ..
+    } = &mut *r;
+    for &id in windows.iter() {
+        let Some(pin) = managed.rows.get_mut(&id) else {
+            continue;
+        };
+        match hidden {
+            Some(hidden) if hidden != pin.sheet.hidden => pin.sheet.hidden = hidden,
+            None if pin.sheet.pass && !pin.composing => pin.sheet.pass = false,
+            _ => continue,
+        }
+        pin.schedule();
+        changed.push(id);
     }
-    .run(code, &[]);
+    drop(r);
+    if let Some(host) = HOST.get() {
+        for id in changed {
+            (host.refresh)(&id.name());
+        }
+    }
     true
 }
 
@@ -193,14 +199,35 @@ impl Movie {
 }
 
 impl Sheet {
-    fn settings(&self) -> Settings {
-        Settings {
-            opacity: self.opacity,
-            font: self.font_size,
-            hidden: self.hidden,
-            pass: self.pass,
+    fn new(
+        id: Key,
+        source: Option<Key>,
+        placement: Placement,
+        hidden: bool,
+        content: &Content,
+    ) -> Self {
+        Self {
+            id: id.name(),
+            created: std::time::SystemTime::now().into(),
+            source: source.map(Key::name),
+            bound_note: matches!(content, Content::Text(_, Some(_))),
+            placement,
+            icon: None,
+            opacity: 1.,
+            font_size: 15.,
+            pass: false,
+            hidden,
+            text: None,
+            video: if let Content::Movie(v) = content {
+                Some(v.clone())
+            } else {
+                None
+            },
+            sampling: picture::defaults(),
+            direction: Default::default(),
         }
     }
+
     fn anchors(&self) -> Anchors {
         Anchors {
             placement: self.placement.clone(),
@@ -347,7 +374,7 @@ enum Content {
     Image(Picture, bool),
 }
 
-struct Instance {
+pub(super) struct Instance {
     number: usize,
     image: Option<Point>,
     // The journal borrows immutable Arc-backed layers. Completing a write
@@ -359,9 +386,13 @@ struct Instance {
     sample: bool,
     progress_dirty: bool,
     sheet: Sheet,
-    lifecycle: Window,
+    thumbnail: Option<Arc<[u8]>>,
+    generation: u64,
+    pending: bool,
+    travel: Travel,
     frame: Rect,
-    note: Option<Key>,
+    pub(super) note: Option<Key>,
+    pub(super) closing: bool,
     conversion: Option<(u64, crate::notes::Save)>,
     editing: bool,
     composing: bool,
@@ -384,24 +415,47 @@ fn insert(
     let Some(id) = Key::parse(&sheet.id) else {
         return false;
     };
-    let source = sheet.source.as_deref().and_then(Key::parse);
     let key = sheet.id.clone();
-    let note = source.filter(|_| matches!(content, Content::Text(_, Some(_))));
-    let mut sample = false;
-    let mut image = None;
-    let mut picture = None;
     {
         let mut r = app.pins.borrow_mut();
         if r.managed.journal.is_none() {
             return false;
         }
-        if r.windows.iter().any(|w| w.id == id) {
+        if r.managed.rows.contains_key(&id) {
             return !created;
         }
+        if !r.install(id, sheet, content, screens, on_mount) {
+            return false;
+        }
+    }
+    if (host.open)(&key) {
+        return true;
+    }
+    // A synchronous rejection is returned directly to the caller.
+    drop(unregister(&mut app.pins.borrow_mut(), id, false));
+    false
+}
+
+impl Registry {
+    fn install(
+        &mut self,
+        id: Key,
+        sheet: Sheet,
+        content: Content,
+        screens: &[Monitor],
+        on_mount: Option<MountReceipt>,
+    ) -> bool {
+        let mut sample = false;
+        let mut note = None;
+        let mut image = None;
+        let mut picture = None;
         match content {
             Content::Text(text, version) => {
-                if r.texts.put(id, text, version).is_none() {
+                if self.texts.put(id, text, version).is_none() {
                     return false;
+                }
+                if version.is_some() {
+                    note = sheet.source.as_deref().and_then(Key::parse);
                 }
             }
             Content::Image(pic, show) => {
@@ -409,39 +463,31 @@ fn insert(
                 sample = show;
                 image = Some(size);
                 picture = Some(pic);
+                self.images += 1;
             }
             Content::Movie(_) => {}
         }
-        let number = open(
-            &mut r,
-            Member {
-                id,
-                source: source.unwrap_or_default(),
-                has_source: source.is_some(),
-                note: note.unwrap_or_default(),
-                has_note: note.is_some(),
-                hidden: sheet.hidden,
-                pass: sheet.pass,
-            },
-            image.is_some(),
-        );
         let frame = sheet.anchors().project(screens);
-        let lifecycle = Window::new(sheet.settings());
-        r.managed.rows.insert(
+        self.windows.push(id);
+        self.managed.rows.insert(
             id,
             Instance {
-                number,
+                number: self.images,
                 image,
                 picture_editor: Default::default(),
-                picture_dirty: created && picture.is_some(),
+                picture_dirty: on_mount.is_some() && picture.is_some(),
                 turning: None,
                 picture,
                 sample,
                 progress_dirty: false,
                 sheet,
-                lifecycle,
+                thumbnail: None,
+                generation: 0,
+                pending: false,
+                travel: Travel::default(),
                 frame,
                 note,
+                closing: false,
                 conversion: None,
                 mounted: false,
                 on_mount,
@@ -451,14 +497,8 @@ fn insert(
                 speed: None,
             },
         );
-        publish(&mut r, id);
+        true
     }
-    if (host.open)(&key) {
-        return true;
-    }
-    // A synchronous rejection is returned directly to the caller.
-    drop(unregister(&mut app.pins.borrow_mut(), id, false));
-    false
 }
 
 pub(crate) fn report_mount(shown: bool) {
@@ -572,29 +612,15 @@ fn open_content(
             Placement::placed(monitor, preview, preferred, false, false)
         }
     };
-    let sheet = Sheet {
-        id: Key {
-            bytes: *Uuid::new_v4().as_bytes(),
-        }
-        .name(),
-        created: std::time::SystemTime::now().into(),
-        source: source.map(Key::name),
-        bound_note: matches!(&content, Content::Text(_, Some(_))),
-        placement,
-        icon: None,
-        opacity: 1.,
-        font_size: 15.,
-        pass: false,
-        hidden,
-        text: None,
-        video: if let Content::Movie(v) = &content {
-            Some(v.clone())
-        } else {
-            None
+    let sheet = Sheet::new(
+        Key {
+            bytes: Uuid::new_v4().into_bytes(),
         },
-        sampling: picture::defaults(),
-        direction: Default::default(),
-    };
+        source,
+        placement,
+        hidden,
+        &content,
+    );
     insert(&app, sheet, content, &screens, Some(on_mount))
 }
 
@@ -652,53 +678,53 @@ pub(in crate::pins) fn restore(journal: &Journal, bytes: &[u8], picture: Option<
     insert(&app, sheet, content, &(host.screens)(), None)
 }
 
-fn publish(r: &mut Registry, id: Key) {
-    let Some(p) = r.managed.rows.get(&id) else {
-        return;
-    };
-    let Some(member) = r.windows.iter_mut().find(|w| w.id == id) else {
-        return;
-    };
-    let s = &p.sheet;
-    member.hidden = s.hidden;
-    member.pass = s.pass;
-    member.note = p.note.unwrap_or_default();
-    member.has_note = p.note.is_some();
-    member.has_source = false;
-    if let Some(source) = s.source.as_deref().and_then(Key::parse) {
-        member.source = source;
-        member.has_source = true;
+impl Instance {
+    fn schedule(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
     }
-    let row = r.views.entry(id).or_insert_with(|| Row {
-        id: id.name(),
-        ..Row::default()
-    });
-    row.hidden = s.hidden;
-    row.pass = s.pass;
-    row.note = p.note.is_some();
-    row.folded = s.icon.is_some();
-    row.mode = p.lifecycle.travel.mode;
-    row.custom_speed = p.speed.map(|v| v as f32);
-    if let Some(size) = p.image {
-        row.editable = true;
-        row.width = size.x as u32;
-        row.height = size.y as u32;
-        row.effect = match p
-            .sheet
-            .sampling
-            .get("effect")
-            .and_then(plist::Value::as_string)
-        {
-            Some("gray") => 1,
-            Some("proof") => 2,
-            _ => 0,
-        };
-        row.title = p.number.to_string();
-    } else if let Some(video) = &s.video {
-        row.video = true;
-        row.title = video.name().to_owned()
-    } else if let Some(body) = r.texts.get(id) {
-        row.title = body.title()
+
+    pub(super) fn source(&self) -> Option<Key> {
+        self.sheet.source.as_deref().and_then(Key::parse)
+    }
+
+    fn title(&self, r: &Registry, id: Key) -> String {
+        if self.image.is_some() {
+            self.number.to_string()
+        } else if let Some(video) = &self.sheet.video {
+            video.name().to_owned()
+        } else {
+            r.texts.get(id).map(|body| body.title()).unwrap_or_default()
+        }
+    }
+
+    pub(super) fn row(&self, r: &Registry, id: Key) -> Row {
+        let size = self.image.unwrap_or_default();
+        Row {
+            id: self.sheet.id.clone(),
+            title: self.title(r, id),
+            hidden: self.sheet.hidden,
+            pass: self.sheet.pass,
+            note: self.note.is_some(),
+            folded: self.sheet.icon.is_some(),
+            mode: self.travel.mode,
+            custom_speed: self.speed.map(|v| v as f32),
+            editable: self.image.is_some(),
+            width: size.x as u32,
+            height: size.y as u32,
+            video: self.sheet.video.is_some(),
+            effect: match self
+                .sheet
+                .sampling
+                .get("effect")
+                .and_then(plist::Value::as_string)
+            {
+                Some("gray") => 1,
+                Some("proof") => 2,
+                _ => 0,
+            },
+            thumbnail: self.thumbnail.clone(),
+        }
     }
 }
 
@@ -710,7 +736,8 @@ fn save(r: &mut Registry, id: Key) {
     if text.is_none() && p.sheet.video.is_none() && p.image.is_none() {
         return;
     }
-    let source = p.sheet.source.as_deref().and_then(Key::parse);
+    let source = p.source();
+    p.pending = false;
     p.progress_dirty = false;
     let job = Job::Save(
         id,
@@ -769,7 +796,8 @@ pub fn mounted(owner: &str) -> bool {
 
 fn unregister(r: &mut Registry, id: Key, forget: bool) -> Option<MountReceipt> {
     let instance = r.managed.rows.remove(&id)?;
-    close(r, id);
+    r.inspector.cancel(id);
+    r.windows.retain(|&key| key != id);
     r.texts.forget(id);
     if forget && instance.on_mount.is_none() {
         r.managed.submit(Job::Remove(id));
@@ -790,34 +818,31 @@ pub fn remove(owner: &str) -> bool {
         return false;
     };
     let note = {
-        let r = app.pins.borrow();
-        let Some(p) = r.managed.rows.get(&id) else {
+        let mut r = app.pins.borrow_mut();
+        let Some(p) = r.managed.rows.get_mut(&id) else {
             return false;
         };
-        if p.composing {
+        if p.composing || p.closing {
             return false;
         }
+        p.closing = true;
         p.note
     };
-    if let Some(note) = note {
+    // Flushing can reenter the host or detach this note from its pin.
+    let saved = note.is_none_or(|note| {
         let key = Uuid::from_bytes(note.bytes);
         app.library
             .handle_note(key, &crate::commands::BrowserEffect::SaveNote);
-        if app
-            .library
+        app.library
             .drafts()
             .note(key)
-            .is_some_and(|n| n.failure.is_some())
-        {
-            return false;
-        }
-    }
+            .is_none_or(|n| n.failure.is_none())
+    });
     let mut r = app.pins.borrow_mut();
-    if r.managed
-        .rows
-        .get(&id)
-        .is_none_or(|p| p.composing || p.note != note)
-    {
+    let Some(p) = r.managed.rows.get_mut(&id) else {
+        return false;
+    };
+    if !std::mem::take(&mut p.closing) || !saved || p.composing || p.note != note {
         return false;
     }
     let receipt = unregister(&mut r, id, true);
@@ -874,48 +899,31 @@ pub fn view(owner: &str) -> Option<View> {
         editing: p.editing,
         composing: p.composing,
         insertion: p.insertion,
-        mode: p.lifecycle.travel.mode,
+        mode: p.travel.mode,
         speed: p.speed.unwrap_or(motion.speed),
         custom_speed: p.speed.is_some(),
         pause: motion.pause,
-        pending: p.lifecycle.pending.then_some(p.lifecycle.generation),
+        pending: p.pending.then_some(p.generation),
     })
-}
-
-fn apply(r: &mut Registry, id: Key, cmd: Command) {
-    let Some(p) = r.managed.rows.get_mut(&id) else {
-        return;
-    };
-    let step = p.lifecycle.apply(
-        cmd,
-        Editor {
-            revision: -1,
-            composing: p.composing,
-            ..Default::default()
-        },
-    );
-    let settings = step.settings;
-    p.sheet.opacity = settings.opacity;
-    p.sheet.font_size = settings.font;
-    p.sheet.hidden = settings.hidden;
-    p.sheet.pass = settings.pass;
-    if matches!(step.write, Write::State | Write::Document) {
-        save(r, id);
-    }
-    publish(r, id);
 }
 
 pub fn expire(owner: &str, generation: u64) {
     let (Some(app), Some(id)) = (DesktopWorkspace::application(), Key::parse(owner)) else {
         return;
     };
-    apply(&mut app.pins.borrow_mut(), id, Command::Timer(generation))
+    let mut r = app.pins.borrow_mut();
+    if r.managed
+        .rows
+        .get(&id)
+        .is_some_and(|p| p.pending && p.generation == generation)
+    {
+        save(&mut r, id);
+    }
 }
 
 pub(super) fn changed(r: &mut Registry, id: Key) {
-    if let Some(p) = r.managed.rows.get(&id) {
-        let cmd = Command::Changed(p.sheet.settings());
-        apply(r, id, cmd);
+    if let Some(p) = r.managed.rows.get_mut(&id) {
+        p.schedule();
         // Enqueue only. The desktop presenter looks up its current view
         // after the note writer releases the registry borrow.
         if let Some(host) = HOST.get() {
@@ -924,51 +932,8 @@ pub(super) fn changed(r: &mut Registry, id: Key) {
     }
 }
 
-pub(super) fn route(registry: &RefCell<Registry>, id: Key, action: Action) -> bool {
-    let mut r = registry.borrow_mut();
-    let Some(p) = r.managed.rows.get_mut(&id) else {
-        return false;
-    };
-    let cmd = match action {
-        Action::Checkpoint => {
-            p.lifecycle.pending |= p.progress_dirty;
-            Command::Checkpoint
-        }
-        Action::Hide => Command::Visibility(true),
-        Action::Show => Command::Visibility(false),
-        Action::ClearPass => Command::Pass(false),
-        Action::SyncNote => Command::Changed(p.sheet.settings()),
-        Action::DetachNote => {
-            p.note = None;
-            p.sheet.bound_note = false;
-            p.sheet.source = None;
-            p.editing = false;
-            p.composing = false;
-            Command::Changed(p.sheet.settings())
-        }
-        _ => return false,
-    };
-    apply(&mut r, id, cmd);
-    drop(r);
-    if !matches!(action, Action::Checkpoint)
-        && let Some(host) = HOST.get()
-    {
-        (host.refresh)(&id.name());
-    }
-    true
-}
-
 pub(in crate::pins) fn drain(registry: &RefCell<Registry>) {
     registry.borrow_mut().managed.drain()
-}
-
-pub fn manager(owner: &str, op: &str, value: &str) -> Option<(u8, f64)> {
-    let app = DesktopWorkspace::application()?;
-    let r = app.pins.borrow();
-    let id = Key::parse(owner)?;
-    r.managed.rows.get(&id)?;
-    let action = r.views.get(&id)?.change(op, value).unwrap_or_default();
-    Some((action.command, action.value))
 }
 
 fn convert(app: &Application, id: Key, host: Host) -> bool {
@@ -991,9 +956,9 @@ fn convert(app: &Application, id: Key, host: Host) -> bool {
             .filter(|(revision, _)| *revision == body.revision);
         (body.revision, saved.map(|(_, save)| save.clone()))
     };
-    let Ok(save) =
-        crate::notes::Save::submit(app, previous.as_ref(), || request.clone().selection())
-    else {
+    let Ok(save) = crate::notes::Save::submit(&app.tasks, previous.as_ref(), || {
+        request.clone().selection()
+    }) else {
         return false;
     };
     let mut r = app.pins.borrow_mut();
@@ -1047,25 +1012,42 @@ pub fn command(owner: &str, op: &str, value: &str) -> bool {
     if op == "convert" {
         return convert(&app, id, host);
     }
-    let screens = (host.screens)();
+    let screens = if matches!(op, "fold" | "toggleEdit" | "mode") {
+        (host.screens)()
+    } else {
+        Vec::new()
+    };
     let mut r = app.pins.borrow_mut();
     let Some(p) = r.managed.rows.get_mut(&id) else {
         return false;
     };
-    let moving = p.lifecycle.travel.mode != 0;
-    let cmd = match op {
-        "pass" => Command::Pass(!p.sheet.pass),
-        "opacity" => Command::Opacity(value.parse().unwrap_or_default()),
-        "font" => Command::Font(value.parse().unwrap_or_default()),
-        "hide" => Command::Visibility(!p.sheet.hidden),
-        "fold" if !p.composing => {
+    // A toolbar toggles the live state. The manager and keyboard request a
+    // specific value, which may already have been applied while queued.
+    let toggles = |current: bool| value.is_empty() || value.parse() == Ok(!current);
+    match op {
+        "pass" if !p.composing && toggles(p.sheet.pass) => p.sheet.pass = !p.sheet.pass,
+        "opacity" | "font" => {
+            let (slot, limits) = if op == "opacity" {
+                (&mut p.sheet.opacity, 0.15..=1.)
+            } else {
+                (&mut p.sheet.font_size, 10.0..=48.)
+            };
+            let Ok(value) = value.parse::<f64>() else {
+                return false;
+            };
+            if !limits.contains(&value) || *slot == value {
+                return false;
+            }
+            *slot = value;
+        }
+        "hide" if toggles(p.sheet.hidden) => p.sheet.hidden = !p.sheet.hidden,
+        "fold" if !p.composing && toggles(p.sheet.icon.is_some()) => {
             if p.sheet.icon.is_none() {
                 p.editing = false;
             }
             if !p.adjust(3, p.frame, &screens) {
                 return false;
             }
-            Command::Changed(p.sheet.settings())
         }
         "toggleEdit" if p.note.is_some() && !p.composing => {
             if p.sheet.icon.is_some() && !p.adjust(3, p.frame, &screens) {
@@ -1086,31 +1068,35 @@ pub fn command(owner: &str, op: &str, value: &str) -> bool {
             let Ok(next @ 0..=3) = value.parse::<u8>() else {
                 return false;
             };
-            andthen_pin_travel(&mut p.lifecycle, Activity::default(), next, false);
-            if moving && next == 0 {
+            if andthen_pin_travel(&mut p.travel, Activity::default(), next, false).restore {
                 p.frame = p.sheet.anchors().project(&screens);
             }
-            publish(&mut r, id);
             return true;
         }
-        "speed" | "speedDefault" => {
-            p.speed = value
-                .parse::<f64>()
-                .ok()
-                .filter(|v| (0.25..=3.).contains(v));
-            publish(&mut r, id);
+        "speedDefault" => {
+            p.speed = None;
+            return true;
+        }
+        "speed" => {
+            let Ok(speed) = value.parse::<f64>() else {
+                return false;
+            };
+            if !(0.25..=3.).contains(&speed) || (speed * 4.).fract() != 0. {
+                return false;
+            }
+            p.speed = Some(speed);
             return true;
         }
         _ => return false,
     };
-    apply(&mut r, id, cmd);
+    p.schedule();
     true
 }
 
 impl Instance {
     fn adjust(&mut self, command: u8, frame: Rect, screens: &[Monitor]) -> bool {
         let mut a = self.sheet.anchors();
-        if a.change(command, frame, screens, self.lifecycle.travel.mode != 0)
+        if a.change(command, frame, screens, self.travel.mode != 0)
             .is_none()
         {
             return false;
@@ -1118,8 +1104,8 @@ impl Instance {
         self.frame = a.project(screens);
         self.sheet.placement = a.placement;
         self.sheet.icon = a.icon;
-        let mode = self.lifecycle.travel.mode;
-        andthen_pin_travel(&mut self.lifecycle, Activity::default(), mode, true);
+        let mode = self.travel.mode;
+        andthen_pin_travel(&mut self.travel, Activity::default(), mode, true);
         true
     }
 }
@@ -1138,8 +1124,7 @@ pub fn position(owner: &str, frame: Rect, resize: bool) {
         return;
     };
     if p.adjust(if resize { 2 } else { 1 }, frame, &screens) {
-        let settings = p.sheet.settings();
-        apply(&mut r, id, Command::Changed(settings));
+        p.schedule();
     }
 }
 
@@ -1160,7 +1145,7 @@ pub fn motion(
     let screens = screens.iter().map(Monitor::display).collect::<Vec<_>>();
     let frame = p.frame;
     let preferred = Point::new(frame.width, frame.height);
-    let next = p.lifecycle.travel.advance(
+    let next = p.travel.advance(
         Sample {
             activity,
             frame,
@@ -1179,19 +1164,7 @@ pub fn detach(note: Uuid) {
     let Some(app) = DesktopWorkspace::application() else {
         return;
     };
-    let ids = app
-        .pins
-        .borrow_mut()
-        .plan(
-            super::Batch::Notes,
-            &[Key {
-                bytes: note.into_bytes(),
-            }],
-        )
-        .1;
-    for id in ids {
-        route(&app.pins, id, Action::DetachNote);
-    }
+    unlink(&app.pins, &HashSet::from([note.into_bytes()]));
 }
 
 /// All video pins enter through a verified recording playback ticket.
@@ -1240,11 +1213,10 @@ pub fn progress(owner: &str, seconds: f64, muted: bool, looping: bool, playing: 
     // Never write at the player's 4 Hz progress cadence. A pause or an
     // explicit checkpoint advances the durable playhead.
     if changed || !playing && p.progress_dirty {
-        let settings = p.sheet.settings();
         if playing {
             p.progress_dirty = true;
         } else {
-            apply(&mut r, id, Command::Changed(settings));
+            p.schedule();
         }
     }
 }
@@ -1256,8 +1228,8 @@ pub fn reposition(owner: &str, screens: &[Monitor]) {
     let mut r = app.pins.borrow_mut();
     if let Some(p) = r.managed.rows.get_mut(&id) {
         p.frame = p.sheet.anchors().project(screens);
-        let mode = p.lifecycle.travel.mode;
-        andthen_pin_travel(&mut p.lifecycle, Activity::default(), mode, true);
+        let mode = p.travel.mode;
+        andthen_pin_travel(&mut p.travel, Activity::default(), mode, true);
     }
 }
 
@@ -1268,84 +1240,114 @@ pub fn web_link(value: &str) -> bool {
 
 pub fn title(owner: &str) -> Option<String> {
     let app = DesktopWorkspace::application()?;
-    app.pins
-        .borrow()
-        .views
-        .get(&Key::parse(owner)?)
-        .map(|r| r.title.clone())
+    let r = app.pins.borrow();
+    let id = Key::parse(owner)?;
+    Some(r.managed.rows.get(&id)?.title(&r, id))
 }
 
-pub(super) fn blocked(registry: &RefCell<Registry>, id: Key) -> Option<Action> {
-    let image = {
-        let r = registry.borrow();
-        let p = r.managed.rows.get(&id)?;
-        if p.composing {
-            return Some(Action::Composition);
-        }
-        p.image.is_some() && p.mounted
-    };
-    (image && HOST.get().is_none_or(|host| !(host.checkpoint)(&id.name())))
-        .then_some(Action::Markup)
+/// Deletion only waits on pins attached to the affected records. Shutdown
+/// also retries pending removals, even if the last window has gone away.
+pub(crate) fn preserve(registry: &RefCell<Registry>, sources: &HashSet<[u8; 16]>) -> bool {
+    flush(registry, Some(sources))
 }
 
-/// Deletion is a barrier for the affected windows, including a newly edited
-/// image whose durable copy may still be in the writer's queue. Work is
-/// proportional to open pins, even when clearing a large clipboard history.
-pub(crate) fn preserve(
-    registry: &RefCell<Registry>,
-    sources: &std::collections::HashSet<[u8; 16]>,
-) -> bool {
+fn flush(registry: &RefCell<Registry>, sources: Option<&HashSet<[u8; 16]>>) -> bool {
     let (targets, journal) = {
         let r = registry.borrow();
         let targets = r
-            .windows
-            .iter()
-            .filter(|m| m.has_source && sources.contains(&m.source.bytes))
-            .map(|m| (m.id, m.source))
+            .instances()
+            .filter_map(|(id, p)| {
+                let source = p.source();
+                sources
+                    .is_none_or(|set| source.is_some_and(|key| set.contains(&key.bytes)))
+                    .then_some((id, source))
+            })
             .collect::<Vec<_>>();
         (targets, r.managed.journal.clone())
     };
-    if targets.is_empty() {
-        return true;
+    if sources.is_some() {
+        if targets.is_empty() {
+            return true;
+        }
+        if journal.is_none() {
+            return false;
+        }
     }
-    let Some(journal) = journal else { return false };
+
     let mut ready = true;
-    for &(id, _) in &targets {
-        if !registry
-            .borrow()
+    for &(id, source) in &targets {
+        // A failed editor must not prevent sibling writes or the retry drain.
+        let image = {
+            let r = registry.borrow();
+            let Some(pin) = r
+                .managed
+                .rows
+                .get(&id)
+                .filter(|p| !p.composing && (sources.is_none() || p.mounted))
+            else {
+                ready = false;
+                continue;
+            };
+            pin.image.is_some() && pin.mounted
+        };
+        if image && HOST.get().is_none_or(|host| !(host.checkpoint)(&id.name())) {
+            ready = false;
+            continue;
+        }
+        let mut r = registry.borrow_mut();
+        let Some(p) = r
             .managed
             .rows
             .get(&id)
-            .is_some_and(|p| p.mounted)
-            || blocked(registry, id).is_some()
-            || !route(registry, id, Action::Checkpoint)
-        {
+            .filter(|p| !p.composing && p.source() == source && (!image || p.mounted))
+        else {
             ready = false;
+            continue;
+        };
+        if p.pending || p.progress_dirty {
+            save(&mut r, id);
         }
     }
     drain(registry);
-    let affected = targets
-        .iter()
-        .map(|(_, source)| *source)
-        .collect::<Vec<_>>();
-    let blocked = {
-        let registry = registry.borrow();
-        let copies = registry.managed.copies.lock().unwrap();
-        targets.iter().any(|(id, _)| copies.contains_key(id))
-    };
-    !blocked && journal.retry(Some(&affected)).is_ok() && ready
+    if let Some(journal) = journal {
+        let affected = sources.map(|_| {
+            targets
+                .iter()
+                .filter_map(|(_, source)| *source)
+                .collect::<Vec<_>>()
+        });
+        ready &= journal.retry(affected.as_deref()).is_ok();
+    }
+    let r = registry.borrow();
+    let copies = r.managed.copies.lock().unwrap();
+    ready
+        && if sources.is_some() {
+            targets.iter().all(|(id, _)| !copies.contains_key(id))
+        } else {
+            copies.is_empty()
+        }
 }
 
-pub(crate) fn unlink(registry: &RefCell<Registry>, sources: &std::collections::HashSet<[u8; 16]>) {
-    let linked = registry
-        .borrow()
-        .windows
-        .iter()
-        .filter(|w| w.has_note && sources.contains(&w.note.bytes))
-        .map(|w| w.id)
+pub(crate) fn unlink(registry: &RefCell<Registry>, sources: &HashSet<[u8; 16]>) {
+    let mut r = registry.borrow_mut();
+    let linked = r
+        .instances()
+        .filter_map(|(id, p)| {
+            p.note
+                .filter(|note| sources.contains(&note.bytes))
+                .map(|_| id)
+        })
         .collect::<Vec<_>>();
     for id in linked {
-        route(registry, id, Action::DetachNote);
+        let Some(p) = r.managed.rows.get_mut(&id) else {
+            continue;
+        };
+        p.note = None;
+        p.sheet.bound_note = false;
+        p.sheet.source = None;
+        p.editing = false;
+        p.composing = false;
+        changed(&mut r, id);
     }
 }
 
@@ -1374,3 +1376,6 @@ fn recover(registry: &RefCell<Registry>) -> i32 {
     }
     issue
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,7 @@
 //! The asynchronous take protocol. Only the issued job can advance setup.
 //! A writer callback or deadline can interrupt setup, monitoring, or stop.
 //! A late native start still owns its own stop obligation after retirement.
-use super::{Action, Event, Input, Outcome, Phase, Report, ResultEvent, Session, Setup, Stage};
+use super::{Phase, Session, driver::Deadline};
 
 wire_event! {
     Signal {
@@ -24,7 +24,6 @@ impl Signal {
     }
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Job {
     #[default]
@@ -39,15 +38,24 @@ pub enum Job {
     Saving,
     Review,
     Register,
-    Deliver,
+    Deliver(Outcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Saved,
+    RetrySetup,
+    Unverified,
+    Replaced,
+    Partial,
+    SoundWarning,
+    NotRegistered,
     NoWriter,
-    SetupFailed,
     Cancelled,
 }
 
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Fault {
+pub(super) enum Fault {
     #[default]
     None,
     Native,
@@ -59,7 +67,6 @@ pub enum Fault {
     Unexpected,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Evidence {
     pub writer: bool,
@@ -70,163 +77,181 @@ pub struct Evidence {
     pub seconds: f64,
 }
 
-#[repr(C)]
 #[derive(Default)]
 pub struct Work {
     pub job: Job,
-    pub fault: Fault,
-    pub outcome: u8,
     pub stop: bool,
-    pub remember: bool,
     pub update_pins: bool,
-    pub enable_snapshot: bool,
-    pub second: i32,
+    pub deadline: Option<Deadline>,
+    pub(super) fault: Fault,
+    pub(super) remember: bool,
+    pub(super) enable_snapshot: bool,
+}
+
+impl Work {
+    pub fn refresh(&self) -> bool {
+        !matches!(self.job, Job::Poll | Job::Idle) || self.enable_snapshot
+    }
 }
 
 impl Session {
     fn remember(&mut self, reason: Fault, next: &mut Work) {
         if self.fault == Fault::None {
             self.fault = reason;
-            next.remember = reason == Fault::Native;
+            next.remember = matches!(reason, Fault::Native | Fault::Setup);
         }
     }
 
-    fn input(&mut self, event: Event, data: Evidence) -> super::Step {
-        self.dispatch(Input {
-            event,
-            writer: data.writer,
-            needs_pins: data.pins,
-            seconds: data.seconds,
-        })
-    }
-
-    fn request_stop(&mut self, fault: Fault, data: Evidence, next: &mut Work) {
-        let step = self.input(Event::Stop, data);
-        if matches!(step.action, Action::CancelSetup | Action::Finishing) {
-            self.remember(fault, next);
-            next.stop = step.stop_stream;
-            next.job = if step.action == Action::CancelSetup {
-                Job::Cancelled
-            } else {
-                Job::Saving
-            };
-        }
-    }
-
-    fn finish(&mut self, fault: Fault, data: Evidence, next: &mut Work) {
-        // There is no owned writer until the stream is handed to start().
-        if self.setup != Setup::Starting {
-            return;
-        }
-        let step = self.input(Event::Finished, data);
-        match step.action {
-            Action::Review => next.job = Job::Review,
-            Action::Unconfirmed => next.job = Job::NoWriter,
+    fn request_stop(&mut self, fault: Fault, next: &mut Work) {
+        match self.phase {
+            Phase::Starting => {
+                self.phase = Phase::StopPending;
+                next.job = Job::Saving;
+            }
+            Phase::Recording => {
+                self.phase = Phase::Stopping;
+                next.stop = true;
+                next.job = Job::Saving;
+            }
+            phase if phase.preparing() => {
+                self.phase = Phase::Retired;
+                next.job = Job::Deliver(Outcome::Cancelled);
+            }
             _ => return,
         }
         self.remember(fault, next);
-        next.stop = step.stop_stream;
     }
 
-    fn review(&mut self, report: Report, data: Evidence, next: &mut Work) {
-        let receipt = self.settle(ResultEvent {
-            report,
-            failure: self.fault != Fault::None,
-            retry_setup: data.retry && self.fault == Fault::Setup,
-            sound: data.sound,
-        });
-        if receipt.outcome == Outcome::Ignore {
-            return;
-        }
-        if receipt.unexpected {
-            self.remember(Fault::Unexpected, next)
-        }
-        next.outcome = receipt.outcome as u8;
-        next.job = if next.outcome == Outcome::Register as u8 {
-            Job::Register
-        } else {
-            Job::Deliver
+    fn finish(&mut self, fault: Fault, writer: bool, next: &mut Work) {
+        // There is no owned writer until the stream is handed to start().
+        let requested = match self.phase {
+            Phase::Starting | Phase::Recording => false,
+            Phase::StopPending | Phase::Stopping => true,
+            _ => return,
         };
+        next.stop = self.phase == Phase::Recording;
+        self.remember(fault, next);
+        if writer {
+            if !requested {
+                self.remember(Fault::Unexpected, next);
+            }
+            self.phase = Phase::Reviewing;
+            next.job = Job::Review;
+        } else {
+            self.phase = Phase::Delivered;
+            next.job = Job::Deliver(Outcome::NoWriter);
+        }
     }
 
-    pub fn run(&mut self, signal: Signal, data: Evidence) -> Work {
+    fn sample(&mut self, data: Evidence, next: &mut Work) {
+        if data.writer && data.changed {
+            return self.request_stop(Fault::FileReplaced, next);
+        }
+        next.update_pins = data.pins && !self.updating_pins;
+        self.updating_pins |= next.update_pins;
+        next.job = Job::Poll;
+        if data.writer {
+            next.enable_snapshot = self.last_second < 0;
+            let second = if (0.0..=i32::MAX as f64).contains(&data.seconds) {
+                data.seconds as i32
+            } else {
+                self.last_second.max(0)
+            };
+            if self.last_second != second {
+                self.last_second = second;
+                next.job = Job::Clock;
+            }
+        }
+    }
+
+    pub(super) fn run(&mut self, signal: Signal, data: Evidence) -> Work {
         use Signal::*;
         let mut next = Work::default();
-        match signal {
-            Started => {
-                let started = self.input(Event::Started, data);
-                next.stop = started.stop_stream;
-                if started.action == Action::Monitor {
-                    next.job = Job::Monitor
-                }
-            }
-            StreamEnded => {
-                if self.input(Event::StreamEnded, data).action == Action::Interrupted {
+        let phase = self.phase;
+        match (phase, signal) {
+            // Only the original take may stop a late start, even after retirement.
+            (_, Started) if phase == Phase::Retired || phase.checking() => next.stop = true,
+            (_, StreamEnded) => {
+                self.stop_needed = false;
+                if phase != Phase::Retired && !phase.checking() {
                     self.remember(Fault::Native, &mut next);
-                    self.request_stop(Fault::Native, data, &mut next);
+                    self.request_stop(Fault::Native, &mut next);
                 }
             }
-            _ if self.retired || self.stage != Stage::Capturing => {}
-            Launch if !self.launched && self.phase == Phase::Preparing => {
-                self.launched = true;
+            _ if !phase.capturing() => {}
+            (Phase::Launching, Launch) => {
+                self.phase = Phase::Binding;
                 next.job = Job::BindDirectory;
             }
-            Directory
-                if self.launched
-                    && self.input(Event::DirectoryReady, data).action == Action::WaitControls =>
-            {
-                next.job = Job::AwaitControls
+            (Phase::Binding, Directory) => {
+                self.phase = Phase::AwaitingControls;
+                next.job = Job::AwaitControls;
             }
-            Controls if self.input(Event::ControlsReady, data).action == Action::CreateStream => {
-                next.job = Job::Construct
+            (Phase::AwaitingControls, Controls) => {
+                self.phase = Phase::Constructing;
+                next.job = Job::Construct;
             }
-            Constructed if self.input(Event::StreamReady, data).action == Action::StartStream => {
-                next.job = Job::Start
+            (Phase::Constructing, Constructed) => {
+                self.phase = Phase::Starting;
+                next.job = Job::Start;
             }
-            SetupFailed => match self.input(Event::StartFailed, data).action {
-                Action::Partial => self.finish(Fault::Setup, data, &mut next),
-                Action::SetupFailure => next.job = Job::SetupFailed,
-                _ => {}
-            },
-            Stop => self.request_stop(Fault::None, data, &mut next),
-            TargetLost => self.request_stop(Fault::Native, data, &mut next),
-            StopFailed if self.phase == Phase::Stopping => self.remember(Fault::Native, &mut next),
-            WriterFailed => self.finish(Fault::Native, data, &mut next),
-            WriterFinished => self.finish(Fault::None, data, &mut next),
-            StartupDeadline => match self.input(Event::Timeout, data).action {
-                Action::StartTimeout => self.request_stop(Fault::StartupDeadline, data, &mut next),
-                Action::WriterTimeout => self.request_stop(Fault::WriterDeadline, data, &mut next),
-                _ => {}
-            },
-            FinishDeadline if self.input(Event::FinishTimeout, data).action == Action::Finalize => {
-                self.finish(Fault::FinishDeadline, data, &mut next)
+            (Phase::Starting, Started) => {
+                self.phase = Phase::Recording;
+                next.job = Job::Monitor;
             }
-            Sample if self.phase == Phase::Recording => {
-                if data.writer && data.changed {
-                    self.request_stop(Fault::FileReplaced, data, &mut next);
-                } else {
-                    let tick = self.input(Event::Elapsed, data);
-                    next.update_pins = tick.update_pins;
-                    next.enable_snapshot = tick.first_write;
-                    next.second = tick.second;
-                    next.job = if tick.action == Action::Clock {
-                        Job::Clock
+            (Phase::StopPending, Started) => {
+                self.phase = Phase::Stopping;
+                next.stop = true;
+            }
+            (_, SetupFailed) if !phase.checking() && !data.writer => {
+                next.job = Job::Deliver(Outcome::RetrySetup);
+            }
+            (_, SetupFailed) => self.finish(Fault::Setup, data.writer, &mut next),
+            (_, Stop) => self.request_stop(Fault::None, &mut next),
+            (_, TargetLost) => self.request_stop(Fault::Native, &mut next),
+            (Phase::Stopping, StopFailed) => self.remember(Fault::Native, &mut next),
+            (_, WriterFailed) => self.finish(Fault::Native, data.writer, &mut next),
+            (_, WriterFinished) => self.finish(Fault::None, data.writer, &mut next),
+            (_, StartupDeadline) if phase.preparing() => {
+                self.request_stop(Fault::StartupDeadline, &mut next)
+            }
+            (Phase::Recording, StartupDeadline) if !data.writer => {
+                self.request_stop(Fault::WriterDeadline, &mut next)
+            }
+            (Phase::StopPending | Phase::Stopping, FinishDeadline) => {
+                self.finish(Fault::FinishDeadline, data.writer, &mut next)
+            }
+            (Phase::Recording, Sample) => self.sample(data, &mut next),
+            (_, PinsReady) => self.updating_pins = false,
+            // Only a verified movie enters registration. Acknowledge exactly once.
+            (Phase::Reviewing, Playable) => {
+                self.phase = Phase::Registering { sound: data.sound };
+                next.job = Job::Register;
+            }
+            (Phase::Reviewing, Missing | Unverified) => {
+                self.phase = Phase::Delivered;
+                next.job = Job::Deliver(
+                    if signal == Missing && data.retry && self.fault == Fault::Setup {
+                        Outcome::RetrySetup
                     } else {
-                        Job::Poll
-                    };
-                }
+                        Outcome::Unverified
+                    },
+                );
             }
-            PinsReady => {
-                self.input(Event::PinsUpdated, data);
+            (Phase::Registering { sound }, Registered | Changed | Rejected) => {
+                self.phase = Phase::Delivered;
+                next.job = Job::Deliver(match signal {
+                    Changed => Outcome::Replaced,
+                    Rejected => Outcome::NotRegistered,
+                    _ if self.fault != Fault::None => Outcome::Partial,
+                    _ if sound => Outcome::SoundWarning,
+                    _ => Outcome::Saved,
+                });
             }
-            Playable => self.review(Report::Playable, data, &mut next),
-            Missing => self.review(Report::Missing, data, &mut next),
-            Unverified => self.review(Report::Unverified, data, &mut next),
-            Registered => self.review(Report::Registered, data, &mut next),
-            Changed => self.review(Report::Changed, data, &mut next),
-            Rejected => self.review(Report::Failed, data, &mut next),
             _ => {}
         }
+        next.stop &= self.stop_needed;
+        self.stop_needed &= !next.stop;
         next.fault = self.fault;
         next
     }
@@ -252,18 +277,19 @@ mod tests {
     }
     #[test]
     fn native_callbacks_cannot_bypass_start_or_review() {
-        for event in [
-            Constructed,
-            Started,
-            StreamEnded,
-            StopFailed,
-            TargetLost,
-            WriterFailed,
-            WriterFinished,
-            PinsReady,
-            Unverified,
+        // The device adapter uses these fixed numeric codes.
+        for (code, event) in [
+            (3, Constructed),
+            (4, Started),
+            (7, TargetLost),
+            (8, StreamEnded),
+            (9, StopFailed),
+            (10, WriterFailed),
+            (11, WriterFinished),
+            (15, PinsReady),
+            (18, Unverified),
         ] {
-            assert_eq!(Signal::from_device(event as u8), Some(event));
+            assert_eq!(Signal::from_device(code), Some(event));
         }
         for event in [
             Launch,
@@ -301,10 +327,9 @@ mod tests {
         assert_eq!(take.run(Playable, ev).job, Job::Register);
         assert_eq!(take.run(Playable, ev).job, Job::Idle);
         let receipt = take.run(Registered, ev);
-        assert_eq!(receipt.job, Job::Deliver);
-        assert_eq!(receipt.outcome, Outcome::Saved as u8);
+        assert_eq!(receipt.job, Job::Deliver(Outcome::Saved));
         assert_eq!(take.run(Registered, ev).job, Job::Idle);
-        take.input(Event::Retire, ev);
+        take.phase = Phase::Retired;
         assert!(take.run(Started, ev).stop);
         assert!(!take.run(Started, ev).stop);
     }
@@ -314,7 +339,10 @@ mod tests {
         take.begin(Default::default());
         let ev = Evidence::default();
         take.run(Launch, ev);
-        assert_eq!(take.run(StartupDeadline, ev).job, Job::Cancelled);
+        assert_eq!(
+            take.run(StartupDeadline, ev).job,
+            Job::Deliver(Outcome::Cancelled)
+        );
         assert_eq!(take.run(Directory, ev).job, Job::Idle);
         let mut take = ready();
         assert_eq!(take.run(Started, ev).job, Job::Monitor);
@@ -323,8 +351,27 @@ mod tests {
         assert_eq!(result.fault, Fault::WriterDeadline);
         let warning = take.run(FinishDeadline, ev);
         assert_eq!(warning.fault, Fault::WriterDeadline);
-        assert_eq!(warning.job, Job::NoWriter);
+        assert_eq!(warning.job, Job::Deliver(Outcome::NoWriter));
         assert_eq!(take.run(Playable, ev).job, Job::Idle);
+    }
+    #[test]
+    fn only_a_missing_setup_output_can_retry_after_writer_confirmation() {
+        for (failure, review, retry, outcome) in [
+            (SetupFailed, Missing, true, Outcome::RetrySetup),
+            (SetupFailed, Missing, false, Outcome::Unverified),
+            (SetupFailed, Unverified, true, Outcome::Unverified),
+            (WriterFailed, Missing, true, Outcome::Unverified),
+        ] {
+            let mut take = ready();
+            let data = Evidence {
+                writer: true,
+                retry,
+                ..Default::default()
+            };
+            assert_eq!(take.run(failure, data).job, Job::Review);
+            assert_eq!(take.run(review, data).job, Job::Deliver(outcome));
+            assert_eq!(take.run(Playable, data).job, Job::Idle);
+        }
     }
     #[test]
     fn failed_stream_retains_playable_movie_but_replacement_wins() {
@@ -338,16 +385,16 @@ mod tests {
         take.run(Started, ev);
         let tick = take.run(Sample, ev);
         assert_eq!(tick.job, Job::Clock);
-        assert!(tick.enable_snapshot && tick.update_pins);
+        assert!(tick.enable_snapshot && tick.update_pins && tick.refresh());
         let second = take.run(Sample, ev);
         assert_eq!(second.job, Job::Poll);
-        assert!(!second.update_pins && !second.enable_snapshot);
+        assert!(!second.update_pins && !second.enable_snapshot && !second.refresh());
         let stop = take.run(StreamEnded, ev);
         assert!(stop.remember && !stop.stop);
         let finish = take.run(FinishDeadline, ev);
         assert_eq!(finish.fault, Fault::Native);
         assert_eq!(finish.job, Job::Review);
         assert_eq!(take.run(Playable, ev).job, Job::Register);
-        assert_eq!(take.run(Changed, ev).outcome, Outcome::Replaced as u8);
+        assert_eq!(take.run(Changed, ev).job, Job::Deliver(Outcome::Replaced));
     }
 }

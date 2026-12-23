@@ -1,5 +1,5 @@
 use crate::{
-    content::{Permission, Pick, Representation, Selected, Selection},
+    content::{Pick, Representation, Selected, Selection},
     operations::{Reason, Status, execution::Admission},
     workspace::tasks::{Error, Tasks},
 };
@@ -7,7 +7,7 @@ use std::rc::Rc;
 impl Tasks {
     /// A file becomes an explicit video input only after the decoder has
     /// read a frame from the exact file behind this pick. Keep its issued
-    /// event, member and use restrictions for subsequent operations.
+    /// event, member and representation for subsequent operations.
     pub fn review_video(
         &self,
         positions: &[Pick],
@@ -31,14 +31,14 @@ impl Tasks {
             let check = || {
                 reader.check()?;
                 reader.content.check(&reader.live, &input)?;
-                if !item.current() || !item.allows(Permission::Process) {
+                if !item.current() {
                     return Err(Error::Denied);
                 }
                 Ok(())
             };
             check()?;
             super::media::playback::frame(file, 0., |path, seconds, remaining| {
-                (item.current() && item.allows(Permission::Process) && reader.check().is_ok())
+                (item.current() && reader.check().is_ok())
                     .then(|| read(path, seconds, remaining))
                     .flatten()
             })?;

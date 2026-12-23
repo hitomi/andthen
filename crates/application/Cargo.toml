@@ -35,4 +35,5 @@ rqrr = { version = "0.11", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+andthen-storage = { path = "../storage", features = ["legacy-fixtures"] }
 rqrr = { version = "0.11", default-features = false }

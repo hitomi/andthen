@@ -1,7 +1,7 @@
 //! The page owns action payloads as well as cards. The reader uses its own
 //! date formatter and media probe. No SQL pointer escapes a row.
-use super::{Decision, Id, Query, Read, Row, Source};
-use andthen_core::browse::query::Stamp;
+use super::{Id, Query, Read};
+use andthen_core::browse::query::{Decision, Row, Stamp};
 use andthen_storage::content::{Boundary, Chapter, HitPage, Query as Search, Scope};
 use andthen_storage::documents::{BrowseRecord, Catalog};
 use andthen_storage::media::overview::{Availability, VolumeProbe};
@@ -206,56 +206,30 @@ pub(crate) fn filter_kind(scope: i32) -> Option<&'static str> {
     }
 }
 
-/// Only test adapters borrow a host connection.
-/// An interactive read owns its Rust store until released by the worker.
-pub(crate) enum Adapter {
-    Live {
-        store: Arc<andthen_storage::live::Live>,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        source: String,
-        tag: String,
-        localize: Option<LocalizeDate>,
-    },
+/// Each read owns its store until the worker releases it.
+pub(crate) struct Adapter {
+    pub(crate) store: Arc<andthen_storage::live::Live>,
+    pub(crate) cancelled: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) source: String,
+    pub(crate) tag: String,
+    pub(crate) localize: Option<LocalizeDate>,
 }
 
 impl Adapter {
     pub(super) fn current_volumes(&self, frame: &Frame) -> bool {
         frame.volumes.iter().all(|(key, online)| {
-            let mut probe = None;
             let id = Uuid::from_bytes(*key).to_string().to_ascii_uppercase();
-            self.lease(true, |db, reserved| {
-                probe = Some(db.volume_probe(&id, reserved.contains(key))?);
-                Ok(())
-            }) && probe.is_some_and(|p| (p.inspect().1 == Availability::Online) == *online)
+            self.store
+                .read(|db, reserved| db.volume_probe(&id, reserved.contains(key)))
+                .is_ok_and(|probe| (probe.inspect().1 == Availability::Online) == *online)
         })
     }
-    fn uses_native_volumes(&self) -> bool {
-        match self {
-            Self::Live { .. } => true,
-        }
-    }
     pub(crate) fn cancelled(&self) -> bool {
-        match self {
-            Self::Live { cancelled, .. } => cancelled.load(std::sync::atomic::Ordering::Acquire),
-        }
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
-    // The lease is scoped to one database call, never to a whole search.
-    // In particular there is no native lock while checking an external disk.
-    pub(crate) fn catalog<F>(&self, mut visit: F) -> bool
-    where
-        F: FnMut(Catalog<'_>) -> Result<()>,
-    {
-        self.lease(false, |catalog, _| visit(catalog))
-    }
-    fn lease<F>(&self, reservations: bool, mut visit: F) -> bool
-    where
-        F: FnMut(Catalog<'_>, &[Id]) -> Result<()>,
-    {
-        match self {
-            Self::Live { store, .. } => store
-                .read(|db, ids| visit(db, if reservations { ids } else { &[] }))
-                .is_ok(),
-        }
+
+    pub(crate) fn catalog(&self, visit: impl FnOnce(Catalog<'_>) -> Result<()>) -> bool {
+        self.store.read(|catalog, _| visit(catalog)).is_ok()
     }
 
     pub(crate) fn locations(
@@ -265,34 +239,35 @@ impl Adapter {
     ) -> Option<Vec<Vec<Id>>> {
         use std::collections::hash_map::Entry;
         let mut copies = Vec::with_capacity(digests.len());
-        self.lease(self.uses_native_volumes(), |db, reserved| {
-            for digest in digests {
-                if self.cancelled() {
-                    return Err(INTERRUPTED);
-                }
-                let mut keys = Vec::new();
-                for id in db.volume_locations(digest)? {
-                    let key = parse(&id)?;
-                    let status = match volumes.entry(key) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(PageVolume::Native(
-                            db.volume_probe(&id, reserved.contains(&key))?,
-                        )),
-                    };
-                    keys.push(key);
-                    if matches!(status, PageVolume::Checked(v) if v.online) {
-                        break;
+        self.store
+            .read(|db, reserved| {
+                for digest in digests {
+                    if self.cancelled() {
+                        return Err(INTERRUPTED);
                     }
+                    let mut keys = Vec::new();
+                    for id in db.volume_locations(digest)? {
+                        let key = parse(&id)?;
+                        let status = match volumes.entry(key) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(PageVolume::Native(
+                                db.volume_probe(&id, reserved.contains(&key))?,
+                            )),
+                        };
+                        keys.push(key);
+                        if matches!(status, PageVolume::Checked(v) if v.online) {
+                            break;
+                        }
+                    }
+                    copies.push(keys);
                 }
-                copies.push(keys);
-            }
-            Ok(())
-        })
-        .then_some(copies)
+                Ok(())
+            })
+            .ok()?;
+        Some(copies)
     }
 
     fn search<'a>(&'a self, read: &'a Read) -> Option<(Search<'a>, Chapter<'a>)> {
-        let Self::Live { source, .. } = self;
         let query = read.query;
         let kind = filter_kind(query.expected)?;
         let verify = !andthen_core::search::normalize(&read.needle).is_empty();
@@ -303,7 +278,7 @@ impl Adapter {
             } else {
                 Scope::Current
             },
-            app: (verify && query.source).then_some(source.as_str()),
+            app: (verify && query.source).then_some(self.source.as_str()),
             from: (verify && query.by_date).then_some(query.lower + REFERENCE_EPOCH),
             until: (verify && query.by_date).then_some(query.upper + REFERENCE_EPOCH),
             ..Default::default()
@@ -361,19 +336,8 @@ impl Adapter {
         });
         page
     }
-    fn contains(&self, value: &str, tag: bool) -> bool {
-        match self {
-            Self::Live {
-                source, tag: field, ..
-            } => andthen_core::search::normalize(value).contains(if tag {
-                field.as_str()
-            } else {
-                source.as_str()
-            }),
-        }
-    }
     fn source_matches(&self, app: Option<&str>) -> bool {
-        app.is_some_and(|v| self.contains(v, false))
+        app.is_some_and(|v| andthen_core::search::normalize(v).contains(self.source.as_str()))
     }
 }
 
@@ -432,8 +396,7 @@ impl Pending {
         id: &str,
         port: &Adapter,
         query: Query,
-        row: &mut Row,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Row)> {
         let body: Body = serde_json::from_slice(record.body).map_err(|_| DAMAGED)?;
         if body.id != id {
             return Err(DAMAGED);
@@ -442,7 +405,7 @@ impl Pending {
             .iter()
             .position(|&k| k == body.kind && !k.is_empty())
             .ok_or(DAMAGED)?;
-        *row = Row {
+        let row = Row {
             stamp: Stamp {
                 time: body.created,
                 copy: false,
@@ -493,17 +456,24 @@ impl Pending {
         digests.extend(body.original);
         digests.sort_unstable();
         digests.dedup();
-        Ok(Self {
-            card,
-            created: body.created,
-            file,
-            tags: body.tags,
-            digests,
-        })
+        Ok((
+            Self {
+                card,
+                created: body.created,
+                file,
+                tags: body.tags,
+                digests,
+            },
+            row,
+        ))
     }
     fn details(&self, row: &mut Row, port: &Adapter, query: Query, status: &str) {
         row.details_loaded = true;
-        row.tag_match = query.tag && self.tags.iter().any(|name| port.contains(name, true));
+        row.tag_match = query.tag
+            && self
+                .tags
+                .iter()
+                .any(|name| andthen_core::search::normalize(name).contains(port.tag.as_str()));
         if query.status && self.card.kind == "conversation" {
             row.status_match = self
                 .card
@@ -600,18 +570,13 @@ impl Pending {
         } else {
             self.created
         };
-        match port {
-            Adapter::Live {
-                localize: Some(labels),
-                ..
-            } if date.is_finite() => {
-                self.card.video = self.card.kind == "recording"
-                    || (self.card.files && self.file.as_deref().is_some_and(labels.movie));
-                (self.card.day, self.card.time) = (labels.format)(date);
-                true
-            }
-            Adapter::Live { .. } => false,
-        }
+        let Some(labels) = port.localize.filter(|_| date.is_finite()) else {
+            return false;
+        };
+        self.card.video = self.card.kind == "recording"
+            || (self.card.files && self.file.as_deref().is_some_and(labels.movie));
+        (self.card.day, self.card.time) = (labels.format)(date);
+        true
     }
 }
 
@@ -670,125 +635,99 @@ impl Card {
     }
 }
 
-pub(super) struct PageSource<'a> {
-    port: &'a Adapter,
-    keys: &'a [Id],
-    matches: Option<&'a Matches>,
-    query: Query,
-    status: String,
-    conversations: bool,
-    batch: Vec<Option<Pending>>,
-    volumes: HashMap<Id, PageVolume>,
-    before: Vec<Arc<Card>>,
-    after: Vec<Arc<Card>>,
-}
-impl<'a> PageSource<'a> {
-    pub(super) fn new(
-        port: &'a Adapter,
-        keys: &'a [Id],
-        matches: Option<&'a Matches>,
-        query: Query,
-        status: String,
-        conversations: bool,
-    ) -> Self {
-        Self {
-            port,
-            keys,
-            matches,
-            query,
-            status,
-            conversations,
-            batch: vec![],
-            volumes: HashMap::new(),
-            before: vec![],
-            after: vec![],
+impl Adapter {
+    pub(super) fn cards(
+        &self,
+        read: &Read,
+        keys: &[Id],
+        hits: &Matches,
+        observed: &mut HashMap<Id, bool>,
+    ) -> Option<(Vec<Arc<Card>>, usize)> {
+        self.check().ok()?;
+        let ids: Vec<_> = keys
+            .iter()
+            .map(|key| Uuid::from_bytes(*key).to_string().to_ascii_uppercase())
+            .collect();
+        // Browse emits rows in key order, skipping missing records. Release
+        // the catalog lock before any timeline or removable-volume lookup.
+        let mut batch = Vec::with_capacity(keys.len());
+        let mut budget = super::PAGE_BYTES;
+        let mut consumed = ids.len();
+        self.store
+            .read(|db, _| {
+                db.browse(&ids, false, |slot, record| {
+                    self.check()?;
+                    // Bound the temporary batch too. The caller resumes at
+                    // the first omitted key even if every prior row was filtered.
+                    if consumed < ids.len() || (!batch.is_empty() && record.body.len() > budget) {
+                        consumed = consumed.min(slot);
+                        return Ok(());
+                    }
+                    let id = ids.get(slot).ok_or(DAMAGED)?;
+                    let (pending, row) = Pending::load(record, id, self, read.query)?;
+                    if pending.card.kind == "clipboard"
+                        && !read.needle.is_empty()
+                        && !hits.contains_key(&pending.card.key)
+                    {
+                        // The card label can belong to a different occurrence.
+                        return Ok(());
+                    }
+                    budget = budget.saturating_sub(pending.card.metadata_bytes());
+                    batch.push((pending, row));
+                    Ok(())
+                })
+            })
+            .ok()?;
+        let mut volumes = HashMap::new();
+        let mut cards = Vec::new();
+        for (mut record, row) in batch {
+            if !self.matches(read.query, row, |need, row| match need {
+                Decision::Details => {
+                    record.details(row, self, read.query, &read.status);
+                    true
+                }
+                Decision::Matching | Decision::Latest => record.timeline(
+                    self,
+                    read.query,
+                    row,
+                    hits.get(&record.card.key)
+                        .and_then(|matches| matches.first())
+                        .and_then(|hit| hit.event()),
+                ),
+                Decision::Volumes => record.availability(self, &mut volumes, row),
+                _ => false,
+            })? {
+                continue;
+            }
+            if !record.localize(self, read.conversations) {
+                return None;
+            }
+            cards.push(Arc::new(record.card));
         }
-    }
-    pub(super) fn finish(self, observed: &mut HashMap<Id, bool>) -> Vec<Arc<Card>> {
-        for (key, volume) in self.volumes {
+        for (key, volume) in volumes {
             if let PageVolume::Checked(v) = volume {
                 observed.insert(key, v.online);
             }
         }
-        self.before.into_iter().rev().chain(self.after).collect()
+        Some((cards, consumed))
     }
-}
 
-impl Source for PageSource<'_> {
-    fn cancelled(&self) -> bool {
-        self.port.cancelled()
-    }
-    fn load(&mut self, indices: &[usize], images: bool, rows: &mut [Row]) -> bool {
-        self.batch.clear();
-        self.batch.resize_with(indices.len(), || None);
-        let keys: Vec<_> = indices
-            .iter()
-            .map(|&index| {
-                Uuid::from_bytes(self.keys[index])
-                    .hyphenated()
-                    .to_string()
-                    .to_ascii_uppercase()
-            })
-            .collect();
-        let port = self.port;
-        port.catalog(|db| {
-            db.browse(&keys, images, |slot, record| {
-                if port.cancelled() {
-                    return Err(INTERRUPTED);
-                }
-                let id = keys.get(slot).ok_or(DAMAGED)?;
-                let pending = Pending::load(record, id, port, self.query, &mut rows[slot])?;
-                if pending.card.kind == "clipboard"
-                    && let Some(matches) = self.matches
-                    && !matches.contains_key(&pending.card.key)
-                {
-                    // A label on the timeline card may be from a different
-                    // occurrence than the one that passed the event filters.
-                    rows[slot].kind = 0;
-                }
-                self.batch[slot] = Some(pending);
-                Ok(())
-            })
-        })
-    }
-    fn detail(&mut self, slot: usize, need: Decision, row: &mut Row) -> bool {
-        let Some(record) = self.batch[slot].as_mut() else {
-            return false;
-        };
-        match need {
-            Decision::Details => {
-                record.details(row, self.port, self.query, &self.status);
-                true
+    pub(super) fn matches(
+        &self,
+        query: Query,
+        mut row: Row,
+        mut detail: impl FnMut(Decision, &mut Row) -> bool,
+    ) -> Option<bool> {
+        // At most one detail, timeline and volume lookup, then a final decision.
+        for _ in 0..4 {
+            self.check().ok()?;
+            match query.evaluate(row) {
+                Decision::Keep => return Some(true),
+                Decision::Skip => return Some(false),
+                need => detail(need, &mut row).then_some(())?,
             }
-            Decision::Matching | Decision::Latest => record.timeline(
-                self.port,
-                self.query,
-                row,
-                self.matches
-                    .and_then(|map| map.get(&record.card.key))
-                    .and_then(|hits| hits.first())
-                    .and_then(|hit| hit.event()),
-            ),
-            Decision::Volumes => record.availability(self.port, &mut self.volumes, row),
-            _ => false,
         }
-    }
-    fn accept(&mut self, slots: &[usize], prepend: bool) -> bool {
-        for &slot in slots {
-            let Some(mut record) = self.batch[slot].take() else {
-                return false;
-            };
-            if !record.localize(self.port, self.conversations) {
-                return false;
-            }
-            let target = if prepend {
-                &mut self.before
-            } else {
-                &mut self.after
-            };
-            target.push(Arc::new(record.card));
-        }
-        true
+        None
     }
 }
 

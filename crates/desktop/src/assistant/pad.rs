@@ -1,9 +1,7 @@
 //! The assistant reads a live Rust draft. Jobs report to whichever window
 //! owns that draft when the result arrives.
 use super::*;
-pub(super) use crate::overlay::send;
 use andthen_application::editor::pad;
-use andthen_core::ParameterKind;
 
 impl Snapshot {
     pub(super) fn project_script(
@@ -20,11 +18,7 @@ impl Snapshot {
         self.id = state.document;
         self.title = state.title;
         self.choosing = state.choosing;
-        self.choices = state
-            .choices
-            .into_iter()
-            .map(|(id, label, enabled)| Choice { id, label, enabled })
-            .collect();
+        self.choices = state.choices;
         self.issue = state.issue;
         self.busy = state.busy;
         self.unsaved = state.unsaved;
@@ -54,42 +48,8 @@ impl Snapshot {
             self.answer = output;
         }
         self.script_state = Some(state.revision);
-        self.definitions = state
-            .definitions
-            .into_iter()
-            .map(|field| Definition {
-                id: field.id.to_string(),
-                key: field.key,
-                label: field.label,
-                kind: match field.kind {
-                    ParameterKind::Choice => "choice",
-                    ParameterKind::Toggle => "toggle",
-                    ParameterKind::Text => "text",
-                }
-                .into(),
-                options: field.options,
-                default_value: field.default_value,
-                default_source: field.default_source.map(|_| "targetLanguage".into()),
-            })
-            .collect();
-        self.fields = state
-            .fields
-            .into_iter()
-            .map(|f| Field {
-                id: f.key,
-                label: f.label,
-                value: f.value,
-                options: f
-                    .options
-                    .into_iter()
-                    .map(|(id, label)| Choice {
-                        id,
-                        label,
-                        enabled: true,
-                    })
-                    .collect(),
-            })
-            .collect();
+        self.definitions = state.definitions;
+        self.fields = state.fields;
         Some(())
     }
 }

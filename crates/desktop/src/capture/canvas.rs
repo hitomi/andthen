@@ -8,7 +8,7 @@ use crate::{
 use andthen_application::{
     capture::{
         Operation,
-        delivery::Destination,
+        delivery::{Destination, Services},
         edit::ReadIntent,
         scene::{EditorPort, Lease, Refresh},
     },
@@ -185,35 +185,9 @@ fn display(scene: &Lease, op: Operation) {
             Operation::PinClose => stage::pin_close(scene),
             Operation::Recover => stage::show(scene),
             Operation::Release | Operation::Prepare => stage::repaint(scene),
-            _ => (),
         }
     } else {
         host::present(scene, op)
-    }
-}
-pub(crate) struct Render {
-    commit: andthen_application::capture::delivery::Commit,
-    doc: Rc<EditorSession>,
-    plan: andthen_application::markup::portable::Snapshot,
-}
-impl Render {
-    pub(crate) fn start(self, cx: &mut gpui::App) {
-        let Self { commit, doc, plan } = self;
-        let base = doc.base.clone();
-        cx.spawn(async move |cx| {
-            let picture = cx
-                .background_executor()
-                .spawn(async move { plan.export((*base).clone(), paint::stamp) })
-                .await;
-            if let Some(scene) = doc.scene.upgrade()
-                && scene.editor().is_some_and(|live| Rc::ptr_eq(&live, &doc))
-            {
-                let now = scene.read().revision() as i64;
-                let rendered = picture.as_ref().map(|p| p.rendered());
-                super::deliver(commit, now, rendered.as_ref());
-            }
-        })
-        .detach();
     }
 }
 impl EditorPort for Canvas {
@@ -237,26 +211,22 @@ impl EditorPort for Canvas {
         let Some(doc) = self.document.upgrade() else {
             return false;
         };
-        let Some(scene) = doc.scene.upgrade() else {
-            return false;
-        };
-        let Some((commit, plan)) = doc.prepare_delivery(command, platform::copy_intent, display)
-        else {
-            return false;
-        };
-        if let Some(plan) = plan {
-            crate::overlay::defer_markup(host::Action::Render(Box::new(Render {
-                commit,
-                doc,
-                plan,
-            })));
-        } else {
-            let revision = scene.read().revision() as i64;
-            super::deliver(commit, revision, None)
-        }
-        true
+        doc.deliver(
+            command,
+            display,
+            super::capture_title(),
+            crate::english(),
+            Services {
+                intent: platform::copy_intent,
+                stamp: paint::stamp,
+                choose: platform::choose_capture,
+                saved: platform::capture_saved,
+                copy: platform::write_materials,
+                read: platform::read_image,
+                recognize: platform::recognize_image,
+            },
+        )
     }
-
     fn dismiss(&self) {
         self.scanner.dismiss()
     }

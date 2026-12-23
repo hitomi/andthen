@@ -5,7 +5,7 @@ mod meter;
 use super::*;
 use andthen_application::{
     content::ContentRef, content::Reader, content::Representation, content::Retention,
-    content::access::Policy, operations::OperationId, operations::UsePurpose,
+    operations::OperationId, operations::UsePurpose,
 };
 use andthen_application::{
     input::{bubbles, monitor::NativeSnapshot},
@@ -18,41 +18,30 @@ const A: [[u8; 3]; 2] = [[32, 96, 208], [96, 144, 144]];
 const B: [[u8; 3]; 2] = [[64, 192, 128], [96, 224, 128]];
 
 fn samples(reader: Reader) -> (Selection, NativeSnapshot) {
-    let allowed = Policy {
-        authorized: true,
-        same_library: true,
-        current: true,
-        ..Default::default()
-    };
-    let denied = Policy {
-        authorized: false,
-        ..allowed
-    };
+    let connected = std::cell::Cell::new(false);
     assert!(matches!(
-        meter::read(
-            &reader,
-            denied,
-            || panic!("read before permission"),
-            || allowed
-        ),
+        meter::read(&reader, &connected, || panic!("read before permission")),
         Err(Error::Denied)
     ));
+    connected.set(true);
     assert!(matches!(
-        meter::read(&reader, allowed, || A, || denied),
+        meter::read(&reader, &connected, || {
+            connected.set(false);
+            A
+        }),
         Err(Error::Denied)
     ));
-    let read = |pair| meter::read(&reader, allowed, || pair, || allowed).unwrap();
+    connected.set(true);
+    let read = |pair| meter::read(&reader, &connected, || pair).unwrap();
     let a = read(A);
     assert_eq!(a.retention(), Retention::Session);
     let snapshot = |input: &Selection| {
         let frame = reader.rendered(input).unwrap();
         let masks = markup::recognition_masks(frame.markup.as_deref(), 64, 64).unwrap();
         assert_eq!(masks, [Rect::new(0., 32., 64., 32.)]);
-        NativeSnapshot::Image {
-            data: frame.pixels.to_vec().into(),
-            masks: Some(frame.markup.unwrap().to_vec()),
-            preview: |pixels| Some(("64 × 64".into(), pixels.to_vec())),
-        }
+        NativeSnapshot::image(frame.pixels.to_vec().into(), |pixels| {
+            Some(("64 × 64".into(), pixels.to_vec()))
+        })
     };
     let group = NativeSnapshot::Group(vec![snapshot(&a), snapshot(&read(B))]);
     (a, group)
@@ -140,7 +129,7 @@ pub(super) async fn visit(cx: &AsyncApp, window: AnyWindowHandle, section: Secti
         })
         .unwrap();
         assert!(matches!(
-            dismiss.resolve_library(library.browser_context(None), &library),
+            dismiss.resolve_library(&library),
             Some(BrowserEffect::Dismiss)
         ));
         assert!(library.note_alert().is_none());
@@ -217,7 +206,10 @@ async fn measure(
             assert_eq!(references(&selected), order);
             inputs = order;
         }
-        (measure::CHANGES, "G", &["-88", "0", "88"], 2)
+        (measure::CHANGES, "G", &["-44", "0", "44"], 2)
+    } else if keep == Retention::Session {
+        // The black reference strip occupies half the flat clipboard image.
+        (measure::MEAN, "R", &["32"], 0)
     } else {
         (measure::MEAN, "R", &["64"], 0)
     };
@@ -439,7 +431,7 @@ impl History {
             })
             .await;
         let result = show(cx, selected).await;
-        script_one(cx, result, script, "-88", Retention::Library).await;
+        script_one(cx, result, script, "-44", Retention::Library).await;
         close_result(cx, result).await;
         assert_eq!(measure::counts(), (2, 2));
         let result = show(cx, sample).await;

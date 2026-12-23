@@ -2,10 +2,11 @@
 //! layer. The catalog owns the queue, pixels, cancellation and completion.
 use super::*;
 use crate::{
-    content::{ContentRef, Selected},
+    content::{ContentRef, Representation, Revision, Selected, Selection},
     images::publication,
     workspace::DesktopWorkspace,
 };
+#[cfg(test)]
 use andthen_storage::live::Live;
 use std::sync::{
     Arc, OnceLock,
@@ -72,6 +73,7 @@ impl From<i32> for Failure {
 
 pub type Outcome = Result<Rc<str>, Failure>;
 pub type Completion = Box<dyn FnOnce(Outcome)>;
+type Readout = Box<dyn FnOnce(Result<Option<Selection>, Failure>)>;
 pub type Cancel = Box<dyn FnOnce()>;
 pub type Reader = fn(Vec<u8>, Option<Arc<[u8]>>, Completion) -> Cancel;
 pub struct Subject {
@@ -79,29 +81,22 @@ pub struct Subject {
     event: Option<Uuid>,
     pub(crate) version: i64,
     pub(crate) digest: String,
-    uses: Arc<[andthen_core::content::UseGrant]>,
     markup: Option<Arc<[u8]>>,
-    known: Option<bool>,
+    pub(super) known: Option<bool>,
 }
 impl Subject {
     pub fn new(id: Uuid, version: i64, digest: &str, markup: Option<&[u8]>) -> Self {
         Self {
             id,
             event: None,
-            uses: Arc::default(),
             version,
             digest: digest.into(),
             markup: markup.map(Arc::from),
             known: None,
         }
     }
-    pub(crate) fn history(
-        mut self,
-        event: Uuid,
-        uses: Arc<[andthen_core::content::UseGrant]>,
-    ) -> Self {
+    pub(crate) fn history(mut self, event: Uuid) -> Self {
         self.event = Some(event);
-        self.uses = uses;
         self
     }
     pub fn index(self, read: Reader, english: bool) {
@@ -139,52 +134,15 @@ impl Subject {
             })
         })
     }
-    fn target(&self) -> Target<'_> {
+    pub(super) fn target(&self) -> Target<'_> {
         Target {
             // Sharing a catalog row must not let a cancelled copy cancel
             // another occurrence's queued scan, even for identical bytes.
-            id: self.event.unwrap_or(self.id).into_bytes().into(),
-            version: self.version,
-            image: self.digest.as_bytes(),
-            markup: self.markup.as_deref(),
-            recognized: self.known,
-        }
-    }
-    fn worker(
-        &self,
-        op: Op,
-        live: &Live,
-        text: Option<String>,
-        cancel: &AtomicBool,
-        permission: &Permission,
-    ) -> Result<Done, Failure> {
-        if !permission.valid() || cancel.load(Ordering::Acquire) {
-            return Err(Failure::Cancelled);
-        }
-        permission.bind(self)?;
-        let view = publication::Target {
-            id: self.id.to_string().to_uppercase(),
+            id: self.event.unwrap_or(self.id),
             version: self.version,
             image: &self.digest,
             markup: self.markup.as_deref(),
-        };
-        match op {
-            Op::Inspect => Ok(view.inspect(live)?.map_or(Done::Empty, Done::Cached)),
-            Op::Read => {
-                let pixels = live
-                    .read(|db, reserved| {
-                        view.current(&db, |_, _| Ok(()))?;
-                        db.original_for_paste(live.root(), &self.digest, reserved)
-                    })?
-                    .ok_or(Failure::Missing)?;
-                Ok(Done::Pixels(pixels))
-            }
-            Op::Commit => Ok(Done::Stored(view.commit_authorized(
-                live,
-                &text.ok_or(Failure::Cancelled)?,
-                || permission.valid() && !cancel.load(Ordering::Acquire),
-            )?)),
-            _ => Err(Failure::Cancelled),
+            recognized: self.known,
         }
     }
 }
@@ -194,17 +152,20 @@ enum Done {
     Pixels(Vec<u8>),
     Stored(bool),
 }
-struct Permission {
+struct Scan {
+    subject: Arc<Subject>,
+    cancelled: AtomicBool,
     write: crate::workspace::tasks::WriteSnapshot,
-    recognition: andthen_core::content::RecognitionGrant,
     reader: crate::content::Reader,
     input: OnceLock<Selected>,
 }
-impl Permission {
-    fn capture(app: &crate::workspace::Application) -> Option<Self> {
+impl Scan {
+    fn capture(app: &crate::workspace::Application, subject: Arc<Subject>) -> Option<Self> {
+        app.tasks.check_open().ok()?;
         Some(Self {
+            subject,
+            cancelled: AtomicBool::new(false),
             write: app.tasks.history_access(),
-            recognition: app.tasks.recognition_grant(),
             reader: app.tasks.reader().ok()?,
             input: Default::default(),
         })
@@ -224,14 +185,7 @@ impl Permission {
                 crate::workspace::tasks::Error::Storage(code) => Failure::from(code),
                 _ => Failure::Changed,
             })?;
-            let mut item = input.single().cloned().ok_or(Failure::Changed)?;
-            for grant in subject.uses.iter() {
-                item = self
-                    .reader
-                    .content
-                    .preview_item(item, grant)
-                    .map_err(|_| Failure::Cancelled)?;
-            }
+            let item = input.single().cloned().ok_or(Failure::Changed)?;
             if item.asset().is_none_or(|a| a.digest != subject.digest) {
                 return Err(Failure::Changed);
             }
@@ -249,36 +203,106 @@ impl Permission {
         self.valid().then_some(()).ok_or(Failure::Cancelled)
     }
     fn valid(&self) -> bool {
-        self.write.valid()
-            && self.recognition.valid()
-            && self.input.get().is_none_or(|input| {
-                input.recognition_allowed() && input.allows(crate::content::Permission::Process)
-            })
+        !self.cancelled.load(Ordering::Acquire)
+            && self.write.valid()
+            && self.reader.check().is_ok()
+            && self.input.get().is_none_or(Selected::valid)
+    }
+    /// A successful inspection or commit binds the text to the exact
+    /// rendered member read by this scan, even after the page refreshes.
+    fn readout(&self, text: &str) -> Result<Option<Selection>, Failure> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let image = self
+            .input
+            .get()
+            .filter(|_| self.valid())
+            .ok_or(Failure::Changed)?;
+        let mut item = Revision::image(
+            image.reference(),
+            image.origin(),
+            image.retention(),
+            image.asset().cloned().ok_or(Failure::Changed)?,
+        )
+        .select()
+        .with_ocr(text, self.subject.markup.as_deref())
+        .map_err(|_| Failure::Changed)?;
+        if let Some(event) = image.occurrence() {
+            item = item
+                .with_event(event.clone())
+                .and_then(|item| item.with_member(image.member().unwrap_or_default()))
+                .map_err(|_| Failure::Changed)?;
+        }
+        let text = item
+            .restrict(Representation::OcrText)
+            .map_err(|_| Failure::Changed)?;
+        self.reader
+            .content
+            .certified(text)
+            .map(Some)
+            .map_err(|_| Failure::Changed)
+    }
+
+    fn worker(&self, op: Op, text: Option<String>) -> Result<Done, Failure> {
+        if !self.valid() {
+            return Err(Failure::Cancelled);
+        }
+        let live = &self.reader.live;
+        let subject = &self.subject;
+        self.bind(subject)?;
+        let view = publication::Target {
+            id: subject.id.to_string().to_uppercase(),
+            version: subject.version,
+            image: &subject.digest,
+            markup: subject.markup.as_deref(),
+        };
+        match op {
+            Op::Inspect => Ok(view.inspect(live)?.map_or(Done::Empty, Done::Cached)),
+            Op::Read => {
+                let pixels = live
+                    .read(|db, reserved| {
+                        view.current(&db, |_, _| Ok(()))?;
+                        db.original_for_paste(live.root(), &subject.digest, reserved)
+                    })?
+                    .ok_or(Failure::Missing)?;
+                Ok(Done::Pixels(pixels))
+            }
+            Op::Commit => Ok(Done::Stored(view.commit_authorized(
+                live,
+                &text.ok_or(Failure::Cancelled)?,
+                || self.valid(),
+            )?)),
+            _ => Err(Failure::Cancelled),
+        }
     }
 }
 pub(super) struct Resource {
-    permission: Arc<Permission>,
-    target: Arc<Subject>,
-    callback: Option<Completion>,
+    scan: Arc<Scan>,
+    callback: Option<Readout>,
     answer: Option<Outcome>,
-    cancelled: Arc<AtomicBool>,
-    abort: Option<Cancel>,
     read: Reader,
     english: bool,
 }
+impl Resource {
+    fn readout(&self) -> Result<Option<Selection>, Failure> {
+        let text = self.answer.clone().ok_or(Failure::Cancelled)??;
+        self.scan.readout(&text)
+    }
+}
 impl Drop for Resource {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Some(cancel) = self.abort.take() {
-            cancel()
-        }
+        self.scan.cancelled.store(true, Ordering::Release);
     }
 }
 
 type Queue = Rc<RefCell<Catalog>>;
 pub(crate) fn stop(app: &crate::workspace::Application) {
     let queue = app.images(false);
-    queue.borrow_mut().stop();
+    let readers = queue.borrow_mut().stop();
+    for abort in readers {
+        abort();
+    }
     drain(&queue);
 }
 
@@ -287,7 +311,7 @@ pub fn start(
     retry: bool,
     read: Reader,
     english: bool,
-    callback: Option<Completion>,
+    callback: Option<Readout>,
 ) {
     let Some(app) = DesktopWorkspace::application() else {
         if let Some(done) = callback {
@@ -295,31 +319,26 @@ pub fn start(
         }
         return;
     };
-    let Some(permission) =
-        Permission::capture(&app).filter(|p| app.tasks.check_open().is_ok() && p.valid())
-    else {
+    let Some(scan) = Scan::capture(&app, subject.clone()).filter(Scan::valid) else {
         if let Some(done) = callback {
             done(Err(Failure::Cancelled))
         }
         return;
     };
     let queue = app.images(false);
-    let id = subject.id.into_bytes().into();
+    let id = subject.id;
     {
         let mut state = queue.borrow_mut();
-        let key = Uuid::new_v4().into_bytes().into();
-        state.request(subject.target(), key, retry, callback.is_some());
+        let key = Uuid::new_v4();
+        state.request(subject, key, retry, callback.is_some());
         state.resources.insert(
             key,
             Resource {
-                permission: Arc::new(permission),
-                target: subject,
+                scan: Arc::new(scan),
                 callback,
                 answer: None,
                 read,
                 english,
-                cancelled: Default::default(),
-                abort: None,
             },
         );
     }
@@ -327,31 +346,29 @@ pub fn start(
     drain(&queue);
 }
 
-fn settle(queue: &Queue, id: ImageId, ticket: ImageId, outcome: Option<Outcome>) {
+fn settle(queue: &Queue, id: Uuid, ticket: Uuid, outcome: Option<Outcome>) {
     let mut state = queue.borrow_mut();
-    let mut message = String::new();
     let reply = match &outcome {
         None => Reply::Missing,
         Some(Ok(_)) => Reply::Success,
         Some(Err(Failure::Cancelled)) => Reply::Cancelled,
         Some(Err(Failure::Changed)) => Reply::Deleted,
         Some(Err(issue)) => {
-            message
-                .push_str(&issue.message(state.resources.get(&ticket).is_some_and(|r| r.english)));
-            Reply::Error(message.as_bytes())
+            Reply::Error(issue.message(state.resources.get(&ticket).is_some_and(|r| r.english)))
         }
     };
+    let reader = state.running.get_mut(&(id, ticket)).and_then(Option::take);
     let owner = state.resources.get_mut(&ticket).map(|unit| {
-        unit.abort.take();
         unit.answer = outcome;
-        unit.target.id.into_bytes()
+        unit.scan.subject.id
     });
     state.reply(id, ticket, reply);
     drop(state);
+    drop(reader);
     if let Some(owner) = owner
         && let Some(lib) = DesktopWorkspace::library()
     {
-        lib.media_changed(owner.into())
+        lib.media_changed(owner)
     }
     drain(queue)
 }
@@ -368,26 +385,28 @@ fn drain(queue: &Queue) {
         let ticket = cmd.ticket;
         match cmd.op {
             Op::Inspect | Op::Read | Op::Commit => launch(queue, cmd),
-            Op::DropPixels | Op::Idle => {}
             _ => {
+                let Some(mut unit) = queue.borrow_mut().resources.remove(&ticket) else {
+                    continue;
+                };
+                let Some(callback) = unit.callback.take() else {
+                    continue;
+                };
                 let answer = match cmd.op {
+                    Op::Result if cmd.source == ticket => unit.readout(),
                     Op::Result => queue
                         .borrow()
                         .resources
                         .get(&cmd.source)
-                        .and_then(|s| s.answer.clone())
-                        .unwrap_or(Err(Failure::Cancelled)),
+                        .ok_or(Failure::Cancelled)
+                        .and_then(Resource::readout),
                     Op::Deleted => Err(Failure::Changed),
                     Op::MissingImage => Err(Failure::Missing),
                     Op::Unavailable => Err(Failure::Unavailable),
                     _ => Err(Failure::Cancelled),
                 };
-                let retired = queue.borrow_mut().resources.remove(&ticket);
-                if let Some(mut unit) = retired
-                    && let Some(callback) = unit.callback.take()
-                {
-                    callback(answer);
-                }
+                drop(unit);
+                callback(answer);
             }
         }
     }
@@ -395,83 +414,79 @@ fn drain(queue: &Queue) {
 }
 fn launch(queue: &Queue, cmd: Command) {
     let ticket = cmd.ticket;
-    let (subject, abort, read, text, permission) = {
+    let (scan, read, text) = {
         let state = queue.borrow();
         let Some(item) = state.resources.get(&ticket) else {
             return;
         };
-        let text = item
-            .answer
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map(|s| s.to_string());
-        (
-            item.target.clone(),
-            item.cancelled.clone(),
-            item.read,
-            text,
-            item.permission.clone(),
-        )
+        let text = match (&item.answer, cmd.op) {
+            (Some(Ok(text)), Op::Commit) => Some(text.to_string()),
+            _ => None,
+        };
+        (item.scan.clone(), item.read, text)
     };
-    let id = subject.target().id;
+    let id = scan.subject.target().id;
     let signal = Rc::downgrade(queue);
-    let run = DesktopWorkspace::store()
-        .zip(crate::workspace::jobs::runtime())
-        .is_some_and(|(store, rt)| {
-            crate::workspace::jobs::task(async move {
-                let worker = subject.clone();
-                let live = store.clone();
-                let check = permission.clone();
-                let done = rt
-                    .spawn_blocking(move || worker.worker(cmd.op, &live, text, &abort, &check))
-                    .await
-                    .unwrap_or(Err(Failure::Cancelled));
-                let Some(queue) = signal.upgrade() else {
-                    return Ok(());
-                };
-                if !DesktopWorkspace::store().is_some_and(|s| Arc::ptr_eq(&s, &store)) {
+    let run = crate::workspace::jobs::runtime().is_some_and(|rt| {
+        crate::workspace::jobs::task(async move {
+            let worker = scan.clone();
+            let done = rt
+                .spawn_blocking(move || worker.worker(cmd.op, text))
+                .await
+                .unwrap_or(Err(Failure::Cancelled));
+            let Some(queue) = signal.upgrade() else {
+                return Ok(());
+            };
+            if !DesktopWorkspace::store().is_some_and(|s| Arc::ptr_eq(&s, &scan.reader.live)) {
+                return Ok(());
+            }
+            // A committed change survives retirement of the requesting view.
+            if matches!(done, Ok(Done::Stored(true)))
+                && let Some(lib) = DesktopWorkspace::library()
+            {
+                lib.notify_commit();
+            }
+            let answer = match if scan.valid() {
+                done
+            } else {
+                Err(Failure::Cancelled)
+            } {
+                Ok(Done::Empty) => None,
+                Ok(Done::Cached(text)) => Some(Ok(text.into())),
+                Ok(Done::Pixels(image)) if queue.borrow().resources.contains_key(&ticket) => {
+                    let weak = Rc::downgrade(&queue);
+                    let cancel = read(
+                        image,
+                        scan.subject.markup.clone(),
+                        Box::new(move |outcome| {
+                            if let Some(queue) = weak.upgrade() {
+                                settle(&queue, id, ticket, Some(outcome));
+                            }
+                        }),
+                    );
+                    // A synchronous reader can finish or shut the catalog down
+                    // before returning its handle.
+                    let mut state = queue.borrow_mut();
+                    if state.stopped {
+                        drop(state);
+                        cancel();
+                    } else if let Some(slot) = state.running.get_mut(&(id, ticket)) {
+                        *slot = Some(cancel);
+                    }
                     return Ok(());
                 }
-                let answer = match if permission.valid() {
-                    done
-                } else {
-                    Err(Failure::Cancelled)
-                } {
-                    Ok(Done::Empty) => None,
-                    Ok(Done::Cached(text)) => Some(Ok(text.into())),
-                    Ok(Done::Pixels(image)) if queue.borrow().resources.contains_key(&ticket) => {
-                        let weak = Rc::downgrade(&queue);
-                        let cancel = read(
-                            image,
-                            subject.markup.clone(),
-                            Box::new(move |outcome| {
-                                if let Some(queue) = weak.upgrade() {
-                                    settle(&queue, id, ticket, Some(outcome));
-                                }
-                            }),
-                        );
-                        if let Some(item) = queue.borrow_mut().resources.get_mut(&ticket) {
-                            item.abort = Some(cancel);
-                        }
-                        return Ok(());
-                    }
-                    Ok(Done::Pixels(_)) => Some(Err(Failure::Cancelled)),
-                    Ok(Done::Stored(changed)) => {
-                        if changed && let Some(lib) = DesktopWorkspace::library() {
-                            lib.notify_commit();
-                        }
-                        queue
-                            .borrow()
-                            .resources
-                            .get(&ticket)
-                            .and_then(|r| r.answer.clone())
-                    }
-                    Err(issue) => Some(Err(issue)),
-                };
-                settle(&queue, id, ticket, answer);
-                Ok(())
-            })
-        });
+                Ok(Done::Pixels(_)) => Some(Err(Failure::Cancelled)),
+                Ok(Done::Stored(_)) => queue
+                    .borrow()
+                    .resources
+                    .get(&ticket)
+                    .and_then(|r| r.answer.clone()),
+                Err(issue) => Some(Err(issue)),
+            };
+            settle(&queue, id, ticket, answer);
+            Ok(())
+        })
+    });
     if !run {
         settle(queue, id, ticket, Some(Err(Failure::Unavailable)))
     }
@@ -530,7 +545,9 @@ mod tests {
                 read,
                 false,
                 Some(Box::new(move |answer| {
-                    assert!(matches!(answer,Ok(s) if &*s=="原文"));
+                    assert!(
+                        matches!(answer,Ok(Some(s)) if s.single().unwrap().text()==Some("原文"))
+                    );
                     seen.set(seen.get() + 1);
                 })),
             );
@@ -547,38 +564,57 @@ mod tests {
         step();
         assert!(READER.take().is_none());
         assert_eq!(seen.get(), 2);
-        start(
-            subject.clone(),
-            true,
-            read,
-            false,
-            Some(Box::new(|value| {
-                assert!(matches!(value, Err(Failure::Cancelled)))
-            })),
-        );
-        step();
-        step();
+        let retry = || {
+            start(
+                subject.clone(),
+                true,
+                read,
+                false,
+                Some(Box::new(|value| {
+                    assert!(matches!(value, Err(Failure::Cancelled)))
+                })),
+            )
+        };
         let app = DesktopWorkspace::application().unwrap();
-        let queued = Permission::capture(&app).unwrap();
+        retry();
+        step();
+        step();
+        let first = READER.take().unwrap();
+        retry();
+        step();
+        step();
+        let second = READER.take().unwrap();
+        retry();
+        // Cancellation on both devices can suppress completion. Keep both
+        // native tasks alive until their actual returns admit the third scan.
+        assert!(jobs.is_empty());
+        assert_eq!(RELEASED.get(), 0);
+        assert_eq!(
+            app.images(false)
+                .borrow()
+                .running
+                .values()
+                .flatten()
+                .count(),
+            2
+        );
+        first(Ok("obsolete".into()));
+        step();
+        step();
+        second(Ok("obsolete".into()));
+        assert_eq!(app.images(false).borrow().running.len(), 1);
+        assert!(jobs.is_empty());
+        let queued = Scan::capture(&app, subject.clone()).unwrap();
         app.tasks.set_library_writable(false).unwrap();
         app.tasks.set_library_writable(true).unwrap();
-        assert!(
-            subject
-                .worker(
-                    Op::Commit,
-                    &live,
-                    Some("revoked".into()),
-                    &AtomicBool::new(false),
-                    &queued
-                )
-                .is_err()
-        );
+        assert!(queued.worker(Op::Commit, Some("revoked".into())).is_err());
+        drop(queued);
         stop(&app);
         assert_eq!(RELEASED.get(), 1);
         READER.take().unwrap()(Ok("late".into()));
         assert!(jobs.is_empty());
         assert!(
-            matches!(subject.worker(Op::Inspect,&live,None,&AtomicBool::new(false),&Permission::capture(&app).unwrap()),Ok(Done::Cached(s)) if s=="原文")
+            matches!(Scan::capture(&app,subject).unwrap().worker(Op::Inspect,None),Ok(Done::Cached(s)) if s=="原文")
         );
 
         drop(app);

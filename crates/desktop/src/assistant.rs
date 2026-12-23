@@ -12,7 +12,10 @@ use crate::{
     },
     overlay::tool,
 };
-use definitions::{ArgumentHost, Definition, DefinitionEditor, DefinitionHost};
+use andthen_application::editor::Field;
+use andthen_application::editor::pad::{Command as ScriptCommand, Resolution};
+use andthen_core::ActionParameter;
+use definitions::{ArgumentHost, DefinitionEditor, DefinitionHost};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, ElementExt, Icon, Sizable,
@@ -24,23 +27,8 @@ use gpui_component::{
     text::TextViewState,
 };
 use gpui_kit_assets::IconName;
-use pad::send;
 use script::Script;
-use serde::Serialize;
 use std::collections::HashMap;
-
-#[derive(Clone)]
-pub(crate) struct Choice {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) enabled: bool,
-}
-pub(crate) struct Field {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) value: String,
-    pub(crate) options: Vec<Choice>,
-}
 
 #[derive(Default)]
 struct Snapshot {
@@ -64,7 +52,7 @@ struct Snapshot {
     can_pin: bool,
     inline: bool,
     fields: Vec<Field>,
-    choices: Vec<Choice>,
+    choices: Vec<(String, String, bool)>,
     name: Option<String>,
     code: Option<String>,
     input: Option<String>,
@@ -74,7 +62,7 @@ struct Snapshot {
     pending: bool,
     restore: bool,
     trimmed: bool,
-    definitions: Vec<Definition>,
+    definitions: Vec<ActionParameter>,
 }
 
 #[derive(Default, PartialEq)]
@@ -301,7 +289,7 @@ impl Assistant {
         if !data.fields.is_empty()
             && self.data.fields.is_empty()
             && data.kind.starts_with("tip")
-            && let Some(editor) = data.fields.iter().find_map(|f| self.fields.get(&f.id))
+            && let Some(editor) = data.fields.iter().find_map(|f| self.fields.get(&f.key))
         {
             w.focus(&editor.focus_handle(cx), cx);
         }
@@ -309,18 +297,62 @@ impl Assistant {
         cx.notify();
     }
 
-    fn cmd(&self, op: &str, value: &str) {
-        if self.data.kind == "tipAI"
-            && !self.data.fields.is_empty()
-            && matches!(op, "run" | "expand")
-        {
-            if andthen_application::ai::composer::tip_values(&self.data.id, value) {
-                send(self.token, op, &self.data.id, "");
-            }
-            return;
-        }
-        send(self.token, op, &self.data.id, value)
+    fn script_command(&self, command: ScriptCommand, cx: &mut App) {
+        crate::script::command(self.token, &self.data.id, command, None, cx);
     }
+
+    fn submit_values(&self, expand: bool, cx: &mut App) -> bool {
+        let Some(values) = self.argument_values(cx) else {
+            return false;
+        };
+        if self.data.script_state.is_some() {
+            let command = if expand {
+                ScriptCommand::Expand(values)
+            } else {
+                ScriptCommand::Run(values)
+            };
+            self.script_command(command, cx);
+        } else {
+            if !self.data.fields.is_empty()
+                && !andthen_application::ai::composer::tip_values(
+                    self.data.epoch,
+                    &self.data.id,
+                    values,
+                )
+            {
+                return false;
+            }
+            crate::overlay::send(
+                self.token,
+                if expand { "expand" } else { "run" },
+                &self.data.id,
+                "",
+            );
+        }
+        true
+    }
+
+    // These toolbar and keyboard actions are shared by AI and script tips.
+    fn control(token: u64, id: &str, op: &str, value: &str, cx: &mut App) {
+        if !id.starts_with("pad:") {
+            return crate::overlay::send(token, op, id, value);
+        }
+        let command = match op {
+            "close" => ScriptCommand::Close,
+            "stop" => ScriptCommand::Stop(value.into()),
+            "retry" => ScriptCommand::Retry(value.into()),
+            "checkpoint" => ScriptCommand::Checkpoint(value.into()),
+            "reread" => ScriptCommand::Reread(value.into()),
+            "pin" => ScriptCommand::Pin(value.into()),
+            _ => return,
+        };
+        crate::script::command(token, id, command, None, cx);
+    }
+
+    fn control_key(&self, op: &str, cx: &mut App) {
+        Self::control(self.token, &self.data.id, op, self.action_value(op), cx)
+    }
+
     fn action_value(&self, op: &str) -> &str {
         if matches!(
             op,
@@ -333,24 +365,22 @@ impl Assistant {
     }
 
     fn copy_result(token: u64, id: &str, revision: &str, w: &mut Window, cx: &mut App) {
-        use andthen_application::editor::pad;
-        if id.starts_with("pad:") {
-            if let Some((_, pad::Effect::Copy(selection))) =
-                pad::dispatch(token, id, "copy", revision)
-            {
-                crate::platform::copy_selected_text(&selection, w, cx);
-            }
-        } else if let Some(input) = Self::answer(token, id, revision, None) {
+        if let Some(input) = Self::output_selection(token, id, revision, None) {
             crate::platform::copy_selected_text(&input, w, cx);
         }
     }
 
-    fn answer(
+    fn output_selection(
         token: u64,
         id: &str,
         revision: &str,
         fragment: Option<(&str, std::ops::Range<usize>)>,
     ) -> Option<andthen_application::content::Selection> {
+        if id.starts_with("pad:") {
+            return andthen_application::editor::pad::output_selection(
+                token, id, revision, fragment,
+            );
+        }
         let view = crate::conversation::view(token)?;
         let turn = view.frame.turns.last()?;
         if view.frame.id != id
@@ -393,16 +423,7 @@ impl Assistant {
         cx.stop_propagation();
         let data = &self.data;
         let input = match ranges.as_slice() {
-            [(range, _)] if data.id.starts_with("pad:") => {
-                andthen_application::editor::pad::copy_fragment(
-                    self.token,
-                    &data.id,
-                    &data.output,
-                    &displayed,
-                    range.clone(),
-                )
-            }
-            [(range, _)] => Self::answer(
+            [(range, _)] => Self::output_selection(
                 self.token,
                 &data.id,
                 &data.output,
@@ -435,7 +456,7 @@ impl Assistant {
         } else {
             tool(op, icon, title)
         };
-        if id.starts_with("pad:") && matches!(op, "process" | "note" | "qr" | "ai") {
+        if id.starts_with("pad:") && matches!(op, "note" | "qr" | "ai") {
             let output = self.output.clone();
             return button.on_click(move |_, _, cx| {
                 let field = output.read(cx);
@@ -443,11 +464,15 @@ impl Assistant {
                     return;
                 };
                 let text = field.value();
-                crate::script::output(
+                let command = match op {
+                    "note" => ScriptCommand::Note(result.clone()),
+                    "qr" => ScriptCommand::Qr(result.clone()),
+                    _ => ScriptCommand::Ai(result.clone()),
+                };
+                crate::script::command(
                     token,
-                    op,
                     &id,
-                    &result,
+                    command,
                     range.map(|range| (text.as_ref(), range)),
                     cx,
                 );
@@ -483,8 +508,8 @@ impl Assistant {
                 .detach();
             });
         }
-        let source =
-            (self.data.kind == "tipAI" && matches!(op, "process" | "copy" | "pin")).then(|| {
+        let source = (op == "process" || self.data.kind == "tipAI" && matches!(op, "copy" | "pin"))
+            .then(|| {
                 (
                     self.output.clone(),
                     self.reply.clone(),
@@ -508,7 +533,7 @@ impl Assistant {
                     };
                     range
                 };
-                if let Some(input) = Self::answer(
+                if let Some(input) = Self::output_selection(
                     token,
                     &id,
                     &result,
@@ -524,7 +549,7 @@ impl Assistant {
                     cx.defer(move |cx| {
                         crate::operations::open_selection(
                             input,
-                            move || Self::answer(token, &id, &result, None).is_some(),
+                            move || Self::output_selection(token, &id, &result, None).is_some(),
                             || {},
                             cx,
                         )
@@ -533,7 +558,7 @@ impl Assistant {
             } else if op == "copy" {
                 Self::copy_result(token, &id, &result, w, cx);
             } else {
-                send(token, op, &id, &result);
+                Self::control(token, &id, op, &result, cx);
             }
         })
     }
@@ -546,8 +571,7 @@ impl Assistant {
             cx.notify();
             return;
         }
-        if let Some(value) = self.argument_json(cx) {
-            self.cmd("run", &value);
+        if self.submit_values(false, cx) {
             self.page = Page::Main;
             self.issue_hidden = false;
             cx.notify();
@@ -574,39 +598,36 @@ impl Assistant {
             ("escape", false, false) if self.page != Page::Main => {
                 self.dismiss(w, cx);
             }
-            ("escape", false, false) if self.script.is_none() => self.cmd("close", ""),
-            ("escape", false, false) if d.busy => self.cmd("stop", self.action_value("stop")),
+            ("escape", false, false) if self.script.is_none() => self.control_key("close", cx),
+            ("escape", false, false) if d.busy => self.control_key("stop", cx),
             ("enter", true, false)
                 if self.page == Page::Parameters
                     || self.script.is_some() && self.page == Page::Main =>
             {
                 self.run(cx)
             }
-            ("enter", true, false) if d.expandable && self.script.is_none() => self.expand(cx),
+            ("enter", true, false) if d.expandable && self.script.is_none() => {
+                self.submit_values(true, cx);
+            }
             ("enter", false, false) if !d.fields.is_empty() && self.script.is_none() => {
                 self.run(cx)
             }
             ("s", true, false) if self.script.is_some() && self.page == Page::Main => {
-                self.cmd("save", "")
+                self.script_command(ScriptCommand::Save, cx)
             }
             ("c", true, true) if d.actionable && !d.answer.is_empty() => {
                 Self::copy_result(self.token, &d.id, &d.output, w, cx);
             }
             ("r", true, false) if d.unsaved && d.script_state.is_some() => {
-                self.cmd("checkpoint", self.action_value("checkpoint"))
+                self.control_key("checkpoint", cx)
             }
-            ("r", true, false) if d.reread => self.cmd("reread", self.action_value("reread")),
-            ("r", true, false) if d.retry => self.cmd("retry", self.action_value("retry")),
+            ("r", true, false) if d.reread => self.control_key("reread", cx),
+            ("r", true, false) if d.retry => self.control_key("retry", cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
-    fn expand(&self, cx: &App) {
-        if let Some(json) = self.argument_json(cx) {
-            self.cmd("expand", &json)
-        }
-    }
     fn output(&self) -> Textarea {
         Textarea::new(&self.output)
             .readonly(true)
@@ -678,17 +699,14 @@ impl Assistant {
             .overflow_hidden();
         let mut bar = row().gap(px(2.)).h(px(43.)).flex_shrink_0();
         if ai && d.choosing {
-            for choice in &d.choices {
-                let (token, id, pick) = (self.token, d.id.clone(), choice.id.clone());
+            for (key, title, _) in &d.choices {
+                let (token, id, pick) = (self.token, d.id.clone(), key.clone());
                 bar = bar.child(
-                    crate::overlay::floating_button(
-                        SharedString::from(choice.id.clone()),
-                        choice.label.clone(),
-                    )
-                    .ghost()
-                    .small()
-                    .label(clipped(&choice.label, 8))
-                    .on_click(move |_, _, _| send(token, "choose", &id, &pick)),
+                    crate::overlay::floating_button(SharedString::from(key.clone()), title.clone())
+                        .ghost()
+                        .small()
+                        .label(clipped(title, 8))
+                        .on_click(move |_, _, _| crate::overlay::send(token, "choose", &id, &pick)),
                 );
             }
             bar = bar.child(div().flex_1()).child(self.action(
@@ -805,7 +823,9 @@ impl Assistant {
                     IconName::ArrowUpRight,
                     label("展开  ⌘↩", "Expand  ⌘↩"),
                 )
-                .on_click(cx.listener(|s, _, _, cx| s.expand(cx))),
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.submit_values(true, cx);
+                })),
             );
         }
         let bar = bar.child(self.action("close", IconName::X, label("关闭  Esc", "Close  Esc")));
@@ -827,8 +847,8 @@ impl Assistant {
             if d.choices.is_empty() {
                 list = list.child(label("没有已启用的脚本", "No enabled scripts"));
             }
-            for item in &d.choices {
-                let (token, id, pick) = (self.token, d.id.clone(), item.id.clone());
+            for (key, title, _) in &d.choices {
+                let (token, id, pick) = (self.token, d.id.clone(), key.clone());
                 list = list.child(
                     row()
                         .id(SharedString::from(pick.clone()))
@@ -837,13 +857,24 @@ impl Assistant {
                         .rounded(px(8.))
                         .cursor_pointer()
                         .hover(|x| x.bg(cx.theme().primary.opacity(0.09)))
-                        .child(flex_text(item.label.clone()))
+                        .child(flex_text(title.clone()))
                         .child(Icon::new(IconName::Play).xsmall())
-                        .on_click(move |_, _, _| send(token, "choose", &id, &pick)),
+                        .on_click(move |_, _, cx| {
+                            crate::script::command(
+                                token,
+                                &id,
+                                ScriptCommand::Choose {
+                                    next: pick.clone(),
+                                    output: None,
+                                },
+                                None,
+                                cx,
+                            );
+                        }),
                 );
             }
             #[cfg(feature = "operation-probe")]
-            let list = if let Some(index) = d.choices.iter().position(|choice| choice.label == "S")
+            let list = if let Some(index) = d.choices.iter().position(|(_, title, _)| title == "S")
             {
                 crate::operations::probe::measure(list, index, "choose-script")
             } else {
@@ -886,7 +917,12 @@ impl Assistant {
                             .overflow_y_scrollbar()
                             .child(div().px(px(7.)).pb(px(3.)).text_size(px(14.)).child(
                                 answer_view(reply, move |range| {
-                                    Self::answer(token, &id, &revision, Some((&displayed, range)))
+                                    Self::output_selection(
+                                        token,
+                                        &id,
+                                        &revision,
+                                        Some((&displayed, range)),
+                                    )
                                 }),
                             )),
                     );
@@ -931,7 +967,7 @@ impl Render for Assistant {
                     s.dismiss(w, cx);
                     cx.stop_propagation();
                 } else if s.data.kind.starts_with("tip") {
-                    s.cmd("close", "");
+                    s.control_key("close", cx);
                     cx.stop_propagation();
                 }
             }))

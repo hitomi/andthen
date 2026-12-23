@@ -82,23 +82,31 @@ fn publish() {
     }
 }
 
-pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
-    let dismiss = toggle && d.state.peek.borrow().is_some();
+pub(super) fn open(d: &Rc<Driver>, hint: Option<monitor::Hint>) {
+    let dismiss = hint.is_none() && d.state.peek.borrow().is_some();
     d.close();
     if dismiss {
         return;
     }
     let ticket = d.state.ticket();
-    let Some((mut source, mut material)) = d.read_board(ticket) else {
-        return;
+    let Some(monitor) = bind(d) else { return };
+    let (mut source, material, event) = if let Some(hint) = hint {
+        let mut source = d.describe_material(hint.generation, &hint.material);
+        (source.app, source.url) = (hint.app, hint.url);
+        (source, hint.material, hint.event)
+    } else {
+        let Some((mut source, material)) = d.read_board(ticket) else {
+            return;
+        };
+        (source.app, source.url) = monitor.identity(source.generation);
+        (source, material, Record::now())
     };
-    let Some(monitor) = bind(d).filter(|_| d.live(ticket)) else {
+    if !d.live(ticket) {
         d.native.release(ticket);
         return;
-    };
-    (source.app, source.url) = monitor.identity(source.generation);
+    }
     if let monitor::NativeSnapshot::Group(items) = material {
-        group(d, ticket, source, items, None);
+        group(d, ticket, source, items, event, false);
         return;
     }
     let session = DesktopWorkspace::worker_token().unwrap_or_default();
@@ -109,7 +117,7 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
         return;
     };
     let info = Transient {
-        event: Record::now(),
+        event,
         member: 0,
         ticket,
         special: false,
@@ -165,7 +173,7 @@ pub(super) fn open(d: &Rc<Driver>, toggle: bool) {
         } else {
             None
         };
-        let Some(excluded) = owner.protect(ticket, &mut material).await else {
+        let Ok(excluded) = material.clone().duplicate(&monitor).await else {
             owner.fail_peek(ticket, -2);
             return Ok(());
         };
@@ -212,7 +220,8 @@ pub(super) fn group(
     ticket: u64,
     source: Reading,
     items: Vec<monitor::NativeSnapshot>,
-    copy: Option<Record>,
+    event: Record,
+    special: bool,
 ) {
     use monitor::NativeSnapshot as Port;
     let Some(session) = DesktopWorkspace::worker_token() else {
@@ -224,10 +233,10 @@ pub(super) fn group(
         return;
     };
     let info = Transient {
-        event: copy.unwrap_or_else(Record::now),
+        event,
         member: 0,
         ticket,
-        special: copy.is_some(),
+        special,
         peek: true,
         anchor: source.facts.anchor,
         bundle: source.bundle.map(Into::into),

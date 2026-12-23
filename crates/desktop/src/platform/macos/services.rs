@@ -184,11 +184,10 @@ pub(super) fn publish_png(
     intent: andthen_application::input::output::CopyIntent,
 ) -> andthen_application::input::output::Write {
     super::clipboard::publish_item(
-        andthen_application::input::monitor::NativeSnapshot::Image {
-            data: std::sync::Arc::new(png.to_vec()),
-            masks: None,
-            preview: super::library::thumbnail,
-        },
+        andthen_application::input::monitor::NativeSnapshot::image(
+            std::sync::Arc::new(png.to_vec()),
+            super::library::thumbnail,
+        ),
         intent,
     )
 }

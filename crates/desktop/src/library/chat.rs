@@ -837,7 +837,24 @@ impl Chat {
                             true
                         }
                         "chat.qr" => crate::qr::open_selection(input, cx),
-                        "chat.note" => app.save_selection(input).is_ok(),
+                        "chat.note" => {
+                            let save = chat::save_note(&id, &key, input);
+                            cx.spawn(async move |cx| {
+                                let result = match save {
+                                    Ok(save) => save.receipt().await,
+                                    Err(error) => Err(error),
+                                };
+                                cx.update(|cx| {
+                                    let message = match result {
+                                        Ok(_) => label("已保存为笔记。", "Saved as a note.").into(),
+                                        Err(error) => error.message(crate::english()),
+                                    };
+                                    crate::feedback::show(message, cx);
+                                });
+                            })
+                            .detach();
+                            true
+                        }
                         "chat.script" => app.open_script(input),
                         "chat.input" => app.ask_answer(input),
                         _ => false,

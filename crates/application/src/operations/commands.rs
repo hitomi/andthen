@@ -27,9 +27,8 @@ impl Tasks {
         Capabilities {
             scripts: self.worker.borrow().is_some(),
             library: self.writes.snapshot().valid(),
-            barcode: self.devices.get().is_some_and(|d| d.codes.is_some())
-                && self.recognition_grant().valid(),
-            ocr: self.devices.get().is_some() && self.recognition_grant().valid(),
+            barcode: self.devices.get().is_some_and(|d| d.codes.is_some()),
+            ocr: self.devices.get().is_some(),
             clipboard_write: self.devices.get().is_some(),
             plain_text_only: self.devices.get().is_some_and(|device| {
                 device.clipboard_layout == crate::input::output::Layout::Windows
@@ -53,6 +52,10 @@ impl Tasks {
     }
     pub fn menu(&self, selection: &Selection) -> Vec<Choice> {
         self.offers(selection, self.capabilities_for(selection))
+    }
+    /// Resolve a known command without building the list for a menu.
+    pub fn action(&self, id: OperationId, input: &Selection) -> Option<Choice> {
+        self.choice_for(id, input, self.capabilities_for(input))
     }
     pub fn preflight_choice(&self, choice: &Choice, values: &HashMap<String, String>) -> Status {
         let caps = self.capabilities_for(&choice.selection)(&choice.definition.operation);
@@ -80,9 +83,6 @@ impl Tasks {
         use catalog::Implementation;
         if choice.needs_folder() != folder.is_some() {
             return Err(Error::Denied);
-        }
-        if !choice.applies_to(&choice.selection) {
-            return Err(Error::Stale);
         }
         let caps = self.capabilities_for(&choice.selection)(&choice.definition.operation);
         match self.submit(intent, choice, choice.selection.clone(), values, &caps)? {

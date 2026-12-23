@@ -64,7 +64,7 @@ pub fn layout_changed() {
 pub fn changed(mode: i32) {
     if let Some(d) = driver() {
         d.state.cancel_probe();
-        if matches!(mode, 5 | 6) {
+        if mode == surface::SELECTION && d.surface.mode.get() == mode && !d.processing_focus() {
             d.close();
         }
     }
@@ -156,7 +156,7 @@ pub fn palette_key(token: u64, mut event: Event, held: Shortcut) -> Route {
     if event.marked {
         return Route::Pass;
     }
-    if d.surface.sending.get() {
+    if d.surface.transfer.busy() {
         return if event.key == andthen_core::input::ESCAPE && !event.repeating {
             Route::Close
         } else {

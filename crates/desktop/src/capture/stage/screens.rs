@@ -459,13 +459,15 @@ pub(super) fn dispatch(
             ..Native::default()
         };
     }
-    // Native glyph layout can reenter the host. Clone only the document
-    // handle, then take the two mutable borrows for the gesture itself.
-    let canvas = canvas.cloned();
     let sizes = if event.phase == pointer::DOWN
-        && let Some(art) = canvas.as_ref()
+        && let Some(art) = canvas
     {
-        let Some(bounds) = art.metrics() else {
+        let Some(bounds) = scene.press_metrics(art).filter(|_| {
+            surface.as_ref().is_none_or(|previous| {
+                !previous.paused.get()
+                    && lookup(desktop).is_some_and(|live| Rc::ptr_eq(previous, &live))
+            })
+        }) else {
             return Native {
                 consume: true,
                 ..Default::default()
@@ -476,12 +478,11 @@ pub(super) fn dispatch(
         None
     };
     let mut event = event;
-    event.editing_text = canvas.as_ref().is_some_and(Artwork::editing_text);
+    event.editing_text = canvas.is_some_and(Artwork::editing_text);
     event.cropping = editor && andthen_application::markup::viewport::cropping(palette);
     let mut update = scene.change().route(
         event,
         canvas
-            .as_ref()
             .map(Artwork::change)
             .as_deref_mut()
             .map(|c| (c, sizes.as_deref().unwrap_or_default())),
@@ -563,7 +564,7 @@ pub(super) fn dispatch(
         return update.native;
     }
     if !editor && update.native.action == pointer::Action::Confirm {
-        if canvas.as_ref().is_some_and(|art| !art.edit_state().1) {
+        if canvas.is_some_and(|art| !art.edit_state().1) {
             scene.submit(andthen_application::capture::delivery::Destination::DoubleClick);
         }
         return Native {
@@ -616,17 +617,12 @@ pub(super) fn dispatch(
     }
     let confirm = update.native.command == andthen_core::graphics::keyboard::Command::Confirm as u8;
     if event.phase == KEY || confirm {
-        let handled = host::keyboard(
-            palette,
-            update.native.command,
-            update.native.shape,
-            canvas.as_ref(),
-        );
+        let handled = host::keyboard(palette, update.native.command, update.native.shape, canvas);
         if confirm {
             // A just-released selection may have no visible strip yet.
             // A retired editor must never publish through the desktop route.
-            if !handled && !editor && canvas.as_ref().is_some_and(|art| !art.edit_state().1) {
-                scene.submit(andthen_application::capture::edit::CONFIRM);
+            if !handled && !editor && canvas.is_some_and(|art| !art.edit_state().1) {
+                scene.submit(andthen_application::capture::delivery::Destination::Confirm);
             }
             return Native {
                 consume: true,
@@ -644,7 +640,7 @@ pub(super) fn dispatch(
         // The active display changes only while aiming at an empty canvas.
         // Never re-enter the native host with a borrowed scene.
         if (update.native.sync || update.native.refresh) && !update.hide_bar {
-            surface.layout(canvas.as_ref());
+            surface.layout(canvas);
             update.native.refresh = false;
         }
         if let Some(motion) = update.projection {
@@ -659,11 +655,11 @@ pub(super) fn dispatch(
     {
         picker::track(desktop, event.point, false);
     }
-    if let Some(art) = canvas.as_ref() {
+    if let Some(art) = canvas {
         host::label_event(palette, art, panel.as_ref(), &mut update.native);
     }
     if event.phase == pointer::DOWN
-        && !canvas.as_ref().is_some_and(Artwork::editing_text)
+        && !canvas.is_some_and(Artwork::editing_text)
         && let Some(panel) = panel
     {
         panel.show(true, 1., false, true);

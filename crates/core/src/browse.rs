@@ -72,51 +72,6 @@ pub fn andthen_grid_step(
     step
 }
 
-/// Keep an existing selection when new copies push the focus off page one.
-fn page_start(total: usize, limit: usize, first: usize, last: usize) -> usize {
-    if limit == 0 || last < limit || last >= total || first > last {
-        return 0;
-    }
-    let centered = (last - limit / 2).min(total - limit);
-    first.min((last - limit + 1).max(centered))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct PageRange {
-    pub start: usize,
-    pub end: usize,
-}
-
-/// Fetch one lookahead after a full page. When filtering after lookup,
-/// scan bounded groups so sparse favorites do not issue a query per row.
-fn page_batch(
-    total: usize,
-    cursor: usize,
-    limit: usize,
-    loaded: usize,
-    filtered: bool,
-    backwards: bool,
-) -> PageRange {
-    let batch = if filtered {
-        100
-    } else {
-        limit.saturating_sub(loaded).clamp(1, 100)
-    };
-    let cursor = cursor.min(total);
-    if backwards {
-        PageRange {
-            start: cursor.saturating_sub(batch),
-            end: cursor,
-        }
-    } else {
-        PageRange {
-            start: cursor,
-            end: cursor.saturating_add(batch).min(total),
-        }
-    }
-}
-
 const ANY: i32 = 0;
 const CLIPBOARD: i32 = 2;
 const NOTE: i32 = 3;
@@ -257,20 +212,6 @@ mod tests {
         assert_eq!(
             andthen_grid_step(0, 1, 5, 3, usize::MAX, true, false).offset,
             4
-        );
-        assert_eq!(page_start(501, 100, 203, 204), 154);
-        assert_eq!(page_start(501, 100, 4, 103), 4);
-        assert_eq!(page_start(501, 100, 500, 500), 401);
-        assert_eq!(
-            page_batch(500, 130, 50, 50, false, false),
-            PageRange {
-                start: 130,
-                end: 131
-            }
-        );
-        assert_eq!(
-            page_batch(500, 90, 50, 49, true, true),
-            PageRange { start: 0, end: 90 }
         );
     }
 }

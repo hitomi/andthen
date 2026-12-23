@@ -197,17 +197,32 @@ impl ClipboardFrame {
     pub fn get(token: u64) -> Option<Arc<Self>> {
         FRAMES.lock().ok()?.get(&token).cloned()
     }
+    pub(in crate::input::archive) fn current(token: u64) -> Option<Arc<Self>> {
+        let frame = Self::get(token)?;
+        frame.live()?;
+        if !frame.complete
+            || frame
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.peek && !crate::input::bubbles::andthen_peek_selected(token))
+            || !frame.bubble_valid()
+        {
+            return None;
+        }
+        // Native focus checks can retire a frame synchronously.
+        Self::get(token).filter(|active| Arc::ptr_eq(active, &frame))
+    }
+    /// A user action takes ownership of the observed text. Focus changes
+    /// during processing can still detach a paste target, never the input.
+    pub(in crate::input::archive) fn accept(token: u64) -> Option<Arc<Self>> {
+        let frame = Self::current(token)?;
+        if let Some(source) = &frame.transient {
+            source.accept();
+        }
+        Some(frame)
+    }
     pub fn is_current(token: u64) -> bool {
-        Self::get(token).is_some_and(|frame| {
-            frame.complete
-                && frame.live().is_some()
-                && frame
-                    .transient
-                    .as_ref()
-                    .is_none_or(|t| !t.peek || crate::input::bubbles::andthen_peek_selected(token))
-                && frame.bubble_valid()
-                && Self::get(token).is_some_and(|again| Arc::ptr_eq(&frame, &again))
-        })
+        Self::current(token).is_some()
     }
     /// Freeze the exact observed frame on the event loop. Only owned data
     /// crosses to the worker. No read of the current system clipboard.
@@ -219,16 +234,13 @@ impl ClipboardFrame {
         crate::workspace::tasks::Error,
     > {
         use crate::{workspace::DesktopWorkspace, workspace::tasks::Error};
-        let frame = Self::get(token).ok_or(Error::Stale)?;
-        if !Self::is_current(token) {
-            return Err(Error::Stale);
-        }
+        let frame = Self::current(token).ok_or(Error::Stale)?;
         let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
         frame.read_selection(&app)
     }
     // One observation owns one immutable session selection across shortcuts,
     // the full panel and repeated visits to this member of a quick-look group.
-    fn read_selection(
+    pub(in crate::input::archive) fn read_selection(
         self: &Arc<Self>,
         app: &crate::workspace::Application,
     ) -> std::result::Result<
@@ -256,12 +268,7 @@ impl ClipboardFrame {
                     timestamp_ms: ((t.event.stamp + super::super::REFERENCE) * 1000.).round()
                         as i64,
                 };
-                snapshot = Some((
-                    t.frozen().ok_or(Error::Stale)?,
-                    t.grant().ok_or(Error::Denied)?,
-                    event,
-                    t.member,
-                ));
+                snapshot = Some((t.frozen().ok_or(Error::Stale)?, event, t.member));
             } else {
                 cached = Some(app.tasks.observed_text(
                     self.text.as_str(),
@@ -275,8 +282,8 @@ impl ClipboardFrame {
             reader.check()?;
             if frame.ephemeral {
                 let input = match snapshot {
-                    Some((material, grant, event, member)) => {
-                        reader.preview_at(material, &[grant], event, member)?
+                    Some((material, event, member)) => {
+                        reader.preview_at(material, event, member)?
                     }
                     None => cached.ok_or(Error::Stale)?,
                 };
@@ -310,14 +317,6 @@ impl ClipboardFrame {
     }
 }
 impl ClipboardFrame {
-    pub(crate) fn source(&self) -> crate::follow_up::Source<'_> {
-        crate::follow_up::Source {
-            record: Uuid::from_bytes(self.id),
-            digest: self.image.as_deref(),
-            markup: self.markup.as_deref(),
-            ocr: self.ocr.as_deref(),
-        }
-    }
     pub(in crate::input::archive) fn live(&self) -> Option<Arc<Live>> {
         let store = crate::workspace::CatalogSession::resolve(self.session)?;
         Arc::ptr_eq(&store, &crate::workspace::DesktopWorkspace::store()?).then_some(store)
@@ -344,100 +343,6 @@ impl ClipboardFrame {
         (selected.single()?.text() == Some(self.text.as_str())).then_some(selected)
     }
 
-    pub(crate) fn stage(self: &Arc<Self>, en: bool) -> Option<Uuid> {
-        use crate::ai::{
-            delivery::{Attachment, Link, Material},
-            session::{LibraryInput, Origin},
-        };
-        if !self.complete || self.grouped() {
-            return None;
-        }
-        let store = self.live()?;
-        let workspace = crate::workspace::DesktopWorkspace::application()?;
-        let app = &workspace.conversations;
-        let mut input = LibraryInput {
-            origin: Origin::Clipboard,
-            app: self
-                .choice()
-                .map_or_else(|| self.source.clone(), |v| v.app.clone()),
-            url: self
-                .choice()
-                .map_or_else(|| self.url.clone(), |v| v.url.clone()),
-            ..Default::default()
-        };
-        if let Some(source) = &self.transient {
-            if !source.peek {
-                input.origin = Origin::Native(
-                    if source.special {
-                        "专用复制"
-                    } else {
-                        "划词"
-                    }
-                    .into(),
-                );
-            }
-            if self.image.is_some() {
-                let doc = source.document()?;
-                input.append(vec![doc.title(en)]);
-                return Some(app.stage_document(input, Some(doc)));
-            }
-        }
-        let key = Uuid::from_bytes(self.id).to_string().to_ascii_uppercase();
-        if let Some(digest) = &self.image {
-            use crate::content::ContentRef;
-            let source = self.source();
-            let owner =
-                ContentRef::new(Uuid::from_bytes(self.id), self.version.try_into().ok()?).ok()?;
-            let event = self
-                .choice()
-                .map(|e| Uuid::parse_str(&e.id))
-                .transpose()
-                .ok()?;
-            store
-                .read(|db, _| {
-                    source.validate(
-                        &db,
-                        crate::commands::source::Check::FollowUp(
-                            owner
-                                .version()
-                                .ok_or(INVALID)?
-                                .try_into()
-                                .map_err(|_| INVALID)?,
-                        ),
-                    )?;
-                    Ok(())
-                })
-                .ok()?;
-            let selection = workspace.tasks.reader().ok()?.history(owner, event).ok()?;
-            let image = selection.single()?;
-            if image.asset()?.digest != *digest {
-                return None;
-            }
-            input.source = Link {
-                record: Some(key),
-                version: Some(image.reference().version()?.try_into().ok()?),
-            };
-            input.ocr = self.ocr.clone();
-            input.rows.push(Material {
-                title: if en { "Image" } else { "图片" }.into(),
-                id: Some(digest.clone()),
-                inline: false,
-                link: input.source.clone(),
-                fields: crate::ai::delivery::ImageFields {
-                    position: Some(0),
-                    ..Default::default()
-                },
-                attachment: Some(Attachment::Selected(Box::new(image.clone()))),
-            });
-        } else {
-            input.selection = Some(self.selected_text(&workspace)?);
-            input.text = Some(self.text.clone());
-        }
-        Some(app.stage(input))
-    }
-}
-
-impl ClipboardFrame {
     /// A Vision reader may outlive the history strip. Validate against the
     /// same source and exclusion layer even after its transient token retires.
     pub(in crate::input::archive) fn validate_pixels(
@@ -577,9 +482,13 @@ mod tests {
         assert_eq!(frame.current_text(), Some(original.as_str()));
         assert_eq!(frame.events.len(), 2);
         assert_eq!(frame.choice().unwrap().app.as_deref(), Some("旧来源"));
-        assert!(frame.stage(false).is_some());
+        use crate::ai::session::{LibraryInput, Origin};
+        let selected = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        let input = LibraryInput::selected(selected, Origin::Clipboard).unwrap();
+        assert_eq!(input.text.as_deref(), Some(original.as_str()));
+        assert_eq!(input.app.as_deref(), Some("旧来源"));
         drop(desktop);
-        assert!(frame.current_text().is_none() && frame.stage(true).is_none());
+        assert!(frame.current_text().is_none() && ClipboardFrame::selection_job(token).is_err());
         ClipboardFrame::retire(token);
     }
 

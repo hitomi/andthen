@@ -2,8 +2,8 @@
 //! I/O attempt and the recovery editor. Only this owner can retry its key.
 use crate::{
     content::Acquisition, content::ContentRef, content::Origin, content::Selection,
-    content::access, delivery::clipboard::CaptureCopy, workspace::Application,
-    workspace::tasks::Error, workspace::tasks::WriteSnapshot,
+    delivery::clipboard::CaptureCopy, workspace::Application, workspace::tasks::Error,
+    workspace::tasks::WriteSnapshot,
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -92,13 +92,12 @@ impl Application {
     }
     pub(crate) fn accept_snapshot(
         self: &Rc<Self>,
-        mut input: Acquisition,
-        policy: access::Policy,
+        input: Acquisition,
         take: SnapshotSource,
         still: crate::recording::snapshot::Still,
         english: bool,
     ) -> Result<Rc<FirstFrame>, Error> {
-        input.authorize_snapshot(policy)?;
+        input.authorize_snapshot()?;
         if still.width == 0 || still.height == 0 {
             return Err(Error::Invalid);
         }
@@ -163,13 +162,25 @@ impl FirstFrame {
         if self.take.is_some() || self.abandoned.get() || self.ready.get().is_some() {
             return Err(Error::Stale);
         }
-        let source =
-            owner
-                .tasks
-                .pending_image(self.key, self.pixels.clone(), Origin::Screenshot)?;
+        let content = owner.tasks.content.clone();
+        let key = self.key;
+        let pixels = self.pixels.clone();
+        let source = jobs::runtime()
+            .ok_or(Error::Retired)?
+            .spawn_blocking(move || {
+                crate::content::media::checked_seal(&pixels, None)?;
+                content.pending_image(key, pixels, Origin::Screenshot)
+            })
+            .await
+            .map_err(|_| Error::Retired)??;
         owner
             .tasks
-            .capture_copy(source, Uuid::new_v4(), false)
+            .capture_batch(source, Uuid::new_v4(), false)?
+            .prepare_capture(
+                owner.tasks.history_access(),
+                self.pixels.clone(),
+                crate::local::preview_bytes,
+            )
             .await
     }
     pub(crate) fn copying(&self, value: bool) {

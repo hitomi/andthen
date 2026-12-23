@@ -127,40 +127,11 @@ impl Save {
         values: Vec<Produced>,
     ) -> Result<Self, Error> {
         let key = Uuid::new_v4();
+        let ready = run.content.pending(key, Produced::previews(&values)?)?;
         let outputs = values
             .into_iter()
             .map(|value| (Uuid::new_v4(), value))
             .collect::<Vec<_>>();
-        // Pending references do not share the identifiers or retention of
-        // the eventual stored versions. Reopening them never promotes them.
-        let items = outputs
-            .iter()
-            .map(|(_, output)| {
-                let r = ContentRef::session(Uuid::new_v4())?;
-                let origin = Origin::Operation;
-                let rev = match output {
-                    Produced::Text(t) => Revision::text(r, origin, Retention::Session, t.clone()),
-                    Produced::Image { pixels, seal, .. } => Revision::session_image(
-                        r,
-                        origin,
-                        pixels.clone(),
-                        seal.clone().filter(|v| !v.is_empty()),
-                    )?,
-                    Produced::Files { files, .. } => {
-                        Revision::files(r, origin, Retention::Session, files.to_vec())?
-                    }
-                    Produced::Video { file, .. } => {
-                        Revision::video(r, origin, Retention::Session, file.clone())
-                    }
-                };
-                Ok::<_, Error>(rev.select())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let ready = if grant.retention() == Retention::Session {
-            run.content.accept(Selection::new(items)?)?.into()
-        } else {
-            run.content.pending(key, items)?
-        };
         Ok(Self {
             key,
             scope: run.scope,
@@ -177,8 +148,58 @@ impl Save {
                 .as_secs_f64(),
         })
     }
-    pub fn transient(&self) -> bool {
-        self.grant.retention() == Retention::Session
+    /// A fresh commit names the exact values we just submitted. Replays and
+    /// recovery still read storage because the records may have changed since.
+    fn published(
+        &self,
+        run: &Run,
+        receipt: &andthen_storage::content::Receipt,
+    ) -> Result<Results, Error> {
+        if receipt.replayed() {
+            return run.content.stored(&run.live, receipt.outputs());
+        }
+        if receipt.key() != self.key || receipt.outputs().len() != self.outputs.len() {
+            return Err(Error::Invalid);
+        }
+        let items = receipt
+            .outputs()
+            .iter()
+            .zip(&self.outputs)
+            .enumerate()
+            .map(|(i, (&r, (id, value)))| {
+                if *id != r.id() || r.version() != Some(1) {
+                    return Err(Error::Invalid);
+                }
+                let origin = Origin::Operation;
+                let revision = match value {
+                    Produced::Text(text) if self.grant.purpose() == Purpose::SaveNote => {
+                        Revision::note(r, origin, text.clone(), r)
+                    }
+                    Produced::Text(text) => {
+                        Revision::text(r, origin, Retention::Library, text.clone())
+                    }
+                    Produced::Image { .. } => {
+                        let mut asset = self
+                            .ready
+                            .items()
+                            .get(i)
+                            .and_then(Selected::asset)
+                            .ok_or(Error::Invalid)?
+                            .clone();
+                        asset.bytes = None;
+                        Revision::image(r, origin, Retention::Library, asset)
+                    }
+                    Produced::Files { files } => {
+                        Revision::files(r, origin, Retention::Library, files.to_vec())?
+                    }
+                    Produced::Video { file } => {
+                        Revision::video(r, origin, Retention::Library, file.clone())
+                    }
+                };
+                run.content.certified_item(revision.select())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(Selection::new(items)?.into())
     }
     fn outputs(&self) -> Result<Vec<Output<'_>>, Error> {
         self.outputs
@@ -257,14 +278,15 @@ impl Save {
         }
     }
     fn persist(&self, run: &Run) -> Result<State, Error> {
-        if let Some(s) = self.resolve(&run.live, &run.content)? {
+        if run.attempt > 1
+            && let Some(s) = self.resolve(&run.live, &run.content)?
+        {
             return Ok(s);
         }
-        let authorized = || run.writes.valid() && self.inputs().allows(Permission::Save);
+        let authorized = || run.writes.valid() && self.inputs().valid();
         if !authorized() {
             return Err(Error::Denied);
         }
-        run.content.frozen(&run.live, self.grant.inputs())?;
         let outputs = self.outputs()?;
         let publication = Publication {
             key: self.key,
@@ -285,22 +307,20 @@ impl Save {
         {
             return Err(Error::Storage(-13));
         }
-        run.live
-            .authorize_batch(&publication, run.attempt > 1, || run.writes.valid())?;
+        // Initial publication already validates inputs and reserves its key
+        // in the transaction. Only a retry can replace an expired grant.
+        if run.attempt > 1 {
+            run.content.frozen(&run.live, self.inputs())?;
+            run.live
+                .authorize_batch(&publication, true, || run.writes.valid())?;
+        }
         let receipt = run
             .live
             .publish_content(&publication, || !run.writes.valid());
         match receipt {
-            Ok(receipt) => Ok(self.committed(run.content.stored(&run.live, receipt.outputs()))),
-            Err(code) => {
-                if let Some(s) = self.resolve(&run.live, &run.content)? {
-                    return Ok(s);
-                }
-                if !authorized() {
-                    return Err(Error::Denied);
-                }
-                Err(Error::Storage(code))
-            }
+            Ok(receipt) => Ok(self.committed(self.published(run, &receipt))),
+            Err(_) if !authorized() => Err(Error::Denied),
+            Err(code) => Err(Error::Storage(code)),
         }
     }
     pub fn write(self: Arc<Self>, run: Run) -> Completion {

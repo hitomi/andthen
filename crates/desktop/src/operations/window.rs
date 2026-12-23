@@ -58,11 +58,7 @@ impl Request {
         window: &Window,
         cx: &mut Context<Panel>,
     ) -> Result<(Materials, Self), Error> {
-        if panel.busy()
-            || panel.form.is_some()
-            || !Rc::ptr_eq(&self.owner, &panel.tasks)
-            || !self.current(cx)
-        {
+        if !Rc::ptr_eq(&self.owner, &panel.tasks) || !self.current(cx) {
             return Err(Error::Stale);
         }
         let mut inputs = vec![];
@@ -94,6 +90,25 @@ impl Request {
 
 impl Panel {
     fn receive(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() || self.busy() {
+            let message = if self.form.is_some() {
+                label(
+                    "请先提交或取消结果窗口中的参数。",
+                    "Submit or cancel the parameters in Results first.",
+                )
+            } else {
+                label(
+                    "结果窗口正忙，请稍后再试。",
+                    "Results is busy. Try again shortly.",
+                )
+            };
+            if self.issue.is_some() {
+                crate::feedback::show(message.into(), cx);
+            } else {
+                self.show_issue(message.into(), cx);
+            }
+            return;
+        }
         match request.prepare(self, window, cx) {
             Ok((content, mount)) => {
                 #[cfg(target_os = "macos")]
@@ -142,52 +157,50 @@ impl Panel {
         let Some(mount) = self.receiving.take() else {
             return;
         };
-        let check = || {
-            if !window.is_visible()
-                || !window.is_window_active()
-                || !self.focus.contains_focused(window, cx)
-                || !mount.current(cx)
-                || !matches!(&self.page, Page::Content(c) if c.selected.as_ref().is_some_and(Selection::valid))
-            {
-                return Err(Error::Stale);
+        if !window.is_visible()
+            || !window.is_window_active()
+            || !self.focus.contains_focused(window, cx)
+            || !mount.current(cx)
+            || !matches!(&self.page, Page::Content(c) if c.selected.as_ref().is_some_and(Selection::valid))
+        {
+            if let Some(previous) = self.back.pop() {
+                self.page = previous;
+                self.changed(cx);
+            } else {
+                window.remove_window();
             }
-            Ok(())
-        };
-        match check() {
-            Ok(()) => {
-                match mount.source {
-                    Source::External { accepted, .. } => cx.defer(move |_| accepted()),
-                    Source::Panel(ref source, _, _) => {
-                        if let Some(source) = source.upgrade()
-                            && let Some(done) = source.read(cx).transferred.clone()
+            crate::feedback::show(
+                label(
+                    "结果窗口未接收内容，请重试。",
+                    "Results could not receive the input. Try again.",
+                )
+                .into(),
+                cx,
+            );
+            return;
+        }
+        match mount.source {
+            Source::External { accepted, .. } => cx.defer(move |_| accepted()),
+            Source::Panel(ref source, _, _) => {
+                if let Some(source) = source.upgrade()
+                    && let Some(done) = source.read(cx).transferred.clone()
+                {
+                    let target = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        // Recheck both endpoints while the ticket is still live.
+                        if let Some(target) = target.upgrade()
+                            && target.read(cx).revision == revision
+                            && window.is_visible()
+                            && window.is_window_active()
+                            && mount.current(cx)
                         {
-                            let target = cx.weak_entity();
-                            window.defer(cx, move |window, cx| {
-                                // Recheck both endpoints while the ticket is still live.
-                                if let Some(target) = target.upgrade()
-                                    && target.read(cx).revision == revision
-                                    && window.is_visible()
-                                    && window.is_window_active()
-                                    && mount.current(cx)
-                                {
-                                    done();
-                                }
-                            });
+                            done();
                         }
-                    }
-                }
-                cx.notify();
-            }
-            Err(e) => {
-                if let Some(previous) = self.back.pop() {
-                    self.page = previous;
-                    self.changed(cx);
-                    self.failed(e, cx);
-                } else {
-                    window.remove_window()
+                    });
                 }
             }
         }
+        cx.notify();
     }
 
     pub(super) fn share(&mut self, revision: u64, row: Option<Uuid>, cx: &mut Context<Self>) {
@@ -271,7 +284,14 @@ fn open(request: Request, cx: &mut App) {
         return;
     }
     if OPENING.replace(true) {
-        return;
+        return crate::feedback::show(
+            label(
+                "结果窗口正在打开，请稍后再试。",
+                "Results is opening. Try again shortly.",
+            )
+            .into(),
+            cx,
+        );
     }
     // Native creation normally activates the window before GPUI builds its
     // root. A toolbar transfer must bind the receiver first, even on reuse.

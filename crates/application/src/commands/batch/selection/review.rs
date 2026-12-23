@@ -86,19 +86,16 @@ impl Review {
         Some((key, name, batch))
     }
 
-    pub fn authorize(&self, value: &str, revision: &str) -> Option<()> {
-        #[derive(Deserialize)]
-        struct Confirm {
-            confirmation: Uuid,
-            revision: String,
-            ids: Vec<Uuid>,
-        }
-        let payload: Confirm = serde_json::from_str(value).ok()?;
+    pub fn authorize(&self, payload: &Submission, revision: &str) -> Option<()> {
         if !self.approved
             || payload.revision != revision
-            || self.confirmation != Some(payload.confirmation)
+            || self.confirmation != Some(payload.confirmation?)
             || self.writer.is_none()
-            || !self.order.iter().map(|&i| self.keys[i]).eq(payload.ids)
+            || !self
+                .order
+                .iter()
+                .map(|&i| self.keys[i])
+                .eq(payload.ids.iter().copied())
         {
             return None;
         }
@@ -113,7 +110,7 @@ impl Review {
         completed: &HashMap<String, String>,
     ) -> Option<Option<crate::content::Selection>> {
         let app = DesktopWorkspace::application()?;
-        if app.store()?.revision() != checked.revision {
+        if !app.store()?.accepts_revision(checked.revision) {
             return None;
         }
         let (eligible, draft) = app.tasks.image_preflight(&checked.selection, chat).ok()?;
@@ -194,7 +191,7 @@ impl Inspection {
             items.push(item.clone());
         }
         let selection = crate::content::Selection::new(items).map_err(|_| -202)?;
-        let port = Adapter::Live {
+        let port = Adapter {
             store: store.clone(),
             cancelled: work.cancelled.clone(),
             source: String::new(),

@@ -177,46 +177,42 @@ impl Subscription {
             self.wake.recv().await.map_err(|_| Error::Retired)?;
         }
     }
-    /// Pin shortcuts have a single destination. Enqueueing or receiving an
-    /// unknown receipt cannot retire the source.
-    pub async fn mounted(&self) -> Result<(), Error> {
+    async fn completed(&self) -> Result<Snapshot, Error> {
         let mut frame = self.snapshot()?;
-        while matches!(frame.state, State::Running) {
-            frame = self.changed().await?;
-        }
-        match frame.state {
-            State::Delivered
-                if matches!(
-                    frame.deliveries.as_slice(),
-                    [crate::delivery::Receipt {
-                        operation: andthen_core::operation::Delivery::Pin,
-                        outcome: crate::delivery::Outcome::Confirmed,
-                        ..
-                    }]
-                ) =>
-            {
-                Ok(())
-            }
-            State::Failed(e) => Err(e),
-            State::Cancelled => Err(Error::Stale),
-            _ => Err(Error::Invalid),
-        }
-    }
-    pub async fn results(&self) -> Result<Results, Error> {
-        let mut snapshot = self.snapshot()?;
         loop {
-            match snapshot.state {
-                State::Running => snapshot = self.changed().await?,
-                State::Complete(results) => return Ok(results),
+            match frame.state {
+                State::Running => frame = self.changed().await?,
                 State::CommittedUnavailable(receipt) => {
                     return Err(Error::CommittedUnavailable(receipt));
                 }
-                State::Failed(e) | State::PendingSave(e) => {
-                    return Err(e);
-                }
-                State::Delivered | State::HandedOff => return Err(Error::Invalid),
+                State::Failed(e) | State::PendingSave(e) => return Err(e),
                 State::Cancelled => return Err(Error::Stale),
+                State::Complete(_) | State::Delivered | State::HandedOff => return Ok(frame),
             }
+        }
+    }
+    pub(crate) async fn delivered(
+        &self,
+        operation: andthen_core::operation::Delivery,
+    ) -> Result<delivery::Receipt, Error> {
+        let frame = self.completed().await?;
+        match (frame.state, frame.deliveries.as_slice()) {
+            (State::Delivered, [receipt]) if receipt.operation == operation => Ok(*receipt),
+            _ => Err(Error::Invalid),
+        }
+    }
+    pub async fn mounted(&self) -> Result<(), Error> {
+        let receipt = self
+            .delivered(andthen_core::operation::Delivery::Pin)
+            .await?;
+        (receipt.outcome == delivery::Outcome::Confirmed)
+            .then_some(())
+            .ok_or(Error::Invalid)
+    }
+    pub async fn results(&self) -> Result<Results, Error> {
+        match self.completed().await?.state {
+            State::Complete(results) => Ok(results),
+            _ => Err(Error::Invalid),
         }
     }
     pub fn handoff(&self, target: u64) -> Result<Handoff, Error> {

@@ -75,7 +75,7 @@ impl Quick {
                     .as_mut()
                     .filter(|p| p.frame == Some(token))?;
                 let (still, bitmap) = match result {
-                    Ok(v) if v.0.pixels_current() => v,
+                    Ok(v) if v.0.current() => v,
                     failed => {
                         preview.issue = match failed.err() {
                             Some(-601) => tr(

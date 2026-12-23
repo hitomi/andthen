@@ -228,33 +228,10 @@ pub(crate) fn foreground() -> isize {
     // SAFETY: borrow the current HWND without ownership or truncation.
     unsafe { GetForegroundWindow() as isize }
 }
-pub(crate) fn copy_pin(
-    parent: gpui::AnyWindowHandle,
-    owner: &str,
-    image: &andthen_application::pins::registry::managed::ImageSource,
-) -> bool {
-    super::enqueue_copy(
-        parent,
-        super::clipboard_image::Source::Pin(owner.to_owned(), image.clone()),
-        crate::platform::copy_intent(),
-    )
-    .is_ok()
-}
-pub(crate) fn output(
-    owner: gpui::AnyWindowHandle,
-    image: Vec<u8>,
-    copy: Option<super::CopyIntent>,
-) -> bool {
-    if let Some(intent) = copy {
-        super::enqueue_copy(
-            owner,
-            super::clipboard_image::Source::Generated(image),
-            intent,
-        )
-        .is_ok()
-    } else {
-        super::enqueue_save(owner, None, image).is_ok()
-    }
+pub(crate) use super::payload::rgba_dib;
+
+pub(crate) fn save(owner: gpui::AnyWindowHandle, image: Vec<u8>) -> bool {
+    super::enqueue_save(owner, None, image).is_ok()
 }
 // Win32 has only one topmost band. Activating a frozen display can
 // otherwise cover its passive toolbar, even after both are visible.

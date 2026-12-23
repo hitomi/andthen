@@ -114,6 +114,9 @@ fn selection<'a>(
     ]
 }
 type ClipboardMatch = ([u8; 16], Option<Vec<u8>>);
+fn valid_category(category: &str) -> bool {
+    matches!(category, "all" | "favorites" | "text" | "image" | "files")
+}
 impl Catalog<'_> {
     /// Freeze the matching observation alongside the entry. The caller
     /// must not fetch the latest event a second time when it hydrates a page.
@@ -136,7 +139,7 @@ impl Catalog<'_> {
         limit: usize,
         peek: Option<([u8; 16], usize)>,
     ) -> Result<Vec<Observation>> {
-        if !matches!(category, "all" | "favorites" | "text" | "image" | "files") || limit == 0 {
+        if !valid_category(category) || limit == 0 {
             return Err(INVALID_ARGUMENT);
         }
         let mut params = vec![Text(category), Blob(needle.as_bytes())];
@@ -226,12 +229,17 @@ impl Catalog<'_> {
                      &[Text(&encoded)], |row| { rows.push(Entry::read(row)?); Ok(()) })?;
         Ok(rows)
     }
+    /// The second result counts copy events outside the filter included by
+    /// a clear-all request, including those in otherwise matching entries.
     pub fn clipboard_snapshot(
         &self,
         needle: &str,
         category: &str,
         all: bool,
     ) -> Result<(Vec<Entry>, usize)> {
+        if !valid_category(category) {
+            return Err(INVALID_ARGUMENT);
+        }
         let scope = if all { ("", "all") } else { (needle, category) };
         let mut rows = vec![];
         catalog::search_with(
@@ -242,16 +250,9 @@ impl Catalog<'_> {
                 Ok(())
             },
         )?;
-        for entry in &mut rows {
-            entry.observations =
-                self.history_matches(uuid::Uuid::from_bytes(entry.id), scope.0, scope.1)?;
-        }
         let mut outside = 0;
-        if all && (!needle.is_empty() || category != "all") {
-            outside = rows
-                .len()
-                .checked_sub(self.clipboard_count(needle, category)?)
-                .ok_or(INVALID_ARGUMENT)?;
+        for entry in &mut rows {
+            outside += self.history_matches(entry, needle, category, all)?;
         }
         Ok((rows, outside))
     }

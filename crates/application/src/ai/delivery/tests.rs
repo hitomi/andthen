@@ -223,7 +223,6 @@ fn clip() -> Option<Clipboard> {
     Some(Clipboard {
         text: Some("内容".into()),
         app: Some("源".into()),
-        uses: None,
     })
 }
 
@@ -357,23 +356,27 @@ fn cancellation_and_invalid_sources_never_access_a_credential() {
 }
 
 #[test]
-fn revoked_image_stops_before_the_next_read_write_or_send() {
+fn received_image_survives_disconnect_but_cancellation_still_stops_loading_and_publication() {
     use crate::{
         ai::session::{LibraryInput, Origin},
-        content::Permission,
         input::incoming::{Imported, SourceGrant},
     };
 
+    use std::sync::atomic::AtomicBool;
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Revoke {
-        BeforeLoad,
-        DuringConversion(Option<Permission>),
-        DuringCredential,
+    enum Event {
+        CancelBeforeLoad,
+        CancelDuringConversion,
+        DisconnectBeforeLoad,
+        DisconnectDuringConversion,
+        DisconnectDuringCredential,
     }
+    use Event::*;
     struct Device {
         io: Arc<Adapter>,
         grant: SourceGrant,
-        when: Revoke,
+        when: Event,
+        cancel: AtomicBool,
         conversions: AtomicUsize,
     }
     impl System for Device {
@@ -383,17 +386,16 @@ fn revoked_image_stops_before_the_next_read_write_or_send() {
         fn convert(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
             assert!(bytes.starts_with(b"\x89PNG"));
             self.conversions.fetch_add(1, Ordering::SeqCst);
-            if let Revoke::DuringConversion(purpose) = self.when {
-                match purpose {
-                    Some(purpose) => self.grant.revoke_use(purpose),
-                    None => self.grant.revoke(),
-                }
+            match self.when {
+                CancelDuringConversion => self.cancel.store(true, Ordering::Release),
+                DisconnectDuringConversion => self.grant.revoke(),
+                _ => {}
             }
             Ok(None)
         }
         fn key(&self, service: Uuid, endpoint: &str) -> Result<String, String> {
-            if self.when == Revoke::DuringCredential {
-                self.grant.revoke_use(Permission::Model);
+            if self.when == DisconnectDuringCredential {
+                self.grant.revoke();
             }
             self.io.key(service, endpoint)
         }
@@ -406,14 +408,13 @@ fn revoked_image_stops_before_the_next_read_write_or_send() {
     }
 
     for when in [
-        Revoke::BeforeLoad,
-        Revoke::DuringConversion(None),
-        Revoke::DuringConversion(Some(Permission::Save)),
-        Revoke::DuringConversion(Some(Permission::Model)),
-        Revoke::DuringCredential,
+        CancelBeforeLoad,
+        CancelDuringConversion,
+        DisconnectBeforeLoad,
+        DisconnectDuringConversion,
+        DisconnectDuringCredential,
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let mut f = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
         let app = DesktopWorkspace::application().unwrap();
         let grant = app.authorize_import(Uuid::new_v4()).unwrap();
@@ -444,30 +445,137 @@ fn revoked_image_stops_before_the_next_read_write_or_send() {
             .admit(&f.book, request, false, || panic!())
             .unwrap()
             .unwrap();
-        if when == Revoke::BeforeLoad {
+        if when == DisconnectBeforeLoad {
             grant.revoke();
         }
         let device = Arc::new(Device {
             io: f.io.clone(),
             grant,
             when,
+            cancel: AtomicBool::new(when == CancelBeforeLoad),
             conversions: AtomicUsize::new(0),
         });
+        if matches!(when, CancelBeforeLoad | CancelDuringConversion) {
+            assert!(plan.prepare(&*device, &device.cancel).is_err());
+            assert_eq!(
+                device.conversions.load(Ordering::SeqCst),
+                usize::from(when == CancelDuringConversion)
+            );
+            assert!(f.io.store.image(&digest).unwrap().is_none());
+            assert!(f.io.transcript().is_none());
+            assert_eq!(f.io.lookups.load(Ordering::SeqCst), 0);
+            continue;
+        }
+        let server = serve(listener, 1, false);
         let id = plan.id();
         assert!(f.chat.submit(plan, device.clone(), 0., &mut f.ui));
         f.drain(id);
-        let registered = when == Revoke::DuringCredential;
-        assert_eq!(
-            device.conversions.load(Ordering::SeqCst),
-            usize::from(when != Revoke::BeforeLoad)
+        assert_eq!(device.conversions.load(Ordering::SeqCst), 1);
+        assert!(f.io.store.image(&digest).unwrap().is_some());
+        assert!(f.io.transcript().is_some());
+        assert_eq!(f.io.lookups.load(Ordering::SeqCst), 1);
+        assert!(
+            server.join().unwrap()[0]
+                .to_string()
+                .contains("data:image/")
         );
-        assert_eq!(f.io.store.image(&digest).unwrap().is_some(), registered);
-        assert_eq!(f.io.transcript().is_some(), registered);
-        assert_eq!(f.io.lookups.load(Ordering::SeqCst), usize::from(registered));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+    }
+}
+
+#[test]
+fn media_validates_before_writes_and_keeps_old_turn_ids() {
+    use andthen_storage::pins::digest;
+    use std::sync::atomic::AtomicBool;
+
+    struct Device {
+        fail_edit: bool,
+        conversions: AtomicUsize,
+    }
+    impl System for Device {
+        fn inline(&self, index: usize) -> Option<Vec<u8>> {
+            assert_eq!(index, 2);
+            Some(b"GIF8-edited".to_vec())
+        }
+        fn convert(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            self.conversions.fetch_add(1, Ordering::SeqCst);
+            match bytes {
+                b"GIF8-original" => Ok(Some(b"GIF8-converted".to_vec())),
+                b"GIF8-edited" if self.fail_edit => Err("invalid edit".into()),
+                b"GIF8-edited" => Ok(None),
+                _ => panic!(),
+            }
+        }
+        fn key(&self, _: Uuid, _: &str) -> Result<String, String> {
+            panic!()
+        }
+        fn wake(&self) {
+            panic!()
+        }
+        fn time_label(&self, _: f64) -> String {
+            panic!()
+        }
+    }
+    let f = Fixture::new("http://127.0.0.1:1/v1");
+    let store = &f.io.store;
+    let old_id = store.put_chat_image(b"GIF8-original", 1., || true).unwrap();
+    let converted = digest(b"GIF8-converted");
+    let edited = digest(b"GIF8-edited");
+    for fail_edit in [true, false] {
+        let mut plan = f
+            .chat
+            .admit(&f.book, input(), false, clip)
+            .unwrap()
+            .unwrap();
+        let image = Image {
+            id: Some(old_id.clone()),
+            title: "original".into(),
+        };
+        let mut previous = plan.turn.clone();
+        previous.prompt.images.push(image.clone());
+        let previous = Arc::new(previous);
+        plan.history.push(previous.clone());
+        plan.journal.turns.push(previous);
+        plan.turn.prompt.images = vec![image; 3];
+        let material = Material {
+            title: "original".into(),
+            id: Some(old_id.clone()),
+            inline: false,
+            link: Link::default(),
+            attachment: None,
+            fields: ImageFields::default(),
+        };
+        let images = &mut plan.guard.as_mut().unwrap().source.images;
+        *images = vec![material; 3];
+        images[2].inline = true;
+        let device = Device {
+            fail_edit,
+            conversions: AtomicUsize::new(0),
+        };
+        let result = plan.prepare(&device, &AtomicBool::new(false));
+        assert_eq!(device.conversions.load(Ordering::SeqCst), 2);
+        if fail_edit {
+            assert!(result.is_err());
+            assert!(store.image(&converted).unwrap().is_none());
+            assert!(store.image(&edited).unwrap().is_none());
+            continue;
+        }
+        let prepared = result.unwrap();
+        let rows = &prepared.journal.turns;
+        assert_eq!(rows[0].prompt.images[0].id.as_ref(), Some(&old_id));
+        let prompt = &rows[1].prompt.images;
+        assert_eq!(prompt[0].id.as_ref(), Some(&converted));
+        assert_eq!(prompt[1].id.as_ref(), Some(&converted));
+        assert_eq!(prompt[2].id.as_ref(), Some(&edited));
+        assert_eq!(store.image(&converted).unwrap().unwrap(), b"GIF8-converted");
+        assert_eq!(store.image(&edited).unwrap().unwrap(), b"GIF8-edited");
+        let payload: Value = serde_json::from_slice(&prepared.payload).unwrap();
+        let messages = &payload["messages"];
+        let history = &messages[0]["content"][1]["image_url"];
+        let parts = &messages[2]["content"];
+        assert!(history["url"].is_string());
+        assert_eq!(history, &parts[1]["image_url"]);
+        assert_eq!(history, &parts[2]["image_url"]);
+        assert_ne!(history, &parts[3]["image_url"]);
     }
 }
 
@@ -552,7 +660,7 @@ fn an_upload_sorted_before_a_stored_attachment_uses_the_edited_positions() {
     );
 }
 
-fn image_source(store: &Live, ocr: Option<&str>) -> (Link, String, Arc<[u8]>) {
+pub(in crate::ai) fn image_source(store: &Live, ocr: Option<&str>) -> (Link, String, Arc<[u8]>) {
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(32, 16)
         .write_to(&mut png, image::ImageFormat::Png)
@@ -590,19 +698,33 @@ fn image_source(store: &Live, ocr: Option<&str>) -> (Link, String, Arc<[u8]>) {
     )
 }
 
+fn selected_image(link: &Link) -> Material {
+    use crate::ai::session::{LibraryInput, Origin};
+    let reference = crate::content::ContentRef::new(
+        link.record.as_deref().unwrap().parse().unwrap(),
+        link.version.unwrap() as u64,
+    )
+    .unwrap();
+    let input = DesktopWorkspace::application()
+        .unwrap()
+        .tasks
+        .reader()
+        .unwrap()
+        .select(reference, None, None)
+        .unwrap();
+    LibraryInput::selected(input, Origin::Library)
+        .unwrap()
+        .rows
+        .pop()
+        .unwrap()
+}
+
 #[test]
 fn staged_library_prompt_owns_the_image_and_sources_before_native_submission() {
     let f = Fixture::new("http://127.0.0.1:1/v1");
     let (link, digest, seal) = image_source(&f.io.store, None);
     f.chat.batch.replace(Some(crate::ai::session::LibraryInput {
-        rows: vec![Material {
-            title: "图".into(),
-            id: Some(digest.clone()),
-            inline: false,
-            link: link.clone(),
-            fields: Default::default(),
-            attachment: Some(Attachment::Stored(Some(seal.clone()))),
-        }],
+        rows: vec![selected_image(&link)],
         sources: vec!["Finder".into(), "Finder".into(), "浏览器".into()],
         ..Default::default()
     }));
@@ -624,7 +746,15 @@ fn staged_library_prompt_owns_the_image_and_sources_before_native_submission() {
     let rows = guard.images;
     assert_eq!(rows[0].link.version, link.version);
     assert_eq!(rows[0].link.record, link.record);
-    assert!(matches!(&rows[0].attachment,Some(Attachment::Stored(Some(b))) if b==&seal));
+    let Some(Attachment::Selected(item)) = &rows[0].attachment else {
+        panic!("the draft must retain the reviewed image revision")
+    };
+    let proof =
+        f.io.store
+            .read(|db, _| db.read_revision(item.reference()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(proof.markup.as_deref(), Some(seal.as_ref()));
     // A native attachment without a library link retains the attributed
     // origins of this draft, deduplicated in their original order.
     let mut batch = f.chat.batch.borrow_mut().take().unwrap();
@@ -687,6 +817,62 @@ fn staged_text_and_recognition_keep_the_selected_copy_without_borrowing_host_fie
         assert_eq!(guard.source.record, source.record);
         assert_eq!(guard.ocr.as_deref(), recognized.then_some(value));
     }
+}
+
+#[test]
+fn replay_uses_only_the_original_history_and_rechecks_it_before_expansion() {
+    let f = Fixture::new("http://127.0.0.1:1/v1");
+    let plan = f
+        .chat
+        .admit(&f.book, input(), false, clip)
+        .unwrap()
+        .unwrap();
+    let id = plan.id();
+    let mut original = plan.turn;
+    original.status = Status::Complete;
+    original.prompt.before = "A".into();
+    original.prompt.after.clear();
+    original.answer = "x".repeat(4094);
+    let mut retry = original.clone();
+    let retry_id = Uuid::new_v4();
+    retry.id = retry_id.to_string();
+    retry.prompt.before = "B".into();
+    retry.context.push(original.id.clone());
+    let mut extra = original.clone();
+    extra.id = Uuid::new_v4().to_string();
+    extra.answer = "y".repeat(4096);
+    let mut journal = plan.journal;
+    journal.turns = vec![Arc::new(original), Arc::new(retry), Arc::new(extra)];
+    f.chat.set_excluded(&[id]);
+    let preview = |journal: &Journal| {
+        f.chat.journal.replace(Some(journal.clone()));
+        let mut request = input();
+        request.english = true;
+        request.retry = Some(retry_id);
+        f.chat.admit(&f.book, request, true, || panic!())
+    };
+    assert!(preview(&journal).unwrap().is_none());
+    Arc::make_mut(&mut journal.turns[0]).answer.push('!');
+    assert!(
+        preview(&journal)
+            .err()
+            .unwrap()
+            .contains("context is too long")
+    );
+    journal.turns.remove(0);
+    assert!(
+        preview(&journal)
+            .err()
+            .unwrap()
+            .contains("context is incomplete")
+    );
+    Arc::make_mut(&mut journal.turns[0]).target["url"] = "http://127.0.0.1:2/v1".into();
+    assert!(
+        preview(&journal)
+            .err()
+            .unwrap()
+            .contains("endpoint or model has changed")
+    );
 }
 
 #[test]

@@ -18,7 +18,7 @@ mod tests;
 use crate::library::new_record_id;
 use andthen_core::content::{
     Origin,
-    access::{Access, History, Intent, Policy, ReadGrant},
+    access::{Access, Intent, ReadGrant},
 };
 use andthen_core::input::clipboard::{Format, andthen_board_content};
 use andthen_storage::{
@@ -84,21 +84,10 @@ pub(crate) fn now() -> f64 {
 }
 
 fn history_grant(intent: Intent, allowed: bool) -> Result<ReadGrant> {
-    let policy = Policy {
-        same_library: true,
-        authorized: true,
-        focused: true,
-        current: true,
-        history: if allowed {
-            History::Enabled
-        } else {
-            History::Off
-        },
-        ..Default::default()
-    };
-    Access::begin(Origin::Clipboard, intent, policy)
-        .and_then(|permit| permit.grant(policy))
-        .map_err(|_| INVALID)
+    if !allowed {
+        return Err(INVALID);
+    }
+    Access::acquire(Origin::Clipboard, intent).map_err(|_| INVALID)
 }
 
 #[cfg(test)]

@@ -13,15 +13,7 @@ fn publish(author: &Author, value: u8) -> Result<Publication, i32> {
         .unwrap()
         .export(pixels, |_, _| false)
         .unwrap();
-    let frame = picture.rendered();
-    author.publish(
-        "test".into(),
-        picture.metrics().unwrap(),
-        frame.composite,
-        frame.base,
-        frame.markup,
-        None,
-    )
+    author.publish("test".into(), &picture, None)
 }
 
 #[test]

@@ -1,12 +1,12 @@
 //! Transfer the checked, ordered selection into a single-use chat draft. Keep
 //! library links and annotation proofs in the application, never in the UI.
 use crate::{
-    ai::delivery::{Attachment, Link, Material},
+    ai::session::{LibraryInput, Origin},
     pages::Card,
     workspace::DesktopWorkspace,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 struct Label<'a> {
@@ -14,52 +14,39 @@ struct Label<'a> {
     title: std::borrow::Cow<'a, str>,
 }
 
-fn image(card: &Card, english: bool) -> Option<Material> {
-    let digest = card.payload.image.as_ref().filter(|s| !s.is_empty())?;
-    let label: Label<'_> = serde_json::from_slice(&card.payload.body).ok()?;
-    Some(Material {
-        title: if label.title.is_empty() {
+fn images(
+    selection: crate::content::Selection,
+    cards: &[&Card],
+    english: bool,
+) -> Option<LibraryInput> {
+    let mut input = LibraryInput::selected(selection, Origin::Library)?;
+    if cards.is_empty() || input.rows.len() != cards.len() {
+        return None;
+    }
+    for (row, card) in input.rows.iter_mut().zip(cards) {
+        let digest = card.payload.image.as_deref().filter(|s| !s.is_empty())?;
+        if row.id.as_deref() != Some(digest)
+            || row.link.record.as_deref()?.parse::<Uuid>().ok()? != Uuid::from_bytes(card.key)
+            || row.link.version != Some(card.version.try_into().ok()?)
+        {
+            return None;
+        }
+        let label: Label<'_> = serde_json::from_slice(&card.payload.body).ok()?;
+        row.title = if label.title.is_empty() {
             if english { "Image" } else { "图片" }.into()
         } else {
             label.title.into_owned()
-        },
-        id: Some(digest.clone()),
-        inline: false,
-        link: Link {
-            record: Some(card.id.clone()),
-            version: Some(card.version.try_into().ok()?),
-        },
-        fields: Default::default(),
-        attachment: Some(Attachment::Stored(
-            card.payload.markup.as_deref().map(Arc::from),
-        )),
-    })
+        };
+    }
+    Some(input)
 }
 
 pub(super) fn start(
     selection: crate::content::Selection,
     cards: &[&Card],
     english: bool,
-) -> Option<uuid::Uuid> {
-    if cards.is_empty() {
-        return None;
-    }
-    let rows = cards
-        .iter()
-        .map(|card| image(card, english))
-        .collect::<Option<Vec<_>>>()?;
-    let mut input =
-        crate::ai::session::LibraryInput::selected(selection, crate::ai::session::Origin::Library)?;
-    if input.rows.len() != rows.len() {
-        return None;
-    }
-    for (row, checked) in input.rows.iter_mut().zip(rows) {
-        if row.id != checked.id {
-            return None;
-        }
-        row.title = checked.title;
-    }
-    Some(DesktopWorkspace::conversations()?.stage(input))
+) -> Option<Uuid> {
+    Some(DesktopWorkspace::conversations()?.stage(images(selection, cards, english)?))
 }
 
 /// Consume the frozen merge and its menu identity directly. In particular,
@@ -72,43 +59,55 @@ pub(super) fn follow(
 ) -> Option<()> {
     use crate::editor::pad;
     let app = DesktopWorkspace::application()?;
-    let (selected, arguments) = if choice == "ai" {
-        (None, None)
-    } else {
-        let (script, selected) = menu.selected(choice)?;
-        selected.resolve(&app, script, &content).ok()?;
-        let arguments = selected.overrides;
-        if script {
-            let request = pad::Request {
-                script: Some(selected.id),
-                revision: Some(selected.revision),
-                arguments,
-                ..Default::default()
-            };
-            return pad::open(request, content).then_some(());
-        }
-        (Some(selected.id), arguments)
-    };
-    app.open_ai(
+    let label = if en { "Merged text" } else { "合并文本" };
+    if choice == "ai" {
+        return app.open_ai(content, label, None, None, true).then_some(());
+    }
+    let (script, selected) = menu.selected(choice)?;
+    if script {
+        let request = pad::Request {
+            script: Some(selected),
+            ..Default::default()
+        };
+        return pad::open(request, content).ok();
+    }
+    app.open_shortcut(
         content,
-        if en { "Merged text" } else { "合并文本" },
+        Origin::Native(label.into()),
         selected,
-        arguments,
-        selected.is_none(),
+        Uuid::new_v4(),
+        || true,
     )
+    .ok()?
     .then_some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::Title;
+    use crate::{
+        ai::delivery::Attachment,
+        content::{Asset, Availability, ContentRef, Retention, Revision, Selection},
+        pages::Title,
+    };
 
     #[test]
-    fn frozen_attachment_preserves_full_title_and_annotation_proof() {
+    fn frozen_attachment_keeps_the_checked_revision_and_full_title() {
+        let key = Uuid::new_v4();
+        let reference = ContentRef::new(key, 8).unwrap();
+        let selection = Selection::one(Revision::image(
+            reference,
+            crate::content::Origin::Import,
+            Retention::Library,
+            Asset {
+                digest: "digest".into(),
+                availability: Availability::Ready,
+                bytes: None,
+            },
+        ));
         let mut card = Card {
-            key: [1; 16],
-            id: "record".to_owned(),
+            key: key.into_bytes(),
+            id: key.to_string().to_uppercase(),
             kind: "image".to_owned(),
             title: Title::Text("truncated".to_owned()),
             subtitle: String::new(),
@@ -124,19 +123,21 @@ mod tests {
             payload: Default::default(),
         };
         card.payload.body = br#"{"title":"Full\nlabel"}"#.to_vec();
-        card.payload.markup = Some(vec![7]);
-        assert!(image(&card, false).is_none());
+        let row = |card: &Card, english| images(selection.clone(), &[card], english)?.rows.pop();
+        assert!(row(&card, false).is_none());
         card.payload.image = Some("digest".into());
-        let row = image(&card, false).unwrap();
-        assert_eq!(row.title, "Full\nlabel");
-        assert_eq!(row.link.version, Some(8));
-        assert_eq!(row.link.record.as_deref(), Some("record"));
-        let Some(Attachment::Stored(Some(bytes))) = row.attachment else {
+        let image = row(&card, false).unwrap();
+        assert_eq!(image.title, "Full\nlabel");
+        assert_eq!(image.link.version, Some(8));
+        assert_eq!(image.link.record.as_ref(), Some(&card.id));
+        let Some(Attachment::Selected(item)) = image.attachment else {
             panic!()
         };
-        assert_eq!(&*bytes, &[7]);
+        assert_eq!(item.reference(), reference);
         card.payload.body = br#"{"title":""}"#.to_vec();
-        assert_eq!(image(&card, true).unwrap().title, "Image");
-        assert_eq!(image(&card, false).unwrap().title, "图片");
+        assert_eq!(row(&card, true).unwrap().title, "Image");
+        assert_eq!(row(&card, false).unwrap().title, "图片");
+        card.version += 1;
+        assert!(row(&card, false).is_none());
     }
 }

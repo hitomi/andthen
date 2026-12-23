@@ -7,7 +7,7 @@ pub mod pad;
 mod view;
 pub use bridge::Session;
 pub(crate) use view::parameter_issue;
-pub use view::{Action, View};
+pub use view::{Action, Field, View};
 
 use andthen_core::{
     ActionParameter,
@@ -324,6 +324,23 @@ impl Editor {
         true
     }
 
+    fn define_parameters(&mut self, fields: Vec<ActionParameter>) -> bool {
+        let Some(draft) = &mut self.draft else {
+            return false;
+        };
+        if let Err(error) = ActionParameter::validate(&fields) {
+            self.parameter_issue = self.catalog.field_issue(error, &fields);
+            return false;
+        }
+        draft.entry.parameters = (!fields.is_empty()).then_some(fields);
+        self.parameter_issue.clear();
+        draft.arguments.clear();
+        draft.invalidate();
+        self.generation = self.generation.wrapping_add(1);
+        self.issue.clear();
+        true
+    }
+
     fn edit(&mut self, op: &str, value: &str) -> bool {
         let Some(draft) = &mut self.draft else {
             return false;
@@ -395,14 +412,7 @@ impl Editor {
                 else {
                     return false;
                 };
-                if let Err(error) = ActionParameter::validate(&fields) {
-                    self.parameter_issue = self.catalog.field_issue(error, &fields);
-                    return false;
-                }
-                entry.parameters = (!fields.is_empty()).then_some(fields);
-                self.parameter_issue.clear();
-                draft.arguments.clear();
-                draft.invalidate();
+                return self.define_parameters(fields);
             }
             _ => return false,
         }
@@ -438,9 +448,6 @@ impl Editor {
         range: Option<Range<usize>>,
     ) -> Option<crate::content::Selection> {
         let selected = self.result(state, range)?;
-        if !selected.allows(crate::content::Permission::Process) {
-            return None;
-        }
         let draft = self.draft.as_mut()?;
         let value = selected.single()?.text()?;
         draft

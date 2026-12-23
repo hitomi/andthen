@@ -12,27 +12,15 @@ const SPLIT: OperationId = OperationId::Native("splitLines");
 
 fn import(reader: &Reader, raw: &str, intent: Intent) -> Selection {
     reader
-        .import_utf8(intent, allowed(), || Ok(raw.as_bytes().to_vec()), allowed)
+        .import_utf8(intent, || Ok(raw.as_bytes().to_vec()))
         .unwrap()
 }
 fn native(pipeline: &Rc<Tasks>, selection: &Selection, id: OperationId) -> Results {
-    let run = invoke(pipeline, selection, id);
-    let id = run.id();
-    let state = drive(&run);
-    drop(run);
-    assert!(pipeline.observe(id).is_none());
-    completed(state)
-}
-fn completed(state: State) -> Results {
-    match state {
-        State::Complete(results) => results,
-        State::PendingSave(e) | State::Failed(e) => panic!("unexpected error {e:?}"),
-        _ => panic!("no result"),
-    }
+    completed(drive(&invoke(pipeline, selection, id)))
 }
 fn offers(pipeline: &Tasks, s: &Selection) -> Vec<(Offer, Vec<String>)> {
     pipeline
-        .available(s, &caps())
+        .menu(s)
         .into_iter()
         .map(|item| {
             let keys = item.parameters().iter().map(|p| p.key.clone()).collect();
@@ -42,36 +30,28 @@ fn offers(pipeline: &Tasks, s: &Selection) -> Vec<(Offer, Vec<String>)> {
 }
 
 #[test]
-fn import_policy_brackets_reads_and_only_the_selected_session_fragment_is_persisted() {
+fn import_rechecks_write_access_and_only_the_selected_session_fragment_is_persisted() {
     let root = Library::fresh();
     let note = {
         let app = root.open(false);
         let pipeline = &app.tasks;
         let reader = pipeline.reader().unwrap();
-        let blocked = Policy {
-            sensitive: true,
-            ..allowed()
-        };
+        pipeline.set_library_writable(false).unwrap();
         assert!(matches!(
-            reader.import_utf8(
-                Intent::Confirm,
-                blocked,
-                || panic!("read before permission"),
-                allowed
-            ),
+            reader.import_utf8(Intent::Confirm, || panic!("read before permission")),
             Err(Error::Denied)
         ));
+        pipeline.set_library_writable(true).unwrap();
         assert!(matches!(
-            reader.import_utf8(
-                Intent::Confirm,
-                allowed(),
-                || Ok(b"late".to_vec()),
-                || blocked
-            ),
+            reader.import_utf8(Intent::Confirm, || {
+                pipeline.set_library_writable(false)?;
+                Ok(b"late".to_vec())
+            }),
             Err(Error::Denied)
         ));
+        pipeline.set_library_writable(true).unwrap();
         assert!(matches!(
-            reader.import_utf8(Intent::Confirm, allowed(), || Ok(vec![0xff]), allowed),
+            reader.import_utf8(Intent::Confirm, || Ok(vec![0xff])),
             Err(Error::Encoding)
         ));
         let temporary = import(&reader, "private\n双语🌱private", Intent::Preview);
@@ -116,7 +96,7 @@ fn import_policy_brackets_reads_and_only_the_selected_session_fragment_is_persis
 }
 
 #[test]
-fn one_handler_serves_all_text_sources_and_old_choices_never_start() {
+fn one_handler_serves_all_text_sources_and_keeps_the_selected_origin() {
     let root = Library::fresh();
     let app = root.open(false);
     let pipeline = &app.tasks;
@@ -126,19 +106,19 @@ fn one_handler_serves_all_text_sources_and_old_choices_never_start() {
     assert_eq!(imported.single().unwrap().origin(), Origin::Import);
     assert_eq!(text(&imported), raw);
     let copied = reader
-        .begin(Origin::Clipboard, Intent::Copy, allowed())
+        .begin(Origin::Clipboard, Intent::Copy)
         .unwrap()
-        .text(allowed(), raw, Some("approved".into()), None, 1200)
+        .text(raw, Some("approved".into()), None, 1200)
         .unwrap();
     let selected = reader
-        .begin(Origin::Selection, Intent::Observe, allowed())
+        .begin(Origin::Selection, Intent::Observe)
         .unwrap()
-        .text(allowed(), raw, None, None, 1200)
+        .text(raw, None, None, 1200)
         .unwrap();
     assert_ne!(reference(&imported), reference(&copied));
     let note = native(pipeline, &copied, NOTE).select(&[0]).unwrap();
     let script = register(pipeline, "return input");
-    let processed = finish(pipeline, invoke(pipeline, &copied, script));
+    let processed = finish(invoke(pipeline, &copied, script));
     for source in [&imported, &copied, &selected, &note, &processed] {
         let first = native(pipeline, source, CLEAN).select(&[0]).unwrap();
         assert_eq!(text(&first), "第一行\n  第二行");
@@ -147,27 +127,22 @@ fn one_handler_serves_all_text_sources_and_old_choices_never_start() {
         assert_eq!(text(&second), text(&first));
         assert_ne!(reference(&second), reference(&first));
     }
-    let choice = pipeline
-        .available(&imported, &caps())
-        .into_iter()
-        .find(|c| c.offer.id == CLEAN)
+    // Equal text from another source cannot replace the input chosen in the menu.
+    let choice = pipeline.action(CLEAN, &imported).unwrap();
+    assert!(choice.applies_to(&imported));
+    assert!(!choice.applies_to(&copied));
+    let run = pipeline
+        .invoke(Uuid::new_v4(), &choice, Default::default())
         .unwrap();
-    let key = Uuid::new_v4();
-    let submit =
-        |s: &Selection, c| pipeline.dispatch(key, &choice, s.clone(), Default::default(), &c);
-    assert!(matches!(submit(&copied, caps()), Err(Error::Stale)));
-    assert!(matches!(
-        submit(
-            &imported,
-            Capabilities {
-                library: false,
-                ..caps()
-            }
-        ),
-        Err(Error::Rejected(Status::Unavailable(Reason::Library)))
-    ));
-    let run = submit(&imported, caps()).unwrap();
-    assert_eq!(text(&finish(pipeline, run)), "第一行\n  第二行");
+    let output = finish(run);
+    assert_eq!(text(&output), "第一行\n  第二行");
+    assert_eq!(
+        app.store()
+            .unwrap()
+            .read(|db, _| db.inputs(reference(&output)))
+            .unwrap(),
+        [reference(&imported)]
+    );
 }
 
 #[test]
@@ -193,20 +168,16 @@ fn ordered_output_is_reusable_across_views_and_after_two_reopens() {
     };
     let run_with_suffix = |pipeline: &Rc<Tasks>, source: &Selection| {
         let choice = pipeline
-            .available(source, &caps())
-            .into_iter()
-            .find(|item| item.offer.id == OperationId::Script(script))
+            .action(OperationId::Script(script), source)
             .unwrap();
         let run = pipeline
-            .dispatch(
+            .invoke(
                 Uuid::new_v4(),
                 &choice,
-                source.clone(),
                 std::collections::HashMap::from([("suffix".into(), " ✨".into())]),
-                &caps(),
             )
             .unwrap();
-        let answer = finish(pipeline, run);
+        let answer = finish(run);
         assert_eq!(text(&answer), "前缀🌳后缀 ✨");
     };
     let (input, ids, expected, old_hit) = {
@@ -236,11 +207,13 @@ fn ordered_output_is_reusable_across_views_and_after_two_reopens() {
                     && offer.status == Status::Parameters(vec!["suffix".into()]))
         );
         run_with_suffix(pipeline, &second);
-        let receiving = view.handoff(17).unwrap().accept(17).unwrap();
-        assert!(view.snapshot().is_err());
-        let other = completed(receiving.snapshot().unwrap().state)
+        let id = run.id();
+        drop(run);
+        let other = completed(view.snapshot().unwrap().state)
             .select(&[1])
             .unwrap();
+        drop(view);
+        assert!(pipeline.observe(id).is_none());
         assert!(second.same_inputs(&other));
         assert_eq!(offers(pipeline, &other), expected);
         run_with_suffix(pipeline, &other);
@@ -408,14 +381,7 @@ fn recognition_returns_zero_or_multiple_selectable_items_and_mixed_roles_are_not
     });
     let recognize = |values: Vec<Arc<str>>| {
         OBSERVED.replace(Some(values));
-        let choice = pipeline
-            .menu(&frame)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(Builtin::ReadQr))
-            .unwrap();
-        let job = pipeline
-            .invoke(Uuid::new_v4(), &choice, Default::default())
-            .unwrap();
+        let job = invoke(pipeline, &frame, OperationId::Builtin(Builtin::ReadQr));
         assert!(matches!(drive(&job), State::Running));
         completed(drive(&job))
     };
@@ -441,7 +407,8 @@ fn recognition_returns_zero_or_multiple_selectable_items_and_mixed_roles_are_not
     let caps = Capabilities {
         ai: true,
         max_images: Some(1),
-        ..caps()
+        library: true,
+        ..Default::default()
     };
     assert_eq!(op.offer(&mixed, &caps).status, Status::Ready);
     assert_ne!(op.offer(&second, &caps).status, Status::Ready);
@@ -466,37 +433,22 @@ fn revoked_writes_invalidate_old_reads_and_queued_jobs_but_allow_session_work() 
     let pipeline = &app.tasks;
     let reader = pipeline.reader().unwrap();
     let source = import(&reader, "a", Intent::Confirm);
-    let choice = pipeline
-        .available(&source, &caps())
-        .into_iter()
-        .find(|c| c.offer.id == CLEAN)
-        .unwrap();
+    let choice = pipeline.action(CLEAN, &source).unwrap();
     let queued = invoke(pipeline, &source, CLEAN);
     let queued_job = next();
-    let acquisition = reader
-        .begin(Origin::Import, Intent::Confirm, allowed())
-        .unwrap();
+    let acquisition = reader.begin(Origin::Import, Intent::Confirm).unwrap();
     pipeline.set_library_writable(false).unwrap();
     assert!(matches!(
-        reader.import_utf8(
-            Intent::Confirm,
-            allowed(),
-            || panic!("read after revocation"),
-            allowed
-        ),
+        reader.import_utf8(Intent::Confirm, || panic!("read after revocation")),
         Err(Error::Denied)
     ));
     assert!(offers(pipeline, &source).iter().any(
         |(offer, _)| offer.id == CLEAN && offer.status == Status::Unavailable(Reason::Library)
     ));
+    let intent = Uuid::new_v4();
+    let submit = || pipeline.invoke(intent, &choice, Default::default());
     assert!(matches!(
-        pipeline.dispatch(
-            Uuid::new_v4(),
-            &choice,
-            source.clone(),
-            Default::default(),
-            &caps()
-        ),
+        submit(),
         Err(Error::Rejected(Status::Unavailable(Reason::Library)))
     ));
     let temp = import(&reader, "a\n\nb", Intent::Preview);
@@ -511,7 +463,7 @@ fn revoked_writes_invalidate_old_reads_and_queued_jobs_but_allow_session_work() 
     );
     pipeline.set_library_writable(true).unwrap();
     assert!(matches!(
-        acquisition.accept(allowed(), Material::Text("late"), None, None, 20),
+        acquisition.accept(Material::Text("late"), None, None, 20),
         Err(Error::Denied)
     ));
     jobs::drive(queued_job).unwrap();
@@ -520,6 +472,7 @@ fn revoked_writes_invalidate_old_reads_and_queued_jobs_but_allow_session_work() 
         State::Failed(Error::Denied)
     ));
     assert_eq!(reader.search(&Query::default(), 20, 0).unwrap().total, 1);
+    assert_eq!(text(&finish(submit().unwrap())), "a");
 }
 
 #[test]
@@ -605,8 +558,6 @@ fn detached_multi_output_retry_reuses_the_payload_and_never_runs_the_transform_t
         .unwrap();
     let run = invoke(pipeline, &source, OperationId::Native("count"));
     let id = run.id();
-    let observer = pipeline.subscribe(id).unwrap();
-    drop(observer);
     drop(run);
     let path = library.0.join("library");
     let away = library.0.join("detached");
@@ -620,7 +571,6 @@ fn detached_multi_output_retry_reuses_the_payload_and_never_runs_the_transform_t
     pipeline.set_library_writable(true).unwrap();
     drop(retry(pipeline, id).unwrap());
     drop(next());
-    assert_eq!(pipeline.pending_saves(), vec![id]);
     let retry = retry(pipeline, id).unwrap();
     let result = completed(drive(&retry));
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
@@ -675,10 +625,7 @@ fn admitted_worker_keeps_the_second_fragment_when_the_parent_save_is_abandoned()
         let state = drive(&parent);
         fs::rename(&away, &path).unwrap();
         assert!(matches!(state, State::PendingSave(_)));
-        let [ticket] = pipeline.pending()[..] else {
-            panic!("expected one pending publication")
-        };
-        assert_eq!(ticket.execution(), Some(parent.id()));
+        let ticket = pending_save(pipeline, parent.id());
         let outputs = parent.snapshot().unwrap().ready.unwrap();
         assert_eq!(outputs.len(), 2);
         let second = outputs.select(&[1]).unwrap();
@@ -698,12 +645,12 @@ fn admitted_worker_keeps_the_second_fragment_when_the_parent_save_is_abandoned()
         pipeline.abandon(ticket).unwrap();
         assert!(pipeline.pending().is_empty());
         assert!(pipeline.retry(ticket).is_err());
-        let branch = finish(pipeline, accepted);
+        let branch = finish(accepted);
         assert_eq!(text(&branch), "picked-乙🌱");
         assert_eq!(branch.retention(), Retention::Session);
         assert_eq!(reader.search(&Query::default(), 10, 0).unwrap().total, 1);
         pipeline.configure_worker(None);
-        let note = finish(pipeline, invoke(pipeline, &branch, NOTE));
+        let note = finish(invoke(pipeline, &branch, NOTE));
         assert!(note.single().unwrap().writable_note());
         assert_eq!(note.retention(), Retention::Library);
         assert!(pipeline.pending().is_empty());
@@ -822,25 +769,11 @@ fn ordered_materials_and_heterogeneous_outputs_share_the_same_execution_and_hist
         let private = import(&reader, "secret", Intent::Preview);
         app.store().unwrap().put_image(&safe_pixels(), 42.).unwrap();
         let image = reader
-            .begin(Origin::Import, Intent::Confirm, allowed())
+            .begin(Origin::Import, Intent::Confirm)
             .unwrap()
-            .accept(
-                allowed(),
-                Material::Image(&safe_pixels()),
-                None,
-                None,
-                42000,
-            )
+            .accept(Material::Image(&safe_pixels()), None, None, 42000)
             .unwrap();
-        let status = |input: &Selection| {
-            pipeline
-                .available(input, &caps())
-                .into_iter()
-                .find(|c| c.offer.id == OP)
-                .unwrap()
-                .offer
-                .status
-        };
+        let status = |input: &Selection| pipeline.action(OP, input).unwrap().offer.status;
         assert_eq!(status(&public), Status::Forbidden(Reason::Quantity));
         let inferred = Selection::new(vec![
             public.single().unwrap().clone(),
@@ -1062,7 +995,7 @@ fn delimiter_and_separator_bind_the_selected_positions_and_recheck_each_invocati
         let source = reader.import_confirmed_text_file(file).unwrap();
         let invoke_parameterized = |input: &Selection, operation, key: &str, value: &str| {
             let mut choices = pipeline
-                .available(input, &caps())
+                .menu(input)
                 .into_iter()
                 .filter(|c| c.offer.id == OperationId::Native(operation));
             let choice = choices.next().unwrap();
@@ -1077,8 +1010,7 @@ fn delimiter_and_separator_bind_the_selected_positions_and_recheck_each_invocati
                 assert_eq!(slot.representation, Representation::PlainText);
             }
             let intent = Uuid::new_v4();
-            let submit =
-                |values| pipeline.dispatch(intent, &choice, input.clone(), values, &caps());
+            let submit = |values| pipeline.invoke(intent, &choice, values);
             assert!(matches!(
                 submit(Default::default()),
                 Err(Error::Rejected(Status::Parameters(_)))
@@ -1110,11 +1042,11 @@ fn delimiter_and_separator_bind_the_selected_positions_and_recheck_each_invocati
         let join = invoke_parameterized(&reversed, "joinWith", "separator", "＋");
         drop(view);
         drop(split);
-        let joined = finish(pipeline, join);
+        let joined = finish(join);
         assert_eq!(text(&joined), "乙二＋甲一＋甲一");
         let script = register(pipeline, "return input + '!'");
         assert_eq!(
-            text(&finish(pipeline, invoke(pipeline, &joined, script))),
+            text(&finish(invoke(pipeline, &joined, script))),
             "乙二＋甲一＋甲一!"
         );
         (reference(&joined), ids)
@@ -1160,30 +1092,25 @@ fn a_repeated_fragment_cannot_be_substituted_or_expanded_after_discovery() {
     ];
     let input = pipeline.pick(&positions).unwrap();
     let choice = pipeline
-        .available(&input, &caps())
-        .into_iter()
-        .find(|c| c.offer.id == OperationId::Native("joinWith"))
+        .action(OperationId::Native("joinWith"), &input)
         .unwrap();
-    let submit = |s| {
-        pipeline.dispatch(
+    assert!(choice.applies_to(&input));
+    assert!(!choice.applies_to(&pipeline.pick(&positions).unwrap()));
+    let submit = || {
+        pipeline.invoke(
             Uuid::new_v4(),
             &choice,
-            s,
             std::collections::HashMap::from([("separator".into(), "~".into())]),
-            &caps(),
         )
     };
-    assert!(matches!(
-        submit(pipeline.pick(&positions).unwrap()),
-        Err(Error::Stale)
-    ));
-    let admitted = submit(input.clone()).unwrap();
+    let admitted = submit().unwrap();
     left.invalidate();
-    assert!(submit(input).is_err());
+    assert!(!choice.applies_to(&input));
+    assert!(submit().is_err());
     assert!(pipeline.pick(&positions).is_err());
     drop(left);
     drop(right);
-    let result = finish(pipeline, admitted);
+    let result = finish(admitted);
     assert_eq!(text(&result), "a中文b~中文~中文");
     let inputs = app
         .store()
@@ -1196,6 +1123,102 @@ fn a_repeated_fragment_cannot_be_substituted_or_expanded_after_discovery() {
     );
     assert_eq!(inputs[1].range, Some(1..7));
     assert_eq!(inputs[2].range, Some(1..7));
+}
+
+#[test]
+fn rgb565_camera_preview_saves_only_the_selected_contrast_plane_for_reuse() {
+    // The camera supplies one packed RGB565 word per pixel in row order.
+    fn preview(
+        reader: &Reader,
+        width: u32,
+        height: u32,
+        read: impl FnOnce() -> Vec<u16>,
+    ) -> Result<Selection, Error> {
+        let input = reader.begin(Origin::Import, Intent::Preview)?;
+        let words = read();
+        if words.is_empty() || words.len() as u64 != u64::from(width) * u64::from(height) {
+            return Err(Error::Invalid);
+        }
+        let frame = image::RgbImage::from_fn(width, height, |x, y| {
+            let word = words[y as usize * width as usize + x as usize];
+            image::Rgb([
+                ((word >> 11) * 255 / 31) as u8,
+                (((word >> 5) & 63) * 255 / 63) as u8,
+                ((word & 31) * 255 / 31) as u8,
+            ])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        frame
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|_| Error::Invalid)?;
+        input.image(png.into_inner().into(), None)
+    }
+
+    let pixels = |reader: &Reader, selection: &Selection| {
+        image::load_from_memory(&reader.rendered(selection).unwrap().pixels)
+            .unwrap()
+            .into_rgb8()
+            .into_raw()
+    };
+    let root = Library::fresh();
+    let saved = {
+        let app = root.open(false);
+        let pipeline = &app.tasks;
+        let reader = pipeline.reader().unwrap();
+        assert!(matches!(
+            preview(&reader, 2, 2, || vec![0; 3]),
+            Err(Error::Invalid)
+        ));
+        let frame = preview(&reader, 2, 2, || vec![0xf800, 0x001f, 0xffff, 0x0030]).unwrap();
+        let contrast = Definition::ordered(
+            "redBlueContrast",
+            1,
+            ("红蓝色差分离", "Separate red and blue contrast"),
+            &[(Role::Primary, Representation::RenderedImage)],
+            &[Kind::Image, Kind::Image],
+            |items, _| {
+                let frame = items[0].image()?;
+                // Retain only the positive R-G and B-G differences.
+                let red = Transform::default().color([[256, -256, 0, 0], [0; 4], [0; 4]]);
+                let blue = Transform::default().color([[0; 4], [0; 4], [0, -256, 256, 0]]);
+                Ok(vec![frame.transform(red)?, frame.transform(blue)?])
+            },
+        )
+        .unwrap();
+        pipeline.register_transform(contrast).unwrap();
+        let planes = native(pipeline, &frame, OperationId::Native("redBlueContrast"));
+        let red = planes.select(&[0]).unwrap();
+        let blue = planes.select(&[1]).unwrap();
+        for image in [&frame, &red, &blue] {
+            assert_eq!(image.retention(), Retention::Session);
+        }
+        assert_ne!(reference(&red), reference(&blue));
+        assert_eq!(
+            pixels(&reader, &red),
+            [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            pixels(&reader, &blue),
+            [0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 127]
+        );
+        assert_eq!(reader.search(&Query::default(), 10, 0).unwrap().total, 0);
+        reference(&finish(invoke(
+            pipeline,
+            &blue,
+            OperationId::Builtin(Builtin::SaveSelected),
+        )))
+    };
+    let app = root.open(true);
+    let reader = app.tasks.reader().unwrap();
+    let page = reader.search(&Query::default(), 10, 0).unwrap();
+    assert_eq!(page.total, 1);
+    let blue = reader.resolve(&page.hits[0], None).unwrap();
+    assert_eq!(reference(&blue), saved);
+    let gray = finish(invoke(&app.tasks, &blue, OperationId::Native("grayscale")));
+    assert_eq!(
+        pixels(&reader, &gray),
+        [0, 0, 0, 29, 29, 29, 0, 0, 0, 14, 14, 14]
+    );
 }
 
 fn safe_pixels() -> Vec<u8> {

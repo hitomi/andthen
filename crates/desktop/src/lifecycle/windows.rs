@@ -76,7 +76,7 @@ impl<S: Copy> Trigger<S> {
         };
         app.activate(host, &id, binding, crate::english())
             .err()
-            .and_then(crate::feedback::failure)
+            .map(|error| error.message(crate::english()))
     }
 
     pub fn display(&self, now: Instant) -> Result<S, &'static str> {

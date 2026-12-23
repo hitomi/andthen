@@ -1,7 +1,10 @@
 //! The foreground owns all capabilities and document decisions. ImageIO
 //! converts immutable buffers, never opens files or chooses where they go.
 use super::{image_io, png};
-use crate::{library::label, shell};
+use crate::{
+    library::{label, routes::export_current},
+    shell,
+};
 use andthen_application::images::vision;
 use andthen_application::{
     library::{Decision, Question},
@@ -152,10 +155,6 @@ impl Drop for Access {
 }
 pub(super) struct Mac;
 impl crate::library::routes::Presentation for Mac {
-    const RICH_TEXT: bool = true;
-    fn enqueue(work: super::Work) {
-        super::super::schedule(work)
-    }
     fn encode(image: &[u8]) -> Option<Vec<u8>> {
         png(image)
     }
@@ -224,11 +223,14 @@ impl crate::library::routes::Presentation for Mac {
     }
     type Selection = Retained<NSURL>;
     type Grant = Access;
-    async fn choose(paths: Option<Vec<String>>, cx: &mut AsyncApp) -> Vec<Self::Selection> {
+    async fn choose(
+        paths: Option<Vec<std::path::PathBuf>>,
+        cx: &mut AsyncApp,
+    ) -> Vec<Self::Selection> {
         match paths {
             Some(paths) => paths
-                .iter()
-                .map(|path| NSURL::fileURLWithPath(&NSString::from_str(path)))
+                .into_iter()
+                .filter_map(NSURL::from_file_path)
                 .collect(),
             None => picker(cx).await.unwrap_or_default(),
         }
@@ -300,9 +302,15 @@ pub(crate) fn choose_capture() -> andthen_application::capture::delivery::PngCho
 }
 
 async fn save(data: Output, window: WindowId, cx: &mut AsyncApp) {
+    let Some(input) = data.selected_image else {
+        return;
+    };
     let Some((mtm, parent)) = parent(cx) else {
         return;
     };
+    if !export_current(window, &input) {
+        return;
+    }
     let panel = png_panel(mtm, data.title.as_deref());
     let (tx, rx) = async_channel::bounded(1);
     let done = RcBlock::new(move |response| {
@@ -317,15 +325,19 @@ async fn save(data: Output, window: WindowId, cx: &mut AsyncApp) {
         return;
     };
     let _scope = Access::new(&url);
+    if !export_current(window, &input) {
+        return;
+    }
     let saved = cx
         .background_executor()
         .spawn(async move {
             autoreleasepool(|_| {
-                NSData::with_bytes(&data.composite).writeToURL_atomically(&url, true)
+                let png = NSData::with_bytes(&data.composite);
+                input.valid().then(|| png.writeToURL_atomically(&url, true))
             })
         })
         .await;
-    if !saved && shell::library_window() == Some(window) {
+    if saved == Some(false) && shell::library_window() == Some(window) {
         notice(
             label("无法保存图片。", "Could not save image.").into(),
             false,

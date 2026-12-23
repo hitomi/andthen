@@ -44,19 +44,10 @@ impl Card {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Intent {
-    Copy,
-    Edit,
-    Export,
-    Scan,
-}
-
-pub struct Work(Job, Option<crate::content::Reader>);
+pub struct Work(Job, crate::content::Reader);
 pub struct Ready {
     job: Job,
     output: Output,
-    copy_input: Option<crate::content::Selection>,
 }
 #[derive(Default)]
 pub struct Output {
@@ -77,7 +68,6 @@ pub struct Output {
     pub history_event: Option<Uuid>,
     pub edit_existing: bool,
     pub selected_image: Option<crate::content::Selection>,
-    pub(crate) protected_key: Option<String>,
 }
 
 impl Output {
@@ -87,32 +77,13 @@ impl Output {
             ..Default::default()
         }
     }
-    fn protect(&mut self) -> Result<(), i32> {
-        if self.markup.is_some() {
-            self.protected_key = Some(andthen_storage::clipboard::index::match_key(
-                "",
-                Some(&self.composite),
-                None,
-            )?);
-        }
-        Ok(())
-    }
     /// Only publish the final pixels and a normalized seal. Editable marks,
     /// original pixels and labels never reach the pasteboard or its history.
-    pub fn captured(picture: crate::markup::portable::Picture) -> Option<Self> {
-        Self::flattened(
-            picture.png,
-            picture.markup.as_deref(),
-            picture.width,
-            picture.height,
-        )
-    }
     pub fn flattened(png: Vec<u8>, markup: Option<&[u8]>, width: u32, height: u32) -> Option<Self> {
         let mut output = Self::generated(png);
         if let Some(bytes) = markup {
             let sealed = crate::markup::flattened(bytes, width, height)?;
             output.markup = (!sealed.is_empty()).then_some(sealed);
-            output.protect().ok()?;
         }
         Some(output)
     }
@@ -138,19 +109,16 @@ impl Work {
             id,
             want,
         )?;
-        let allowed = job.card.picture
-            || (want == Want::Copy
-                && (job.card.files
-                    || job
-                        .event
-                        .as_ref()
-                        .is_some_and(|e| e.format.as_deref() != Some("纯文本"))));
-        let reader = if job.card.picture || (want == Want::Copy && job.card.files) {
-            Some(DesktopWorkspace::application()?.tasks.reader().ok()?)
-        } else {
-            None
-        };
-        allowed.then_some(Self(job, reader))
+        if want == Want::Copy && job.card.kind == "clipboard" {
+            return None;
+        }
+        if !job.card.picture && !(want == Want::Copy && job.card.files) {
+            return None;
+        }
+        Some(Self(
+            job,
+            DesktopWorkspace::application()?.tasks.reader().ok()?,
+        ))
     }
 
     /// Decode only in the editable branch, before rechecking the card on
@@ -187,20 +155,13 @@ impl Work {
         png: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<Ready, String> {
         let job = self.0;
-        let mut output = job.output().map_err(|code| {
+        let input = job.selection(&self.1).map_err(|code| issue(code, en))?;
+        let mut output = job.output(&input).map_err(|code| {
             if code == STALE {
                 return issue(code, en);
             }
             if job.card.offline || code == MISSING {
                 return job.card.offline_issue(en);
-            }
-            if code == -1902 {
-                return if en {
-                    "Original format unavailable."
-                } else {
-                    "原格式不可用，请尝试复制纯文本。"
-                }
-                .into();
             }
             if en {
                 "Could not read this item."
@@ -209,29 +170,7 @@ impl Work {
             }
             .into()
         })?;
-        let mut copy_input = None;
-        if let Some(reader) = self.1 {
-            let reference = crate::content::ContentRef::new(
-                Uuid::from_bytes(job.card.key),
-                job.card.version as u64,
-            )
-            .map_err(|_| issue(STALE, en))?;
-            let event = job.event.as_ref().map(|e| e.id);
-            let selection = if job.card.kind == "clipboard" {
-                reader.history(reference, event)
-            } else {
-                reader.select(reference, event, None)
-            }
-            .map_err(|_| issue(STALE, en))?;
-            if job.want == Want::Copy {
-                if job.card.files {
-                    output.text = None;
-                }
-                copy_input = Some(selection);
-            } else {
-                output.selected_image = Some(selection);
-            }
-        }
+        output.selected_image = Some(input);
         let invalid = || {
             if en {
                 "Could not process this image."
@@ -239,7 +178,7 @@ impl Work {
                 "无法处理这张图片。"
             }
         };
-        if matches!(job.want, Want::Copy | Want::Qr)
+        if matches!(job.want, Want::Qr | Want::Copy)
             && let Some(marks) = output.markup.take()
             && !marks.is_empty()
         {
@@ -256,78 +195,41 @@ impl Work {
         {
             output.composite = png(&output.composite).ok_or_else(invalid)?;
         }
-        if job.want == Want::Copy {
-            output.protect().map_err(|_| invalid())?;
-        }
-        if job.card.picture {
+        if matches!(job.want, Want::Qr | Want::Export) {
             // Decoding or converting a large image can outlive its source.
             let item = job.load().map_err(|code| issue(code, en))?;
-            job.check(&item, false).map_err(|_| issue(STALE, en))?;
+            job.check(&item).map_err(|_| issue(STALE, en))?;
         }
-        Ok(Ready {
-            job,
-            output,
-            copy_input,
-        })
+        Ok(Ready { job, output })
     }
 }
 
 impl Ready {
-    /// A card owns the codec output, never the right to dispatch it. Reserve
-    /// the exact stored revision before calling the native clipboard writer.
+    /// Keep the prepared composite through the write. The shared clipboard
+    /// journal owns recovery and never needs to reload a card or its pixels.
     pub async fn copy(
-        self,
+        mut self,
         en: bool,
         write: impl FnOnce(&Output) -> crate::input::output::Write,
     ) -> Result<crate::input::output::Receipt, String> {
-        use crate::{operations::Builtin, workspace::jobs};
         let stale = || issue(STALE, en);
         let app = DesktopWorkspace::application().ok_or_else(stale)?;
-        let current = || {
-            DesktopWorkspace::application().is_some_and(|now| std::rc::Rc::ptr_eq(&app, &now))
-                && app
-                    .store()
-                    .is_some_and(|store| Arc::ptr_eq(&store, &self.job.store))
-                && self.job.is_current(&app.library, false)
-        };
-        if self.job.want != Want::Copy || !current() {
+        if self.job.want != Want::Copy {
             return Err(stale());
         }
-        let input = self.copy_input.as_ref().ok_or_else(stale)?;
+        let input = self.output.selected_image.take().ok_or_else(stale)?;
         let history = app.tasks.history_access();
-        let batch = app
+        let transfer = app
             .tasks
-            .reserve_clipboard(Uuid::new_v4(), Builtin::Copy, input.clone())
-            .map_err(|e| e.message(en))?;
-        let transfer = jobs::runtime()
-            .ok_or_else(stale)?
-            .spawn_blocking(move || batch.prepare(0))
+            .prepare_copy(input)
             .await
-            .map_err(|_| stale())?
             .map_err(|e| e.message(en))?;
-        if !current() {
-            transfer.abandon().settle_background();
-            return Err(stale());
-        }
         let (receipt, report) = transfer
             .dispatch(|_, material| {
-                let same = if self.job.card.kind == "clipboard" {
-                    material.member() == Some(0)
-                        && self.output.history_event.is_some()
-                        && material.event() == self.output.history_event
+                let receipt = if self.job.card.files {
+                    app.copy_file_card(history, material, &self.output, write)
                 } else {
-                    material.reference().id() == self.output.id
-                        && material.reference().version() == Some(self.output.version as u64)
-                        && material.event() == self.job.event.as_ref().map(|e| e.id)
-                };
-                let receipt = if same {
-                    if self.job.card.files {
-                        app.copy_file_card(history, material, &self.output, write)
-                    } else {
-                        app.copy_library(self.output, write)
-                    }
-                } else {
-                    crate::input::output::Receipt::Failed
+                    app.copy_library(self.output, write)
                 };
                 let outcome = receipt.outcome();
                 (receipt, outcome)
@@ -343,7 +245,7 @@ impl Ready {
     pub fn composite(&self) -> &[u8] {
         &self.output.composite
     }
-    pub fn finish(self, en: bool) -> Result<(Intent, Output), String> {
+    pub fn finish(self, en: bool) -> Result<Output, String> {
         let current = DesktopWorkspace::application().is_some_and(|app| {
             app.store()
                 .is_some_and(|live| Arc::ptr_eq(&live, &self.job.store))
@@ -352,65 +254,58 @@ impl Ready {
         if !current {
             return Err(issue(STALE, en));
         }
-        let intent = match self.job.want {
-            Want::Edit => Intent::Edit,
-            Want::Qr => Intent::Scan,
-            Want::Copy => Intent::Copy,
-            Want::Export => Intent::Export,
-            _ => return Err(issue(STALE, en)),
-        };
-        Ok((intent, self.output))
+        Ok(self.output)
     }
 }
 
 impl Job {
-    pub(super) fn output(&self) -> Result<Output, i32> {
-        if !matches!(
-            self.want,
-            Want::Copy | Want::Plain | Want::Qr | Want::Edit | Want::Export
-        ) {
+    pub(super) fn output(&self, input: &crate::content::Selection) -> Result<Output, i32> {
+        if !matches!(self.want, Want::Copy | Want::Qr | Want::Edit | Want::Export) {
             return Err(STALE);
         }
-        let item = self.load()?;
-        let copying = matches!(self.want, Want::Copy | Want::Plain);
-        let payload = self.check(&item, self.want == Want::Copy && item.image.is_none())?;
+        let selected = input.single().ok_or(STALE)?;
         let mut out = Output {
             id: Uuid::from_bytes(self.card.key),
             version: self.card.version,
-            log_copy: copying && self.card.kind == "clipboard",
-            history_event: self.event.as_ref().map(|e| e.id),
-            rich: payload,
+            history_event: selected.event(),
+            log_copy: self.want == Want::Copy && self.card.kind == "clipboard",
             ..Default::default()
         };
-        if let Some(digest) = item.image.as_deref() {
-            let original = item.original.as_deref().unwrap_or(digest);
-            out.composite = self.bytes(digest)?;
-            if self.want == Want::Edit && original != digest {
-                out.base = Some(self.bytes(original)?);
-            }
-            self.check(&item, false)?;
-            if self.want == Want::Export {
-                out.title = (self.card.kind == "capture").then_some(item.title);
-            } else {
-                out.markup = self.image_markup(digest)?;
-                if self.want == Want::Edit {
-                    out.app = item.source;
-                    out.edit_existing = self.card.kind == "capture";
-                    if out.edit_existing {
-                        out.original = Some(original.to_owned());
-                        out.image = item.image;
-                    } else {
-                        out.id = Uuid::new_v4();
-                    }
-                } else if self.want == Want::Qr {
-                    out.image = item.image;
+        if self.want == Want::Copy
+            && let Some(files) = selected.files()
+        {
+            out.files = files
+                .iter()
+                .map(|f| f.path.to_str().map(str::to_owned).ok_or(INVALID))
+                .collect::<Result<_, _>>()?;
+            return Ok(out);
+        }
+        let digest = &selected.asset().ok_or(STALE)?.digest;
+        out.composite = self.bytes(digest)?;
+        if self.want != Want::Export {
+            out.markup = self.image_markup(digest)?;
+        }
+        match self.want {
+            Want::Qr => out.image = Some(digest.clone()),
+            Want::Edit => {
+                let item = self.load()?;
+                let original = item.original.as_ref().unwrap_or(digest);
+                if original != digest {
+                    out.base = Some(self.bytes(original)?);
+                }
+                // Editing binds the displayed revision and its local original.
+                self.check(&item)?;
+                out.app = item.source;
+                out.edit_existing = self.card.kind == "capture";
+                if out.edit_existing {
+                    out.original = Some(original.clone());
+                    out.image = Some(digest.clone());
+                } else {
+                    out.id = Uuid::new_v4();
                 }
             }
-        } else if copying {
-            out.text = Some(self.note.as_deref().map(str::to_owned).unwrap_or(item.text));
-            out.files = item.paths;
-        } else {
-            return Err(STALE);
+            Want::Export if self.card.kind == "capture" => out.title = Some(self.load()?.title),
+            _ => {}
         }
         Ok(out)
     }

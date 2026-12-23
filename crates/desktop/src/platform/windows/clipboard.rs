@@ -287,8 +287,11 @@ mod history {
         fn readable(&self) -> bool {
             Identity::current().as_ref() == Some(&self.identity) && !password_field()
         }
-        fn hint(&self, count: i64) -> Option<async_channel::Sender<Vec<u8>>> {
-            crate::quick::active::hint(count, self.kind, Default::default())
+        fn hint(
+            &self,
+            hint: andthen_application::input::monitor::Hint,
+        ) -> Option<async_channel::Sender<Vec<u8>>> {
+            crate::quick::active::hint(hint, self.kind, Default::default())
         }
         fn capture(&mut self) -> Option<NativeSnapshot> {
             self.sample.take()
@@ -542,11 +545,7 @@ pub(super) fn snapshot(
         bytes.truncate(len);
         return Ok(NativeRead {
             positions,
-            material: Snapshot::Image {
-                data: std::mem::take(bytes).into(),
-                masks: None,
-                preview: super::bubbles::thumbnail,
-            },
+            material: Snapshot::image(std::mem::take(bytes).into(), super::bubbles::thumbnail),
         });
     }
     if own && !matches!(raw, Payload::Text(_)) {
@@ -554,11 +553,7 @@ pub(super) fn snapshot(
     }
     let material = match raw.decode()? {
         ClipboardContent::Text(text) => Snapshot::plain(text),
-        ClipboardContent::Png(data) => Snapshot::Image {
-            data: data.into(),
-            masks: None,
-            preview: super::bubbles::thumbnail,
-        },
+        ClipboardContent::Png(data) => Snapshot::image(data.into(), super::bubbles::thumbnail),
     };
     Ok(NativeRead {
         material,

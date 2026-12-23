@@ -1,17 +1,26 @@
-//! The scene, rather than any individual display window, owns the gesture.
-//! Canvas hit testing can re-enter the controller, so replies must match the
-//! original gesture. Window hits and owner metadata never leave the scene.
-use super::{Phase, Scene};
+//! The scene owns a gesture across all displays. The host measures glyphs
+//! before entering the scene, so a press and its canvas hit are synchronous.
+use super::{
+    Scene, aim,
+    route::{Event, Native, Update},
+};
+use crate::markup::{
+    self, Canvas, Metrics,
+    gestures::{self, Effect},
+};
 use andthen_core::{
     Point, Rect,
-    graphics::selection::{
-        CaptureDrag, DRAW, MOVE, Release, andthen_capture_begin, andthen_capture_drag,
-        andthen_capture_release,
+    graphics::{
+        keyboard::Command,
+        markup::SELECT,
+        selection::{
+            CaptureDrag, DRAW, MOVE, Release, andthen_capture_begin, andthen_capture_drag,
+            andthen_capture_release,
+        },
     },
 };
 
 pub const DOWN: u8 = 0;
-pub const HIT: u8 = 1;
 pub const MOVE_TO: u8 = 2;
 pub const UP: u8 = 3;
 
@@ -19,11 +28,6 @@ pub const UP: u8 = 3;
 pub(super) enum Gesture {
     #[default]
     Idle,
-    Hit {
-        plan: CaptureDrag,
-        editor: bool,
-        clicks: usize,
-    },
     Crop {
         plan: CaptureDrag,
         snap: Rect,
@@ -34,8 +38,9 @@ pub(super) enum Gesture {
 
 impl Gesture {
     pub(super) fn dragging(&self) -> bool {
-        matches!(self, Self::Mark | Self::Crop { .. })
+        !matches!(self, Self::Idle)
     }
+
     fn crop(plan: CaptureDrag, snap: Rect) -> Self {
         Self::Crop {
             plan,
@@ -45,120 +50,129 @@ impl Gesture {
     }
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct Input {
-    pub point: Point,
-    pub clicks: usize,
-    pub serial: u64,
-    pub phase: u8,
-    pub editor: bool,
-    pub drawing: bool,
-    pub option: bool,
-    pub editing_text: bool,
-    pub consumed: bool,
-    pub dragging_mark: bool,
-}
-#[repr(u8)]
 #[derive(Default, Debug, PartialEq, Eq)]
 pub enum Action {
     #[default]
     Ignore,
     Sample,
     FinishText,
-    AskCanvas,
-    Highlight,
     Confirm,
-    Draw,
-    EndDraw,
-    Update,
-    Reset,
     Region,
     Snap,
     Live,
 }
-#[repr(C)]
-#[derive(Default)]
-pub struct Output {
-    pub frame: Rect,
-    pub serial: u64,
-    pub action: Action,
-    pub stop_reading: bool,
-    pub freeze: bool,
-    pub hide_bar: bool,
-}
 
 impl Scene {
-    pub fn pointer(&mut self, r: Input) -> Output {
-        use Action::*;
-        use Gesture::*;
-        let mut out = Output::default();
-        if self.suspended || self.phase != Phase::Ready {
-            return out;
+    fn paint(
+        &self,
+        input: Event,
+        action: markup::Action,
+        canvas: &mut Canvas,
+        metrics: &[Metrics],
+        out: &mut Native,
+    ) -> Effect {
+        let selection = self.selection();
+        let size = input.pixels;
+        if selection.width <= 0. || selection.height <= 0. || size.x <= 0. || size.y <= 0. {
+            return Effect::Ignored;
         }
-        let same = r.serial == self.serial;
-        out.action = match (r.phase, self.pointer) {
-            (DOWN, Idle) if self.picking() => Sample,
-            (DOWN, Idle) if r.editing_text => FinishText,
+        let (frame, scale) = if self.historical() {
+            (selection, size.x / selection.width)
+        } else {
+            andthen_core::graphics::desktop::canvas_at(self.rasters(), selection, size, input.point)
+        };
+        out.frame = frame;
+        let point = Point::new(
+            (input.point.x - frame.x) * size.x / frame.width,
+            (input.point.y - frame.y) * size.y / frame.height,
+        );
+        let effect = canvas.pointer_event(
+            action,
+            gestures::Input {
+                point,
+                scale,
+                clicks: input.clicks,
+                shift: input.shift,
+                ..Default::default()
+            },
+            metrics,
+        );
+        out.art = effect as u8;
+        effect
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        input: Event,
+        art: Option<(&mut Canvas, &[Metrics])>,
+        editor: bool,
+        out: &mut Update,
+    ) {
+        use Gesture::*;
+        out.native.consume = true;
+        if !self.ready() {
+            return;
+        }
+        match (input.phase, self.pointer) {
+            (DOWN, Idle) if self.picking() => out.native.action = Action::Sample,
+            (DOWN, Idle) if input.editing_text => out.native.action = Action::FinishText,
             (DOWN, Idle) => {
-                self.serial = self.serial.wrapping_add(1).max(1);
-                out.serial = self.serial;
-                out.stop_reading = true;
+                out.native.stop = true;
+                let drawing = art.as_ref().is_some_and(|(c, _)| c.cursor_tool() != SELECT);
                 let plan = andthen_capture_begin(
                     self.selection,
-                    r.point,
-                    r.editor,
-                    r.drawing || r.clicks >= 2,
+                    input.point,
+                    self.historical(),
+                    drawing || input.clicks >= 2,
                     self.aim.live,
                 );
                 match plan.mode {
-                    0 => Ignore,
+                    0 => {}
                     MOVE => {
-                        self.pointer = Hit {
-                            plan,
-                            editor: r.editor,
-                            clicks: r.clicks,
+                        let effect = if let Some((canvas, metrics)) = art {
+                            self.paint(
+                                input,
+                                markup::Action::Press,
+                                canvas,
+                                metrics,
+                                &mut out.native,
+                            )
+                        } else {
+                            Effect::Pass
                         };
-                        AskCanvas
+                        match effect {
+                            Effect::Preview => self.pointer = Mark,
+                            Effect::Pass | Effect::Ignored if input.clicks == 2 => {
+                                if editor {
+                                    out.native.command = Command::Confirm as u8;
+                                } else {
+                                    out.native.action = Action::Confirm;
+                                }
+                            }
+                            Effect::Pass | Effect::Ignored if !self.historical() => {
+                                self.pointer = Gesture::crop(plan, Rect::default());
+                            }
+                            _ => {}
+                        }
                     }
                     DRAW => {
-                        let snap = self.point_at(r.point, r.option);
-                        self.pointer = Gesture::crop(plan, snap);
-                        Highlight
+                        self.pointer =
+                            Gesture::crop(plan, self.point_at(input.point, input.option));
+                        out.projection = Some(false);
                     }
-                    _ => {
-                        self.pointer = Gesture::crop(plan, Rect::default());
-                        Ignore
-                    }
+                    _ => self.pointer = Gesture::crop(plan, Rect::default()),
                 }
             }
-            (
-                HIT,
-                Hit {
-                    plan,
-                    editor,
-                    clicks,
-                },
-            ) if same => {
-                self.pointer = Idle;
-                if r.consumed {
-                    if r.dragging_mark {
-                        self.pointer = Mark;
-                    }
-                    Ignore
-                } else if clicks == 2 {
-                    Confirm
+            (MOVE_TO | UP, Mark) => {
+                let action = if input.phase == UP {
+                    self.pointer = Idle;
+                    markup::Action::End
                 } else {
-                    if !editor {
-                        self.pointer = Gesture::crop(plan, Rect::default());
-                    }
-                    Ignore
+                    markup::Action::Move
+                };
+                if let Some((canvas, _)) = art {
+                    self.paint(input, action, canvas, &[], &mut out.native);
                 }
-            }
-            (MOVE_TO, Mark) => Draw,
-            (UP, Mark) => {
-                self.pointer = Idle;
-                EndDraw
             }
             (
                 MOVE_TO | UP,
@@ -169,22 +183,30 @@ impl Scene {
                 },
             ) => {
                 // The last movement may have been coalesced into mouse-up.
-                let change = andthen_capture_drag(plan, r.point);
-                out.freeze = plan.live && !change.drag.live;
-                if out.freeze {
+                let change = andthen_capture_drag(plan, input.point);
+                if plan.live && !change.drag.live {
+                    out.native.sync = true;
                     self.aim.freeze();
                 }
-                out.frame = change.box_rect;
-                if r.phase == UP {
+                out.native.frame = change.box_rect;
+                if input.phase == UP {
                     self.pointer = Idle;
-                    match andthen_capture_release(change.drag, change.box_rect, snap) {
-                        Release::Live => Live,
-                        Release::Snap => {
-                            out.frame = snap;
-                            if self.display_mode() { Region } else { Snap }
-                        }
-                        Release::Region => Region,
-                        Release::Ignore => Reset,
+                    out.native.action =
+                        match andthen_capture_release(change.drag, change.box_rect, snap) {
+                            Release::Live => Action::Live,
+                            Release::Snap => {
+                                out.native.frame = snap;
+                                if self.display_mode() {
+                                    Action::Region
+                                } else {
+                                    Action::Snap
+                                }
+                            }
+                            Release::Region => Action::Region,
+                            Release::Ignore => Action::Ignore,
+                        };
+                    if out.native.action != Action::Ignore {
+                        return;
                     }
                 } else {
                     let next = change.preview.then_some(change.box_rect);
@@ -194,37 +216,46 @@ impl Scene {
                         preview: next,
                     };
                     if next == preview {
-                        Ignore
-                    } else {
-                        out.hide_bar = preview.is_none();
-                        Update
+                        return;
                     }
+                    out.hide_bar = preview.is_none();
+                }
+                // Clip the preview without replacing the committed canvas.
+                if self.selection.width <= 0. {
+                    self.aim(input.navigation(aim::CLEAR));
+                }
+                out.projection = Some(false);
+                if input.phase == UP {
+                    out.native.repaint = self.selection.width > 0.;
+                    out.native.refresh = true;
+                    self.track(input, aim::FLAGS, out);
                 }
             }
-            _ => Ignore,
-        };
-        out
+            _ => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Action::*;
+    use crate::capture::scene::{Lease, Session};
+
     #[test]
     fn live_click_becomes_a_region_without_retargeting_window() {
-        let mut scene = super::super::aim::live_scene();
-        let mut r = Input {
+        let mut scene = aim::live_scene();
+        scene.active = Some(Session::desktop());
+        let mut r = Event {
             point: Point::new(-120., 20.),
             ..Default::default()
         };
-        let start = scene.pointer(r);
-        assert_eq!(start.action, Highlight);
+        let start = scene.route(r, None, false);
+        assert_eq!(start.projection, Some(false));
         assert!(scene.pointer.dragging());
         r.phase = MOVE_TO;
         r.point = Point::new(-117., 22.);
-        let drag = scene.pointer(r);
-        assert!(drag.freeze && !scene.aim.live);
+        let drag = scene.route(r, None, false);
+        assert!(drag.native.sync && !scene.live());
         assert!(matches!(
             scene.pointer,
             Gesture::Crop {
@@ -232,47 +263,55 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(drag.action, Update);
+        assert!(drag.hide_bar && drag.projection == Some(false));
         r.phase = UP;
         r.point = Point::new(-116.5, 25.);
-        let end = scene.pointer(r);
-        assert_eq!(end.action, Region);
+        let end = scene.route(r, None, false).native;
+        assert_eq!(end.action, Action::Region);
         assert_eq!(end.frame, Rect::new(-120., 20., 3.5, 5.));
-        assert_eq!(scene.pointer(r).action, Ignore);
+        assert_eq!(scene.route(r, None, false).native.action, Action::Ignore);
     }
+
     #[test]
     fn only_current_canvas_can_claim_the_drag_or_confirm() {
+        let lease = Lease::default();
+        assert!(lease.activate_editor());
+        let mut scene = lease.change();
         let rect = Rect::new(0., 0., 100., 100.);
-        let mut scene = Scene {
-            selection: rect,
-            ..Default::default()
-        };
-        let down = Input {
+        scene.select_region(rect, rect.origin(), false);
+        let down = Event {
             point: Point::new(50., 50.),
-            editor: true,
-            clicks: 2,
+            pixels: Point::new(100., 100.),
+            clicks: 1,
             ..Default::default()
         };
-        let start = scene.pointer(down);
-        assert_eq!(start.action, AskCanvas);
-        scene.control(super::super::Request {
-            event: super::super::event::ABORT_DRAG,
-            ..Default::default()
-        });
-        let next = scene.pointer(down);
-        let mut hit = Input {
-            phase: HIT,
-            serial: start.serial,
-            ..down
-        };
-        assert_eq!(scene.pointer(hit).action, Ignore);
-        hit.serial = next.serial;
-        assert_eq!(scene.pointer(hit).action, Confirm);
-        hit.serial = scene.pointer(down).serial;
-        hit.consumed = true;
-        hit.dragging_mark = true;
-        assert_eq!(scene.pointer(hit).action, Ignore);
-        super::super::accept(&mut scene, rect);
-        assert_eq!(scene.pointer(Input { phase: UP, ..down }).action, EndDraw);
+        let up = Event { phase: UP, ..down };
+        let mut old = Canvas::test_canvas(andthen_core::graphics::markup::PEN);
+        assert_eq!(
+            scene.route(down, Some((&mut old, &[])), true).native.art,
+            Effect::Preview as u8
+        );
+        assert!(scene.gesture_active());
+        scene.abort_drag();
+        let mut canvas = Canvas::test_canvas(SELECT);
+        let stale = scene.route(up, Some((&mut canvas, &[])), true).native;
+        assert_eq!(stale.art, Effect::Ignored as u8);
+        assert_ne!(stale.command, Command::Confirm as u8);
+        assert!(!canvas.toolbar().undo && !old.toolbar().undo);
+        assert_eq!(
+            scene
+                .route(Event { clicks: 2, ..down }, Some((&mut canvas, &[])), true)
+                .native
+                .command,
+            Command::Confirm as u8
+        );
+        let mut pen = Canvas::test_canvas(andthen_core::graphics::markup::PEN);
+        let start = scene.route(down, Some((&mut pen, &[])), true).native;
+        assert_eq!(start.art, Effect::Preview as u8);
+        assert_ne!(start.command, Command::Confirm as u8);
+        super::super::accept(&mut scene, Rect::new(0., 0., 120., 120.));
+        assert!(scene.gesture_active());
+        scene.route(up, Some((&mut pen, &[])), true);
+        assert!(!scene.gesture_active());
     }
 }

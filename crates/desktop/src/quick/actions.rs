@@ -67,7 +67,7 @@ impl Preview {
     }
 }
 impl Bound {
-    fn process(self: &Rc<Self>, shortcut: Option<String>, cx: &mut App) {
+    fn process(self: &Rc<Self>, cx: &mut App) {
         if !self.command.current() || self.consumed.replace(true) {
             return;
         }
@@ -85,39 +85,39 @@ impl Bound {
             active::close_menu();
             let _ = owner.update(cx, |_, w, cx| {
                 quick.update(cx, |preview, cx| {
-                    preview.process(&current, shortcut, w, cx);
+                    preview.process(&current, w, cx);
                 })
             });
             current.consumed.set(false);
         });
     }
-    fn finish_pin(source: Weak<Self>, id: String, ok: bool, cx: &mut gpui::AsyncApp) {
-        let Some(current) = source.upgrade().filter(|s| s.command.current()) else {
+    fn resume(&self) {
+        self.command.resume();
+        self.consumed.set(false);
+    }
+
+    fn finish(
+        source: Weak<Self>,
+        id: String,
+        outcome: Result<(), String>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let Some(current) = source.upgrade() else {
             return;
         };
-        if ok {
-            send(current.owner, "finishPreview", &id, "");
+        if !current.command.current() {
+            current.resume();
+        } else if let Err(message) = outcome {
+            current.resume();
+            cx.update(|cx| crate::feedback::show(message, cx));
         } else {
-            current.consumed.set(false);
-            cx.update(|cx| {
-                crate::feedback::show(
-                    tr(
-                        "贴出失败，请检查内容后重试。",
-                        "Could not pin this item. Check it and try again.",
-                    )
-                    .into(),
-                    cx,
-                )
-            });
+            send(current.owner, "finishPreview", &id, "");
         }
     }
+
     fn run(self: &Rc<Self>, item: &Item, w: &mut Window, cx: &mut App) -> bool {
         use andthen_application::input::output::Receipt;
         use gpui_component::{WindowExt, notification::Notification};
-        if item.op == "run" && !item.script {
-            self.process(Some(item.value.clone()), cx);
-            return true;
-        }
         if self.consumed.replace(true) {
             return true;
         }
@@ -128,40 +128,32 @@ impl Bound {
             });
         let close = match result {
             QuickEffect::Platform => {
-                self.consumed.set(false);
+                self.resume();
                 return false;
-            }
-            QuickEffect::Pinning(mounted) => {
-                let source = Rc::downgrade(self);
-                let id = item.id.clone();
-                cx.spawn(async move |cx| {
-                    let ok = mounted.recv().await == Ok(true);
-                    Self::finish_pin(source, id, ok, cx);
-                })
-                .detach();
-                return true;
             }
             QuickEffect::Opening(opening) => {
                 let source = Rc::downgrade(self);
                 let id = item.id.clone();
+                let pin = matches!(item.op.as_str(), "pin" | "pinPaths");
                 cx.defer(|_| {
                     active::close_menu();
                 });
                 cx.spawn(async move |cx| {
-                    let accepted = opening.await;
-                    let Some(current) = source.upgrade() else {
-                        return;
+                    let result = match opening.await {
+                        Ok(true) => Ok(()),
+                        Ok(false) if pin => Err(tr(
+                            "贴出失败，请重试。",
+                            "Could not pin this item. Try again.",
+                        )
+                        .into()),
+                        Ok(false) => Err(tr(
+                            "未能打开操作窗口，请重试。",
+                            "Could not open the action window. Try again.",
+                        )
+                        .into()),
+                        Err(error) => Err(crate::operations::error_message(error)),
                     };
-                    if !current.command.current() {
-                        current.consumed.set(false);
-                    } else if let Err(error) = accepted {
-                        current.consumed.set(false);
-                        cx.update(|cx| {
-                            crate::feedback::show(crate::operations::error_message(error), cx)
-                        });
-                    } else {
-                        send(current.owner, "finishPreview", &id, "");
-                    }
+                    Self::finish(source, id, result, cx);
                 })
                 .detach();
                 return true;
@@ -185,10 +177,17 @@ impl Bound {
                             return None;
                         }
                         let pin = source.upgrade()?.command.pin_video(file, selection)?;
-                        Some(pin.mounted().await.is_ok())
+                        pin.mounted().await.ok()
                     }
                     .await;
-                    Self::finish_pin(source, id, result == Some(true), cx);
+                    let outcome = result.ok_or_else(|| {
+                        tr(
+                            "贴出视频失败，请检查文件后重试。",
+                            "Could not pin the video. Check the file and try again.",
+                        )
+                        .into()
+                    });
+                    Self::finish(source, id, outcome, cx);
                 })
                 .detach();
                 return true;
@@ -240,7 +239,7 @@ impl Bound {
             QuickEffect::CopyPaths(read) => {
                 use andthen_application::{input::output::Write, workspace::DesktopWorkspace};
                 let Some((window, _)) = active::owner(self.owner) else {
-                    self.consumed.set(false);
+                    self.resume();
                     return true;
                 };
                 let source = Rc::downgrade(self);
@@ -265,7 +264,13 @@ impl Bound {
                         }
                         _ => Receipt::Failed,
                     };
-                    let Some(owner) = current() else { return };
+                    let Some(owner) = source.upgrade() else {
+                        return;
+                    };
+                    if !owner.command.current() {
+                        owner.resume();
+                        return;
+                    }
                     let wrote = matches!(receipt, Receipt::Recording(_) | Receipt::Copied);
                     let _ = window.update(cx, |_, w, cx| {
                         crate::platform::show_copy(Some(receipt), w, cx)
@@ -273,7 +278,7 @@ impl Bound {
                     if wrote {
                         send(owner.owner, "finishPreview", &id, "");
                     } else {
-                        owner.consumed.set(false);
+                        owner.resume();
                     }
                 })
                 .detach();
@@ -284,9 +289,13 @@ impl Bound {
                 let id = item.id.clone();
                 cx.spawn(async move |cx| {
                     let input = cx.background_executor().spawn(async move { read() }).await;
-                    let Some(current) = source.upgrade().filter(|c| c.command.current()) else {
+                    let Some(current) = source.upgrade() else {
                         return;
                     };
+                    if !current.command.current() {
+                        current.resume();
+                        return;
+                    }
                     let opening = input
                         .ok()
                         .and_then(|input| cx.update(|cx| crate::qr::receive(input, cx)));
@@ -295,13 +304,14 @@ impl Bound {
                         Some(opening) => opening.accepted().await,
                         None => false,
                     };
-                    if let Some(current) = source.upgrade() {
-                        if accepted && current.command.current() {
-                            send(current.owner, "finishPreview", &id, "");
-                        } else {
-                            current.consumed.set(false);
-                        }
-                    }
+                    let outcome = accepted.then_some(()).ok_or_else(|| {
+                        tr(
+                            "未能打开二维码窗口，请重试。",
+                            "Could not open the QR window. Try again.",
+                        )
+                        .into()
+                    });
+                    Self::finish(source, id, outcome, cx);
                 })
                 .detach();
                 return true;
@@ -319,19 +329,14 @@ impl Bound {
                             )
                         });
                     }
-                    if let Some(current) = source.upgrade() {
-                        if !current.command.current() {
-                            return;
-                        }
-                        if let Err(error) = saved {
-                            current.consumed.set(false);
-                            cx.update(|cx| {
-                                crate::feedback::show(error.message(crate::english()), cx)
-                            });
-                        } else {
-                            send(current.owner, "finishPreview", &id, "")
-                        }
-                    }
+                    Self::finish(
+                        source,
+                        id,
+                        saved
+                            .map(|_| ())
+                            .map_err(|error| error.message(crate::english())),
+                        cx,
+                    );
                 })
                 .detach();
                 return true;
@@ -356,7 +361,7 @@ impl Bound {
             // The native owner only retires the matching focus/panel lease.
             send(self.owner, "finishPreview", &item.id, "");
         } else {
-            self.consumed.set(false);
+            self.resume();
         }
         true
     }
@@ -549,13 +554,7 @@ impl Menu {
 }
 
 impl Quick {
-    fn process(
-        &mut self,
-        owner: &Rc<Bound>,
-        value: Option<String>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn process(&mut self, owner: &Rc<Bound>, w: &mut Window, cx: &mut Context<Self>) {
         use crate::operations::{Closed, Panel};
         use andthen_application::workspace::DesktopWorkspace;
         let Some(preview) = self.data.preview.as_ref() else {
@@ -576,7 +575,6 @@ impl Quick {
         };
         let token = self.token;
         let id = preview.id.clone();
-        let shortcut = value.map(|value| (owner.command.menu(), Some(value)));
         let focus = w.focused(cx);
         let panel = cx.new(|cx| {
             let mut p = Panel::new(
@@ -594,7 +592,7 @@ impl Quick {
             p.open(
                 ClipboardFrame::selection_job(frame),
                 move || ClipboardFrame::is_current(frame),
-                shortcut,
+                None,
                 w,
                 cx,
             );
@@ -762,7 +760,7 @@ impl Quick {
             )
             .on_click(move |_, _, cx| {
                 if let Some(owner) = owner.upgrade() {
-                    owner.process(None, cx)
+                    owner.process(cx)
                 }
             });
             let slot = row().child(process);

@@ -1,7 +1,7 @@
 use super::{ingest::Resolved, *};
 use crate::{CANCELLED, live::Live};
 use andthen_core::content::{
-    FileRef, Permission, Selected,
+    FileRef, Selected,
     access::{Grant, Purpose},
 };
 use sha2::{Digest, Sha256};
@@ -81,16 +81,6 @@ impl Output<'_> {
     }
 }
 impl Publication<'_> {
-    pub(super) fn requires_source(&self) -> bool {
-        // Private uses have no persistent edges, but their live save grants
-        // still constrain the entire batch, including public siblings.
-        self.grant
-            .inputs()
-            .items()
-            .iter()
-            .any(|item| item.requires_grant(Permission::Save))
-    }
-
     pub(super) fn staged(&self) -> bool {
         self.outputs
             .iter()
@@ -167,7 +157,7 @@ impl Publication<'_> {
             // AI begins with an authorized request. Its reply is committed
             // only by the transaction finishing the corresponding turn.
             Purpose::Ai => self.outputs.is_empty(),
-            Purpose::Acquisition | Purpose::Trial => false,
+            Purpose::Trial => false,
         };
         allowed.then_some(()).ok_or(INVALID_ARGUMENT)
     }
@@ -181,7 +171,7 @@ impl Publication<'_> {
             Purpose::SaveSelected => 4,
             Purpose::SaveNote => 2,
             Purpose::Ai => 3,
-            Purpose::Acquisition | Purpose::Trial => return Err(INVALID_ARGUMENT),
+            Purpose::Trial => return Err(INVALID_ARGUMENT),
         }]);
         hash.update(self.definition.to_le_bytes());
         hash.update(self.time.to_le_bytes());
@@ -192,7 +182,8 @@ impl Publication<'_> {
         hash.update((self.operation.len() as u64).to_le_bytes());
         hash.update(self.operation.as_bytes());
         if self.staged() {
-            hash.update([u8::from(self.requires_source())]);
+            // Content 6 reserves this byte for source-bound legacy batches.
+            hash.update([0]);
         }
         for (position, item) in self.persistent_inputs() {
             let parts = (
@@ -292,15 +283,14 @@ impl Live {
             return Err(INVALID_ARGUMENT);
         }
         let fingerprint = publication.fingerprint()?;
-        let cancelled = || cancelled() || !publication.grant.inputs().allows(Permission::Save);
+        let cancelled = || cancelled() || !publication.grant.inputs().valid();
         if publication.staged() {
             if let Some(receipt) =
                 self.stage_publication(publication, &fingerprint, false, || !cancelled())?
             {
                 return Ok(receipt);
             }
-            let owner = publication.requires_source().then(|| self.generation());
-            return self.resume_staged(publication.key, owner, cancelled);
+            return self.resume_publication(publication.key, cancelled);
         }
         let images = publication
             .outputs

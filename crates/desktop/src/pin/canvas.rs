@@ -92,7 +92,7 @@ impl Pin {
             && p.y > map.height - 23.;
         if !s.folded
             && !resize
-            && s.kind == "text"
+            && s.kind == Kind::Text
             && (s.editing || (e.button == MouseButton::Left && !e.modifiers.control))
             && map.in_text(p)
         {
@@ -123,7 +123,7 @@ impl Pin {
                 send(self.token, "pick", "", &coords(sample));
                 Some(Grip::Point(point(0., 0.)))
             };
-        } else if s.folded || s.kind != "video" || s.issue.is_empty() || p.y < 22. {
+        } else if s.folded || s.kind != Kind::Video || s.issue.is_empty() || p.y < 22. {
             send(
                 self.token,
                 "drag",
@@ -141,7 +141,7 @@ impl Pin {
             || s.folded
             || s.sampling
             || s.editing
-            || (s.kind == "text" && map.in_text(p))
+            || (s.kind == Kind::Text && map.in_text(p))
         {
             return;
         }
@@ -344,7 +344,7 @@ impl Pin {
             .justify_center()
             .cursor_pointer()
             .text_color(cx.theme().primary);
-        if s.kind == "text"
+        if s.kind == Kind::Text
             && let Some(note) = &self.note
             && !note.preview.is_empty()
         {
@@ -371,9 +371,9 @@ impl Pin {
                     ),
             );
         }
-        let icon = match s.kind.as_str() {
-            "image" => IconName::Image,
-            "video" => IconName::Video,
+        let icon = match s.kind {
+            Kind::Image => IconName::Image,
+            Kind::Video => IconName::Video,
             _ if s.note.is_empty() => IconName::FileText,
             _ => IconName::NotebookPen,
         };
@@ -420,9 +420,9 @@ impl Pin {
     }
 
     fn expanded(&self, w: &Window, cx: &App) -> Div {
-        match self.data.kind.as_str() {
-            "text" => self.text(cx),
-            "video" => self.media(),
+        match self.data.kind {
+            Kind::Text => self.text(cx),
+            Kind::Video => self.media(),
             _ => {
                 let mut view = div().relative().size_full().overflow_hidden();
                 if let Some(image) = &self.texture {
@@ -475,7 +475,7 @@ impl Pin {
             w.request_animation_frame();
         }
         #[cfg(target_os = "macos")]
-        if s.kind == "video" {
+        if s.kind == Kind::Video {
             managed::video_frame(self.token, animation.started, progress);
         }
         let frame = fold.bounds(progress);
@@ -501,7 +501,7 @@ impl Pin {
             let blend = ((p - 0.65) / 0.35).clamp(0., 1.);
             let mut body = div().relative().size_full();
             if blend < 1. {
-                if s.kind == "text" {
+                if s.kind == Kind::Text {
                     body = body
                         .rounded(px(12. + 2. * p))
                         .bg(style::paper(cx))
@@ -522,7 +522,7 @@ impl Pin {
                         );
                 } else {
                     #[cfg(windows)]
-                    let video = (s.kind == "video" && s.issue.is_empty() && s.duration > 0.)
+                    let video = (s.kind == Kind::Video && s.issue.is_empty() && s.duration > 0.)
                         .then(|| managed::video_plane(self.token))
                         .flatten()
                         .map(|plane| plane.read(cx).frame(px(14. * p)));
@@ -562,7 +562,7 @@ impl Pin {
             // Keep translucent pins on the same GPUI opacity path at both
             // endpoints. Native video is behind this tree.
             .when(
-                self.transition.is_none() && !self.data.folded && self.data.kind != "video",
+                self.transition.is_none() && !self.data.folded && self.data.kind != Kind::Video,
                 |d| d.opacity(self.data.opacity),
             )
             .when(self.data.sampling && !w.modifiers().alt, |d| {

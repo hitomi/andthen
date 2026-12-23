@@ -1,6 +1,5 @@
 //! A saved anchor can span multiple displays. A traveller is constrained to
 //! one display at a time and never writes its velocity or position to disk.
-use super::Window;
 use andthen_core::{
     Point, Rect,
     graphics::layout::{andthen_pin_inspector, best_display},
@@ -183,12 +182,11 @@ impl Travel {
 }
 
 pub fn andthen_pin_travel(
-    window: &mut Window,
+    travel: &mut Travel,
     state: Activity,
     next: u8,
     reset: bool,
 ) -> MotionChange {
-    let travel = &mut window.travel;
     let change = andthen_pin_motion(state, travel.mode, next, state.held, false);
     if change.accept || reset {
         travel.route = None;

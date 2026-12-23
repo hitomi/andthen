@@ -14,7 +14,6 @@ pub mod runner;
 mod selection;
 pub mod service;
 pub mod session;
-pub mod submission;
 pub mod transport;
 use andthen_core::intelligence::{Phase, StreamEvent, Timeline, TurnId};
 use std::cell::{Cell, RefCell};

@@ -2,14 +2,16 @@
 //! GPUI sees presentation rows and never needs to fetch a prompt or script.
 use super::*;
 use andthen_core::ParameterKind;
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 
 thread_local! {
-    static ACTIVE_MENU: Cell<u64> = const {Cell::new(0)};
-    static MENUS: RefCell<HashMap<u64,Rc<Menu>>> = RefCell::new(HashMap::new());
+    // One workspace owns one published menu. Never reuse a revision after
+    // clearing the menu or switching workspaces.
+    static ACTIVE_MENU: RefCell<(u64, Option<Rc<Menu>>)> = const { RefCell::new((0, None)) };
+}
+
+fn active_revision() -> u64 {
+    ACTIVE_MENU.with_borrow(|(revision, _)| *revision)
 }
 
 impl MenuItem {
@@ -95,7 +97,6 @@ pub struct Button {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(test, derive(Deserialize))]
 enum Surface {
     #[default]
     Text,
@@ -120,36 +121,28 @@ impl Surface {
 }
 
 #[derive(Clone, Copy, Default)]
-#[cfg_attr(test, derive(Deserialize))]
 pub struct Projection {
     pub lease: u64,
     surface: Surface,
     suggestion: Option<Uuid>,
 }
 
-#[derive(Serialize)]
-struct Pick<'a> {
-    id: Uuid,
-    script: bool,
-    revision: &'a str,
-    arguments: Option<HashMap<&'a str, &'a str>>,
-}
-
-impl Pick<'_> {
-    fn into_selection(self) -> Selection {
-        Selection {
-            id: self.id,
-            revision: self.revision.to_owned(),
-            overrides: self.arguments.map(|args| {
-                args.into_iter()
-                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                    .collect()
-            }),
-        }
-    }
-}
-
 impl Menu {
+    // The catalog reuses each immutable definition only while its identity,
+    // body and parameters match. Settings also cover model or endpoint edits
+    // that leave the displayed name unchanged.
+    fn same_revision(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.settings == other.settings
+            && self.layout == other.layout
+            && self.items.len() == other.items.len()
+            && self
+                .items
+                .iter()
+                .zip(&other.items)
+                .all(|(a, b)| Arc::ptr_eq(&a.definition, &b.definition) && a.revision == b.revision)
+    }
+
     fn ordered(&self) -> impl Iterator<Item = &MenuItem> {
         self.layout
             .toolbar
@@ -203,57 +196,34 @@ impl Menu {
         projection: Projection,
         index: usize,
         option: Option<usize>,
-    ) -> Option<Pick<'_>> {
+    ) -> Option<(bool, Selection)> {
         let item = *self.menu_for(projection).0.get(index)?;
-        let arguments = match (item.option(), option) {
+        let overrides = match (item.option(), option) {
             (Some(field), Some(n)) => Some(HashMap::from([(
-                field.key.as_str(),
-                field.options.get(n)?.as_str(),
+                field.key.clone(),
+                field.options.get(n)?.clone(),
             )])),
             (None, None) => None,
             _ => return None,
         };
-        Some(Pick {
-            id: item.id,
-            script: item.script,
-            revision: &item.revision,
-            arguments,
-        })
+        Some((
+            item.script,
+            Selection {
+                id: item.id,
+                revision: item.revision.clone(),
+                overrides,
+            },
+        ))
     }
-    fn pick(&self, projection: Projection, op: u8, value: &str) -> Option<Pick<'_>> {
-        let item = match op {
-            0 => self.items.iter().find(|i| i.enabled && i.key() == value)?,
-            3 => {
-                let mut pieces = value.split(':');
-                let index = pieces.next()?.parse().ok()?;
-                let option = pieces.next().map(str::parse).transpose().ok()?;
-                if pieces.next().is_some() {
-                    return None;
-                }
-                return self.choice(projection, index, option);
-            }
-            4 => *self
-                .menu_for(projection)
-                .0
-                .get(value.parse::<usize>().ok()?)?,
-            5 => self
-                .menu_for(projection)
-                .0
-                .into_iter()
-                .find(|i| i.revision == value)?,
-            _ => return None,
-        };
-        Some(Pick {
-            id: item.id,
-            script: item.script,
-            revision: &item.revision,
-            arguments: None,
-        })
+
+    fn template(&self, projection: Projection, revision: &str) -> Option<Uuid> {
+        self.menu_for(projection)
+            .0
+            .into_iter()
+            .find(|item| !item.script && item.revision == revision)
+            .map(|item| item.id)
     }
 }
-
-#[cfg(test)]
-type MenuOptions = Vec<Option<(String, Vec<String>)>>;
 
 pub enum Launch {
     Action(Box<crate::operations::Choice>, HashMap<String, String>),
@@ -263,18 +233,43 @@ pub enum Launch {
 impl Projection {
     /// Publishing a replacement retires the old chooser entries on both platforms.
     pub fn refresh_local() {
-        let old = ACTIVE_MENU.get();
-        if let Some(editor) = crate::workspace::DesktopWorkspace::editor() {
-            install_menu(&editor);
-        }
-        if old != 0 {
-            retire_menu(old);
+        let app = crate::workspace::DesktopWorkspace::application();
+        let next = crate::workspace::DesktopWorkspace::editor()
+            .and_then(|editor| editor.menu())
+            .map(Rc::new);
+        let changed = ACTIVE_MENU.with_borrow_mut(|(revision, active)| {
+            if let (Some(old), Some(new)) = (&active, &next)
+                && old.same_revision(new)
+            {
+                return false;
+            }
+            *revision += 1;
+            *active = next.clone();
+            true
+        });
+        if changed && let Some(menu) = next {
+            crate::editor::pad::changed();
+            if let Some(profile) = app.as_ref().and_then(|app| app.preferences.get()) {
+                profile.follow_bindings(
+                    menu.ordered()
+                        .filter(|r| r.enabled)
+                        .map(MenuItem::key)
+                        .collect(),
+                );
+            }
         }
     }
 
     fn menu(self) -> Option<Rc<Menu>> {
-        MENUS.with_borrow(|all| all.get(&self.lease).cloned())
+        ACTIVE_MENU.with_borrow(|(revision, menu)| {
+            if *revision == self.lease {
+                menu.clone()
+            } else {
+                None
+            }
+        })
     }
+
     // Conversation windows operate without a native menu lease. A stale
     // chooser revision cannot select a replacement with the same UUID.
     fn text_menu() -> Option<(Self, Menu)> {
@@ -288,9 +283,11 @@ impl Projection {
         ))
     }
     pub(crate) fn selected(self, value: &str) -> Option<(bool, Selection)> {
-        let menu = self.menu()?;
-        let pick = menu.pick(self, 3, value)?;
-        Some((pick.script, pick.into_selection()))
+        let (index, option) = match value.split_once(':') {
+            Some((index, option)) => (index, Some(option.parse().ok()?)),
+            None => (value, None),
+        };
+        self.menu()?.choice(self, index.parse().ok()?, option)
     }
 
     pub fn capture() -> Self {
@@ -302,12 +299,11 @@ impl Projection {
 
     /// Resolve only against the menu that painted the screenshot toolbar.
     pub fn capture_template(self, index: usize, option: Option<usize>) -> Option<Selection> {
-        if self.surface != Surface::Capture || self.lease != ACTIVE_MENU.get() {
+        if self.surface != Surface::Capture {
             return None;
         }
-        let menu = self.menu()?;
-        let pick = menu.choice(self, index, option)?;
-        (!pick.script).then(|| pick.into_selection())
+        let (script, selected) = self.menu()?.choice(self, index, option)?;
+        (!script).then_some(selected)
     }
 
     /// Resolve a painted toolbar entry against its original lease and the
@@ -355,8 +351,7 @@ impl Projection {
     }
     pub(crate) fn text_action(value: &str) -> Option<Uuid> {
         let (projection, menu) = Self::text_menu()?;
-        let pick = menu.pick(projection, 5, value)?;
-        (!pick.script).then_some(pick.id)
+        menu.template(projection, value)
     }
     pub(crate) fn text_actions(english: bool) -> Vec<(String, String, bool)> {
         let Some((projection, menu)) = Self::text_menu() else {
@@ -366,7 +361,7 @@ impl Projection {
     }
     pub(crate) fn text(suggestion: Option<Uuid>) -> Self {
         Self {
-            lease: ACTIVE_MENU.get(),
+            lease: active_revision(),
             surface: Surface::Text,
             suggestion,
         }
@@ -401,14 +396,14 @@ impl Projection {
     }
     pub(crate) fn active_scripts() -> Self {
         Self {
-            lease: ACTIVE_MENU.get(),
+            lease: active_revision(),
             surface: Surface::Scripts,
             suggestion: None,
         }
     }
     pub fn active_shortcuts(english: bool) -> Vec<(String, String)> {
         Self {
-            lease: ACTIVE_MENU.get(),
+            lease: active_revision(),
             ..Self::default()
         }
         .shortcuts(english)
@@ -506,58 +501,6 @@ impl Projection {
         };
         menu.chooser(self, english)
     }
-    #[cfg(test)]
-    pub(crate) fn options(self) -> Option<MenuOptions> {
-        let menu = self.menu()?;
-        Some(
-            menu.menu_for(self)
-                .0
-                .into_iter()
-                .map(|i| {
-                    i.option()
-                        .map(|field| (field.key.clone(), field.options.clone()))
-                })
-                .collect(),
-        )
-    }
-}
-
-fn install_menu(editor: &Session) -> u64 {
-    let Some(menu) = editor.menu() else { return 0 };
-    let menu = Rc::new(menu);
-    let lease = MENUS.with_borrow_mut(|all| {
-        loop {
-            let id = Uuid::new_v4().as_u128() as u64;
-            if id != 0
-                && let std::collections::hash_map::Entry::Vacant(entry) = all.entry(id)
-            {
-                entry.insert(menu.clone());
-                break id;
-            }
-        }
-    });
-    if let Some(app) = crate::workspace::DesktopWorkspace::application()
-        && std::ptr::eq(editor, app.editor().as_ref())
-    {
-        ACTIVE_MENU.set(lease);
-        crate::editor::pad::changed();
-        if let Some(profile) = app.preferences.get() {
-            profile.follow_bindings(
-                menu.ordered()
-                    .filter(|r| r.enabled)
-                    .map(MenuItem::key)
-                    .collect(),
-            );
-        }
-    }
-    lease
-}
-
-fn retire_menu(lease: u64) {
-    MENUS.with_borrow_mut(|all| all.remove(&lease));
-    if ACTIVE_MENU.get() == lease {
-        ACTIVE_MENU.set(0);
-    }
 }
 
 #[cfg(test)]
@@ -594,7 +537,7 @@ mod tests {
         ));
         let menu = Rc::new(menu);
         let lease = 903;
-        MENUS.with_borrow_mut(|all| all.insert(lease, menu));
+        ACTIVE_MENU.replace((lease, Some(menu)));
         for surface in [Surface::Image { ocr: true }, Surface::Capture] {
             let projection = Projection {
                 lease,
@@ -610,8 +553,8 @@ mod tests {
             assert_eq!(button.choices[1].unavailable, None);
         }
         for destination in [None, Some(None)] {
-            MENUS.with_borrow_mut(|all| {
-                let menu = Rc::get_mut(all.get_mut(&lease).unwrap()).unwrap();
+            ACTIVE_MENU.with_borrow_mut(|(_, menu)| {
+                let menu = Rc::get_mut(menu.as_mut().unwrap()).unwrap();
                 menu.items
                     .iter_mut()
                     .find(|item| item.name == "Branches")
@@ -635,7 +578,7 @@ mod tests {
                     .all(|option| option.unavailable == Some(Reason::Model))
             );
         }
-        retire_menu(lease);
+        ACTIVE_MENU.replace((lease + 1, None));
         drop(editor);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -644,7 +587,8 @@ mod tests {
     fn visible_entries_resolve_only_the_exact_raw_option_and_expire_with_the_lease() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let editor = Session::open(Live::open(&root, false, 4096).unwrap());
-        let lease = install_menu(&editor);
+        let lease = 1;
+        ACTIVE_MENU.replace((lease, Some(Rc::new(editor.menu().unwrap()))));
         let text = Projection {
             lease,
             surface: Surface::Text,
@@ -655,21 +599,22 @@ mod tests {
         assert_eq!(buttons[0].parameter, "Target language");
         assert_eq!(buttons[0].choices[2].label, "Japanese");
         let menu = text.menu().unwrap();
-        let pick = menu.pick(text, 3, "0:2").unwrap();
-        assert_eq!(pick.arguments.unwrap()["language"], "日语");
-        assert!(menu.pick(text, 3, "0").is_none());
-        assert!(menu.pick(text, 3, "0:3").is_none());
-        assert!(menu.pick(text, 3, "1:1").is_none());
+        let (script, pick) = text.selected("0:2").unwrap();
+        assert!(!script);
+        assert_eq!(pick.overrides.unwrap()["language"], "日语");
+        assert!(text.selected("0").is_none());
+        assert!(text.selected("0:3").is_none());
+        assert!(text.selected("1:1").is_none());
         let tip = Projection {
             surface: Surface::Tips,
             ..text
         };
         assert_eq!(tip.chooser(true).len(), 2);
         assert_eq!(
-            menu.pick(tip, 5, &tip.chooser(true)[0].0).unwrap().id,
+            menu.template(tip, &tip.chooser(true)[0].0).unwrap(),
             pick.id
         );
-        assert!(menu.pick(tip, 5, "another revision").is_none());
+        assert!(menu.template(tip, "another revision").is_none());
         let picture = Projection {
             surface: Surface::Image { ocr: false },
             ..text
@@ -681,7 +626,6 @@ mod tests {
                 .iter()
                 .any(|item| item.title == "整理截图文字")
         );
-        ACTIVE_MENU.set(lease);
         let capture = Projection::capture();
         let entries = capture.buttons(true);
         assert_eq!(capture.pinned(), 1);
@@ -715,11 +659,8 @@ mod tests {
         let suggested = json.buttons(true);
         assert_eq!(suggested[0].title, "Format JSON");
         assert_eq!(suggested[1].title, "Minify JSON");
-        assert_eq!(
-            menu.pick(json, 3, "0").unwrap().id,
-            json.suggestion.unwrap()
-        );
-        retire_menu(lease);
+        assert_eq!(json.selected("0").unwrap().1.id, json.suggestion.unwrap());
+        ACTIVE_MENU.replace((lease + 1, None));
         assert!(text.shortcuts(true).is_empty());
         assert!(tip.chooser(true).is_empty());
         assert!(capture.capture_template(0, Some(2)).is_none());

@@ -25,13 +25,6 @@ impl Source {
     }
 }
 
-type Image = (Arc<[u8]>, Option<Arc<[u8]>>);
-fn composite(snapshot: NativeSnapshot) -> Result<Image, i32> {
-    let NativeSnapshot::Image { data, masks, .. } = snapshot else {
-        return Err(-602);
-    };
-    Ok((Arc::from(data.as_slice()), masks.map(Arc::from)))
-}
 pub fn history_image(op: &str, key: &str) -> bool {
     if !matches!(op, "pin" | "ocr" | "qr") {
         return false;
@@ -100,9 +93,7 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
     }
     let qr = op == "qr";
     let load = (!frame.ephemeral).then(|| ClipboardFrame::picture_job(token));
-    let grant = frame.transient.as_ref().and_then(Transient::grant);
-    if load.is_none() && !grant.as_ref().is_some_and(|grant| grant.can_recognize()) {
-        driver.alert(-602);
+    let Some(generation) = DesktopWorkspace::generation() else {
         return;
     };
     driver.state.picture.set(token);
@@ -113,12 +104,12 @@ pub(super) fn launch(token: u64, source: Source, op: &str) {
                 if let Some(load) = load {
                     return load?();
                 }
-                let (bytes, masks) = composite(snapshot.ok_or(-602)?)?;
+                let Some(NativeSnapshot::Image { data, .. }) = snapshot else {
+                    return Err(-602);
+                };
                 Ok(crate::capture::recognition::Still::clipboard(
-                    bytes,
-                    masks,
-                    None,
-                    grant.ok_or(-602)?,
+                    Arc::from(data.as_slice()),
+                    generation,
                 ))
             })
             .await

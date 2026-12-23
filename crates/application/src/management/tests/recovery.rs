@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     content::Kind, content::Origin, content::Representation, content::Role, content::Selection,
-    local::Library, operations::Builtin, operations::Capabilities, operations::Definition,
-    operations::OperationId, workspace::Application, workspace::jobs, workspace::tasks::State,
+    local::Library, operations::Builtin, operations::Definition, operations::OperationId,
+    workspace::Application, workspace::jobs, workspace::tasks::State,
 };
 use andthen_storage::{archive::Snapshot, content::CommitFact, live::Live};
 use std::{
@@ -32,19 +32,11 @@ fn picture(app: &Application, seed: u32) -> Selection {
 }
 
 fn dispatch(app: &Application, input: Selection, id: OperationId) -> State {
-    let caps = Capabilities {
-        library: true,
-        ..Default::default()
-    };
-    let tasks = &app.tasks;
-    let choice = tasks
-        .available(&input, &caps)
-        .into_iter()
-        .find(|c| c.offer.id == id)
-        .unwrap();
+    let choice = app.tasks.action(id, &input).unwrap();
     let queue = jobs::bind();
-    let run = tasks
-        .dispatch(Uuid::new_v4(), &choice, input, Default::default(), &caps)
+    let run = app
+        .tasks
+        .invoke(Uuid::new_v4(), &choice, Default::default())
         .unwrap();
     jobs::drive(queue.try_recv().unwrap()).unwrap();
     jobs::shutdown();
@@ -61,14 +53,22 @@ fn open(root: &Path) -> Library {
 }
 
 #[test]
-fn interrupted_source_import_can_only_be_discarded_after_reopen_and_confirmation() {
-    interrupted_save(SourceSave::Import);
+fn legacy_source_import_can_only_be_discarded_after_reopen_and_confirmation() {
+    interrupted_save(SourceSave::Import, true);
 }
 
 #[test]
-fn source_permissions_follow_selected_and_transformed_images_to_recovery() {
-    interrupted_save(SourceSave::Selected);
-    interrupted_save(SourceSave::Transformed);
+fn interrupted_import_and_computed_images_survive_disconnection() {
+    for case in [
+        SourceSave::Selected,
+        SourceSave::Transformed,
+        SourceSave::Import,
+    ] {
+        interrupted_save(case, false);
+        if case != SourceSave::Import {
+            interrupted_save(case, true);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,8 +78,8 @@ enum SourceSave {
     Transformed,
 }
 
-fn interrupted_save(case: SourceSave) {
-    use crate::{content::Permission, input::incoming::Imported, workspace::tasks::Error};
+fn interrupted_save(case: SourceSave, legacy: bool) {
+    use crate::{input::incoming::Imported, workspace::tasks::Error};
     let root = std::env::temp_dir().join(format!("andthen-interrupted-import-{}", Uuid::new_v4()));
     let (_, mock) = Mock::setup();
     let (key, generation) = {
@@ -128,7 +128,7 @@ fn interrupted_save(case: SourceSave) {
             key
         } else {
             let input = incoming.read(read).unwrap().selection(&app).unwrap();
-            assert!(input.single().unwrap().requires_grant(Permission::Save));
+            assert!(app.tasks.owns(&input));
             let action = if case == SourceSave::Selected {
                 save
             } else {
@@ -147,24 +147,35 @@ fn interrupted_save(case: SourceSave) {
         if case == SourceSave::Transformed {
             cancel.cancel();
         } else {
-            source.revoke_use(Permission::Save);
+            source.revoke();
         }
         assert_eq!(db.pending_publications().unwrap(), [key]);
+        assert_eq!(db.pending_batches().unwrap()[0].source_generation, None);
+        if !legacy {
+            let queue = jobs::bind();
+            let ticket = app.tasks.pending()[0];
+            let retry = app.tasks.retry(ticket).unwrap();
+            jobs::drive(queue.try_recv().unwrap()).unwrap();
+            jobs::shutdown();
+            if let Some(retry) = retry {
+                assert!(matches!(
+                    retry.snapshot().unwrap().state,
+                    State::Complete(_)
+                ));
+            }
+            assert_eq!(db.commit_fact(key), Ok(CommitFact::Committed));
+            assert!(db.pending_publications().unwrap().is_empty());
+            drop(app);
+            drop(db);
+            assert_eq!(counts(&open(&root).store()), [1, 1]);
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        db.simulate_legacy_batch(key).unwrap();
         assert_eq!(
             db.pending_batches().unwrap()[0].source_generation,
             Some(db.generation())
         );
-        if case != SourceSave::Import {
-            let queue = jobs::bind();
-            let ticket = app.tasks.pending()[0];
-            let retry = app.tasks.retry(ticket).unwrap().unwrap();
-            jobs::drive(queue.try_recv().unwrap()).unwrap();
-            jobs::shutdown();
-            assert!(matches!(
-                retry.snapshot().unwrap().state,
-                State::PendingSave(Error::Denied)
-            ));
-        }
         let manager = &app.management;
         manager.visibility(true, true);
         run(manager.refresh(&mock, false));
@@ -309,7 +320,10 @@ fn scenario(stop: Stop) {
             assert_eq!(counts(&db), [1, 1, 1]);
         }
         if stop == Active {
-            assert_eq!(app.tasks.pending_saves().len(), 1);
+            let [save] = app.tasks.pending()[..] else {
+                panic!("expected one pending save")
+            };
+            assert!(save.execution().is_some());
             app.tasks.set_library_writable(false).unwrap();
             let (_, mock) = Mock::setup();
             let manager = &app.management;
@@ -325,11 +339,11 @@ fn scenario(stop: Stop) {
             };
             grant();
             assert_eq!(db.commit_fact(key), Ok(CommitFact::Uncommitted));
-            assert_eq!(app.tasks.pending_saves().len(), 1);
+            assert_eq!(app.tasks.pending(), [save]);
             app.tasks.set_library_writable(true).unwrap();
             grant();
             assert_eq!(db.commit_fact(key), Ok(CommitFact::Committed));
-            assert!(app.tasks.pending_saves().is_empty());
+            assert!(app.tasks.pending().is_empty());
         }
         if blocked {
             db.backup(&backup, false).unwrap();
@@ -376,7 +390,7 @@ fn scenario(stop: Stop) {
             ));
             assert!(mock.take().is_empty());
             assert!(db.receipt(key).unwrap().is_none());
-            assert!(app.tasks.pending_saves().is_empty());
+            assert!(app.tasks.pending().is_empty());
             if pass == 0 {
                 let note = app.tasks.temporary("replica-only", Origin::Selection);
                 assert!(matches!(

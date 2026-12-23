@@ -19,26 +19,18 @@ impl Snapshot {
             retry: view.retry,
             actionable: view.actionable,
             can_pin: true,
-            choices: view
-                .choices
-                .into_iter()
-                .map(|(id, label, enabled)| Choice { id, label, enabled })
-                .collect(),
+            choices: view.choices,
             fields: view
                 .fields
                 .into_iter()
                 .map(|f| Field {
-                    id: f.id,
+                    key: f.id,
                     label: f.label,
                     value: f.value,
                     options: f
                         .options
                         .into_iter()
-                        .map(|item| Choice {
-                            id: item.id,
-                            label: item.label,
-                            enabled: true,
-                        })
+                        .map(|item| (item.id, item.label))
                         .collect(),
                 })
                 .collect(),

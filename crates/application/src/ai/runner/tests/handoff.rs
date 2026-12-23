@@ -26,6 +26,97 @@ pub(super) fn prepare(key: u64, port: &Arc<Port>) -> (presenter::Mount, Runner) 
 }
 
 #[test]
+fn direct_template_opens_once_and_saves_only_the_selected_answer_fragment() {
+    use crate::{
+        ai::{chat, session::Origin},
+        editor::menu::Projection,
+        workspace::jobs,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = crate::ai::delivery::tests::serve(listener, 1, false);
+    fixture(address, |_, inbox, port| {
+        let app = DesktopWorkspace::application().unwrap();
+        let _editor = app.editor();
+        Projection::refresh_local();
+        let (script, template) = Projection::text(None).selected("0:2").unwrap();
+        assert!(!script);
+        let input = app
+            .tasks
+            .temporary("剪贴板原文", crate::content::Origin::Selection);
+        let queue = jobs::bind();
+        presenter::install(Some(presenter::Present {
+            open: accept,
+            dismiss: || {},
+        }));
+        let open = |intent, accepted| {
+            assert!(
+                app.open_shortcut(
+                    input.clone(),
+                    Origin::Clipboard,
+                    template.clone(),
+                    intent,
+                    move || accepted
+                )
+                .unwrap()
+            );
+        };
+        open(Uuid::new_v4(), false);
+        let (mount, mut cancelled) = prepare(23, &port);
+        assert!(!mount.presented(23, cancelled.view().frame.epoch));
+        assert!(cancelled.close());
+        directory::abandon(23);
+        assert_eq!(port.calls.load(Ordering::SeqCst), 0);
+
+        let intent = Uuid::new_v4();
+        open(intent, true);
+        let (mount, mut runner) = prepare(24, &port);
+        assert!(mount.presented(24, runner.view().frame.epoch));
+        assert!(runner.start(|| panic!()));
+        assert!(!runner.start(|| panic!()));
+        drain(&mut runner, &inbox);
+        let frame = runner.view().frame;
+        let turn = &frame.turns[0];
+        assert_eq!(Uuid::parse_str(&turn.id).unwrap(), intent);
+        assert!(turn.prompt.contains("日语"));
+        let selection =
+            chat::selection(frame.epoch, &frame.id, &turn.id, &turn.answer, Some(0..3)).unwrap();
+        assert_eq!(selection.single().unwrap().text(), Some("你"));
+        assert_eq!(selection.retention(), crate::content::Retention::Library);
+        let save = || chat::save_note(&frame.id, &turn.id, selection.clone());
+        let first = save().unwrap();
+        assert!(matches!(
+            save(),
+            Err(crate::workspace::tasks::Error::Duplicate)
+        ));
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        let stored = jobs::runtime().unwrap().block_on(first.receipt()).unwrap();
+        assert_eq!(
+            jobs::runtime()
+                .unwrap()
+                .block_on(save().unwrap().receipt())
+                .unwrap(),
+            stored
+        );
+        let note = app
+            .tasks
+            .reader()
+            .unwrap()
+            .select(stored, None, None)
+            .unwrap();
+        assert_eq!(note.single().unwrap().text(), Some("你"));
+        assert!(note.single().unwrap().writable_note());
+        assert!(runner.close());
+        directory::abandon(24);
+        presenter::install(None);
+        jobs::shutdown();
+    });
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].to_string().contains("剪贴板原文"));
+}
+
+#[test]
 fn a_queued_template_retains_the_admission_until_its_own_live_first_frame() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -182,23 +273,36 @@ fn note_failure_leaves_one_worker_result_available_for_a_fragment_script_and_liv
         let view = || pad::presentation(450, 450).unwrap();
         let start = view();
         let first = &start.choices.iter().find(|c| c.2).unwrap().0;
-        pad::dispatch(450, &start.document, "choose", first).unwrap();
+        pad::dispatch(
+            450,
+            &start.document,
+            pad::Command::Choose {
+                next: first.clone(),
+                output: None,
+            },
+            None,
+        )
+        .unwrap();
         worker::drive();
         let result = view();
         let full = result.output.unwrap();
         assert_eq!(full, "5Lit5paH");
-        let send = |op| pad::dispatch(450, &result.document, op, &result.revision);
+        let send = |command| pad::dispatch(450, &result.document, command, None);
         app.tasks.content.fail_notes.store(true, Ordering::Release);
-        send("note").unwrap();
+        send(pad::Command::Note(result.revision.clone())).unwrap();
         worker::drive();
         assert!(view().unsaved);
         let [pending] = app.tasks.pending()[..] else {
             panic!()
         };
-        assert!(matches!(send("copy"), Some((_, pad::Effect::Copy(_)))));
-        assert!(matches!(send("expand"), Some((_, pad::Effect::Expand))));
+        assert!(pad::output_selection(450, &result.document, &result.revision, None).is_some());
+        assert!(matches!(
+            send(pad::Command::Expand(Default::default())),
+            Some((_, pad::Effect::Expand))
+        ));
         let fragment =
-            pad::copy_fragment(450, &result.document, &result.revision, &full, 0..4).unwrap();
+            pad::output_selection(450, &result.document, &result.revision, Some((&full, 0..4)))
+                .unwrap();
         assert_eq!(fragment.single().unwrap().text(), Some("5Lit"));
         presenter::install(Some(presenter::Present {
             open: accept,
@@ -229,8 +333,11 @@ fn note_failure_leaves_one_worker_result_available_for_a_fragment_script_and_liv
         directory::abandon(110);
         presenter::install(None);
         assert!(view().unsaved);
-        let args = serde_json::json!({"next":first,"output":result.revision}).to_string();
-        pad::dispatch(450, &result.document, "chain", &args).unwrap();
+        send(pad::Command::Choose {
+            next: first.clone(),
+            output: Some(result.revision.clone()),
+        })
+        .unwrap();
         worker::drive();
         let next = view();
         assert_ne!(next.revision, result.revision);

@@ -4,9 +4,7 @@ mod board;
 use super::archive::port::Port;
 use crate::workspace::Application;
 use crate::{content::Retention, content::Selection};
-use andthen_core::content::{Permission, UseGrant};
 use async_channel::Receiver;
-pub(in crate::input) use board::Proof;
 pub use board::{
     ClipboardDevice, ClipboardItem, Format, Layout, NativeRead, NativeWrite, Position,
 };
@@ -125,19 +123,16 @@ impl Application {
         write: impl FnOnce(&str) -> Write,
     ) -> Receipt {
         let Ok((receipt, report)) = transfer.dispatch(|_, source| {
-            let receipt = match (source.text(), source.use_grant()) {
-                (Some(text), Some(grant)) => self.write_once(
-                    Some(grant),
+            let receipt = match source.text() {
+                Some(text) => self.write_once(
                     || write(text),
                     || {
-                        (history.is_some_and(|access| access.valid())
-                            && source.allows(Permission::Save))
-                        .then(|| {
+                        history.is_some_and(|access| access.valid()).then(|| {
                             Log::New(Port::plain(text.to_owned()), (Some("AndThen".into()), None))
                         })
                     },
                 ),
-                _ => Receipt::Failed,
+                None => Receipt::Failed,
             };
             let outcome = receipt.outcome();
             (receipt, outcome)
@@ -162,7 +157,6 @@ impl Application {
             return Receipt::Failed;
         }
         self.write_once(
-            None,
             || write(text),
             || Some(Log::New(Port::plain(text.to_owned()), origin)),
         )
@@ -172,19 +166,7 @@ impl Application {
         if text.is_empty() {
             return Receipt::Failed;
         }
-        self.write_once(None, || write(text), || None)
-    }
-
-    pub(in crate::input) fn copy_preview_text(
-        &self,
-        text: &str,
-        grant: &UseGrant,
-        write: impl FnOnce(&str) -> Write,
-    ) -> Receipt {
-        if text.is_empty() {
-            return Receipt::Failed;
-        }
-        self.write_once(Some(grant), || write(text), || None)
+        self.write_once(|| write(text), || None)
     }
 
     /// Forward the reviewed file identities to the history queue. Never
@@ -221,14 +203,13 @@ impl Application {
             }],
             |_| write(value),
         );
-        self.finish_write(result, access, false, None, || None)
+        self.finish_write(result, access, false, false, || None)
     }
 
-    /// History entries keep their original event payload. Capture copies
-    /// preserve their redaction envelope even if recording is disabled.
+    /// Replays retain the original history event. New copies contain only the composite.
     pub fn copy_library(
         &self,
-        value: crate::pages::delivery::media::Output,
+        mut value: crate::pages::delivery::media::Output,
         write: impl FnOnce(&crate::pages::delivery::media::Output) -> Write,
     ) -> Receipt {
         if value
@@ -253,24 +234,13 @@ impl Application {
         };
         let access = self.tasks.history_access();
         let capture = self.recording_allowed();
-        let grant = self.tasks.recognition_grant();
+        value.markup = None;
         let result = write(&value);
-        let protected = match &result {
-            Write::Published { generation, .. } if !value.composite.is_empty() => {
-                Some(Proof::single(
-                    *generation,
-                    &value.composite,
-                    value.markup.as_deref(),
-                    grant.into(),
-                ))
-            }
-            _ => None,
-        };
-        self.finish_write(result, access, capture, protected, || {
+        self.finish_write(result, access, capture, !value.composite.is_empty(), || {
             Some(if value.log_copy {
                 Log::Replay(Box::new(value))
             } else {
-                Log::image(value.composite.into(), value.markup)
+                Log::image(value.composite.into())
             })
         })
     }
@@ -282,7 +252,6 @@ impl Application {
     }
     fn write_once(
         &self,
-        grant: Option<&UseGrant>,
         write: impl FnOnce() -> Write,
         log: impl FnOnce() -> Option<Log>,
     ) -> Receipt {
@@ -292,17 +261,7 @@ impl Application {
         };
         let access = self.tasks.history_access();
         let capture = self.recording_allowed();
-        if grant.is_some_and(|g| !g.allows(Permission::Clipboard)) {
-            return Receipt::Failed;
-        }
-        let result = write();
-        let proof = match (&result, grant) {
-            (Write::Published { generation, .. }, Some(grant)) => {
-                Some(Proof::plain(*generation, grant.clone()))
-            }
-            _ => None,
-        };
-        self.finish_write(result, access, capture, proof, log)
+        self.finish_write(write(), access, capture, false, log)
     }
 
     fn finish_write(
@@ -310,15 +269,14 @@ impl Application {
         result: Write,
         access: crate::workspace::tasks::WriteSnapshot,
         capture: bool,
-        proof: Option<Proof>,
+        image: bool,
         log: impl FnOnce() -> Option<Log>,
     ) -> Receipt {
         let (generation, source) = match result {
             Write::Failed => return Receipt::Failed,
             Write::Unsupported => return Receipt::Unsupported,
             Write::Unknown(generation) => {
-                self.clipboard(generation)
-                    .remember_proof(Proof::unknown(generation));
+                self.clipboard(generation).published(generation, vec![]);
                 return Receipt::Unknown;
             }
             Write::Cleared(generation) => {
@@ -331,14 +289,11 @@ impl Application {
             } => (generation, application),
         };
         let monitor = self.clipboard(generation);
-        let uses = if let Some(proof) = proof {
-            let uses = proof.grants.clone();
-            monitor.remember_proof(proof);
-            uses
+        if image {
+            monitor.published_image(generation);
         } else {
             monitor.own_write(generation);
-            Default::default()
-        };
+        }
         let Some(bundle) = source.filter(|id| {
             capture
                 && access.valid()
@@ -355,7 +310,7 @@ impl Application {
         };
         match log {
             Log::New(item, origin) => {
-                self.record_copy(hold, access, bundle, origin, vec![(item, None)], uses)
+                self.record_copy(hold, access, bundle, origin, vec![(item, None)])
             }
             Log::Replay(value) => {
                 let (tx, rx) = async_channel::bounded(1);
@@ -379,17 +334,9 @@ enum Log {
     Replay(Box<crate::pages::delivery::media::Output>),
 }
 impl Log {
-    fn image(data: std::sync::Arc<Vec<u8>>, masks: Option<Vec<u8>>) -> Self {
+    fn image(data: std::sync::Arc<Vec<u8>>) -> Self {
         Self::New(
-            Port::Image {
-                data,
-                masks,
-                preview: |bytes| {
-                    crate::local::decode(bytes)
-                        .and_then(|image| crate::local::preview(&image))
-                        .ok()
-                },
-            },
+            Port::image(data, crate::local::preview_bytes),
             (Some("AndThen".into()), None),
         )
     }

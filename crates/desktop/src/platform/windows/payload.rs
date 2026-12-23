@@ -72,7 +72,7 @@ pub(super) fn dib(png: &[u8]) -> Option<Vec<u8>> {
     Some(rgba_dib(&image))
 }
 
-pub(super) fn rgba_dib(image: &image::RgbaImage) -> Vec<u8> {
+pub(crate) fn rgba_dib(image: &image::RgbaImage) -> Vec<u8> {
     let (width, height) = image.dimensions();
     let mut data = Vec::with_capacity(40 + image.len());
     for field in [

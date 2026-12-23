@@ -1,11 +1,9 @@
-//! A frozen revision has one delivery plan. The platform supplies the actual
-//! clipboard, file chooser, save transaction and image encoding operations.
-#[repr(u8)]
+//! Resolve a user action against receipts for the current document revision.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
-    Save = 0,
+    Save,
     Copy,
-    WindowCopy,
+    Process,
     Pin,
     Ai,
     Export,
@@ -17,19 +15,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn decode(raw: u8) -> Option<Self> {
-        use Action::*;
-        [
-            Save, Copy, WindowCopy, Pin, Ai, Export, RetryCopy, ExportOnly, RetryPin, PinAndCopy,
-            RetryBoth,
-        ]
-        .get(usize::from(raw))
-        .copied()
-    }
-    pub fn prepare(self, revision: i64, current: i64, retry: Option<(Retry, i64)>) -> Option<Self> {
-        if revision != current {
-            return None;
-        }
+    pub fn prepare(self, current: i64, retry: Option<(Retry, i64)>) -> Option<Self> {
         match self {
             Self::Copy | Self::RetryCopy if retry == Some((Retry::Copy, current)) => {
                 Some(Self::RetryCopy)
@@ -46,36 +32,23 @@ impl Action {
             _ => Some(self),
         }
     }
-    pub fn output(self) -> Output {
-        use Action::*;
-        Output {
-            valid: true,
-            early_copy: self == WindowCopy,
-            choose_ai: self == Ai,
-            write_png: matches!(self, Export | ExportOnly),
-            verify_receipt: matches!(self, RetryCopy | RetryPin | RetryBoth),
-            persist: !matches!(self, RetryCopy | RetryPin | RetryBoth | Ai | ExportOnly),
-            copy_after: matches!(self, Copy | RetryCopy | PinAndCopy | RetryBoth),
-            pin: matches!(self, Pin | RetryPin | PinAndCopy | RetryBoth),
-            suspend: matches!(self, Ai | Export | ExportOnly),
-            retain_focus: matches!(self, Ai | Pin | RetryPin | PinAndCopy | RetryBoth),
-        }
+    pub fn retry(self) -> bool {
+        matches!(self, Self::RetryCopy | Self::RetryPin | Self::RetryBoth)
     }
-}
 
-#[derive(Default, Clone, Copy)]
-#[repr(C)]
-pub struct Output {
-    pub valid: bool,
-    pub early_copy: bool,
-    pub choose_ai: bool,
-    pub write_png: bool,
-    pub verify_receipt: bool,
-    pub persist: bool,
-    pub copy_after: bool,
-    pub pin: bool,
-    pub suspend: bool,
-    pub retain_focus: bool,
+    pub fn copies(self) -> bool {
+        matches!(
+            self,
+            Self::Copy | Self::RetryCopy | Self::PinAndCopy | Self::RetryBoth
+        )
+    }
+
+    pub fn pins(self) -> bool {
+        matches!(
+            self,
+            Self::Pin | Self::RetryPin | Self::PinAndCopy | Self::RetryBoth
+        )
+    }
 }
 
 #[cfg(test)]
@@ -84,34 +57,32 @@ mod tests {
     #[test]
     fn copy_failure_never_commits_the_same_revision_twice() {
         let receipt = Some((Retry::Copy, 8));
-        let replay = Copy.prepare(8, 8, receipt).unwrap();
+        let replay = Copy.prepare(8, receipt).unwrap();
         assert_eq!(replay, RetryCopy);
-        let plan = replay.output();
-        assert!(plan.verify_receipt && plan.copy_after && !plan.persist);
-        assert_eq!(RetryCopy.prepare(9, 9, receipt), None);
-        assert_eq!(Copy.prepare(8, 9, receipt), None);
-        assert_eq!(Copy.prepare(9, 9, receipt), Some(Copy));
-        assert_eq!(Save.prepare(8, 8, receipt), Some(Save));
-        assert_eq!(RetryPin.prepare(8, 8, receipt), None);
+
+        assert!(replay.retry() && replay.copies() && !replay.pins());
+        assert_eq!(RetryCopy.prepare(9, receipt), None);
+        assert_eq!(Copy.prepare(9, receipt), Some(Copy));
+        assert_eq!(Save.prepare(8, receipt), Some(Save));
+        assert_eq!(RetryPin.prepare(8, receipt), None);
     }
     #[test]
     fn a_pin_retry_is_bound_to_its_revision_and_destination() {
         let receipt = Some((Retry::Pin, 8));
-        let replay = Pin.prepare(8, 8, receipt).unwrap();
+        let replay = Pin.prepare(8, receipt).unwrap();
         assert_eq!(replay, RetryPin);
-        let plan = replay.output();
-        assert!(plan.verify_receipt && plan.pin && !plan.persist && !plan.copy_after);
-        assert_eq!(RetryPin.prepare(9, 9, receipt), None);
-        assert_eq!(RetryCopy.prepare(8, 8, receipt), None);
-        assert_eq!(Copy.prepare(8, 8, receipt), Some(Copy));
+
+        assert!(replay.retry() && replay.pins() && !replay.copies());
+        assert_eq!(RetryPin.prepare(9, receipt), None);
+        assert_eq!(RetryCopy.prepare(8, receipt), None);
+        assert_eq!(Copy.prepare(8, receipt), Some(Copy));
     }
     #[test]
-    fn live_window_copies_before_storage_and_ai_waits_for_send() {
-        let window = WindowCopy.output();
-        assert!(window.early_copy && window.persist && !window.copy_after);
-        let ai = Ai.output();
-        assert!(ai.suspend && ai.choose_ai && !ai.persist && ai.retain_focus);
-        assert!(!Export.output().copy_after && !Save.output().copy_after);
+    fn only_explicit_delivery_actions_write_to_the_clipboard() {
+        for action in [Process, Ai, Export, ExportOnly, Save, Pin, RetryPin] {
+            assert!(!action.copies());
+        }
+        assert!(PinAndCopy.pins() && PinAndCopy.copies());
     }
 }
 
@@ -131,9 +102,8 @@ pub struct Delivery {
     pub export_only: bool,
 }
 
-#[repr(u8)]
 pub enum Outcome {
-    CopiedText,
+    KeepClipboard,
     Edited,
     Dismissed,
     CopyFailed,
@@ -150,7 +120,7 @@ impl Delivery {
     pub fn update(mut self, outcome: Outcome, revision: i64, submitted: i64) -> Self {
         use Outcome::*;
         self.export_only = match outcome {
-            CopiedText => {
+            KeepClipboard => {
                 self.save_only = true;
                 self.export_only
             }
@@ -193,7 +163,7 @@ mod delivery_tests {
     #[test]
     fn a_new_edit_releases_the_receipt_without_overwriting_an_explicit_copy() {
         let ready = Delivery::default()
-            .update(CopiedText, 1, -1)
+            .update(KeepClipboard, 1, -1)
             .update(CopyFailed, 1, 1);
         assert!(ready.retry_at(1));
         let changed = ready.update(Edited, 2, -1).update(CopyFailed, 2, 1);

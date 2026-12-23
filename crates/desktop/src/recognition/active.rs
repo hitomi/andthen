@@ -350,7 +350,7 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
         }
         Delivery::Pinning(receipt) => {
             cx.spawn(async move |cx| {
-                let mounted = receipt.recv().await == Ok(true);
+                let mounted = receipt.mounted().await.is_ok();
                 cx.update(|cx| {
                     if !current_target(token, &key) {
                         return;
@@ -399,11 +399,7 @@ fn execute(token: u64, op: &str, id: &str, value: &str, copy: Option<CopyIntent>
             close(token);
             platform::manage_follow_ups();
         }
-        Delivery::Failed(issue) => {
-            if let Some(message) = crate::feedback::failure(issue) {
-                crate::feedback::show(message, cx)
-            }
-        }
+        Delivery::Failed(issue) => crate::feedback::show(issue.message(crate::english()), cx),
         Delivery::Retry(ticket, n) => {
             active.refresh();
             match &active.source {
@@ -567,15 +563,18 @@ fn scanned(token: u64, ticket: u64, result: Result<Codes, vision::Failure>) {
     let en = crate::english();
     let accepted = match result {
         Ok(result) => {
-            for (text, bounds) in result.codes {
-                let link = andthen_application::pins::registry::managed::web_link(&text);
-                recognition::add(token, ticket, &text, bounds, link);
-            }
             let (width, height) = result
                 .image
                 .as_ref()
                 .map_or((0, 0), image::RgbaImage::dimensions);
-            if !recognition::finish_native(token, ticket, width, height, &result.warning, en) {
+            if !recognition::finish_native(
+                token,
+                ticket,
+                result.codes,
+                (width, height),
+                &result.warning,
+                en,
+            ) {
                 return;
             }
             if let Some(image) = result.image {
@@ -591,12 +590,14 @@ fn scanned(token: u64, ticket: u64, result: Result<Codes, vision::Failure>) {
         Err(vision::Failure::Unavailable) => recognition::finish_native(
             token,
             ticket,
-            0,
-            0,
+            vec![],
+            (0, 0),
             tr("二维码识别不可用。", "QR scanning is unavailable."),
             en,
         ),
-        Err(issue) => recognition::finish_native(token, ticket, 0, 0, &issue.message(en), en),
+        Err(issue) => {
+            recognition::finish_native(token, ticket, vec![], (0, 0), &issue.message(en), en)
+        }
     };
     if accepted {
         if active.source.is_capture() {
@@ -611,24 +612,8 @@ pub(crate) async fn exercise_readout(cx: &gpui::AsyncApp, image: Arc<[u8]>) {
     use crate::capture::host::interaction::until;
     // Exercise both completion orders without reading or writing the clipboard.
     for (delayed, text) in [(true, "文字 OCR"), (false, "输入文字\n第二行\n第三行")] {
-        let input = andthen_application::workspace::DesktopWorkspace::application()
-            .unwrap()
-            .tasks
-            .reader()
-            .unwrap()
-            .temporary_image(
-                image.clone(),
-                None,
-                andthen_application::content::Origin::Clipboard,
-            )
-            .unwrap();
-        let grant = input.single().unwrap().use_grant().unwrap().clone();
-        let source = Source::Still(recognition::Still::clipboard(
-            image.clone(),
-            None,
-            None,
-            grant,
-        ));
+        let generation = andthen_application::workspace::DesktopWorkspace::generation().unwrap();
+        let source = Source::Still(recognition::Still::clipboard(image.clone(), generation));
         let (token, ticket) = start(Rect::new(120., 200., 20., 20.), source, false).unwrap();
         if delayed {
             until(cx, "recognition spinner", || {

@@ -11,8 +11,8 @@ use crate::{
     workspace::tasks::*,
 };
 pub use andthen_core::content::{
-    Asset, Availability, ContentRef, FileRef, Kind, Occurrence, Origin, Permission, Representation,
-    Results, Retention, Revision, Role, Selected, Selection, access,
+    Asset, Availability, ContentRef, FileRef, Kind, Occurrence, Origin, Representation, Results,
+    Retention, Revision, Role, Selected, Selection, access,
 };
 pub use andthen_storage::content::Material;
 use andthen_storage::live::Live;
@@ -50,6 +50,8 @@ pub(crate) struct Content {
     pub(crate) fail_notes: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_readback: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_certification: Arc<std::sync::atomic::AtomicBool>,
     // This counts active ordinary handlers and actual material lent to them,
     // never uncommitted results owned by the user or a pending save.
     handlers: Arc<AtomicUsize>,
@@ -70,6 +72,12 @@ struct Versions {
     // yet been checked. New reads stay blocked through reconciliation.
     holds: HashMap<Uuid, usize>,
     deleted: HashSet<Uuid>,
+}
+
+impl Versions {
+    fn available(&self, id: Uuid) -> bool {
+        !self.holds.contains_key(&id) && !self.deleted.contains(&id)
+    }
 }
 
 /// Rows hold immutable references. The stamp is invalidated by the last
@@ -168,31 +176,7 @@ impl Lease {
     }
 }
 
-impl Tasks {
-    pub(crate) fn recognition_grant(&self) -> andthen_core::content::RecognitionGrant {
-        self.content.issuer.recognition()
-    }
-    pub fn set_recognition_allowed(&self, allowed: bool) -> Result<(), Error> {
-        self.check_open()?;
-        self.content.issuer.set_recognition_allowed(allowed)?;
-        if !allowed {
-            let ids = self
-                .executions
-                .borrow()
-                .iter()
-                .filter_map(|(&id, entry)| {
-                    (entry.purpose() == UsePurpose::Recognition
-                        && matches!(entry.state, State::Running))
-                    .then_some(id)
-                })
-                .collect::<Vec<_>>();
-            for id in ids {
-                self.cancel(id);
-            }
-        }
-        Ok(())
-    }
-
+impl Content {
     pub(crate) fn pending_image(
         &self,
         key: Uuid,
@@ -201,12 +185,11 @@ impl Tasks {
     ) -> Result<Selection, Error> {
         let revision =
             Revision::session_image(ContentRef::session(Uuid::new_v4())?, origin, pixels, None)?;
-        Ok(self
-            .content
-            .pending(key, vec![revision.select()])?
-            .select(&[0])?)
+        Ok(self.pending(key, vec![revision.select()])?.select(&[0])?)
     }
+}
 
+impl Tasks {
     /// A shorter checkpoint cannot stand in for the actual answer.
     pub(crate) fn pending_text(&self, key: Uuid, text: &str) -> Result<Selection, Error> {
         self.check_open()?;
@@ -231,11 +214,7 @@ impl Tasks {
         if results.items().iter().any(Selected::deleted) {
             return Err(Error::Deleted);
         }
-        if !results
-            .items()
-            .iter()
-            .all(|s| self.content.issuer.owns_result(s))
-        {
+        if !results.items().iter().all(|s| self.content.owns_result(s)) {
             return Err(Error::Stale);
         }
         Ok(Self::view(results.items().iter()))
@@ -300,12 +279,8 @@ impl Tasks {
 }
 
 impl Content {
-    pub(crate) fn preview_item(
-        &self,
-        item: Selected,
-        grant: &andthen_core::content::UseGrant,
-    ) -> Result<Selected, Error> {
-        Ok(self.issuer.restrict_uses(item, grant)?)
+    pub(crate) fn owns_result(&self, item: &Selected) -> bool {
+        self.issuer.owns_result(item)
     }
 
     pub(crate) fn owns(&self, input: &Selection) -> bool {
@@ -314,10 +289,15 @@ impl Content {
 
     /// Only validated session material can be introduced without storage.
     pub(crate) fn accept(&self, input: Selection) -> Result<Selection, Error> {
-        let items = input
-            .items()
-            .iter()
-            .cloned()
+        self.accept_items(input.items().iter().cloned())
+    }
+
+    pub(crate) fn accept_items(
+        &self,
+        items: impl IntoIterator<Item = Selected>,
+    ) -> Result<Selection, Error> {
+        let items = items
+            .into_iter()
             .map(|item| {
                 if item.reference().version().is_some() {
                     return Err(Error::Denied);
@@ -402,9 +382,7 @@ impl Content {
     fn version_state(&self, key: VersionKey) -> Result<Arc<AtomicU8>, Error> {
         let reference = key.0;
         let mut versions = self.versions.lock().map_err(|_| Error::Retired)?;
-        if versions.holds.contains_key(&reference.id())
-            || versions.deleted.contains(&reference.id())
-        {
+        if !versions.available(reference.id()) {
             return Err(Error::Stale);
         }
         if let Some(state) = versions.issued.get(&key).and_then(Weak::upgrade) {
@@ -416,6 +394,12 @@ impl Content {
         let state = Arc::new(AtomicU8::new(AVAILABLE));
         versions.issued.insert(key, Arc::downgrade(&state));
         Ok(state)
+    }
+
+    pub(crate) fn record_available(&self, id: Uuid) -> bool {
+        self.versions
+            .lock()
+            .is_ok_and(|versions| versions.available(id))
     }
 
     /// Synchronous commands already hold the displayed value. Reuse its
@@ -537,11 +521,19 @@ impl Content {
 
     /// The caller must hold the matching successful storage publication.
     pub(crate) fn certified(&self, item: Selected) -> Result<Selection, Error> {
+        self.certified_item(item).map(Selection::from)
+    }
+
+    pub(crate) fn certified_item(&self, item: Selected) -> Result<Selected, Error> {
+        #[cfg(test)]
+        if self.fail_certification.load(Ordering::Acquire) {
+            return Err(Error::Storage(-10));
+        }
         if item.retention() != Retention::Library || item.issued() {
             return Err(Error::Denied);
         }
         let state = self.version_state((item.reference(), item.event().zip(item.member())))?;
-        Ok(Selection::from(self.issue_version(item, state)?))
+        self.issue_version(item, state)
     }
 
     pub(crate) fn persisted(

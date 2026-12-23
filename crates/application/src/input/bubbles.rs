@@ -64,12 +64,12 @@ struct State {
     probe: RefCell<selection::Probe>,
     peek: RefCell<Option<peek::Book>>,
     snapshot: RefCell<Option<monitor::NativeSnapshot>>,
-    grants: RefCell<Option<(u64, std::sync::Arc<[andthen_core::content::UseGrant]>)>>,
     generation: Cell<u64>,
     copying: Cell<bool>,
     picture: Cell<u64>,
     frame: Cell<u64>,
     active: Cell<u64>,
+    accepted: Cell<bool>,
     copy_event: Cell<Option<[u8; 16]>>,
     anchor: Cell<Rect>,
     cycle: Cell<Option<crate::preferences::tools::Shortcut>>,
@@ -156,7 +156,7 @@ impl Driver {
         let frame = self.state.frame.get();
         frame != 0
             && self.state.active.get() == self.state.generation.get()
-            && self.screens.processing_focus() == Some(frame)
+            && (self.state.accepted.get() || self.screens.processing_focus() == Some(frame))
     }
     fn live(self: &Rc<Self>, ticket: u64) -> bool {
         self.state.generation.get() == ticket && bind(self).is_some()
@@ -164,7 +164,7 @@ impl Driver {
     fn retire(&self) {
         self.state.peek.take();
         self.state.snapshot.take();
-        self.state.grants.take();
+        self.state.accepted.set(false);
         self.state.copy_event.take();
         let token = self.state.frame.take();
         if token != 0 {
@@ -307,7 +307,7 @@ impl Driver {
             }
             return false;
         }
-        if UI.get().is_some() {
+        if !special && UI.get().is_some() {
             let clock = self.clock;
             crate::workspace::jobs::task(async move {
                 loop {
@@ -332,7 +332,7 @@ impl Driver {
         let previous = self.state.active.get();
         let anchor = if previous != 0
             && self.state.frame.get() != 0
-            && self.surface.mode.get() == 5
+            && self.surface.mode.get() == surface::SELECTION
             && self
                 .native
                 .read(Op::Position, previous)
@@ -435,10 +435,7 @@ impl Driver {
                             .all(|id| !id.is_empty() && Some(id) == source.bundle.as_ref());
                     }
                     copy::Action::Content => {
-                        let (payload, mut material) = self.fetch(ticket)?;
-                        if payload.image && self.protect(ticket, &mut material).await.is_none() {
-                            return Err(0);
-                        }
+                        let (payload, material) = self.fetch(ticket)?;
                         acquired = Some(material);
                         source.text = payload.text;
                         source.items = payload.items;
@@ -464,31 +461,21 @@ impl Driver {
                             (None, None)
                         };
                         let port = acquired.take().ok_or(0)?;
+                        let event = Record::now();
+                        if save {
+                            port.clone()
+                                .enqueue(monitor, event, (source.app.clone(), url), tx);
+                        } else if let Some(tx) = tx {
+                            payload::thumbnail(&port, tx);
+                        }
+                        let rect = anchor.unwrap_or(source.facts.anchor);
                         if let monitor::NativeSnapshot::Group(items) = port {
-                            let event = if save {
-                                monitor::NativeSnapshot::Group(items.clone()).enqueue(
-                                    monitor,
-                                    (source.app.clone(), url),
-                                    None,
-                                )
-                            } else {
-                                Record::now()
-                            };
-                            source.facts.anchor = anchor.unwrap_or(source.facts.anchor);
-                            peek::group(self, ticket, source, items, Some(event));
+                            source.facts.anchor = rect;
+                            peek::group(self, ticket, source, items, event, true);
                             return Ok(());
                         }
-                        self.state.snapshot.replace(Some(port.clone()));
-                        let event = if save {
-                            Some(port.enqueue(monitor, (source.app.clone(), url), tx))
-                        } else {
-                            if let Some(tx) = tx {
-                                payload::thumbnail(&port, tx);
-                            }
-                            None
-                        };
-                        let rect = anchor.unwrap_or(source.facts.anchor);
-                        if !self.show(ticket, source, rect, true, event) {
+                        self.state.snapshot.replace(Some(port));
+                        if !self.show(ticket, source, rect, true, save.then_some(event)) {
                             return Err(0);
                         }
                         if let Some(rx) = rx {
@@ -521,16 +508,6 @@ impl Driver {
 }
 
 impl Transient {
-    pub(in crate::input) fn grant(&self) -> Option<andthen_core::content::UseGrant> {
-        let d = driver().filter(|d| d.state.active.get() == self.ticket)?;
-        d.state
-            .grants
-            .borrow()
-            .as_ref()
-            .filter(|(ticket, _)| *ticket == self.ticket)
-            .and_then(|(_, grants)| grants.get(self.member).cloned())
-    }
-
     pub(in crate::input) fn frozen(&self) -> Option<monitor::NativeSnapshot> {
         let d = driver().filter(|d| d.state.active.get() == self.ticket && d.live(self.ticket))?;
         d.state.snapshot.borrow().clone()
@@ -542,18 +519,26 @@ impl Transient {
     }
 
     pub(super) fn document(&self) -> Option<crate::ai::runner::document::Document> {
-        let d = driver().filter(|d| d.state.active.get() == self.ticket)?;
-        let monitor::NativeSnapshot::Image { data, masks, .. } =
+        let d = driver().filter(|d| d.state.active.get() == self.ticket && d.live(self.ticket))?;
+        let monitor::NativeSnapshot::Image { data, .. } =
             d.state.snapshot.borrow().as_ref()?.clone()
         else {
             return None;
         };
         Some(crate::ai::runner::document::Document::from_composite(
             data.as_slice().into(),
-            masks.map(Into::into),
+            None,
             d.board.vision()?,
-            Some(self.grant()?),
         ))
+    }
+
+    pub(in crate::input) fn accept(&self) {
+        if !self.peek
+            && !self.special
+            && let Some(d) = driver().filter(|d| d.state.active.get() == self.ticket)
+        {
+            d.state.accepted.set(true);
+        }
     }
 
     pub(crate) fn current(&self, text: &str) -> bool {
@@ -563,25 +548,22 @@ impl Transient {
         if self.peek {
             return active.live(self.ticket) && active.state.peek.borrow().is_some();
         }
+        // The verified copy belongs to this ticket. Its original field is
+        // only a possible paste destination, never a source for later reads.
+        if self.special {
+            return active.live(self.ticket) && active.state.snapshot.borrow().is_some();
+        }
         // The source was verified before expanding the action panel. Its
         // own focus must not invalidate the immutable input during the job.
         if active.processing_focus() {
-            return active.live(self.ticket)
-                && (self.special || allowed(true, self.bundle.as_deref()));
+            return active.live(self.ticket) && allowed(true, self.bundle.as_deref());
         }
-        let Some(check) = active.native.read(
-            if self.special {
-                Op::Position
-            } else {
-                Op::Check
-            },
-            self.ticket,
-        ) else {
+        let Some(check) = active.native.read(Op::Check, self.ticket) else {
             return false;
         };
         check.facts.current
-            && (self.special
-                || (check.text.as_deref() == Some(text) && allowed(true, check.bundle.as_deref())))
+            && check.text.as_deref() == Some(text)
+            && allowed(true, check.bundle.as_deref())
             && active.live(self.ticket)
     }
 }
@@ -650,17 +632,11 @@ pub fn describe(frame: u64, english: bool) -> Option<Display> {
         special: t.special,
     })
 }
-pub fn open_hint(generation: i64) {
-    let Some(d) = driver() else {
-        return;
-    };
-    let Some(m) = bind(&d) else {
-        return;
-    };
-    if m.change(board::HINT, generation, false).effect == board::Effect::Ready
-        && d.board.generation() == Some(generation)
+pub fn open_hint(hint: monitor::Hint) {
+    if DesktopWorkspace::worker_token() == Some(hint.session)
+        && let Some(d) = driver()
     {
-        peek::open(&d, false);
+        peek::open(&d, Some(hint));
     }
 }
 /// A late timer, menu or AX callback must never dismiss the next source.
@@ -678,12 +654,15 @@ fn validate(frame: u64) -> bool {
     valid
 }
 
-/// Restore the selection owner only while our own Windows action panel
-/// still has focus. Later commands must pass the normal field/text checks.
-#[cfg(any(windows, test))]
-pub fn resume_toolbar(frame: u64, panel: i64) {
-    let Some(d) = driver().filter(|d| frame != 0 && panel != 0 && d.state.frame.get() == frame)
-    else {
+/// Collapsing a processing panel returns to a live toolbar. The completed
+/// action keeps its input, but a new click must match the selection again.
+/// Only a focused Windows panel can return focus to its original owner.
+pub fn resume_toolbar(frame: u64, panel: Option<i64>) {
+    let Some(d) = driver().filter(|d| frame != 0 && d.state.frame.get() == frame) else {
+        return;
+    };
+    d.state.accepted.set(false);
+    let Some(panel) = panel.filter(|p| *p != 0) else {
         return;
     };
     let ticket = d.state.active.get();

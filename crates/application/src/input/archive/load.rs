@@ -20,7 +20,6 @@ enum Mode {
     Cards,
     Preview,
     Caption,
-    Paste,
     Peek,
 }
 
@@ -129,7 +128,7 @@ fn events(
     let Some(event) = chosen else {
         return Ok(false);
     };
-    if matches!(mode, Mode::Caption | Mode::Cards) || (mode == Mode::Paste && entry.plain) {
+    if matches!(mode, Mode::Caption | Mode::Cards) {
         return Ok(true);
     }
     let payload = db.copy_payload(id, &event)?;
@@ -172,7 +171,7 @@ fn load_at(live: &Live, mode: Mode, entries: &[Entry], offset: usize) -> Result<
             }
             let selected = output.chosen.and_then(|idx| output.events.get(idx));
             let mut current = true;
-            if matches!(mode, Mode::Preview | Mode::Paste | Mode::Peek)
+            if matches!(mode, Mode::Preview | Mode::Peek)
                 && let Some(digest) = identity.image
             {
                 // The card only projects the latest observation. A selected
@@ -293,43 +292,8 @@ pub(in crate::input) fn peek(
     Ok(row.project(session, true))
 }
 
-/// A deferred image request borrows only its own immutable lease. Explicit
-/// paste and caption requests otherwise use the active owner on the UI thread.
-pub(in crate::input) fn delivery(
-    session: u64,
-    entry: Entry,
-    encode: fn(&[u8]) -> Option<Vec<u8>>,
-) -> Result<crate::pages::delivery::media::Output> {
-    let live = crate::workspace::CatalogSession::resolve(session).ok_or(-14)?;
-    let row = load(&live, Mode::Paste, &[entry])?.pop().ok_or(-14)?;
-    if row
-        .chosen
-        .and_then(|n| row.events.get(n))
-        .and_then(|v| v.format.as_deref())
-        == Some("多项")
-    {
-        return Err(BAD_FORMAT);
-    }
-    let mut value = crate::pages::delivery::media::Output {
-        id: Uuid::from_bytes(row.id),
-        version: row.version,
-        rich: row.rich,
-        text: Some(row.text),
-        composite: row.image.unwrap_or_default(),
-        files: row.files,
-        markup: row.markup,
-        log_copy: true,
-        history_event: row
-            .chosen
-            .and_then(|i| Uuid::parse_str(&row.events[i].id).ok()),
-        ..Default::default()
-    };
-    normalize(&mut value, encode)?;
-    Ok(value)
-}
-
-/// Keep original encodings in the archive. The protected fingerprint must
-/// identify the actual bytes sent to the clipboard, including converted TIFF.
+/// Return the original encoding for the archive. The clipboard writer binds
+/// the proof to the final PNG and the generation it actually published.
 pub(in crate::input) fn normalize(
     value: &mut crate::pages::delivery::media::Output,
     encode: fn(&[u8]) -> Option<Vec<u8>>,
@@ -352,11 +316,6 @@ pub(in crate::input) fn normalize(
     };
     if let Some(masks) = &value.markup {
         super::masks::validate(masks)?;
-        value.protected_key = Some(andthen_storage::clipboard::index::match_key(
-            "",
-            Some(&value.composite),
-            None,
-        )?);
     }
     Ok(original)
 }
@@ -428,21 +387,34 @@ mod tests {
             load(&db, Mode::Peek, &[latest]).unwrap()[0].rich.as_deref(),
             Some(b"new".as_slice())
         );
+        let _desktop = crate::workspace::DesktopWorkspace::isolated(db.clone());
+        let reader = crate::workspace::DesktopWorkspace::application()
+            .unwrap()
+            .tasks
+            .reader()
+            .unwrap();
+        let pick = |entry: Entry| {
+            reader.history(
+                crate::content::ContentRef::new(Uuid::from_bytes(entry.id), entry.version as u64)
+                    .unwrap(),
+                Some(Uuid::from_bytes(entry.event)),
+            )
+        };
+        let old = pick(plan).unwrap();
+        let item = old.single().unwrap();
+        use crate::content::Representation;
         assert_eq!(
-            load(&db, Mode::Paste, &[plan]).unwrap()[0].rich.as_deref(),
+            item.clone()
+                .restrict(Representation::RichText)
+                .unwrap()
+                .rich(),
             Some(b"old".as_slice())
         );
         assert!(
-            load(
-                &db,
-                Mode::Paste,
-                &[Entry {
-                    plain: true,
-                    ..plan
-                }]
-            )
-            .unwrap()[0]
-                .rich
+            item.clone()
+                .restrict(Representation::PlainText)
+                .unwrap()
+                .rich()
                 .is_none()
         );
         for invalid in [
@@ -452,7 +424,8 @@ mod tests {
                 ..plan
             },
         ] {
-            for mode in [Mode::Paste, Mode::Preview, Mode::Caption] {
+            assert!(pick(invalid).is_err());
+            for mode in [Mode::Preview, Mode::Caption] {
                 assert!(load(&db, mode, &[invalid]).unwrap().is_empty());
             }
         }
@@ -470,7 +443,7 @@ mod tests {
         .unwrap();
         let request = entry(&owner, None);
         assert_eq!(
-            load(&db, Mode::Paste, &[request]).unwrap()[0]
+            load(&db, Mode::Peek, &[request]).unwrap()[0]
                 .image
                 .as_deref(),
             Some(bytes.as_slice())
@@ -511,7 +484,7 @@ mod tests {
                 version: 3,
                 ..entry(owner, Some(id))
             };
-            for mode in [Mode::Preview, Mode::Paste] {
+            for mode in [Mode::Preview, Mode::Peek] {
                 let value = load(&db, mode, &[plan]).unwrap().pop().unwrap();
                 assert_eq!(&value.markup, mask);
             }

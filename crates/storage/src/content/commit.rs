@@ -373,6 +373,11 @@ impl Live {
     }
     pub fn abandon_publication(&self, id: Uuid) -> Result<()> {
         self.check()?;
-        self.write(|catalog| catalog.0.transaction(|| catalog.retire(id)))
+        self.write(|catalog| {
+            catalog.0.transaction(|| {
+                catalog.require_unbound(&key(id))?;
+                catalog.retire(id)
+            })
+        })
     }
 }

@@ -25,9 +25,10 @@ impl RemoveApp {
 
 fn remove(list: &str, ids: &BTreeSet<String>) {
     if !ids.is_empty()
-        && let Ok(value) = serde_json::to_string(ids)
+        && let Some(profile) = machine()
+        && profile.remove_applications(list, ids, crate::english())
     {
-        send("remove", list, &value)
+        resume_history(&profile);
     }
 }
 

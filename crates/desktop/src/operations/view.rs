@@ -142,7 +142,6 @@ pub(crate) fn reason(reason: Reason) -> &'static str {
 
 impl Panel {
     fn load_previews(&mut self, cx: &mut Context<Self>) {
-        use andthen_application::content::Permission;
         let mut rows = vec![];
         let mut inputs = vec![];
         if let Page::Content(content) = &self.page
@@ -153,7 +152,6 @@ impl Panel {
             for (id, item) in content.view.positions().skip(self.offset).take(PAGE) {
                 if let Some(item) = item
                     && item.representation() == Representation::RenderedImage
-                    && item.allows(Permission::Process)
                 {
                     rows.push(id);
                     inputs.push((id, Selection::from(item.clone())));
@@ -187,7 +185,7 @@ impl Panel {
                             return false;
                         }
                         if let Some(png) = thumb
-                            && input.allows(Permission::Process)
+                            && panel.tasks.owns(&input)
                         {
                             let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
                             image.claim_asset(cx);

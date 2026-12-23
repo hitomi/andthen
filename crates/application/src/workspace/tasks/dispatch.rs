@@ -35,11 +35,8 @@ impl Application {
 }
 impl Tasks {
     pub(crate) fn save_note(self: &Rc<Self>, selection: Selection) -> Result<Subscription, Error> {
-        let selection = self.bind(selection)?;
         let choice = self
-            .menu(&selection)
-            .into_iter()
-            .find(|c| c.offer.id == OperationId::Builtin(Builtin::SaveNote))
+            .action(OperationId::Builtin(Builtin::SaveNote), &selection)
             .ok_or(Error::Missing)?;
         self.invoke(Uuid::new_v4(), &choice, HashMap::new())
     }

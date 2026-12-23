@@ -1,6 +1,5 @@
 //! WCS/ICM handles the device color transform. Profile lifetimes and all I/O
 //! are confined to the background conversion; GPUI sees only straight sRGB.
-use super::{Decoder, os, pins};
 use image::{ImageDecoder, ImageReader, RgbaImage};
 use std::{
     io::{Cursor, Read},
@@ -9,11 +8,6 @@ use std::{
 };
 use windows_sys::Win32::UI::ColorSystem::*;
 
-impl Decoder {
-    pub fn copy(&self, image: &pins::ImageSource) -> bool {
-        os::copy_pin(self.parent, &self.owner, image)
-    }
-}
 #[derive(Clone, Copy)]
 pub(super) struct Port;
 

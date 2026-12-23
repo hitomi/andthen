@@ -11,19 +11,17 @@ use crate::{
     delivery::Outcome,
     editor::menu::Projection,
     editor::pad,
-    follow_up::Failure,
     images::vision,
     input::output::Write,
-    pages::delivery::ActiveSource,
+    workspace::ActivationError,
     workspace::Application,
     workspace::DesktopWorkspace,
-    workspace::jobs,
-    workspace::tasks::Error,
+    workspace::tasks::{Error, Subscription},
 };
 use andthen_core::Rect;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Range,
     rc::{Rc, Weak},
     sync::Arc,
@@ -34,7 +32,7 @@ pub use still::Still;
 /// recognition. Updating the card after OCR may replace its display object.
 pub struct LibraryImage {
     subject: Arc<vision::Subject>,
-    grant: andthen_core::content::RecognitionGrant,
+    owner: Weak<Application>,
 }
 
 impl LibraryImage {
@@ -42,12 +40,12 @@ impl LibraryImage {
         let app = DesktopWorkspace::application()?;
         Some(Self {
             subject: Arc::new(vision::Subject::selected(id)?),
-            grant: app.tasks.recognition_grant(),
+            owner: Rc::downgrade(&app),
         })
     }
 
     pub fn current(&self) -> bool {
-        self.grant.valid() && self.subject.current()
+        current_owner(&self.owner).is_some() && self.subject.current()
     }
 
     pub fn recognize(
@@ -57,44 +55,15 @@ impl LibraryImage {
         english: bool,
         complete: impl FnOnce(Result<Option<Selection>, vision::Failure>) + 'static,
     ) {
-        // Freeze the same reader as the inspector before Vision can refresh the
-        // page. Read only after the verified result is available in the catalog.
-        let Some(load) = ActiveSource::freeze()
-            .filter(|_| self.current())
-            .and_then(|source| source.selection_job(None, None).ok())
-        else {
+        if !self.current() {
             return complete(Err(vision::Failure::Changed));
-        };
-        let source = self.clone();
+        }
         vision::start(
             self.subject.clone(),
             retry,
             read,
             english,
-            Some(Box::new(move |answer| {
-                let expected = match answer {
-                    Ok(text) if text.is_empty() => return complete(Ok(None)),
-                    Ok(text) => text,
-                    Err(error) => return complete(Err(error)),
-                };
-                let Some(runtime) = jobs::runtime() else {
-                    return complete(Err(vision::Failure::Unavailable));
-                };
-                jobs::task(async move {
-                    let selected = runtime
-                        .spawn_blocking(load)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .and_then(|input| input.single().cloned())
-                        .filter(|item| source.current() && item.ocr() == Some(&*expected))
-                        .and_then(|item| item.restrict(Representation::OcrText).ok())
-                        .map(Selection::from)
-                        .ok_or(vision::Failure::Changed);
-                    complete(selected.map(Some));
-                    Ok(())
-                });
-            })),
+            Some(Box::new(complete)),
         );
     }
 }
@@ -102,13 +71,13 @@ impl LibraryImage {
 pub struct Code {
     selection: Selection,
     saves: RefCell<HashMap<Option<Range<usize>>, crate::notes::Save>>,
-    pinning: RefCell<HashSet<Option<Range<usize>>>>,
+    pinning: RefCell<HashMap<Option<Range<usize>>, Weak<Subscription>>>,
     pub text: Arc<str>,
     pub bounds: Option<Rect>,
     pub link: bool,
 }
 impl Code {
-    fn new(text: &str, selection: Selection, bounds: Rect, link: bool) -> Self {
+    fn new(text: Arc<str>, selection: Selection, bounds: Rect, link: bool) -> Self {
         let visible = (bounds.width > 0.
             && bounds.height > 0.
             && [bounds.x, bounds.y, bounds.right(), bounds.top()]
@@ -120,7 +89,7 @@ impl Code {
             selection,
             saves: RefCell::default(),
             pinning: RefCell::default(),
-            text: text.into(),
+            text,
             bounds: visible,
             link,
         }
@@ -130,7 +99,7 @@ impl Code {
         // must retry the same publication even after saving a different range.
         let range = selection.single().and_then(|item| item.range());
         let previous = self.saves.borrow().get(&range).cloned();
-        match crate::notes::Save::submit(owner, previous.as_ref(), || Ok(selection)) {
+        match crate::notes::Save::submit(&owner.tasks, previous.as_ref(), || Ok(selection)) {
             Ok(save) => {
                 if previous.is_some_and(|prior| prior.same_observer(&save)) {
                     return Delivery::Ignore;
@@ -139,7 +108,7 @@ impl Code {
                 Delivery::Saving(save)
             }
             Err(Error::Duplicate) => Delivery::Ignore,
-            Err(_) => Delivery::Failed(Failure::Platform),
+            Err(_) => Delivery::Failed(ActivationError::Platform),
         }
     }
     fn fragment(&self, displayed: &str, range: Range<usize>) -> Option<Selection> {
@@ -199,11 +168,9 @@ pub struct Frame {
 #[derive(Default)]
 struct Readout {
     owner: Weak<Application>,
-    grant: Option<andthen_core::content::UseGrant>,
     ticket: u64,
     attempt: u32,
     frame: Rc<Frame>,
-    pending: Vec<Code>,
     automatic: bool,
     dismiss: Option<fn(u64)>,
 }
@@ -215,15 +182,13 @@ pub fn frame(token: u64) -> Option<Rc<Frame>> {
     ACTIVE.with_borrow(|items| Some(items.get(&token)?.frame.clone()))
 }
 
-impl Readout {
-    fn authorized(&self) -> bool {
-        self.grant
-            .as_ref()
-            .is_none_or(|grant| grant.can_recognize())
-    }
+fn current_owner(owner: &Weak<Application>) -> Option<Rc<Application>> {
+    DesktopWorkspace::application()
+        .filter(|app| Rc::as_ptr(app) == owner.as_ptr() && app.tasks.check_open().is_ok())
+}
 
+impl Readout {
     fn next(&mut self, qr: bool) -> u64 {
-        self.pending.clear();
         self.ticket = self.ticket.wrapping_add(1).max(1);
         self.frame = Rc::new(Frame {
             id: format!("{}r", self.ticket),
@@ -234,55 +199,15 @@ impl Readout {
         self.ticket
     }
     fn retry(&mut self, id: &str) -> Option<(u64, u32)> {
-        if !self.authorized()
-            || self.frame.id != id
-            || !self.frame.qr
-            || self.frame.busy
-            || !self.frame.codes.is_empty()
+        if self.frame.id != id || !self.frame.qr || self.frame.busy || !self.frame.codes.is_empty()
         {
             return None;
         }
         self.attempt = self.attempt.checked_add(1)?;
         Some((self.next(true), self.attempt))
     }
-    fn add(&mut self, ticket: u64, text: &str, bounds: Rect, link: bool) {
-        if self.frame.busy
-            && self.authorized()
-            && self.ticket == ticket
-            && !text.is_empty()
-            && (self.frame.qr || self.pending.is_empty())
-        {
-            let Some(owner) = self.owner.upgrade() else {
-                return;
-            };
-            let mut selection = owner
-                .tasks
-                .temporary(text, crate::content::Origin::Operation);
-            if let Some(grant) = &self.grant {
-                let Some(item) = selection.single() else {
-                    return;
-                };
-                let Ok(item) = owner.tasks.content.preview_item(item.clone(), grant) else {
-                    return;
-                };
-                selection = item.into();
-            }
-            self.pending
-                .push(Code::new(text, selection, bounds, self.frame.qr && link))
-        }
-    }
-    fn finish(
-        &mut self,
-        ticket: u64,
-        width: u32,
-        height: u32,
-        copied: bool,
-        message: &str,
-    ) -> bool {
-        if !self.authorized() || !self.frame.busy || self.ticket != ticket {
-            return false;
-        }
-        let menu = match self.pending.as_slice() {
+    fn finish(&mut self, codes: Vec<Code>, size: (u32, u32), message: &str) {
+        let menu = match codes.as_slice() {
             [code]
                 if code.selection.single().is_some_and(|item| {
                     item.representation() == Representation::OcrText && item.ocr().is_some()
@@ -293,19 +218,15 @@ impl Readout {
             _ => Projection::text(None),
         };
         self.frame = Rc::new(Frame {
-            id: ticket.to_string(),
+            id: self.ticket.to_string(),
             qr: self.frame.qr,
-            busy: false,
-            codes: std::mem::take(&mut self.pending),
+            codes,
             menu,
-            width: width as f32,
-            height: height as f32,
-            copied: Cell::new(copied),
+            width: size.0 as f32,
+            height: size.1 as f32,
             error: message.to_owned(),
-            selected: Cell::new(0),
-            follow_up: RefCell::default(),
+            ..Default::default()
         });
-        true
     }
 }
 
@@ -375,33 +296,33 @@ impl Frame {
         anchor: Rect,
         english: bool,
         current: impl FnOnce() -> bool + 'static,
-    ) -> Result<async_channel::Receiver<()>, Failure> {
+    ) -> Result<async_channel::Receiver<()>, ActivationError> {
         let (ready, mounted) = async_channel::bounded(1);
         let mut arguments = None;
         let mut template = None;
         if let Some(value) = action {
             if self.menu.lease != Projection::text(None).lease {
-                return Err(Failure::Stale);
+                return Err(ActivationError::ActionChanged);
             }
-            let (script, choice) = self.menu.selected(value).ok_or(Failure::Stale)?;
-            choice
-                .resolve(app, script, &selection)
-                .map_err(|_| Failure::Stale)?;
-            arguments = choice.overrides;
+            let (script, choice) = self
+                .menu
+                .selected(value)
+                .ok_or(ActivationError::ActionChanged)?;
             if script {
                 let request = pad::Request {
-                    script: Some(choice.id),
-                    revision: Some(choice.revision),
-                    arguments,
+                    script: Some(choice),
                     anchor: Some([anchor.x, anchor.y, anchor.width, anchor.height]),
                     mounted: Some(ready),
                     current: Some(Box::new(current)),
                     ..Default::default()
                 };
-                return pad::open(request, selection)
-                    .then_some(mounted)
-                    .ok_or(Failure::Platform);
+                pad::open(request, selection).map_err(ActivationError::Task)?;
+                return Ok(mounted);
             }
+            choice
+                .resolve(app, false, &selection)
+                .map_err(ActivationError::Task)?;
+            arguments = choice.overrides;
             template = Some(choice.id);
         }
         let title = if self.qr {
@@ -413,7 +334,7 @@ impl Frame {
             selection,
             crate::ai::session::Origin::Native(title.into()),
         )
-        .ok_or(Failure::Stale)?;
+        .ok_or(ActivationError::ActionChanged)?;
         let ticket = app.conversations.stage(input);
         crate::ai::presenter::open_checked(
             ticket,
@@ -423,7 +344,7 @@ impl Frame {
             move |_| current() && ready.try_send(()).is_ok(),
         )
         .then_some(mounted)
-        .ok_or(Failure::Platform)
+        .ok_or(ActivationError::Platform)
     }
 }
 
@@ -436,11 +357,11 @@ pub enum Delivery {
     CopyStored(Selection),
     Open(Arc<str>),
     Saving(crate::notes::Save),
-    Pinning(async_channel::Receiver<bool>),
+    Pinning(Rc<Subscription>),
     Process(Selection),
     Opening(async_channel::Receiver<()>),
     Manage,
-    Failed(Failure),
+    Failed(ActivationError),
 }
 
 pub fn perform(
@@ -457,16 +378,10 @@ pub fn perform(
     // popup may replace this one synchronously as the current command runs.
     let Some((frame, owner)) = ACTIVE.with_borrow(|all| {
         let slot = all.get(&token)?;
-        if !slot.authorized() {
-            return None;
-        }
-        Some((slot.frame.clone(), slot.owner.upgrade()?))
+        Some((slot.frame.clone(), current_owner(&slot.owner)?))
     }) else {
         return Ignore;
     };
-    if !DesktopWorkspace::application().is_some_and(|app| Rc::ptr_eq(&app, &owner)) {
-        return Ignore;
-    }
     match op {
         "capture" => {
             let Some(code) = frame.codes.first() else {
@@ -564,33 +479,24 @@ pub fn perform(
         "note" => code.save_note(&owner, selection),
         "pin" => {
             let range = selection.single().and_then(|item| item.range());
-            if !code.pinning.borrow_mut().insert(range.clone()) {
-                return Ignore;
+            // The presenter owns the mount receipt. Its lifetime also
+            // suppresses repeated clicks on the same range.
+            {
+                let mut pending = code.pinning.borrow_mut();
+                pending.retain(|_, watch| watch.strong_count() > 0);
+                if pending.contains_key(&range) {
+                    return Ignore;
+                }
             }
-            let (sender, receipt) = async_channel::bounded(1);
-            let pending = Rc::downgrade(&frame);
-            let pending_range = range.clone();
-            let accepted = owner
-                .tasks
-                .pin_at(selection, Some(anchor))
-                .is_ok_and(|watch| {
-                    crate::workspace::jobs::task(async move {
-                        let mounted = watch.mounted().await.is_ok();
-                        if let Some(frame) = pending.upgrade() {
-                            frame.codes[index]
-                                .pinning
-                                .borrow_mut()
-                                .remove(&pending_range);
-                        }
-                        let _ = sender.try_send(mounted);
-                        Ok(())
-                    })
-                });
-            if accepted {
-                Pinning(receipt)
-            } else {
-                code.pinning.borrow_mut().remove(&range);
-                Failed(Failure::Platform)
+            match owner.tasks.pin_at(selection, Some(anchor)) {
+                Ok(watch) => {
+                    let watch = Rc::new(watch);
+                    code.pinning
+                        .borrow_mut()
+                        .insert(range, Rc::downgrade(&watch));
+                    Pinning(watch)
+                }
+                Err(error) => Failed(ActivationError::Task(error)),
             }
         }
         _ => Ignore,
@@ -607,44 +513,58 @@ pub fn begin(
     let Some(app) = DesktopWorkspace::application() else {
         return 0;
     };
-    if still.is_some_and(|image| !image.current()) {
+    if app.tasks.check_open().is_err() || still.is_some_and(|image| !image.current()) {
         return 0;
     }
     ACTIVE.with_borrow_mut(|all| {
         let slot = all.entry(token).or_default();
         slot.owner = Rc::downgrade(&app);
-        slot.grant = still.and_then(Still::grant).cloned();
         slot.attempt = 0;
         slot.automatic = automatic && !qr;
         slot.dismiss = Some(dismiss);
         slot.next(qr)
     })
 }
-pub fn finish_ocr(token: u64, ticket: u64, text: &str, error: &str) -> bool {
-    ACTIVE.with_borrow_mut(|all| {
-        all.get_mut(&token).is_some_and(|slot| {
-            if slot.frame.qr {
-                return false;
-            }
-            slot.add(ticket, text, Rect::default(), false);
-            slot.finish(ticket, 0, 0, false, error)
-        })
-    })
-}
-
-pub fn finish_library(token: u64, ticket: u64, input: Selection) -> bool {
+/// Publish one complete recognition result, including all QR bounds. A
+/// late reply never appends partial observations to a replacement readout.
+fn complete(
+    token: u64,
+    ticket: u64,
+    publish: impl FnOnce(&mut Readout, &Application) -> bool,
+) -> bool {
     ACTIVE.with_borrow_mut(|all| {
         let Some(slot) = all.get_mut(&token) else {
             return false;
         };
-        if slot.frame.qr
-            || !slot.frame.busy
-            || slot.ticket != ticket
-            || !slot
-                .owner
-                .upgrade()
-                .is_some_and(|owner| owner.tasks.owns(&input))
-        {
+        if !slot.frame.busy || slot.ticket != ticket {
+            return false;
+        }
+        current_owner(&slot.owner).is_some_and(|app| publish(slot, &app))
+    })
+}
+
+fn observation(owner: &Application, text: Arc<str>, bounds: Rect, link: bool) -> Code {
+    let input = owner
+        .tasks
+        .temporary(text.clone(), crate::content::Origin::Operation);
+    Code::new(text, input, bounds, link)
+}
+
+pub fn finish_ocr(token: u64, ticket: u64, text: &str, error: &str) -> bool {
+    complete(token, ticket, |slot, app| {
+        if slot.frame.qr {
+            return false;
+        }
+        let codes = (!text.trim().is_empty())
+            .then(|| observation(app, text.into(), Rect::default(), false));
+        slot.finish(codes.into_iter().collect(), (0, 0), error);
+        true
+    })
+}
+
+pub fn finish_library(token: u64, ticket: u64, input: Selection) -> bool {
+    complete(token, ticket, |slot, app| {
+        if slot.frame.qr || !app.tasks.owns(&input) {
             return false;
         }
         let Some(text) = input
@@ -654,36 +574,39 @@ pub fn finish_library(token: u64, ticket: u64, input: Selection) -> bool {
         else {
             return false;
         };
-        slot.pending
-            .push(Code::new(text, input.clone(), Rect::default(), false));
-        slot.finish(ticket, 0, 0, false, "")
+        let code = Code::new(text.into(), input, Rect::default(), false);
+        slot.finish(vec![code], (0, 0), "");
+        true
     })
 }
 
 pub fn finish_native(
     token: u64,
     ticket: u64,
-    width: u32,
-    height: u32,
+    observations: Vec<(String, Rect)>,
+    size: (u32, u32),
     error: &str,
     en: bool,
 ) -> bool {
-    ACTIVE.with_borrow_mut(|all| {
-        let Some(slot) = all.get_mut(&token) else {
-            return false;
-        };
-        if !slot.frame.busy || slot.ticket != ticket {
-            return false;
+    complete(token, ticket, |slot, app| {
+        let qr = slot.frame.qr;
+        let mut codes = Vec::new();
+        for (text, bounds) in observations {
+            if text.is_empty() || (!qr && text.trim().is_empty()) {
+                continue;
+            }
+            let link = qr && crate::pins::registry::managed::web_link(&text);
+            codes.push(observation(app, text.into(), bounds, link));
+            if !qr {
+                break;
+            }
         }
-        if !slot.frame.qr {
-            slot.pending.retain(|code| !code.text.trim().is_empty());
-        }
-        let message = if !slot.pending.is_empty() {
+        let message = if !codes.is_empty() {
             ""
         } else if !error.is_empty() {
             error
         } else {
-            match (slot.frame.qr, slot.automatic, en) {
+            match (qr, slot.automatic, en) {
                 (true, _, true) => "No readable QR code found",
                 (true, _, false) => "没有找到可读取的二维码",
                 (false, true, true) => "No text recognized. Adjust the selection and try again.",
@@ -692,7 +615,8 @@ pub fn finish_native(
                 (false, false, false) => "没有识别到文字",
             }
         };
-        slot.finish(ticket, width, height, false, message)
+        slot.finish(codes, size, message);
+        true
     })
 }
 
@@ -709,16 +633,10 @@ pub(crate) fn dismiss_all() {
 pub fn close(token: u64) {
     ACTIVE.with_borrow_mut(|all| all.remove(&token));
 }
-pub fn add(token: u64, ticket: u64, text: &str, bounds: Rect, link: bool) {
-    ACTIVE.with_borrow_mut(|all| {
-        if let Some(slot) = all.get_mut(&token) {
-            slot.add(ticket, text, bounds, link);
-        }
-    })
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{pages::delivery::ActiveSource, workspace::jobs};
     struct Root(std::path::PathBuf);
     impl Drop for Root {
         fn drop(&mut self) {
@@ -896,8 +814,8 @@ mod tests {
             panic!("stored copy must use background preparation")
         };
         assert_eq!(full.single().unwrap().event(), original.event());
-        app.tasks.set_recognition_allowed(false).unwrap();
-        app.tasks.set_recognition_allowed(true).unwrap();
+        assert!(first_target.current());
+        drop(_desktop);
         assert!(!first_target.current());
         close(123);
         jobs::shutdown();
@@ -911,12 +829,14 @@ mod tests {
             CLOSED.set(CLOSED.get() + 1);
         });
         assert_ne!(launched, 0);
-        ACTIVE.with_borrow_mut(|r| {
-            r.get_mut(&112)
-                .unwrap()
-                .add(launched, "原文", Rect::default(), false)
-        });
-        assert!(finish_native(112, launched, 0, 0, "", false));
+        assert!(finish_native(
+            112,
+            launched,
+            vec![("原文".into(), Rect::default())],
+            (0, 0),
+            "",
+            false
+        ));
         let claim = || {
             perform(
                 112,
@@ -939,7 +859,7 @@ mod tests {
         dismiss_all();
         dismiss_all();
         assert_eq!(CLOSED.get(), 1);
-        assert!(!finish_native(112, launched, 0, 0, "late", false));
+        assert!(!finish_native(112, launched, vec![], (0, 0), "late", false));
         assert!(matches!(claim(), Delivery::Ignore));
     }
 
@@ -1032,14 +952,12 @@ mod tests {
         let (_root, _desktop) = workspace();
         for qr in [false, true] {
             let ticket = begin(117, qr, true, None, |_| {});
-            if !qr {
-                ACTIVE.with_borrow_mut(|r| {
-                    r.get_mut(&117)
-                        .unwrap()
-                        .add(ticket, "  \n", Rect::default(), false)
-                });
-            }
-            assert!(finish_native(117, ticket, 0, 0, "", true));
+            let observations = if qr {
+                Vec::new()
+            } else {
+                vec![("  \n".into(), Rect::default())]
+            };
+            assert!(finish_native(117, ticket, observations, (0, 0), "", true));
             let output = frame(117).unwrap();
             assert!(output.codes.is_empty());
             assert!(!output.error.is_empty());
@@ -1062,23 +980,47 @@ mod tests {
     #[test]
     fn old_retry_and_menu_rows_cannot_target_new_observations() {
         let (_root, _desktop) = workspace();
-        let mut table = Readout {
-            owner: Rc::downgrade(&DesktopWorkspace::application().unwrap()),
-            ..Default::default()
+        let busy = begin(131, true, false, None, |_| {});
+        let retry = |key| {
+            perform(
+                131,
+                "retry",
+                key,
+                "",
+                Rect::default(),
+                false,
+                |_| unreachable!(),
+            )
         };
-        let busy = table.next(true);
-        assert!(table.retry("1r").is_none());
-        assert!(table.finish(busy, 0, 0, false, "retry"));
-        let (ticket, attempt) = table.retry("1").unwrap();
-        assert_eq!(attempt, 1);
-        table.add(busy, "old", Rect::default(), false);
-        assert!(!table.finish(busy, 0, 0, false, ""));
+        assert!(matches!(retry("1r"), Delivery::Ignore));
+        assert!(finish_native(131, busy, vec![], (0, 0), "retry", false));
+        let Delivery::Retry(ticket, 1) = retry("1") else {
+            panic!("missing retry");
+        };
+        assert!(!finish_native(
+            131,
+            busy,
+            vec![("old".into(), Rect::default())],
+            (0, 0),
+            "",
+            false
+        ));
         let raw = "圖\0e\u{301}";
-        table.add(ticket, raw, Rect::new(-0.25, 0., 0.5, 0.5), false);
-        table.add(ticket, "two", Rect::new(0., 0., f64::NAN, 0.5), false);
-        assert!(table.finish(ticket, 800, 600, false, ""));
-        assert!(table.retry("2").is_none());
-        let frame = table.frame;
+        let observations = vec![
+            (raw.into(), Rect::new(-0.25, 0., 0.5, 0.5)),
+            ("two".into(), Rect::new(0., 0., f64::NAN, 0.5)),
+        ];
+        assert!(finish_native(
+            131,
+            ticket,
+            observations,
+            (800, 600),
+            "",
+            false
+        ));
+        assert!(matches!(retry("2"), Delivery::Ignore));
+        let frame = frame(131).unwrap();
+        close(131);
         assert!(frame.code("1/0").is_none());
         let first = frame.code("2/0").unwrap();
         assert_eq!(first.text.as_ref(), raw);

@@ -190,7 +190,9 @@ pub(super) async fn exercise(
     click(cx, library, "share-0").await;
     wait(cx, "rejected library handoff", || {
         panel(cx, result, |p| {
-            (p.issue.is_some() && p.form.is_some()).then_some(())
+            (p.issue.as_deref() == Some("Submit or cancel the parameters in Results first.")
+                && p.form.is_some())
+            .then_some(())
         })
     })
     .await;
@@ -228,7 +230,9 @@ pub(super) async fn exercise(
     click(cx, quick, "share").await;
     wait(cx, "rejected handoff", || {
         panel(cx, result, |p| {
-            (p.issue.is_some() && p.form.is_some()).then_some(())
+            (p.issue.as_deref() == Some("Submit or cancel the parameters in Results first.")
+                && p.form.is_some())
+            .then_some(())
         })
     })
     .await;
@@ -296,37 +300,58 @@ pub(super) async fn exercise(
     click(cx, library, "close").await;
     compare_history(cx, library, board, &signature, root).await;
 
+    // An internal document excludes the black strip. The same pixels copied
+    // through the OS are a new flat image with no link to its editing state.
+    let reader = app.tasks.reader().unwrap();
+    let (original, copy) = cx
+        .background_executor()
+        .spawn(async move {
+            use andthen_application::{
+                content::{Origin, access::Intent},
+                input::monitor::NativeSnapshot,
+            };
+            let (data, masks) = devices::picture();
+            let original = reader
+                .begin(Origin::Import, Intent::Preview)
+                .unwrap()
+                .image(data.as_slice().into(), Some(masks))
+                .unwrap();
+            let copy = NativeSnapshot::image(data.into(), |bytes| {
+                Some(("2048 × 1024".into(), bytes.to_vec()))
+            });
+            (original, copy)
+        })
+        .await;
+    let internal = color::show(cx, original).await;
+    click(cx, internal, "builtin.recognizeText").await;
+    outputs(cx, internal, &["visible"]).await;
+    click(cx, internal, "result-0").await;
+    args(cx, internal, &script, "?").await;
+    outputs(cx, internal, &["visible?"]).await;
+    color::close_result(cx, internal).await;
+
     // Populate the real gallery before copying the picture so the first
     // visible row can actually scroll out of the window.
     let reader = app.tasks.reader().unwrap();
     cx.background_executor()
         .spawn(async move {
-            use andthen_application::{content::access::Intent, content::access::Policy};
-            let allowed = Policy {
-                same_library: true,
-                authorized: true,
-                current: true,
-                ..Policy::default()
-            };
+            use andthen_application::content::access::Intent;
             for index in 0..48 {
                 reader
-                    .import_utf8(
-                        Intent::Confirm,
-                        allowed,
-                        || Ok(format!("gallery {index}").into_bytes()),
-                        || allowed,
-                    )
+                    .import_utf8(Intent::Confirm, || {
+                        Ok(format!("gallery {index}").into_bytes())
+                    })
                     .unwrap();
             }
         })
         .await;
-    let quick = board.copy(cx, devices::picture()).await;
+    let quick = board.copy(cx, copy).await;
     click(cx, quick, "process-quick").await;
     wait(cx, "picture ready in preview", || selection(cx, quick)).await;
     app.library
         .visit(Section::Clipboard, Some(board.picture_id()));
     library::projection::request(Mode::Refresh, false, cx, project);
-    wait(cx, "protected image card", || {
+    wait(cx, "independent clipboard image card", || {
         (!app.library.page_status().0 && app.library.active_card().is_some_and(|card| card.picture))
             .then_some(())
     })
@@ -334,10 +359,10 @@ pub(super) async fn exercise(
     click(cx, library, "process").await;
     for window in [quick, library] {
         click(cx, window, "builtin.recognizeText").await;
-        outputs(cx, window, &["visible"]).await;
+        outputs(cx, window, &["black-visible"]).await;
         click(cx, window, "result-0").await;
         args(cx, window, &script, "?").await;
-        outputs(cx, window, &["visible?"]).await;
+        outputs(cx, window, &["black-visible?"]).await;
         click(cx, window, "close").await;
     }
     assert!(andthen_application::input::bubbles::shortcut(
@@ -583,10 +608,7 @@ async fn compare_history(
     _root: &Path,
 ) {
     use crate::{assistant::Assistant, overlay};
-    use andthen_application::{
-        content::{Permission, Retention},
-        editor::pad,
-    };
+    use andthen_application::{content::Retention, editor::pad};
     let second = board.copy(cx, devices::rich()).await;
     clicks(cx, second, "quick-strip-0", 2).await;
     let (owner, tip, document, revision) = wait(cx, "quick script result", || {
@@ -606,15 +628,15 @@ async fn compare_history(
     .await;
     // Inspect the exact materials that the copy and pin buttons would submit,
     // without touching the desktop clipboard or creating a persistent pin.
-    let Some((_, pad::Effect::Copy(output))) = pad::dispatch(owner, &document, "copy", &revision)
-    else {
-        panic!("missing quick script output");
-    };
+    let output = pad::output_selection(owner, &document, &revision, None)
+        .expect("missing quick script output");
     assert_eq!(output.single().unwrap().text(), Some("[alpha※beta]"));
     assert_eq!(output.retention(), Retention::Session);
-    assert!(output.allows(Permission::Clipboard) && output.allows(Permission::Process));
-    assert!(matches!(pad::dispatch(owner, &document, "pin", &revision),
-        Some((_, pad::Effect::Pin(pin))) if pin.same_instance(&output)));
+    assert!(DesktopWorkspace::application().unwrap().tasks.owns(&output));
+    assert!(
+        matches!(pad::dispatch(owner, &document, pad::Command::Pin(revision.clone()), None),
+        Some((_, pad::Effect::Pin(pin))) if pin.same_instance(&output))
+    );
     #[cfg(unix)]
     {
         let tasks = DesktopWorkspace::application().unwrap().tasks.clone();
@@ -625,8 +647,10 @@ async fn compare_history(
             (tasks.pending().len() == 1).then_some(())
         })
         .await;
-        assert!(matches!(pad::dispatch(owner, &document, "copy", &revision),
-            Some((_, pad::Effect::Copy(copy))) if copy.same_instance(&output)));
+        assert!(
+            pad::output_selection(owner, &document, &revision, None)
+                .is_some_and(|copy| copy.same_instance(&output))
+        );
         expect_copy(cx, tip, "[alpha※beta]").await;
         click(cx, tip, "process-script").await;
         let active = target(cx, 1).await;
@@ -656,20 +680,12 @@ async fn compare_history(
     let result = target(cx, 1).await;
     let selected = selection(cx, result).unwrap();
     assert!(selected.same_inputs(&output));
-    for permission in [
-        Permission::Process,
-        Permission::Clipboard,
-        Permission::Model,
-        Permission::Save,
-    ] {
-        assert_eq!(selected.allows(permission), output.allows(permission));
-    }
     click(cx, tip, "close-script").await;
     wait(cx, "quick script released", || {
         (!pad::has_windows()).then_some(())
     })
     .await;
-    assert!(pad::dispatch(owner, &document, "copy", &revision).is_none());
+    assert!(pad::output_selection(owner, &document, &revision, None).is_none());
     click(cx, result, "native.removeEmptyLines").await;
     outputs(cx, result, &["[alpha※beta]"]).await;
     click(cx, result, "close").await;
@@ -787,7 +803,7 @@ async fn historical(
     })
     .unwrap();
     assert!(matches!(
-        search.resolve_library(library.browser_context(None), library),
+        search.resolve_library(library),
         Some(BrowserEffect::ReloadFilter)
     ));
     library::projection::request(Mode::Refresh, false, cx, project);

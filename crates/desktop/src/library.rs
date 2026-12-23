@@ -103,20 +103,7 @@ pub(crate) fn refresh(cx: &mut App) {
 }
 
 fn send(op: &str, id: &str, value: &str) {
-    if matches!(op, "chat" | "chat.new") {
-        crate::conversation::new_draft();
-        return;
-    }
-    if op == "delete" && crate::conversation::discard(id) {
-        return;
-    }
-    andthen_application::dispatch(
-        &crate::platform::System,
-        andthen_application::Surface::Library,
-        op,
-        id,
-        value,
-    );
+    routes::send(andthen_application::Command { op, id, value });
 }
 
 fn edit_note(id: &str, version: i64, base: SharedString, text: SharedString) {
@@ -170,28 +157,17 @@ impl NoteBuffer {
     }
 
     fn submit(&mut self, id: &str, value: SharedString) {
-        if self.previous != value {
-            let base = std::mem::replace(&mut self.previous, value.clone());
-            edit_note(id, self.version, base, value);
+        if let Some((base, text)) = self.change(value) {
+            edit_note(id, self.version, base, text);
         }
     }
 
-    pub(crate) fn change(&mut self, value: SharedString) -> Option<String> {
+    fn change(&mut self, value: SharedString) -> Option<(SharedString, SharedString)> {
         if self.previous == value {
             return None;
         }
-        let payload = Self::edit(&self.previous, &value)?;
-        self.previous = value;
-        Some(payload)
-    }
-
-    fn edit(base: &str, text: &str) -> Option<String> {
-        #[derive(serde::Serialize)]
-        struct Change<'a> {
-            base: &'a str,
-            text: &'a str,
-        }
-        serde_json::to_string(&Change { base, text }).ok()
+        let base = std::mem::replace(&mut self.previous, value.clone());
+        Some((base, value))
     }
 }
 
@@ -220,7 +196,7 @@ pub(super) struct Snapshot {
     chat: chat::ChatSnapshot,
     preview: preview::PreviewSnapshot,
     pub(crate) player: player::PlayerSnapshot,
-    actions: actions::ActionsSnapshot,
+    actions: andthen_application::editor::View,
     storage: storage::StorageSnapshot,
     strip: strip::StripSnapshot,
     input: Option<andthen_application::pages::delivery::ActiveSource>,
@@ -248,7 +224,7 @@ impl Snapshot {
     }
     pub(crate) fn attach_editor(&mut self, editor: Option<&andthen_application::editor::Session>) {
         if let Some(editor) = editor {
-            self.actions = editor.view().into();
+            self.actions = editor.view();
         }
     }
 }
@@ -309,13 +285,7 @@ pub(crate) fn tools_menu(
                 PopupMenuItem::new(name)
                     .icon(icon)
                     .on_click(move |_, _, _| {
-                        andthen_application::dispatch(
-                            &crate::platform::System,
-                            andthen_application::Surface::Shell,
-                            op,
-                            "",
-                            "",
-                        );
+                        crate::platform::shell_command(op);
                     }),
             );
         }
@@ -891,19 +861,19 @@ impl Library {
         #[cfg(windows)]
         let group = group
             .when(self.data.section == "recordings", |g| {
-                g.child(command(
-                    "video.pick",
-                    IconName::Pin,
-                    label("贴视频…", "Pin video…"),
-                    "",
-                ))
+                g.child(
+                    tool("video.pick", IconName::Pin, label("贴视频…", "Pin video…"))
+                        .on_click(|_, _, _| crate::platform::pick_movie()),
+                )
             })
-            .child(command(
-                "clipboard.read",
-                IconName::ClipboardPaste,
-                label("从剪贴板添加", "Add from clipboard"),
-                "",
-            ));
+            .child(
+                tool(
+                    "clipboard.read",
+                    IconName::ClipboardPaste,
+                    label("从剪贴板添加", "Add from clipboard"),
+                )
+                .on_click(|_, _, _| crate::platform::add_clipboard()),
+            );
         let group = group.child(
             tool(
                 "filters.open",
@@ -968,13 +938,8 @@ impl Render for Library {
                     processing::import_text(Some(file.clone()), cx);
                     return;
                 }
-                let files: Vec<_> = paths
-                    .paths()
-                    .iter()
-                    .filter_map(|path| path.to_str())
-                    .collect();
-                if let Ok(data) = serde_json::to_string(&files) {
-                    send("drop", "", &data);
+                if let Some(command) = andthen_application::BrowserCommand::dropped(paths.paths()) {
+                    routes::schedule(andthen_application::library::Work::Browser(command));
                 }
             })
             .capture_key_down(cx.listener(Self::keyboard));

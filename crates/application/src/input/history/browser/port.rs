@@ -174,7 +174,7 @@ pub(in crate::input) fn freeze(
     state: andthen_core::input::clipboard::control::Delivery,
     expected: Entry,
     retry: bool,
-) -> Option<std::rc::Rc<crate::input::paste::Session>> {
+) -> Option<(Entry, Option<std::rc::Rc<crate::input::paste::Session>>)> {
     use andthen_core::input::clipboard::{control::authorize_paste, transfer::andthen_retry_plain};
     let session = crate::workspace::DesktopWorkspace::worker_token()?;
     ACTIVE.with_borrow(|slot| {
@@ -200,10 +200,11 @@ pub(in crate::input) fn freeze(
             {
                 return None;
             }
-            return crate::input::paste::Session::freeze(&[expected]);
+            return Some((expected, None));
         }
         let live = b.book.selection().unwrap_or(std::slice::from_ref(&current));
-        let requested = if state.queued {
+        let queued = state.queued;
+        let requested = if queued {
             live
         } else {
             std::slice::from_ref(&expected)
@@ -211,7 +212,13 @@ pub(in crate::input) fn freeze(
         if !authorize_paste(state, requested, live) {
             return None;
         }
-        crate::input::paste::Session::freeze(requested)
+        let first = *requested.first()?;
+        let queue = if queued {
+            Some(crate::input::paste::Session::freeze(requested)?)
+        } else {
+            None
+        };
+        Some((first, queue))
     })
 }
 
@@ -305,11 +312,20 @@ mod tests {
         };
         assert!(freeze(state(QUICK, false), wrong, true).is_none());
         assert!(freeze(state(QUICK, false), plain, false).is_none());
-        let plan = freeze(state(QUICK, false), plain, true);
-        assert_eq!(plan.as_ref().unwrap().current(), Some(plain));
-        assert!(plan.is_some());
-        assert!(freeze(state(QUICK, false), selected, false).is_none());
-        drop(plan);
+        let (pick, plan) = freeze(state(QUICK, false), plain, true).unwrap();
+        assert_eq!(pick, plain);
+        assert!(plan.is_none());
+        assert!(
+            DesktopWorkspace::application()
+                .unwrap()
+                .paste
+                .borrow()
+                .upgrade()
+                .is_none()
+        );
+        let mut busy = state(QUICK, false);
+        busy.busy = true;
+        assert!(freeze(busy, selected, false).is_none());
         let mut browser = Browser::new(session);
         browser.history(Some(id), None, false, false).unwrap();
         let key = browser.project().active.unwrap().key;
@@ -318,9 +334,11 @@ mod tests {
         replace(browser);
         assert!(freeze(state(HISTORY, false), selected, false).is_none());
         let plan = freeze(state(HISTORY, true), Entry::default(), false);
-        assert!(plan.is_some());
-        close();
+        let (first, plan) = plan.unwrap();
         let plan = plan.unwrap();
+        assert_eq!(plan.current(), Some(first));
+        assert!(freeze(state(HISTORY, true), Entry::default(), false).is_none());
+        close();
         assert!(plan.affected(&[id].into_iter().collect(), false));
         drop((plan, desktop, db));
         std::fs::remove_dir_all(root).unwrap();

@@ -2,7 +2,7 @@
 //! its own authority. A generation never revives after its last owner closes.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub(super) fn next() -> u64 {
     static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -12,24 +12,11 @@ pub(super) fn next() -> u64 {
 }
 
 #[derive(Clone)]
-pub struct Authority(u64, Arc<AtomicU64>);
-
-/// Permission for one purpose at acquisition. A later grant never revives
-/// authority over an older snapshot.
-#[derive(Clone)]
-pub struct RecognitionGrant {
-    epoch: Arc<AtomicU64>,
-    generation: u64,
-}
-impl RecognitionGrant {
-    pub fn valid(&self) -> bool {
-        self.generation.is_multiple_of(2) && self.epoch.load(Ordering::Acquire) == self.generation
-    }
-}
+pub struct Authority(u64);
 
 impl Default for Authority {
     fn default() -> Self {
-        Self(next(), Arc::new(AtomicU64::new(0)))
+        Self(next())
     }
 }
 
@@ -45,130 +32,13 @@ pub struct Publication {
 #[derive(Clone)]
 pub(super) struct Proof {
     issuer: u64,
-    uses: UseGrant,
     publication: Option<(Uuid, usize)>,
     recordable: bool,
     state: Option<Arc<AtomicU8>>,
     view: Option<(Arc<AtomicU64>, u64)>,
 }
 
-/// Live restrictions that follow a copied representation. Holding them
-/// retains neither the material nor its view, event or publication.
-#[derive(Clone)]
-pub struct UseGrant {
-    recognition: RecognitionGrant,
-    sources: Vec<Arc<AtomicBool>>,
-    restrictions: Vec<(Permission, Arc<AtomicBool>)>,
-}
-
-impl From<RecognitionGrant> for UseGrant {
-    fn from(recognition: RecognitionGrant) -> Self {
-        Self {
-            recognition,
-            sources: Vec::new(),
-            restrictions: Vec::new(),
-        }
-    }
-}
-
-impl UseGrant {
-    pub fn recognition(&self) -> &RecognitionGrant {
-        &self.recognition
-    }
-    pub fn can_recognize(&self) -> bool {
-        self.recognition.valid() && self.allows(Permission::Process)
-    }
-    fn active(&self) -> bool {
-        self.sources.iter().all(|flag| flag.load(Ordering::Acquire))
-    }
-    pub fn allows(&self, purpose: Permission) -> bool {
-        self.active()
-            && self
-                .restrictions
-                .iter()
-                .all(|(kind, flag)| *kind != purpose || flag.load(Ordering::Acquire))
-    }
-}
-
 impl Authority {
-    pub fn recognition(&self) -> RecognitionGrant {
-        RecognitionGrant {
-            epoch: self.1.clone(),
-            generation: self.1.load(Ordering::Acquire),
-        }
-    }
-    pub fn set_recognition_allowed(&self, allowed: bool) -> Result<(), Error> {
-        let current = self.1.load(Ordering::Acquire);
-        if current.is_multiple_of(2) != allowed {
-            self.1.store(
-                current.checked_add(1).ok_or(Error::Identity)?,
-                Ordering::Release,
-            );
-        }
-        Ok(())
-    }
-    pub fn restrict_uses(
-        &self,
-        mut item: Selected,
-        original: &UseGrant,
-    ) -> Result<Selected, Error> {
-        let proof = item.proof.as_mut().ok_or(Error::Identity)?;
-        if proof.issuer != self.0
-            || !Arc::ptr_eq(&self.1, &original.recognition.epoch)
-            || !original.active()
-        {
-            return Err(Error::Identity);
-        }
-        if !original.recognition.valid() {
-            proof.uses.recognition = original.recognition.clone()
-        }
-        proof.uses.sources.extend_from_slice(&original.sources);
-        proof
-            .uses
-            .restrictions
-            .extend_from_slice(&original.restrictions);
-        Ok(item)
-    }
-
-    /// Each source and transfer supplies its own one-way liveness flag.
-    /// Sharing, rebinding and closing a view cannot drop those restrictions.
-    pub fn restrict_source(
-        &self,
-        mut item: Selected,
-        active: Arc<AtomicBool>,
-    ) -> Result<Selected, Error> {
-        if item.issuer() != Some(self.0) || !item.valid() || !active.load(Ordering::Acquire) {
-            return Err(Error::Identity);
-        }
-        item.proof
-            .as_mut()
-            .ok_or(Error::Identity)?
-            .uses
-            .sources
-            .push(active);
-        Ok(item)
-    }
-
-    /// A use can be revoked independently of the source lifetime. The
-    /// issuer creates a fresh flag for each grant, never resetting old ones.
-    pub fn restrict_use(
-        &self,
-        mut item: Selected,
-        purpose: Permission,
-        active: Arc<AtomicBool>,
-    ) -> Result<Selected, Error> {
-        if item.issuer() != Some(self.0) || !item.valid() {
-            return Err(Error::Identity);
-        }
-        item.proof
-            .as_mut()
-            .ok_or(Error::Identity)?
-            .uses
-            .restrictions
-            .push((purpose, active));
-        Ok(item)
-    }
-
     pub fn issue(
         &self,
         mut item: Selected,
@@ -179,7 +49,6 @@ impl Authority {
         }
         item.proof = Some(Proof {
             issuer: self.0,
-            uses: self.recognition().into(),
             recordable: publication.as_ref().is_some_and(|p| p.recordable),
             publication: publication.as_ref().map(|p| (p.key, p.position)),
             state: publication.map(|p| p.state),
@@ -224,26 +93,6 @@ impl Authority {
 }
 
 impl Selected {
-    /// A persisted job may not replace these live grants with library access
-    /// after restart, even if the grants were valid at staging time.
-    pub fn requires_grant(&self, purpose: Permission) -> bool {
-        self.use_grant().is_some_and(|proof| {
-            !proof.sources.is_empty() || proof.restrictions.iter().any(|(kind, _)| *kind == purpose)
-        })
-    }
-    pub fn allows(&self, purpose: Permission) -> bool {
-        self.live_version() && self.use_grant().is_none_or(|grant| grant.allows(purpose))
-    }
-    pub fn use_grant(&self) -> Option<&UseGrant> {
-        self.proof.as_ref().map(|proof| &proof.uses)
-    }
-    pub fn recognition_allowed(&self) -> bool {
-        self.recognition_grant().is_none_or(RecognitionGrant::valid)
-    }
-    pub fn recognition_grant(&self) -> Option<&RecognitionGrant> {
-        self.use_grant().map(UseGrant::recognition)
-    }
-
     pub(super) fn issuer(&self) -> Option<u64> {
         self.proof.as_ref().map(|p| p.issuer)
     }
@@ -267,9 +116,6 @@ impl Selected {
             .is_some_and(|state| state.load(Ordering::Acquire) == 2)
     }
     pub fn valid(&self) -> bool {
-        self.live_version() && self.use_grant().is_none_or(UseGrant::active)
-    }
-    fn live_version(&self) -> bool {
         self.proof.as_ref().is_none_or(|proof| {
             proof
                 .state
@@ -352,10 +198,11 @@ mod tests {
     use crate::content::access::{Access, Purpose};
 
     #[test]
-    fn independent_grants_and_origin_positions_survive_rebinding() {
+    fn selection_preserves_positions_and_version_across_view_changes() {
         let issuer = Authority::default();
+        let state = Arc::new(AtomicU8::new(0));
         let item = issuer
-            .issue(
+            .issue_version(
                 Revision::text(
                     ContentRef::new(Uuid::from_u128(111), 1).unwrap(),
                     Origin::Import,
@@ -363,7 +210,7 @@ mod tests {
                     "text",
                 )
                 .select(),
-                None,
+                state.clone(),
             )
             .unwrap();
         let other = Revision::text(
@@ -376,54 +223,26 @@ mod tests {
         let other = issuer.issue(other, None).unwrap();
         assert!(Selection::bound(vec![item.clone(), other], vec![0, 0]).is_err());
         assert!(Selection::bound(vec![item.clone()], vec![]).is_err());
-        let active = Arc::new(AtomicBool::new(true));
-        let transfer = Arc::new(AtomicBool::new(true));
-        let save = Arc::new(AtomicBool::new(true));
-        let model = Arc::new(AtomicBool::new(true));
-        let board = Arc::new(AtomicBool::new(true));
-        assert!(!item.requires_grant(Permission::Save));
-        let source = issuer.restrict_source(item, active.clone()).unwrap();
-        assert!(source.requires_grant(Permission::Save));
-        let item = issuer
-            .restrict_source(source.clone(), transfer.clone())
-            .unwrap();
-        let item = issuer
-            .restrict_use(item, Permission::Save, save.clone())
-            .unwrap();
-        let item = issuer
-            .restrict_use(item, Permission::Model, model.clone())
-            .unwrap();
-        let item = issuer
-            .restrict_use(item, Permission::Clipboard, board.clone())
-            .unwrap();
-        let items = vec![item.clone(), item];
+        let view = Arc::new(AtomicU64::new(2));
+        let picked = issuer.pick(item.clone(), view.clone(), 2).unwrap();
+        let items = vec![picked.clone(), picked.clone()];
         let uses = Selection::bound(items.clone(), vec![0, 0]).unwrap();
         assert!(!uses.same_inputs(&Selection::new(items).unwrap()));
-        assert!(Access::publish(&uses, Purpose::Ai).is_ok());
-        board.store(false, Ordering::Release);
-        assert!(!uses.allows(Permission::Clipboard));
-        assert!(uses.allows(Permission::Model));
-        model.store(false, Ordering::Release);
-        assert!(Access::publish(&uses, Purpose::Ai).is_err());
-        assert_eq!(
-            Access::publish(&uses, Purpose::Derived)
-                .unwrap()
-                .retention(),
-            Retention::Library
-        );
-        save.store(false, Ordering::Release);
+        assert!(issuer.owns(&uses));
+        assert!(!Authority::default().owns(&uses));
+        let admitted = Access::publish(&uses, Purpose::Derived).unwrap();
+        assert_eq!(admitted.retention(), Retention::Library);
+
+        view.store(3, Ordering::Release);
+        assert!(!picked.current());
+        assert!(item.current() && admitted.inputs().valid());
+        state.store(1, Ordering::Release);
+        assert!(!admitted.inputs().valid() && !picked.deleted());
         assert!(Access::publish(&uses, Purpose::SaveSelected).is_err());
-        assert_eq!(
-            Access::publish(&uses, Purpose::Derived)
-                .unwrap()
-                .retention(),
-            Retention::Session
-        );
-        transfer.store(false, Ordering::Release);
-        assert!(!uses.valid());
-        assert!(source.valid());
-        active.store(false, Ordering::Release);
-        assert!(!source.valid());
-        assert!(source.requires_grant(Permission::Save));
+        state.store(0, Ordering::Release);
+        assert!(admitted.inputs().valid() && !picked.current());
+        state.store(2, Ordering::Release);
+        assert!(item.deleted() && !issuer.owns(&uses));
+        assert!(Access::publish(&uses, Purpose::Ai).is_err());
     }
 }

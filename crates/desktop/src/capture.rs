@@ -533,30 +533,6 @@ impl Render for Capture {
     }
 }
 
-pub(crate) fn deliver(
-    commit: andthen_application::capture::delivery::Commit,
-    revision: i64,
-    frame: Option<&andthen_application::capture::delivery::Rendered<'_>>,
-) {
-    use andthen_application::capture::delivery::{Services, rendered};
-    let ports = Services {
-        choose: crate::platform::choose_capture,
-        saved: crate::platform::capture_saved,
-        measure: crate::platform::measure,
-        copy: crate::platform::write_materials,
-        read: crate::platform::read_image,
-        recognize: crate::platform::recognize_image,
-    };
-    rendered(
-        commit,
-        revision,
-        crate::english(),
-        capture_title(),
-        frame,
-        ports,
-    );
-}
-
 pub(crate) fn capture_title() -> String {
     let now = jiff::Zoned::now();
     let date = now.strftime(if crate::english() {

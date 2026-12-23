@@ -2,10 +2,6 @@
 //! change to the actual artwork, independently of caret / focus changes.
 use super::{Request, System, popup::native, send};
 use crate::platform::ImageOutput;
-use andthen_application::{
-    input::{output::CopyIntent, paste::native::copy_temporary_image},
-    pages::delivery::media::Output,
-};
 use block2::RcBlock;
 use gpui::{AnyWindowHandle, App, AsyncApp, Window};
 use gpui_component::{WindowExt, notification::Notification};
@@ -91,21 +87,9 @@ impl Editor {
     }
 }
 
-pub(super) fn pin_output(
-    parent: AnyWindowHandle,
-    image: Vec<u8>,
-    copy: Option<CopyIntent>,
-    cx: &mut App,
-) {
+pub(super) fn save_pin(parent: AnyWindowHandle, image: Vec<u8>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        if let Some(intent) = copy {
-            if parent.update(cx, |_, _, _| ()).is_ok() {
-                let receipt = copy_temporary_image(Output::generated(image), None, intent);
-                let _ = parent.update(cx, |_, w, cx| {
-                    crate::platform::show_copy(Some(receipt), w, cx)
-                });
-            }
-        } else if !save_png(parent, image, || true, cx).await {
+        if !save_png(parent, image, || true, cx).await {
             cx.update(|cx| {
                 crate::feedback::show(
                     label("图片保存失败。", "Unable to save the image.").into(),

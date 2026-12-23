@@ -1,8 +1,10 @@
 //! The edit outlives the display surface that hosts it. In particular, moving a
 //! crop into a window must neither reset the user's clipboard intent nor issue
 //! a second catalogue write when retrying a failed copy.
-use crate::pins::registry::managed::PreparedPin;
+use super::delivery::Destination;
+use crate::markup::portable::Picture;
 use andthen_core::graphics::output::{Action, Delivery, Outcome, Retry};
+use std::sync::Arc;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -27,12 +29,12 @@ struct Ledger {
     view: Option<Weak<dyn ReceiptView>>,
     serial: u64,
     latest: Option<(u64, i64, Action)>,
-    retry_image: Option<PreparedPin>,
+    retry_image: Option<Arc<Picture>>,
 }
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(super) struct Plan {
     pub(super) ticket: u64,
-    pub(super) action: u8,
+    pub(super) action: Action,
 }
 
 /// A reader may outlive a surface change. Bind its copy receipt to the
@@ -45,7 +47,7 @@ impl ReadIntent {
     }
     pub fn copied(&self) {
         if let Some(cell) = self.0.upgrade() {
-            cell.set(cell.get().update(Outcome::CopiedText, 0, -1));
+            cell.set(cell.get().update(Outcome::KeepClipboard, 0, -1));
         }
     }
 }
@@ -57,9 +59,6 @@ pub enum Recovery {
     RetryBoth,
     ExportPng,
 }
-
-pub const CONFIRM: u8 = 250;
-pub const ALTERNATE: u8 = 251;
 
 impl Edit {
     pub fn derived(input: crate::content::Selection) -> Option<Self> {
@@ -121,30 +120,42 @@ impl Edit {
         }
         Some(action)
     }
-    pub(super) fn requested(&self, command: u8) -> Option<Action> {
+    pub(super) fn requested(&self, command: &Destination, revision: i64) -> Option<Action> {
         match command {
-            CONFIRM => Some(if self.copied_text() {
+            Destination::Confirm => Some(if self.preserves_clipboard() {
                 Action::Save
             } else {
                 Action::Copy
             }),
-            ALTERNATE => Some(if self.copied_text() {
+            Destination::Alternate => Some(if self.preserves_clipboard() {
                 Action::Copy
             } else {
                 Action::Save
             }),
-            code => Action::decode(code).filter(|a| match a {
-                Action::WindowCopy => false,
-                Action::ExportOnly => self.ledger.borrow().state.get().export_only,
-                _ => true,
-            }),
+            Destination::DoubleClick => {
+                let mode = crate::workspace::DesktopWorkspace::application()?
+                    .preferences
+                    .get()
+                    .map(|profile| profile.with_capture(|capture| capture.double_click))
+                    .unwrap_or_default();
+                self.double_click(mode, revision)
+            }
+            Destination::Process(_) => Some(Action::Process),
+            Destination::Template(_) => Some(Action::Ai),
+            Destination::Command(Action::Process) => None,
+            Destination::Command(Action::ExportOnly)
+                if !self.ledger.borrow().state.get().export_only =>
+            {
+                None
+            }
+            Destination::Command(action) => Some(*action),
         }
     }
     pub fn read_intent(&self) -> ReadIntent {
         ReadIntent(Rc::downgrade(&self.ledger.borrow().state))
     }
 
-    pub fn copied_text(&self) -> bool {
+    pub fn preserves_clipboard(&self) -> bool {
         self.ledger.borrow().state.get().save_only
     }
     pub fn observe(&self, view: &Rc<dyn ReceiptView>) {
@@ -189,18 +200,15 @@ impl Edit {
         }
     }
 
-    pub(super) fn begin(&mut self, requested: Action, revision: i64, current: i64) -> Option<Plan> {
+    pub(super) fn begin(&mut self, requested: Action, current: i64) -> Option<Plan> {
         let had_notice = self.ledger.borrow().notice.is_some();
-        let plan = self
-            .ledger
-            .borrow_mut()
-            .begin(requested, revision, current)?;
+        let plan = self.ledger.borrow_mut().begin(requested, current)?;
         if had_notice {
             self.present(None);
         }
         Some(plan)
     }
-    pub(super) fn retry_image(&self) -> Option<PreparedPin> {
+    pub(super) fn retry_image(&self) -> Option<Arc<Picture>> {
         self.ledger.borrow().retry_image.clone()
     }
     pub(super) fn report_commit(
@@ -208,7 +216,7 @@ impl Edit {
         outcome: Outcome,
         current: i64,
         ticket: u64,
-        image: Option<PreparedPin>,
+        image: Option<Arc<Picture>>,
     ) -> bool {
         let clear = matches!(outcome, Outcome::Edited | Outcome::Dismissed)
             && self.ledger.borrow().notice.is_some();
@@ -235,9 +243,9 @@ impl Edit {
     }
 }
 impl Ledger {
-    fn begin(&mut self, requested: Action, revision: i64, current: i64) -> Option<Plan> {
+    fn begin(&mut self, requested: Action, current: i64) -> Option<Plan> {
         let state = self.state.get();
-        let action = requested.prepare(revision, current, state.retry)?;
+        let action = requested.prepare(current, state.retry)?;
         // A submit supersedes all outstanding observations. make_mut
         // dissociates existing weak intents, preserving the copy receipt.
         Rc::make_mut(&mut self.state);
@@ -246,7 +254,7 @@ impl Ledger {
         self.latest = Some((self.serial, current, action));
         Some(Plan {
             ticket: self.serial,
-            action: action as u8,
+            action,
         })
     }
     fn report(
@@ -254,7 +262,7 @@ impl Ledger {
         outcome: Outcome,
         current: i64,
         ticket: u64,
-        image: Option<PreparedPin>,
+        image: Option<Arc<Picture>>,
     ) -> bool {
         let retryable = matches!(
             outcome,
@@ -276,12 +284,11 @@ impl Ledger {
                 return false;
             }
             if retryable && image.is_none()
-                || matches!(outcome, Outcome::CopyFailed | Outcome::BothFailed)
-                    && !action.output().copy_after
+                || matches!(outcome, Outcome::CopyFailed | Outcome::BothFailed) && !action.copies()
                 || matches!(
                     outcome,
                     Outcome::PinFailed | Outcome::BothFailed | Outcome::PinFailedCopyUnknown
-                ) && !action.output().pin
+                ) && !action.pins()
             {
                 return false;
             }
@@ -307,18 +314,18 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::delivery::Rendered;
-    use std::sync::Arc;
-
-    fn pixels() -> (PreparedPin, std::sync::Weak<[u8]>) {
-        let frame = Rendered {
-            base: b"original",
-            composite: b"masked",
-            markup: Some(b"mask"),
-        };
-        let prepared = PreparedPin::from_capture(&frame, uuid::Uuid::new_v4(), None).unwrap();
-        let reference = Arc::downgrade(prepared.composite());
-        (prepared, reference)
+    fn pixels() -> (Arc<Picture>, std::sync::Weak<[u8]>) {
+        let picture = Arc::new(Picture {
+            png: Arc::from(b"masked".as_slice()),
+            original: None,
+            markup: None,
+            width: 1,
+            height: 1,
+            thumbnail: Arc::from([]),
+            source_size: andthen_core::Point::new(1., 1.),
+        });
+        let reference = Arc::downgrade(&picture.png);
+        (picture, reference)
     }
 
     #[test]
@@ -332,10 +339,10 @@ mod tests {
             let edit = Edit::default();
             let intent = edit.read_intent();
             assert_eq!(edit.double_click(mode, 4), Some(plain));
-            assert_eq!(edit.requested(CONFIRM), Some(Action::Copy));
+            assert_eq!(edit.requested(&Destination::Confirm, 5), Some(Action::Copy));
             intent.copied();
             assert_eq!(edit.double_click(mode, 4), Some(protected));
-            assert_eq!(edit.requested(CONFIRM), Some(Action::Save));
+            assert_eq!(edit.requested(&Destination::Confirm, 5), Some(Action::Save));
             assert_eq!(Edit::default().double_click(mode, 4), Some(plain));
         }
         for (result, retry) in [
@@ -346,13 +353,12 @@ mod tests {
             (Outcome::CopyUnknown, None),
         ] {
             let mut edit = Edit::default();
-            let plan = edit.begin(Action::PinAndCopy, 4, 4).unwrap();
+            let plan = edit.begin(Action::PinAndCopy, 4).unwrap();
             assert!(edit.report_commit(result, 4, plan.ticket, Some(pixels().0)));
             assert_eq!(edit.double_click(PinAndCopy, 4), retry);
             if let Some(action) = retry {
-                assert!(action.output().verify_receipt);
-                assert!(!action.output().persist);
-                assert_eq!(edit.begin(action, 4, 4).unwrap().action, action as u8);
+                assert!(action.retry());
+                assert_eq!(edit.begin(action, 4).unwrap().action, action);
             }
             edit.changed(5);
             assert_eq!(edit.double_click(PinAndCopy, 5), Some(Action::PinAndCopy));
@@ -368,20 +374,20 @@ mod tests {
         edit.report_commit(Outcome::Edited, 2, 0, None);
         assert!(!old.current());
         old.copied();
-        assert!(!edit.copied_text());
+        assert!(!edit.preserves_clipboard());
         let active = edit.read_intent();
         active.copied();
-        assert_eq!(edit.requested(CONFIRM), Some(Action::Save));
-        edit.begin(Action::Save, 2, 2).unwrap();
+        assert_eq!(edit.requested(&Destination::Confirm, 5), Some(Action::Save));
+        edit.begin(Action::Save, 2).unwrap();
         assert!(!active.current());
-        assert!(edit.copied_text());
+        assert!(edit.preserves_clipboard());
     }
     #[test]
     fn transfer_reuses_frozen_pixels_and_late_receipts_cannot_arm_retry() {
         let mut edit = Edit::default();
-        let old = edit.begin(Action::Copy, 4, 4).unwrap();
-        assert_eq!(old.action, Action::Copy as u8);
-        let current = edit.begin(Action::Copy, 5, 5).unwrap();
+        let old = edit.begin(Action::Copy, 4).unwrap();
+        assert_eq!(old.action, Action::Copy);
+        let current = edit.begin(Action::Copy, 5).unwrap();
         let (stale, old_pixels) = pixels();
         assert!(!edit.report_commit(Outcome::CopyFailed, 5, old.ticket, Some(stale)));
         assert!(old_pixels.upgrade().is_none());
@@ -389,13 +395,13 @@ mod tests {
         let (image, frozen) = pixels();
         assert!(edit.report_commit(Outcome::CopyFailed, 5, current.ticket, Some(image)));
         assert_eq!(edit.recovery(5), Some(Recovery::RetryCopy));
-        assert!(edit.report_commit(Outcome::CopiedText, 5, 0, None));
-        assert_eq!(edit.requested(CONFIRM), Some(Action::Save));
-        let alternate = edit.requested(ALTERNATE).unwrap();
-        let plan = edit.begin(alternate, 5, 5).unwrap();
-        assert_eq!(plan.action, Action::RetryCopy as u8);
+        assert!(edit.report_commit(Outcome::KeepClipboard, 5, 0, None));
+        assert_eq!(edit.requested(&Destination::Confirm, 5), Some(Action::Save));
+        let alternate = edit.requested(&Destination::Alternate, 5).unwrap();
+        let plan = edit.begin(alternate, 5).unwrap();
+        assert_eq!(plan.action, Action::RetryCopy);
         assert!(Arc::ptr_eq(
-            edit.retry_image().unwrap().composite(),
+            &edit.retry_image().unwrap().png,
             &frozen.upgrade().unwrap()
         ));
         assert!(edit.report_commit(Outcome::Edited, 6, 0, None));
@@ -403,7 +409,7 @@ mod tests {
         let (late, late_pixels) = pixels();
         assert!(edit.report_commit(Outcome::CopyFailed, 6, plan.ticket, Some(late)));
         assert!(late_pixels.upgrade().is_none());
-        assert!(edit.begin(Action::RetryCopy, 6, 6).is_none());
-        assert_eq!(edit.requested(CONFIRM), Some(Action::Save));
+        assert!(edit.begin(Action::RetryCopy, 6).is_none());
+        assert_eq!(edit.requested(&Destination::Confirm, 5), Some(Action::Save));
     }
 }

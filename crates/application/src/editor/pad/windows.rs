@@ -134,10 +134,7 @@ pub fn presented(owner: u64) {
                 .draft
                 .as_ref()
                 .is_some_and(|d| !d.stale(&pad.editor.catalog))
-            && pad
-                .input
-                .as_ref()
-                .is_some_and(|s| s.valid() && s.allows(andthen_core::content::Permission::Process));
+            && pad.input.as_ref().is_some_and(|s| s.valid());
         if !valid
             || pad
                 .mounted
@@ -236,7 +233,7 @@ pub fn confirm_close(owner: u64) -> bool {
     let Some((token, id)) = active(owner) else {
         return true;
     };
-    match dispatch(owner, &id, "close", "") {
+    match dispatch(owner, &id, Command::Close, None) {
         Some((_, Effect::Close)) => true,
         Some((_, Effect::Confirm)) => {
             refresh(token);

@@ -93,7 +93,7 @@ fn restored(id: &str) -> Selection {
 }
 
 #[test]
-fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
+fn a_pin_rechecks_deletion_and_recovery_writes_through_the_mount() {
     use crate::input::incoming::Imported;
     let directory = Sandbox::new();
     let _queue = jobs::bind();
@@ -102,10 +102,10 @@ fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
     let app = DesktopWorkspace::application().unwrap();
     attach();
     let tasks = &app.tasks;
-    for permission in [Permission::Save, Permission::Process] {
+    {
         let grant = app.authorize_import(Uuid::new_v4()).unwrap();
         let input = app
-            .begin_import(&grant, Uuid::new_v4())
+            .begin_persistent_import(&grant, Uuid::new_v4())
             .unwrap()
             .read(|| Ok(Imported::Text("private".into())))
             .unwrap()
@@ -122,7 +122,11 @@ fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
             .begin_delivery(Uuid::new_v4(), &choice, input.clone(), &caps)
             .unwrap();
         let transfer = batch.prepare(0).unwrap();
-        grant.revoke_use(permission);
+        grant.revoke();
+        assert!(tasks.owns(&input));
+        let held = tasks
+            .before_delete(&[input.single().unwrap().reference().id()])
+            .unwrap();
         assert!(
             Operation::delivery(Delivery::Pin)
                 .preflight_each(&input, &caps)
@@ -141,8 +145,26 @@ fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
         let [pending] = tasks.pending()[..] else {
             panic!("expected failed pin")
         };
+        // An interrupted durable transfer first needs to record the failure.
+        // A retry of this receipt cannot mount a window.
+        assert!(pending.is_receipt() && !pending.is_unknown());
+        assert!(tasks.retry_delivery(pending, &caps).is_err());
+        tasks.retry(pending).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pending = loop {
+            if let Some(pending) = tasks.pending().into_iter().next() {
+                break pending;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
         assert!(!pending.can_retry() && !pending.is_unknown());
-        tasks.abandon(pending).unwrap();
+        assert!(tasks.retry_delivery(pending, &caps).is_err());
+        assert!(OPENED.take().is_empty());
+        drop(held);
+        let restored = tasks.pending()[0];
+        assert!(restored.retries_delivery(Delivery::Pin));
+        tasks.abandon(restored).unwrap();
         tasks.release(batch.id());
     }
     let input = tasks.temporary("temporary", Origin::Selection);
@@ -174,7 +196,7 @@ fn a_pin_needs_processing_and_recovery_rights_through_the_mount() {
 }
 
 #[test]
-fn a_failed_live_import_keeps_its_receipt_but_reopening_cannot_reissue_the_grant() {
+fn explicit_copy_of_an_import_can_retry_after_disconnect_and_reopen() {
     use crate::input::incoming::Imported;
     let directory = Sandbox::new();
     let queue = jobs::bind();
@@ -219,7 +241,9 @@ fn a_failed_live_import_keeps_its_receipt_but_reopening_cannot_reissue_the_grant
             panic!("expected failed copy")
         };
         assert!(failure.can_retry());
-        grant.revoke_use(Permission::Clipboard);
+        grant.revoke();
+        assert!(app.tasks.pending()[0].can_retry());
+        let _hold = app.tasks.before_delete(&[source.reference().id()]).unwrap();
         assert!(!app.tasks.pending()[0].can_retry());
         assert!(app.tasks.retry_delivery(failure, &caps).is_err());
         (source, ticket)
@@ -231,8 +255,7 @@ fn a_failed_live_import_keeps_its_receipt_but_reopening_cannot_reissue_the_grant
     let [failure] = app.tasks.pending()[..] else {
         panic!("receipt lost")
     };
-    assert!(!failure.is_unknown() && !failure.can_retry());
-    assert!(app.tasks.retry_delivery(failure, &caps).is_err());
+    assert!(!failure.is_unknown() && failure.can_retry());
     let fresh = app
         .tasks
         .reader()
@@ -240,14 +263,25 @@ fn a_failed_live_import_keeps_its_receipt_but_reopening_cannot_reissue_the_grant
         .select_member(source.reference(), source.event(), source.member(), None)
         .unwrap();
     assert!(
-        db.prepare_materials(ticket, 0, 3, Delivery::Copy, &fresh, false)
+        db.prepare_materials(ticket, 0, 3, Delivery::Copy, &fresh, true)
             .is_err()
     );
     let saved = db.read(|db, _| db.pending_deliveries()).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!((saved[0].outcome, saved[0].attempt), (Outcome::Failed, 2));
-    assert!(saved[0].requires_source);
-    app.tasks.abandon(failure).unwrap();
+    assert!(!saved[0].requires_source);
+    let retry = app.tasks.retry_delivery(failure, &caps).unwrap();
+    retry
+        .prepare(0)
+        .unwrap()
+        .dispatch(|_, item| {
+            assert_eq!(item.text(), Some("source-owned"));
+            ((), Outcome::Confirmed)
+        })
+        .unwrap()
+        .1
+        .settle()
+        .unwrap();
     jobs::runtime().unwrap().block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while app.tasks.blocks_close() {
@@ -491,17 +525,11 @@ fn delete_waits_for_each_recovery_copy_then_each_pin_uses_only_its_frozen_text()
         let _desktop = DesktopWorkspace::isolated(db.clone());
         let app = DesktopWorkspace::application().unwrap();
         attach();
-        let policy = access::Policy {
-            same_library: true,
-            authorized: true,
-            current: true,
-            ..Default::default()
-        };
         let reader = app.tasks.reader().unwrap();
         let source = reader
-            .begin(Origin::Authored, access::Intent::Confirm, policy)
+            .begin(Origin::Authored, access::Intent::Confirm)
             .unwrap()
-            .text(policy, "private note", None, None, 0)
+            .text("private note", None, None, 0)
             .unwrap();
         let reference = source.single().unwrap().reference();
         let rows = [reference.id().into_bytes()];
@@ -728,7 +756,7 @@ fn ocr_range_pins_and_retries_the_same_note_after_reselection_and_reopen() {
             panic!()
         };
         pump(&queue);
-        assert!(mounted.try_recv().unwrap());
+        rt.block_on(mounted.mounted()).unwrap();
         assert!(frame.selected_input(&key).is_none());
         let last = rt.block_on(last.receipt()).unwrap();
         assert_eq!(app.tasks.pending(), [pending]);

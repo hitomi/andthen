@@ -1,8 +1,8 @@
-//! Workspace-scoped grants for asynchronous, explicitly initiated imports.
+//! Simulated asynchronous transfers through the real intake and delivery paths.
 //! A source can supply material, but cannot request an operation or a paste.
 use crate::{
-    content::Acquisition, content::Origin, content::Permission, content::Selection,
-    content::access, delivery, operations::Builtin, workspace::tasks::Error,
+    content::Acquisition, content::Origin, content::Selection, content::access::Intent,
+    delivery::Outcome, operations::Builtin, workspace::tasks::Error,
 };
 use crate::{
     input::{
@@ -11,8 +11,6 @@ use crate::{
     },
     workspace::Application,
 };
-use access::{Intent, Policy};
-use delivery::Outcome;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -34,20 +32,8 @@ pub struct SourceGrant {
     source: Uuid,
     active: Arc<AtomicBool>,
     workspace: Arc<AtomicBool>,
-    uses: [(Permission, Arc<AtomicBool>); 4],
 }
 impl SourceGrant {
-    pub fn revoke_use(&self, purpose: Permission) {
-        self.flag(purpose).store(false, Ordering::Release);
-    }
-    fn flag(&self, purpose: Permission) -> &Arc<AtomicBool> {
-        &self
-            .uses
-            .iter()
-            .find(|(kind, _)| *kind == purpose)
-            .expect("one flag per purpose")
-            .1
-    }
     pub fn revoke(&self) {
         self.active.store(false, Ordering::Release)
     }
@@ -61,7 +47,7 @@ impl SourceGrant {
 }
 impl Application {
     /// Called by the workspace when its owner explicitly enables this
-    /// source. Regranting does not reactivate outstanding receipts.
+    /// source. Regranting does not reactivate incomplete transfers.
     pub fn authorize_import(&self, source: Uuid) -> Result<SourceGrant, Error> {
         self.tasks.check_open()?;
         if source.is_nil() {
@@ -79,21 +65,14 @@ impl Application {
         Ok(SourceGrant {
             source,
             active,
-            workspace: self.tasks.lifetime(),
-            uses: [
-                Permission::Process,
-                Permission::Save,
-                Permission::Model,
-                Permission::Clipboard,
-            ]
-            .map(|kind| (kind, Arc::new(AtomicBool::new(true)))),
+            workspace: self.tasks.active.clone(),
         })
     }
     pub fn begin_import(&self, grant: &SourceGrant, event: Uuid) -> Result<Incoming, Error> {
-        self.incoming(grant, event, Intent::Probe)
+        self.incoming(grant, event, Intent::Preview)
     }
     /// Explicit direct import shares the source event reservation with
-    /// temporary intake. The writer retains the original authority on retry.
+    /// temporary intake. The writer retains the original write epoch on retry.
     pub fn begin_persistent_import(
         &self,
         grant: &SourceGrant,
@@ -104,25 +83,14 @@ impl Application {
     fn incoming(&self, grant: &SourceGrant, event: Uuid, mode: Intent) -> Result<Incoming, Error> {
         self.tasks.check_open()?;
         grant.check()?;
-        let persistent = mode == Intent::Confirm;
-        if persistent && !grant.flag(Permission::Save).load(Ordering::Acquire) {
-            return Err(Error::Denied);
-        }
-        if !Arc::ptr_eq(&grant.workspace, &self.tasks.lifetime()) || event.is_nil() {
+        if !Arc::ptr_eq(&grant.workspace, &self.tasks.active) || event.is_nil() {
             return Err(Error::Stale);
         }
+        let acquisition = self
+            .tasks
+            .reader()?
+            .begin_event(Origin::Import, mode, event)?;
         // A retransmission cannot supersede the first receipt or its optional copy.
-        let acquisition = self.tasks.reader()?.begin(Origin::Import, mode, policy())?;
-        let cancel = CancelImport::default();
-        let acquisition = acquisition.with_source(
-            event,
-            vec![
-                grant.active.clone(),
-                grant.workspace.clone(),
-                cancel.0.clone(),
-            ],
-            grant.uses.to_vec(),
-        );
         if !self
             .imports
             .accepted
@@ -134,21 +102,12 @@ impl Application {
         Ok(Incoming {
             grant: EventGrant {
                 source: grant.clone(),
-                cancel,
-                persistent,
+                cancel: CancelImport::default(),
             },
+            persistent: mode == Intent::Confirm,
             acquisition,
             intent: None,
         })
-    }
-}
-
-fn policy() -> Policy {
-    Policy {
-        same_library: true,
-        authorized: true,
-        current: true,
-        ..Default::default()
     }
 }
 
@@ -168,17 +127,9 @@ impl CancelImport {
 struct EventGrant {
     source: SourceGrant,
     cancel: CancelImport,
-    persistent: bool,
 }
 impl EventGrant {
     fn check(&self) -> Result<(), Error> {
-        self.check_active()?;
-        if self.persistent && !self.source.flag(Permission::Save).load(Ordering::Acquire) {
-            return Err(Error::Denied);
-        }
-        Ok(())
-    }
-    fn check_active(&self) -> Result<(), Error> {
         self.source.check()?;
         if !self.cancel.0.load(Ordering::Acquire) {
             return Err(Error::Stale);
@@ -189,6 +140,7 @@ impl EventGrant {
 #[must_use]
 pub struct Incoming {
     grant: EventGrant,
+    persistent: bool,
     acquisition: Acquisition,
     intent: Option<CopyIntent>,
 }
@@ -200,13 +152,13 @@ pub enum Imported {
     },
 }
 pub struct Received {
-    grant: EventGrant,
     selection: Selection,
-    intent: Option<CopyIntent>,
-    items: std::cell::Cell<Result<Vec<NativeSnapshot>, Error>>,
+    copy: Option<AutomaticCopy>,
 }
-pub(crate) fn preview(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
-    crate::local::preview(&crate::local::decode(bytes).ok()?).ok()
+struct AutomaticCopy {
+    grant: EventGrant,
+    intent: CopyIntent,
+    items: std::cell::Cell<Result<Vec<NativeSnapshot>, Error>>,
 }
 
 impl Incoming {
@@ -214,21 +166,14 @@ impl Incoming {
     /// alone never reads the board or supersedes another operation.
     pub fn with_copy(mut self, board: &impl ClipboardDevice) -> Result<Self, Error> {
         self.grant.check()?;
-        if self.grant.persistent {
+        if self.persistent {
             return Err(Error::Denied);
         }
         if self.intent.is_some() {
             return Err(Error::Duplicate);
         }
-        if self
-            .grant
-            .source
-            .flag(Permission::Clipboard)
-            .load(Ordering::Acquire)
-        {
-            self.intent = Some(CopyIntent::observe(|| board.sequence()));
-            self.grant.check()?;
-        }
+        self.intent = Some(CopyIntent::observe(|| board.sequence()));
+        self.grant.check()?;
         Ok(self)
     }
 
@@ -256,33 +201,27 @@ impl Incoming {
                 if text.len() > 4 * 1024 * 1024 {
                     return Err(Error::LargeFile);
                 }
-                self.acquisition
-                    .text(policy(), &text, app, url, timestamp_ms)?
+                self.acquisition.text(&text, app, url, timestamp_ms)?
             }
             Imported::Image { pixels, protection } => {
                 if pixels.len() > 64 * 1024 * 1024 {
                     return Err(Error::LargeFile);
                 }
                 self.acquisition
-                    .image_from(policy(), pixels, protection, app, url, timestamp_ms)?
+                    .image_from(pixels, protection, app, url, timestamp_ms)?
             }
         };
-        // A receipt survives failure or revocation of the optional delivery.
-        // Do the conversion here, off the UI thread, and report it on copy.
-        let items = if self.intent.is_some() && selection.allows(Permission::Clipboard) {
-            reader.native_items(&selection)
-        } else {
-            Err(Error::Denied)
-        };
-        if !self.grant.persistent {
+        if !self.persistent {
             self.grant.check()?;
         }
-        Ok(Received {
+        // Only the optional delivery still depends on the source. Conversion
+        // runs off the UI thread and can fail without discarding the receipt.
+        let copy = self.intent.map(|intent| AutomaticCopy {
             grant: self.grant,
-            intent: self.intent,
-            selection,
-            items: items.into(),
-        })
+            intent,
+            items: reader.native_items(&selection).into(),
+        });
+        Ok(Received { selection, copy })
     }
 }
 
@@ -290,9 +229,6 @@ impl Received {
     /// A local user may independently choose Save Selected or another
     /// compatible command. Receiving or copying never exercises that choice.
     pub fn selection(&self, app: &Application) -> Result<Selection, Error> {
-        // Save is required until commit. Subsequent uses each have their own grant.
-        self.grant.check_active()?;
-        app.tasks.check_open()?;
         if !app.tasks.owns(&self.selection) {
             return Err(Error::Stale);
         }
@@ -300,11 +236,10 @@ impl Received {
     }
     pub fn copy(&self, app: &Application, board: &impl ClipboardDevice) -> Result<Write, Error> {
         let input = self.selection(app)?;
-        let intent = self.intent.ok_or(Error::Denied)?;
-        if !input.allows(Permission::Clipboard) {
-            return Err(Error::Denied);
-        }
-        let items = self.items.replace(Err(Error::Duplicate))?;
+        let copy = self.copy.as_ref().ok_or(Error::Denied)?;
+        copy.grant.check()?;
+        let intent = copy.intent;
+        let items = copy.items.replace(Err(Error::Duplicate))?;
         let tasks = &app.tasks;
         if !intent.accepts(board.sequence()) {
             return Err(Error::Stale);
@@ -315,13 +250,15 @@ impl Received {
         // entail reopening an asset, a file or a durable delivery journal.
         let transfer = batch.prepare(0)?;
         let (result, report) = transfer.dispatch_many(|_, selected| {
-            let write = if self.grant.check().is_ok() && intent.accepts(board.sequence()) {
+            let write =
                 app.copy_materials(false, tasks.history_access(), selected, items, |items| {
-                    app.write_clipboard(intent, board, items)
-                })
-            } else {
-                Write::Failed
-            };
+                    // The sequence callback can cancel this transfer or revoke the source.
+                    let observed = board.sequence();
+                    if copy.grant.check().is_err() {
+                        return Write::Failed;
+                    }
+                    app.write_clipboard_at(intent, board, items, observed)
+                });
             let fact = match write {
                 Write::Published { .. } => Outcome::Confirmed,
                 Write::Unknown(_) => Outcome::Unknown,

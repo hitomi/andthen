@@ -7,7 +7,6 @@ use std::{cell::Cell, rc::Rc};
 pub struct Session {
     entries: Box<[Entry]>,
     position: Cell<Cursor>,
-    busy: Cell<bool>,
 }
 
 /// The queue projection owns only the current caption. An outstanding click
@@ -66,30 +65,11 @@ impl Drop for Progress {
     }
 }
 
-struct Transaction<'a, H> {
-    session: &'a Session,
-    host: &'a H,
-}
-impl<H: Host> Host for Transaction<'_, H> {
-    fn call(&self, op: Operation, mut cursor: Cursor) -> i32 {
-        match op {
-            Operation::Pause => {
-                cursor.paused = true;
-                self.session.position.set(cursor);
-            }
-            Operation::Commit => self.session.position.set(cursor),
-            _ => {}
-        }
-        self.host.call(op, cursor)
-    }
-}
-
 impl Session {
     fn new(entries: &[Entry]) -> Self {
         Self {
             entries: entries.into(),
             position: Cell::default(),
-            busy: Cell::default(),
         }
     }
     /// Only pending entries can be affected. A review is advisory until
@@ -110,38 +90,32 @@ impl Session {
         affected
     }
 
-    fn run(&self, expected: Entry, skip: bool, local: bool, host: &impl Host) {
-        let cursor = self.position.get();
-        let Some(&current) = self.entries.get(cursor.index) else {
-            return;
-        };
-        if current != expected || self.busy.replace(true) {
-            return;
+    /// Only the active queue may consume a delivery result. A skip advances
+    /// only for a confirmed deletion, never for an unreadable original.
+    pub(in crate::input) fn submit(
+        &self,
+        expected: Entry,
+        skip: bool,
+        owned: impl Fn() -> bool,
+        send: impl FnOnce() -> Result<bool, i32>,
+    ) -> Option<Result<bool, i32>> {
+        let original = self.position.get();
+        let mut cursor = original;
+        if !owned() || !cursor.begin(&self.entries, expected, skip) {
+            return None;
         }
-        struct Guard<'a>(&'a Cell<bool>);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false)
-            }
+        self.position.set(cursor);
+        let result = send();
+        if !owned() {
+            self.position.set(original);
+            return None;
         }
-        let _guard = Guard(&self.busy);
-        Job {
-            cursor,
-            count: self.entries.len(),
-            current,
-            expected,
-            first: cursor.index == 0,
-            skip,
-            local,
-        }
-        .run(&Transaction {
-            session: self,
-            host,
-        });
+        let mut cursor = self.position.get();
+        cursor.finish(result);
+        self.position.set(cursor);
+        Some(result)
     }
-}
 
-impl Session {
     /// The selection is frozen straight from the same browser revision
     /// that authorized it. Only the current step is needed by the AX target.
     pub(in crate::input) fn freeze(entries: &[Entry]) -> Option<Rc<Self>> {
@@ -156,25 +130,12 @@ impl Session {
     pub(in crate::input) fn current(&self) -> Option<Entry> {
         self.entries.get(self.position.get().index).copied()
     }
-    pub(in crate::input) fn execute(
-        &self,
-        prepared: native::Prepared,
-        skip: bool,
-        local: bool,
-        target: &dyn native::Destination,
-    ) {
-        self.run(
-            prepared.entry,
-            skip,
-            local,
-            &native::Attempt::new(prepared, target),
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn entry(n: u8) -> Entry {
         Entry {
             id: [n; 16],
@@ -185,23 +146,74 @@ mod tests {
             original: false,
         }
     }
-    struct Target<'a> {
-        owner: &'a Session,
-        sends: Cell<usize>,
-        fail: Cell<bool>,
+    #[test]
+    fn validate_exact_plan_then_send_once_and_resume_at_second_item() {
+        let queue = Session::new(&[entry(1), entry(2)]);
+        let stale = Entry {
+            event: [8; 16],
+            ..entry(1)
+        };
+        assert!(
+            queue
+                .submit(stale, false, || true, || panic!("stale"))
+                .is_none()
+        );
+        assert!(
+            queue
+                .submit(entry(1), true, || true, || panic!("first skip"))
+                .is_none()
+        );
+        assert_eq!(
+            queue.submit(entry(1), false, || true, || Ok(true)),
+            Some(Ok(true))
+        );
+        assert_eq!(queue.current(), Some(entry(2)));
     }
-    impl Host for Target<'_> {
-        fn call(&self, op: Operation, _: Cursor) -> i32 {
-            if op == Operation::Write {
-                self.sends.set(self.sends.get() + 1);
-                if self.sends.get() == 1 {
-                    self.owner.run(entry(1), false, false, self);
+
+    #[test]
+    fn loss_of_ownership_cannot_write_or_reopen_ui() {
+        let queue = Session::new(&[entry(1), entry(2)]);
+        assert_eq!(
+            queue.submit(entry(1), false, || false, || panic!("late write")),
+            None
+        );
+        assert_eq!(queue.current(), Some(entry(1)));
+        queue.submit(entry(1), false, || true, || Ok(true));
+        let owned = Cell::new(true);
+        assert_eq!(
+            queue.submit(
+                entry(2),
+                false,
+                || owned.get(),
+                || {
+                    owned.set(false);
+                    Err(-1)
                 }
-                if self.fail.get() {
-                    return -1;
-                }
-            }
-            1
+            ),
+            None
+        );
+        assert_eq!(queue.current(), Some(entry(2)));
+        assert!(!queue.position.get().paused);
+    }
+
+    #[test]
+    fn failed_or_ambiguous_step_never_advances_the_live_queue() {
+        for (skip, result, advanced) in [
+            (false, Err(-1), false),
+            (true, Err(-1), false),
+            (true, Ok(false), false),
+            (true, Ok(true), true),
+        ] {
+            let queue = Session::new(&[entry(1), entry(2)]);
+            queue.submit(entry(1), false, || true, || Ok(true));
+            assert_eq!(
+                queue.submit(entry(2), skip, || true, || result),
+                Some(result)
+            );
+            let cursor = queue.position.get();
+            assert_eq!(cursor.index, 1 + usize::from(advanced));
+            assert_eq!(cursor.paused, result.is_err());
+            assert!(!cursor.active);
         }
     }
 
@@ -256,12 +268,7 @@ mod tests {
     #[test]
     fn removal_only_pauses_undelivered_entries_after_commit() {
         let queue = Session::new(&[entry(1), entry(2), entry(3)]);
-        let host = Target {
-            owner: &queue,
-            sends: Cell::new(0),
-            fail: Cell::new(false),
-        };
-        queue.run(entry(1), false, false, &host);
+        queue.submit(entry(1), false, || true, || Ok(true));
         assert!(!queue.affected(&[entry(1).id].into(), true));
         let later = [entry(3).id].into();
         assert!(queue.affected(&later, false));
@@ -274,34 +281,41 @@ mod tests {
     #[test]
     fn reentry_stale_event_and_retry_never_advance_the_wrong_copy() {
         let session = Session::new(&[entry(1), entry(2), entry(3)]);
-        let host = Target {
-            owner: &session,
-            sends: Cell::new(0),
-            fail: Cell::new(false),
+        let sends = Cell::new(0);
+        let attempt = |entry, result| {
+            session.submit(
+                entry,
+                false,
+                || true,
+                || {
+                    sends.set(sends.get() + 1);
+                    assert_eq!(
+                        session.submit(entry, false, || true, || panic!("reentry")),
+                        None
+                    );
+                    result
+                },
+            )
         };
-        session.run(entry(1), false, false, &host);
+        attempt(entry(1), Ok(true));
         assert_eq!(session.position.get().index, 1);
-        assert_eq!(host.sends.get(), 1);
-        session.run(
+        assert_eq!(sends.get(), 1);
+        attempt(
             Entry {
                 event: [99; 16],
                 ..entry(2)
             },
-            false,
-            false,
-            &host,
+            Ok(true),
         );
-        assert_eq!(host.sends.get(), 1);
-        host.fail.set(true);
-        session.run(entry(2), false, false, &host);
+        assert_eq!(sends.get(), 1);
+        attempt(entry(2), Err(-1));
         assert_eq!(session.position.get().index, 1);
         assert!(session.position.get().paused);
-        host.fail.set(false);
-        session.run(entry(2), false, false, &host);
+        attempt(entry(2), Ok(true));
         assert_eq!(session.position.get().index, 2);
         assert!(!session.position.get().paused);
-        session.run(entry(3), true, false, &host);
+        session.submit(entry(3), true, || true, || Ok(true));
         assert_eq!(session.position.get().index, 3);
-        assert_eq!(host.sends.get(), 3);
+        assert_eq!(sends.get(), 3);
     }
 }

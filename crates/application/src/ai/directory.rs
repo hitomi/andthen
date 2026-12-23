@@ -384,6 +384,11 @@ impl Conversations {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_staged_input(&self, key: Uuid) -> Option<LibraryInput> {
+        self.take_images(key)?.batch.take()
+    }
+
     pub(crate) fn take_images(&self, key: Uuid) -> Option<Rc<Session>> {
         self.pending
             .borrow_mut()
@@ -650,7 +655,32 @@ mod tests {
             library.visit(Section::Conversations, Some(first));
             assert_eq!(directory.draft_ids(""), [first]);
             assert!(directory.expose(2, false));
-            library.set_selection(Selection::single(Some(second)));
+            let command = |op, value| {
+                crate::BrowserCommand::parse(crate::Command {
+                    op,
+                    id: &second.to_string(),
+                    value,
+                })
+                .unwrap()
+                .resolve_library(&library)
+            };
+            let stale_delete = crate::BrowserCommand::parse(crate::Command {
+                op: "delete",
+                id: &first.to_string(),
+                value: "",
+            })
+            .unwrap();
+            assert_eq!(
+                command("select", "cs"),
+                Some(crate::BrowserEffect::SelectionChanged)
+            );
+            assert!(stale_delete.resolve_library(&library).is_none());
+            assert!(directory.has_draft(first));
+            assert_eq!(library.selection(), Selection::single(Some(second)));
+            assert_eq!(
+                command("delete", ""),
+                Some(crate::BrowserEffect::DiscardDraft)
+            );
             let session = directory
                 .get(TurnId {
                     bytes: second.into_bytes(),
@@ -670,12 +700,11 @@ mod tests {
             assert_ne!(directory.revision(), revision);
             assert_eq!(directory.draft_ids(""), [second]);
             assert_eq!(library.selection().focus, Some(second));
-            assert_eq!(
-                library.browser_context(None).draft,
-                Some(second.to_string().to_ascii_uppercase())
-            );
+            assert_eq!(library.focused_draft(), Some(second));
             abandon(2);
-            assert!(library.browser_context(None).draft.is_none());
+            assert!(library.focused_draft().is_none());
+            assert!(command("select", "cs").is_none());
+            assert!(command("delete", "").is_none());
             assert!(directory.draft_ids("").is_empty());
         });
     }

@@ -25,7 +25,7 @@ pub struct QuickCommand {
 }
 
 enum Target {
-    Ai,
+    Ai(Option<menu::Selection>),
     Script(Option<menu::Selection>),
 }
 
@@ -35,8 +35,9 @@ pub enum QuickEffect {
     /// Requires original-format paste, file manager, image processing or focus.
     Platform,
     Stale,
-    Pinning(async_channel::Receiver<bool>),
-    Opening(std::pin::Pin<Box<dyn Future<Output = Result<(), Error>>>>),
+    /// Only a mounted receiver may dismiss this preview. A failed handoff
+    /// leaves the input available for another action.
+    Opening(std::pin::Pin<Box<dyn Future<Output = Result<bool, Error>>>>),
     Saving(crate::notes::Save),
     Copied(Receipt),
     CopyPaths(ReadSelection),
@@ -116,13 +117,7 @@ impl ClipboardFrame {
             return receipt;
         }
         if self.ephemeral {
-            let Some(source) = self.transient.as_ref() else {
-                return app.copy_temporary(text, write);
-            };
-            let Some(grant) = source.grant() else {
-                return Receipt::Failed;
-            };
-            return app.copy_preview_text(text, &grant, write);
+            return app.copy_temporary(text, write);
         }
         app.copy_output(text, write)
     }
@@ -143,6 +138,23 @@ impl ClipboardFrame {
             frame: token,
             projection,
             original,
+        }
+    }
+}
+
+fn text_job(
+    load: impl FnOnce() -> Result<Selection, Error>,
+    paths: bool,
+) -> impl FnOnce() -> Result<Selection, Error> {
+    move || {
+        let input = load()?;
+        let item = input.single().ok_or(Error::Invalid)?;
+        if paths {
+            Ok(item.clone().represent(Representation::FilePaths)?.into())
+        } else if item.text().is_some() {
+            Ok(input)
+        } else {
+            Err(Error::Invalid)
         }
     }
 }
@@ -205,36 +217,23 @@ impl QuickCommand {
     pub fn current(&self) -> bool {
         ClipboardFrame::is_current(self.frame)
     }
+    /// A failed handoff returns to the live toolbar. Keep material already
+    /// owned by a job, but require a fresh selection check for the next click.
+    pub fn resume(&self) {
+        crate::input::bubbles::resume_toolbar(self.frame, None);
+    }
     pub fn menu(&self) -> Projection {
         self.projection
     }
 
-    fn text_job(
-        &self,
-        paths: bool,
-    ) -> Result<impl FnOnce() -> Result<Selection, Error> + Send + use<>, Error> {
-        let load = ClipboardFrame::selection_job(self.frame)?;
-        Ok(move || {
-            let input = load()?;
-            let item = input.single().ok_or(Error::Invalid)?;
-            if paths {
-                Ok(item.clone().represent(Representation::FilePaths)?.into())
-            } else if item.text().is_some() {
-                Ok(input)
-            } else {
-                Err(Error::Invalid)
-            }
-        })
-    }
-
     fn launch(
         &self,
+        app: std::rc::Rc<crate::workspace::Application>,
         source: &std::sync::Arc<ClipboardFrame>,
         target: Target,
         en: bool,
     ) -> Option<QuickEffect> {
         use crate::workspace::jobs;
-        let app = DesktopWorkspace::application()?;
         let (ready, mounted) = async_channel::bounded(1);
         let token = self.frame;
         let offer = source.transient.as_ref().is_none_or(|t| t.peek);
@@ -249,18 +248,61 @@ impl QuickCommand {
                     false
                 }
             };
-        let accepted = async move { mounted.recv().await.map_err(|_| Error::Stale) };
-        if matches!(target, Target::Ai) && source.files.is_empty() {
-            return open_ai(&app, source.stage(en)?, ready)
-                .then_some(QuickEffect::Opening(Box::pin(accepted)));
+        let origin = match &source.transient {
+            Some(t) if !t.peek => {
+                Origin::Native(if t.special { "专用复制" } else { "划词" }.into())
+            }
+            _ => Origin::Clipboard,
+        };
+        if matches!(target, Target::Ai(None)) && source.grouped() {
+            return None;
+        }
+        // Only a live composite supplies a deferred OCR reader. Stored images,
+        // text and path choices all use the same frozen selection as scripts.
+        if matches!(target, Target::Ai(None))
+            && source.image.is_some()
+            && let Some(t) = &source.transient
+        {
+            let doc = t.document()?;
+            let mut input = LibraryInput {
+                origin,
+                app: source.source.clone(),
+                url: source.source_url(),
+                ..Default::default()
+            };
+            input.append(vec![doc.title(en)]);
+            let ticket = app.conversations.stage_document(input, Some(doc));
+            let opened = open_ai(&app, ticket, ready);
+            return Some(QuickEffect::Opening(Box::pin(async move {
+                Ok(opened && mounted.recv().await.is_ok())
+            })));
         }
         // Let the operation match the original group and representation.
         // Only the explicit path commands may convert files to text.
-        let named = matches!(target, Target::Script(Some(_)));
-        let load: ReadSelection = if named {
-            Box::new(ClipboardFrame::selection_job(self.frame).ok()?)
+        let named = matches!(target, Target::Script(Some(_)) | Target::Ai(Some(_)));
+        let load = source.read_selection(&app).ok()?;
+        let read: ReadSelection = if named {
+            Box::new(load)
+        } else if !source.files.is_empty() || matches!(target, Target::Script(_)) {
+            Box::new(text_job(load, !source.files.is_empty()))
         } else {
-            Box::new(self.text_job(!source.files.is_empty()).ok()?)
+            let store = source.live()?;
+            let source = source.clone();
+            Box::new(move || {
+                let selection = load()?;
+                let item = selection.single().ok_or(Error::Invalid)?;
+                if source.image.is_some() {
+                    store
+                        .read(|db, _| source.validate_pixels(&db, item))
+                        .map_err(|_| Error::Stale)?;
+                    if item.ocr() != source.ocr.as_deref() {
+                        return Err(Error::Stale);
+                    }
+                } else if item.text() != Some(&source.text) {
+                    return Err(Error::Stale);
+                }
+                Ok(selection)
+            })
         };
         let runtime = jobs::runtime()?;
         let anchor = source.transient.as_ref().map(|s| {
@@ -270,9 +312,9 @@ impl QuickCommand {
         let lease = self.projection.lease;
         Some(QuickEffect::Opening(Box::pin(async move {
             let input = runtime
-                .spawn_blocking(load)
+                .spawn_blocking(read)
                 .await
-                .map_err(|_| Error::Stale)??;
+                .map_err(|_| Error::Invalid)??;
             let current = move || {
                 ClipboardFrame::is_current(token)
                     && (!named || Projection::text(None).lease == lease)
@@ -280,26 +322,34 @@ impl QuickCommand {
             if !current() || !app.tasks.owns(&input) {
                 return Err(Error::Stale);
             }
-            let opened = if let Target::Script(selected) = target {
-                let mut request = pad::Request {
-                    anchor,
-                    current: Some(Box::new(current)),
-                    mounted: Some(ready),
-                    ..Default::default()
-                };
-                if let Some(selected) = selected {
-                    selected.resolve(&app, true, &input)?;
-                    request.script = Some(selected.id);
-                    request.revision = Some(selected.revision);
-                    request.arguments = selected.overrides;
+            let opened = match target {
+                Target::Script(script) => {
+                    pad::open(
+                        pad::Request {
+                            script,
+                            anchor,
+                            current: Some(Box::new(current)),
+                            mounted: Some(ready),
+                            ..Default::default()
+                        },
+                        input,
+                    )?;
+                    true
                 }
-                pad::open(request, input)
-            } else {
-                let input = LibraryInput::selected(input, Origin::Clipboard).ok_or(Error::Stale)?;
-                open_ai(&app, app.conversations.stage(input), ready)
+                Target::Ai(Some(selected)) => {
+                    app.open_shortcut(input, origin, selected, Uuid::new_v4(), move || {
+                        current() && ready.try_send(()).is_ok()
+                    })?
+                }
+                Target::Ai(None) => {
+                    let mut input = LibraryInput::selected(input, origin).ok_or(Error::Stale)?;
+                    if let [row] = input.rows.as_mut_slice() {
+                        row.title = if en { "Image" } else { "图片" }.to_owned();
+                    }
+                    open_ai(&app, app.conversations.stage(input), ready)
+                }
             };
-            opened.then_some(()).ok_or(Error::Stale)?;
-            accepted.await
+            Ok(opened && mounted.recv().await.is_ok())
         })))
     }
 
@@ -331,15 +381,10 @@ impl QuickCommand {
         let Some(app) = DesktopWorkspace::application() else {
             return Stale;
         };
-        let Some(frame) = ClipboardFrame::get(self.frame) else {
+        let Some(frame) = ClipboardFrame::accept(self.frame) else {
             return Stale;
         };
-        let Some(_) = frame.live() else {
-            return Stale;
-        };
-        if !frame.complete || !frame.bubble_valid() {
-            return Stale;
-        }
+        let read_text = |paths| frame.read_selection(&app).map(|load| text_job(load, paths));
         match op {
             "open" => frame
                 .current_text()
@@ -360,43 +405,41 @@ impl QuickCommand {
             {
                 use crate::workspace::jobs;
                 let token = self.frame;
-                let Ok(read) = self.text_job(op == "pinPaths") else {
+                let Ok(read) = read_text(op == "pinPaths") else {
                     return Stale;
                 };
                 let Some(runtime) = jobs::runtime() else {
                     return Stale;
                 };
                 let anchor = frame.transient.as_ref().map(|s| s.anchor());
-                let (sender, mounted) = async_channel::bounded(1);
-                if jobs::task(async move {
-                    let success = async {
-                        let input = runtime.spawn_blocking(read).await.ok()?.ok()?;
-                        if !ClipboardFrame::is_current(token) || sender.is_closed() {
-                            return None;
-                        }
-                        let app = DesktopWorkspace::application()?;
-                        app.tasks.pin_at(input, anchor).ok()?.mounted().await.ok()
+                Opening(Box::pin(async move {
+                    let input = runtime
+                        .spawn_blocking(read)
+                        .await
+                        .map_err(|_| Error::Invalid)??;
+                    if !ClipboardFrame::is_current(token) {
+                        return Err(Error::Stale);
                     }
-                    .await
-                    .is_some();
-                    let _ = sender.try_send(success);
-                    Ok(())
-                }) {
-                    Pinning(mounted)
-                } else {
-                    Stale
-                }
+                    let pin = app.tasks.pin_at(input, anchor)?;
+                    Ok(pin.mounted().await.is_ok())
+                }))
             }
-            "chooseAI" => self.launch(&frame, Target::Ai, english).unwrap_or(Stale),
+            "chooseAI" => self
+                .launch(app, &frame, Target::Ai(None), english)
+                .unwrap_or(Stale),
             "chooseScript" => self
-                .launch(&frame, Target::Script(None), english)
+                .launch(app, &frame, Target::Script(None), english)
                 .unwrap_or(Stale),
             "run" => {
-                let Some((true, selected)) = self.projection.selected(value) else {
+                let Some((script, selected)) = self.projection.selected(value) else {
                     return Stale;
                 };
-                self.launch(&frame, Target::Script(Some(selected)), english)
-                    .unwrap_or(Stale)
+                let target = if script {
+                    Target::Script(Some(selected))
+                } else {
+                    Target::Ai(Some(selected))
+                };
+                self.launch(app, &frame, target, english).unwrap_or(Stale)
             }
             "copy" if !self.original && frame.image.is_none() && frame.files.is_empty() => {
                 let Some(text) = frame.current_text() else {
@@ -414,7 +457,7 @@ impl QuickCommand {
             }
             "note" => {
                 let previous = self.save.borrow().clone();
-                let Ok(save) = crate::notes::Save::submit(&app, previous.as_ref(), || {
+                let Ok(save) = crate::notes::Save::submit(&app.tasks, previous.as_ref(), || {
                     frame
                         .selected_text(&app)
                         .ok_or(crate::workspace::tasks::Error::Stale)
@@ -424,12 +467,12 @@ impl QuickCommand {
                 self.save.replace(Some(save.clone()));
                 Saving(save)
             }
-            "qr" if frame.image.is_none() => self
-                .text_job(!frame.files.is_empty())
-                .map_or(Stale, |read| Qr(Box::new(read))),
-            "literal" if !frame.files.is_empty() && frame.image.is_none() => self
-                .text_job(true)
-                .map_or(Stale, |read| CopyPaths(Box::new(read))),
+            "qr" if frame.image.is_none() => {
+                read_text(!frame.files.is_empty()).map_or(Stale, |read| Qr(Box::new(read)))
+            }
+            "literal" if !frame.files.is_empty() && frame.image.is_none() => {
+                read_text(true).map_or(Stale, |read| CopyPaths(Box::new(read)))
+            }
             "literal" => frame
                 .current_text()
                 .map_or(Stale, |text| Copied(frame.copy_value(&app, text, write))),
@@ -462,7 +505,7 @@ mod tests {
         workspace::CatalogSession,
     };
     #[test]
-    fn suggested_script_reports_worker_unavailable_and_rejects_a_replaced_menu() {
+    fn suggested_script_survives_a_menu_refresh_but_rejects_an_edited_script() {
         use crate::{
             operations::{Reason, Status},
             workspace::jobs,
@@ -471,7 +514,8 @@ mod tests {
         let catalog = CatalogSession::new(store.clone());
         let _desktop = DesktopWorkspace::isolated(store.clone());
         let app = DesktopWorkspace::application().unwrap();
-        app.editor();
+        let editor = app.editor();
+        assert!(editor.prepare_local(true));
         app.tasks.configure_worker(None);
         Projection::refresh_local();
         Content {
@@ -501,6 +545,34 @@ mod tests {
         );
         let delayed = open();
         Projection::refresh_local();
+        assert_eq!(
+            runtime.block_on(delayed),
+            Err(Error::Rejected(Status::Forbidden(Reason::Scripts)))
+        );
+
+        let delayed = open();
+        let (script, selected) = command.menu().selected("0").unwrap();
+        assert!(script);
+        let key = format!("script.{}", selected.id.to_string().to_ascii_uppercase());
+        for (op, value) in [
+            ("action.select", ""),
+            ("action.body", "return 'replacement'"),
+            ("action.save", ""),
+        ] {
+            editor.edit_local(
+                crate::Command {
+                    op,
+                    id: &key,
+                    value,
+                },
+                |_, _| panic!(),
+            );
+        }
+        let input = ClipboardFrame::selection_job(token).unwrap()().unwrap();
+        assert!(matches!(
+            selected.resolve(&app, true, &input),
+            Err(Error::Stale)
+        ));
         assert_eq!(runtime.block_on(delayed), Err(Error::Stale));
         assert!(matches!(start(), QuickEffect::Stale));
         assert!(!pad::has_windows() && !app.tasks.blocks_close());

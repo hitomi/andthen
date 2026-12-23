@@ -86,6 +86,13 @@ fn convert(port: Port, png: &[u8], effect: Option<&str>) -> Option<Pixels> {
         bytes: pixels.into_raw(),
     })
 }
+/// Use the full-size sRGB composite. Grayscale and print proofing only
+/// affect the display and must not change an exported image.
+pub(super) fn composite(port: Port, bytes: &[u8]) -> Option<image::RgbaImage> {
+    let pixels = convert(port, bytes, None)?;
+    image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.bytes)
+}
+
 fn frame(
     port: Port,
     png: &[u8],
@@ -277,7 +284,7 @@ impl Decoder {
                 }
             })));
     }
-    pub(super) fn profiles(&self) {
+    pub(in crate::pin::managed) fn profiles(&self) {
         let (token, port) = (self.token, self.port);
         self.cx
             .spawn(async move |cx| {

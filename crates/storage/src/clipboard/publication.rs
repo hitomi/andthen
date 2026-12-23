@@ -89,7 +89,7 @@ mod tests {
     use crate::live::Live;
     use andthen_core::content::{
         Origin,
-        access::{Access, History, Intent, Policy},
+        access::{Access, Intent},
     };
     use uuid::Uuid;
 
@@ -98,18 +98,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("AndThen-copy-{}", Uuid::new_v4()));
         let live = Live::open(&root, false, 4096).unwrap();
         let write = |text: &str, event: &str| {
-            let policy = Policy {
-                authorized: true,
-                same_library: true,
-                focused: true,
-                current: true,
-                history: History::Enabled,
-                ..Policy::default()
-            };
-            let grant = Access::begin(Origin::Clipboard, Intent::Observe, policy)
-                .unwrap()
-                .grant(policy)
-                .unwrap();
+            let grant = Access::acquire(Origin::Clipboard, Intent::Observe).unwrap();
             let member = HistoryMember {
                 material: Material::Text(text),
                 rich: Some(b"format"),

@@ -217,54 +217,59 @@ fn copying_a_rich_library_entry_logs_the_selected_format_and_rejects_a_stale_ver
 }
 
 #[test]
-fn private_image_copy_has_temporary_protection_for_only_the_same_pixels_and_generation() {
+fn private_image_copy_does_not_reattach_document_masks_or_create_history() {
     use crate::{
         input::output::{Receipt, Write},
         pages::delivery::media::Output,
-        workspace::Application,
+        workspace::DesktopWorkspace,
     };
-    use andthen_storage::clipboard::index::match_key;
     let (_root, db) = setup();
-    let app = Application::new(db.clone());
-    let pixels = b"protected pixels";
+    let _desktop = DesktopWorkspace::isolated(db.clone());
+    let app = DesktopWorkspace::application().unwrap();
+    let png = |text| crate::qr::Artwork::encode(text, 256).unwrap().into_png();
+    let pixels = png("protected pixels");
     let initial = db.revision();
     let value = Output {
         composite: pixels.to_vec(),
         markup: Some(mask(0.25)),
-        protected_key: Some(match_key("", Some(pixels), None).unwrap()),
         ..Default::default()
     };
     assert!(matches!(
-        app.copy_library(value, |_| Write::Published {
-            generation: 12,
-            application: Some("dev.andthen".into())
+        app.copy_library(value, |output| {
+            assert_eq!(output.composite, pixels.as_ref());
+            assert!(output.markup.is_none());
+            Write::Published {
+                generation: 12,
+                application: Some("dev.andthen".into()),
+            }
         }),
         Receipt::Copied
     ));
     let monitor = app.clipboard(12);
-    let read = |bytes: &str, generation| {
+    let read = |bytes: &[u8], generation| {
         use crate::input::{monitor::NativeSnapshot, output::Layout};
-        let mut items = [NativeSnapshot::Image {
-            data: std::sync::Arc::new(bytes.as_bytes().to_vec()),
-            masks: None,
-            preview: |_| None,
-        }];
+        let items = [NativeSnapshot::image(
+            std::sync::Arc::new(bytes.to_vec()),
+            |_| None,
+        )];
         let layout = if cfg!(windows) {
             Layout::Windows
         } else {
             Layout::Mac
         };
         let positions = layout.positions(&items).unwrap();
-        monitor.protect_read(generation, &mut items, &positions)?;
-        let [NativeSnapshot::Image { masks, .. }] = items else {
-            unreachable!()
-        };
-        Ok::<_, i32>(masks)
+        app.verify_clipboard_read(generation, &positions, &items)
+            .unwrap();
+        let [item] = items;
+        let copy = app.tasks.reader().unwrap().preview(item).unwrap();
+        let image = copy.single().unwrap().session_image().unwrap();
+        assert_eq!(image.pixels.as_ref(), bytes);
+        assert!(image.markup.is_none());
     };
-    assert_eq!(read("protected pixels", 12), Ok(Some(mask(0.25))));
-    assert!(read("other pixels", 12).is_err());
+    read(&pixels, 12);
+    read(&png("other pixels"), 12);
     monitor.resume(13);
-    assert_eq!(read("protected pixels", 13), Ok(None));
+    read(&pixels, 13);
     assert_eq!(initial, db.revision());
 }
 
@@ -285,16 +290,13 @@ fn masks_are_bound_to_each_copy_before_ocr_and_corruption_fails_closed() {
         .publish(&db)
     };
     let owner = image(Some(&mask(0.))).unwrap();
-    // A manual copy can be previewed before history is enabled. Its native
-    // sample uses the current protection without adding a copy event.
-    let preview = |markup: &[u8]| index::match_sample(&db, "", Some(b"pixels"), None, Some(markup));
-    let (id, protection) = preview(&mask(0.5)).unwrap();
+    // Preview deduplication identifies the history group only.
+    let id = index::match_sample(&db, "", Some(b"pixels"), None).unwrap();
     assert_eq!(
         uuid::Uuid::from_bytes(id).to_string().to_ascii_uppercase(),
         owner
     );
-    assert_eq!(protection, Some(mask(0.5)));
-    assert!(preview(b"broken").is_err());
+    assert!(masks::validate(b"broken").is_err());
     assert_eq!(timeline(&db, &owner).len(), 1);
     db.write(|catalog| {
         catalog.edit_metadata(&owner, |old| {
@@ -386,7 +388,7 @@ fn passive_observer_checks_consent_owner_and_late_changes_before_journaling() {
         fn capture(&mut self) -> Option<NativeSnapshot> {
             Some(NativeSnapshot::plain(TEXT.into()))
         }
-        fn hint(&self, _: i64) -> Option<async_channel::Sender<Vec<u8>>> {
+        fn hint(&self, _: crate::input::monitor::Hint) -> Option<async_channel::Sender<Vec<u8>>> {
             panic!("hint was not enabled");
         }
     }

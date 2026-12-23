@@ -30,9 +30,7 @@ pub use surface::PinsChange;
 enum Phase {
     #[default]
     Ready,
-    Freezing {
-        repeat: bool,
-    },
+    Freezing,
     Window,
     Encoding,
     Publishing,
@@ -123,7 +121,6 @@ pub trait EditorPort {
 pub struct Scene {
     pub(super) edit: Option<super::edit::Edit>,
     pub(super) origin: Option<String>,
-    live_origin: Option<String>,
     pub(crate) displays: Vec<super::region::Display>,
     pub(crate) original: Option<super::region::Region>,
     active: Option<Session>,
@@ -135,113 +132,12 @@ pub struct Scene {
     pointer: Gesture,
     aim: aim::Aim,
     surface: surface::Surface,
-    serial: u64,
     reads: ReadState,
     owner: std::rc::Weak<Editors>,
     document: Option<std::rc::Rc<EditorSession>>,
     editor_port: Option<std::rc::Rc<dyn EditorPort>>,
     detected: bool,
     masked: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-enum Effect {
-    Ignore,
-    Accepted,
-    Freeze,
-    Install,
-    Repeat,
-    Recover,
-    Encode,
-    Publish,
-    Edit,
-    Close,
-    CloseAndEdit,
-    Resume,
-    Record,
-    SelectFirst,
-    FinishEdits,
-    LayoutChanged,
-    Read,
-    ShowCodes,
-    MissingCodes,
-    CopyText,
-    NoText,
-    ReadError,
-    Detect,
-    DetectQuietly,
-    PinsUnavailable,
-    Recompose,
-}
-
-#[repr(C)]
-pub struct Reply {
-    ticket: u64,
-    effect: Effect,
-    work: Work,
-    active: bool,
-    suspended: bool,
-    reading: bool,
-    dragging: bool,
-    historical: bool,
-    picking: bool,
-    pins: bool,
-}
-
-// Fixed request codes mirror Capture.h. Unknown platform input is ignored.
-mod event {
-    pub const EDITOR: u32 = 1;
-    pub const START: u32 = 2;
-    pub const LAST: u32 = 3;
-    pub const FROZEN: u32 = 4;
-    pub const FAILED: u32 = 5;
-    pub const WINDOW: u32 = 6;
-    pub const PIXELS: u32 = 7;
-    pub const ENCODED: u32 = 8;
-    pub const WINDOW_ERROR: u32 = 9;
-    pub const CLICK: u32 = 10;
-    pub const SAVED: u32 = 11;
-    pub const RECORD: u32 = 12;
-    pub const BACK: u32 = 13;
-    pub const LEAVE: u32 = 14;
-    pub const COMMIT: u32 = 15;
-    pub const RELEASE: u32 = 16;
-    pub const SUSPEND: u32 = 17;
-    pub const RESUME: u32 = 18;
-    pub const CLOSE: u32 = 19;
-    pub const OCR: u32 = 20;
-    pub const QR: u32 = 21;
-    pub const STOP_TEXT: u32 = 22;
-    pub const OWNS: u32 = 23;
-    pub const TEXT_VALID: u32 = 24;
-    pub const CODES_VALID: u32 = 25;
-    pub const TEXT: u32 = 26;
-    pub const TEXT_ERROR: u32 = 27;
-    pub const CODES: u32 = 28;
-    pub const DETACH: u32 = 29;
-    pub const ABORT_DRAG: u32 = 30;
-    pub const PICKER: u32 = 31;
-    pub const END_PICKER: u32 = 32;
-    pub const PINS: u32 = 33;
-    pub const RECOMPOSED: u32 = 34;
-    pub const RECOMPOSE_FAILED: u32 = 35;
-}
-
-#[derive(Default, Clone, Copy)]
-#[repr(C)]
-pub struct Request {
-    event: u32,
-    ticket: u64,
-    revision: u64,
-    editable: bool,
-    pins: bool,
-    cropping: bool,
-    stale: bool,
-    has_result: bool,
-    visible: bool,
-    quiet: bool,
-    option: bool,
 }
 
 /// Shared by a thumbnail and its one acquisition. The scene is the sole
@@ -298,15 +194,23 @@ pub struct RecordingTarget {
     pub window: Option<(u32, i32)>,
 }
 impl Scene {
-    pub fn review(&self, ticket: u64) -> Option<(std::rc::Weak<Review>, Option<String>)> {
-        if self.ticket != ticket || self.phase != Phase::Publishing {
-            return None;
-        }
-        Some((
-            std::rc::Rc::downgrade(self.review.as_ref()?),
-            self.live_origin.clone(),
-        ))
+    fn ready(&self) -> bool {
+        self.phase == Phase::Ready && !self.suspended
     }
+
+    fn idle(&self) -> bool {
+        self.ready() && !self.gesture_active()
+    }
+
+    fn can_edit(&self) -> bool {
+        self.idle() && !self.picking()
+    }
+
+    fn abort_drag(&mut self) {
+        self.aim.reset_drag();
+        self.pointer = Gesture::Idle;
+    }
+
     pub fn gesture_active(&self) -> bool {
         self.pointer.dragging()
     }
@@ -328,20 +232,16 @@ impl Scene {
     /// Receive an automatic reader result on the original scene. A retired
     /// probe must never populate the cache for a later selection.
     pub fn detected_codes(&mut self, ticket: u64, revision: u64, quiet: bool) -> Option<bool> {
-        let effect = self.control(Request {
-            event: event::CODES,
-            ticket,
-            revision,
-            quiet,
-            editable: true,
-            has_result: true,
-            ..Default::default()
-        });
-        match effect {
-            Effect::Detect => Some(true),
-            Effect::DetectQuietly => Some(false),
-            _ => None,
+        if !self.reads.accepts(ticket, revision, true) {
+            return None;
         }
+        self.detected = true;
+        Some(
+            self.can_edit()
+                && !quiet
+                && self.reads.text == 0
+                && self.edit().is_none_or(|e| e.receipt_revision().is_none()),
+        )
     }
 
     pub fn revision(&self) -> u64 {
@@ -374,245 +274,21 @@ impl Scene {
         }
     }
 
-    fn control(&mut self, r: Request) -> Effect {
-        use Effect::*;
-        let current = self.ticket != 0 && r.ticket == self.ticket;
-        let ready = self.phase == Phase::Ready && !self.suspended;
-        let available = ready && !self.pointer.dragging() && !r.cropping;
-        let editing = available && !self.picking();
-        use event::*;
-        match r.event {
-            // A standalone editor has no desktop or permission request.
-            EDITOR if ready && self.active.is_none() => {
-                self.surface.historical = true;
-                self.active = Some(Session::Editor);
-                self.edit = None;
-                self.review = None;
-                Accepted
-            }
-            START | LAST if ready && self.active.is_none() => {
-                self.origin = None;
-                self.aim.begin(r.option);
-                self.surface.pins = keyboard::include_pins(r.pins);
-                self.active = Some(Session::desktop());
-                self.review = None;
-                self.next(Phase::Freezing {
-                    repeat: r.event == LAST,
-                });
-                Freeze
-            }
-            FROZEN | FAILED if current && matches!(self.phase, Phase::Freezing { .. }) => {
-                let phase = self.phase;
-                self.phase = Phase::Ready;
-                if r.event == FAILED {
-                    Recover
-                } else if matches!(phase, Phase::Freezing { repeat: true }) {
-                    Repeat
-                } else {
-                    Install
-                }
-            }
-            // A cancelled native acquisition may still produce an image. The
-            // encode and publication must each belong to the same acquisition.
-            WINDOW if ready => {
-                self.review = None;
-                self.live_origin = self.window_origin();
-                self.next(Phase::Window);
-                Accepted
-            }
-            PIXELS if current && self.phase == Phase::Window => {
-                self.phase = Phase::Encoding;
-                Encode
-            }
-            ENCODED if current && self.phase == Phase::Encoding => {
-                self.phase = Phase::Publishing;
-                self.review = Some(Default::default());
-                Publish
-            }
-            WINDOW_ERROR if current && self.work().capturing => {
-                self.phase = Phase::Ready;
-                if r.stale { LayoutChanged } else { Recover }
-            }
-            CLICK if current && self.review.as_ref().is_some_and(|review| review.take(true)) => {
-                Edit
-            }
-            SAVED if current && self.phase == Phase::Publishing => {
-                let Some(review) = &self.review else {
-                    return Ignore;
-                };
-                self.phase = Phase::Ready;
-                if review.settle() { CloseAndEdit } else { Close }
-            }
-            // Native text composition can re-enter the editor. Ask for it
-            // only for an available action, and re-evaluate all guards after
-            // composition completes, before taking ownership of the work.
-            COMMIT | DETACH | OCR | QR if editing && !r.editable => FinishEdits,
-            DETACH if editing && self.selection.width > 0. && self.selection.height > 0. => {
-                Accepted
-            }
-            ABORT_DRAG => {
-                self.aim.reset_drag();
-                self.pointer = Gesture::Idle;
-                Accepted
-            }
-            PICKER | PINS if available && !r.editable => FinishEdits,
-            PICKER if available && (self.historical() || !self.rasters().is_empty()) => {
-                self.surface.picking = !self.surface.picking;
-                if self.surface.picking {
-                    self.aim.reset_drag();
-                }
-                self.reads.text = 0;
-                Accepted
-            }
-            END_PICKER => {
-                self.surface.picking = false;
-                Accepted
-            }
-            PINS if available => self.toggle_pins(),
-            RECOMPOSED | RECOMPOSE_FAILED if self.phase == Phase::Recomposing => {
-                if r.event == RECOMPOSE_FAILED {
-                    self.surface.pins = !self.surface.pins;
-                }
-                self.phase = Phase::Ready;
-                Accepted
-            }
-            // A recording chooser borrows the original canvas and must
-            // yield it back exactly once, even if it calls back reentrantly.
-            RECORD if editing && !self.historical() => {
-                if self.selection.width <= 0. || self.selection.height <= 0. {
-                    return SelectFirst;
-                }
-                if !r.editable {
-                    return FinishEdits;
-                }
-                if r.stale {
-                    return LayoutChanged;
-                }
-                self.reads.text = 0;
-                self.next(Phase::Recording);
-                self.suspended = true;
-                Record
-            }
-            BACK | LEAVE if current && self.phase == Phase::Recording => {
-                self.phase = Phase::Ready;
-                self.suspended = false;
-                if r.event == BACK { Resume } else { Close }
-            }
-            COMMIT if editing => {
-                self.reads.text = 0;
-                self.next(Phase::Delivering);
-                Accepted
-            }
-            RELEASE if self.phase == Phase::Delivering => {
-                self.phase = Phase::Ready;
-                Accepted
-            }
-            SUSPEND => {
-                self.suspended = true;
-                Accepted
-            }
-            RESUME if self.phase == Phase::Ready => {
-                self.suspended = false;
-                Resume
-            }
-            CLOSE
-                if !self.work().busy
-                    || self.work().capturing
-                    || matches!(
-                        self.phase,
-                        Phase::Selecting | Phase::Recomposing | Phase::Refreshing
-                    ) =>
-            {
-                self.aim = aim::Aim::default();
-                self.surface = Default::default();
-                self.original = None;
-                self.displays.clear();
-                self.active = None;
-                self.edit = None;
-                self.detected = false;
-                self.masked = false;
-                self.phase = Phase::Ready;
-                self.suspended = false;
-                self.selection = Rect::default();
-                self.pointer = Gesture::Idle;
-                self.reads.text = 0;
-                self.reads.codes = 0;
-                Close
-            }
-            OCR if editing => {
-                if self.reads.begin() != 0 {
-                    Read
-                } else {
-                    Ignore
-                }
-            }
-            QR if editing => {
-                self.reads.text = 0;
-                if !r.visible {
-                    return MissingCodes;
-                }
-                self.reads.codes = 0;
-                ShowCodes
-            }
-            STOP_TEXT => {
-                self.reads.text = 0;
-                Accepted
-            }
-            OWNS if self.reads.text != 0 && self.reads.text == r.ticket => Accepted,
-            TEXT_VALID | CODES_VALID
-                if self
-                    .reads
-                    .accepts(r.ticket, r.revision, r.event == CODES_VALID) =>
-            {
-                Accepted
-            }
-            TEXT | TEXT_ERROR if self.reads.accepts(r.ticket, r.revision, false) => {
-                if r.event == TEXT_ERROR {
-                    ReadError
-                } else if !r.visible {
-                    Ignore
-                } else if r.has_result {
-                    CopyText
-                } else {
-                    NoText
-                }
-            }
-            CODES
-                if r.has_result && r.editable && self.reads.accepts(r.ticket, r.revision, true) =>
-            {
-                self.detected = true;
-                if !editing
-                    || r.quiet
-                    || self.reads.text != 0
-                    || self.edit().is_some_and(|e| e.receipt_revision().is_some())
-                {
-                    DetectQuietly
-                } else {
-                    Detect
-                }
-            }
-            _ => Ignore,
+    fn begin_delivery(&mut self) -> bool {
+        if !self.can_edit() {
+            return false;
         }
+        self.stop_reading();
+        self.next(Phase::Delivering);
+        true
     }
 
-    fn drive(&mut self, request: Request) -> Reply {
-        let effect = self.control(request);
-        Reply {
-            ticket: if effect == Effect::Read {
-                self.reads.text
-            } else {
-                self.ticket
-            },
-            effect,
-            work: self.work(),
-            active: self.active.is_some(),
-            suspended: self.suspended,
-            reading: self.reads.text != 0,
-            dragging: self.pointer.dragging(),
-            historical: self.historical(),
-            picking: self.picking(),
-            pins: self.pins(),
+    fn release_delivery(&mut self) -> bool {
+        if self.phase != Phase::Delivering {
+            return false;
         }
+        self.phase = Phase::Ready;
+        true
     }
 }
 
@@ -637,12 +313,7 @@ impl Lease {
         let Some(port) = self.read().editor_port.clone() else {
             return false;
         };
-        if self.change().control(Request {
-            event: event::COMMIT,
-            editable: true,
-            ..Default::default()
-        }) != Effect::Accepted
-        {
+        if !self.change().begin_delivery() {
             return false;
         }
         port.dismiss();
@@ -672,7 +343,7 @@ impl Lease {
         s.active.as_ref()?;
         match op {
             Suspend if s.phase == Phase::Delivering => s.suspended = true,
-            Release if s.phase == Phase::Delivering => s.phase = Phase::Ready,
+            Release if s.release_delivery() => (),
             Recover if s.phase == Phase::Ready => s.suspended = false,
             PinClose if s.historical() => return Some(Close),
             RetainFocus | PinClose | Close if s.phase == Phase::Ready => (),
@@ -682,21 +353,13 @@ impl Lease {
     }
 
     pub fn release_delivery(&self) {
-        self.change().control(Request {
-            event: event::RELEASE,
-            ..Default::default()
-        });
+        self.change().release_delivery();
     }
 
     pub fn prepare_crop(&self) -> bool {
         let (reader, edit) = {
             let mut scene = self.change();
-            if !scene.historical()
-                || scene.phase != Phase::Ready
-                || scene.suspended
-                || scene.picking()
-                || scene.gesture_active()
-            {
+            if !scene.historical() || !scene.can_edit() {
                 return false;
             }
             scene.stop_reading();
@@ -712,18 +375,21 @@ impl Lease {
     }
 
     pub fn can_detach(&self) -> bool {
-        self.change().control(Request {
-            event: event::DETACH,
-            editable: true,
-            ..Default::default()
-        }) == Effect::Accepted
+        let scene = self.read();
+        scene.can_edit() && scene.selection.width > 0. && scene.selection.height > 0.
     }
+
     /// Only a fresh raster device can acquire an independent editor.
     pub fn activate_editor(&self) -> bool {
-        self.change().control(Request {
-            event: event::EDITOR,
-            ..Default::default()
-        }) == Effect::Accepted
+        let mut scene = self.change();
+        if !scene.ready() || scene.active.is_some() {
+            return false;
+        }
+        scene.surface.historical = true;
+        scene.active = Some(Session::Editor);
+        scene.edit = None;
+        scene.review = None;
+        true
     }
 
     /// Set the publication baseline before the first GPUI frame. Never
@@ -746,6 +412,18 @@ impl Lease {
 
     pub fn editor(&self) -> Option<std::rc::Rc<EditorSession>> {
         self.read().document.clone()
+    }
+
+    /// Glyph layout may reenter a window and replace its document. A fresh
+    /// crop can reuse the same artwork, so verify the mounted session too.
+    pub fn press_metrics(
+        &self,
+        art: &crate::markup::Artwork,
+    ) -> Option<std::rc::Rc<[crate::markup::Metrics]>> {
+        let document = self.editor().filter(|doc| doc.art.same(art))?;
+        let bounds = art.metrics()?;
+        let scene = self.read();
+        (!scene.suspended && std::ptr::eq(scene.document.as_deref()?, &*document)).then_some(bounds)
     }
 
     /// Replace the source for a fresh crop or pin composition. The artwork
@@ -805,13 +483,13 @@ impl Lease {
             let Some(edit) = scene.edit.clone() else {
                 return false;
             };
-            let effect = scene.control(Request {
-                event: if qr { event::QR } else { event::OCR },
-                visible: true,
-                editable: true,
-                ..Default::default()
-            });
-            if !matches!(effect, Effect::Read | Effect::ShowCodes) {
+            if !scene.can_edit() {
+                return false;
+            }
+            if qr {
+                scene.stop_reading();
+                scene.reads.codes = 0;
+            } else if scene.reads.begin() == 0 {
                 return false;
             }
             edit
@@ -866,12 +544,30 @@ impl Lease {
     }
 
     pub fn retire(&self) -> bool {
-        if self.change().control(Request {
-            event: event::CLOSE,
-            ..Default::default()
-        }) != Effect::Close
         {
-            return false;
+            let mut scene = self.change();
+            if matches!(
+                scene.phase,
+                Phase::Publishing | Phase::Delivering | Phase::Relocating
+            ) {
+                return false;
+            }
+            // Keep the review alive for late thumbnail clicks. The next
+            // acquisition revokes it and advances the existing ticket.
+            scene.aim = aim::Aim::default();
+            scene.surface = Default::default();
+            scene.original = None;
+            scene.displays.clear();
+            scene.active = None;
+            scene.edit = None;
+            scene.detected = false;
+            scene.masked = false;
+            scene.phase = Phase::Ready;
+            scene.suspended = false;
+            scene.selection = Rect::default();
+            scene.pointer = Gesture::Idle;
+            scene.stop_reading();
+            scene.reads.codes = 0;
         }
         self.unbind_editor();
         true
@@ -920,18 +616,12 @@ impl Lease {
                     edit.dismiss_receipt()
                 }
             }
-            Dismiss::Drag => {
-                self.change().control(Request {
-                    event: event::ABORT_DRAG,
-                    ..Default::default()
-                });
-            }
+            Dismiss::Drag => self.change().abort_drag(),
             _ => {}
         }
         decision
     }
 }
-#[repr(C)]
 pub struct Refresh {
     pub reads: ReadEffects,
     pub delay_ms: u32,
@@ -1014,19 +704,31 @@ pub(super) fn accept(scene: &mut Scene, rect: Rect) {
 }
 #[cfg(test)]
 mod tests {
-    use super::{event::*, *};
-    use Effect::*;
-
-    fn input(event: u32, ticket: u64) -> Request {
-        Request {
-            event,
-            ticket,
-            editable: true,
-            visible: true,
-            ..Default::default()
+    use super::freeze::{Freeze, Mode};
+    use super::*;
+    use crate::capture::edit::ReadIntent;
+    use std::rc::Rc;
+    struct Reader(Lease);
+    impl EditorPort for Reader {
+        fn visible(&self) -> bool {
+            self.0.read().reads.text != 0
+        }
+        fn deliver(self: Rc<Self>, command: Destination) -> bool {
+            assert!(!self.0.submit(command.clone()));
+            !matches!(command, Destination::Alternate)
+        }
+        fn dismiss(&self) {
+            self.0.change().stop_reading();
+        }
+        fn open(self: Rc<Self>, _: Rect, qr: bool, intent: ReadIntent) -> bool {
+            if qr {
+                return false;
+            }
+            assert!(self.0.read().reads.text != 0);
+            intent.copied();
+            true
         }
     }
-
     #[test]
     fn each_window_binds_its_own_edit_before_mount_even_in_reverse_order() {
         use crate::capture::edit::Edit;
@@ -1035,8 +737,8 @@ mod tests {
         let first = Edit::default();
         let second = Edit::default();
         assert!(!a.install_editor(first.clone()));
-        assert_eq!(a.change().control(input(EDITOR, 0)), Accepted);
-        assert_eq!(b.change().control(input(EDITOR, 0)), Accepted);
+        assert!(a.activate_editor());
+        assert!(b.activate_editor());
         assert!(b.install_editor(second.clone()));
         assert!(a.install_editor(first.clone()));
         assert!(!a.install_editor(second.clone()));
@@ -1044,43 +746,20 @@ mod tests {
         b.sync_editor(0, false, true, false, false);
         assert!(a.read().edit().unwrap().same_edit(&first));
         assert!(b.read().edit().unwrap().same_edit(&second));
-        assert_eq!(a.change().control(input(CLOSE, 0)), Close);
+        assert!(a.retire());
         assert!(!a.install_editor(second.clone()));
         assert!(b.read().edit().unwrap().same_edit(&second));
     }
 
     #[test]
     fn reader_reentry_does_not_replace_new_reads_or_publish_stale_codes() {
-        use crate::capture::edit::ReadIntent;
-        use std::rc::Rc;
-        struct Reader(Lease);
-        impl EditorPort for Reader {
-            fn visible(&self) -> bool {
-                self.0.read().reads.text != 0
-            }
-            fn deliver(self: Rc<Self>, command: Destination) -> bool {
-                assert!(!self.0.submit(command.clone()));
-                !matches!(command, Destination::Command(0))
-            }
-            fn dismiss(&self) {
-                self.0.change().stop_reading();
-            }
-            fn open(self: Rc<Self>, _: Rect, qr: bool, intent: ReadIntent) -> bool {
-                if qr {
-                    return false;
-                }
-                assert!(self.0.read().reads.text != 0);
-                intent.copied();
-                true
-            }
-        }
         let scene = Lease::default();
         let reader: Rc<dyn EditorPort> = Rc::new(Reader(scene.clone()));
         let weak = Rc::downgrade(&reader);
         scene.bind_editor(reader);
         let first = scene.sync_editor(1, false, true, false, false);
         assert!(scene.recognize(Rect::default(), false));
-        assert!(scene.read().edit().unwrap().copied_text());
+        assert!(scene.read().edit().unwrap().preserves_clipboard());
         assert_eq!(
             scene.change().detected_codes(first.reads.ticket, 1, false),
             Some(false)
@@ -1109,10 +788,10 @@ mod tests {
             scene.change().detected_codes(next.reads.ticket, 2, false),
             Some(true)
         );
-        assert!(!scene.read().edit().unwrap().copied_text());
-        assert!(!scene.submit(0));
-        assert!(scene.submit(1));
-        assert!(!scene.submit(1));
+        assert!(!scene.read().edit().unwrap().preserves_clipboard());
+        assert!(!scene.submit(Destination::Alternate));
+        assert!(scene.submit(Destination::Confirm));
+        assert!(!scene.submit(Destination::Confirm));
         scene.release_delivery();
         assert!(weak.upgrade().is_some());
         scene.unbind_editor();
@@ -1131,7 +810,7 @@ mod tests {
         scene.editor_frame(rect);
         assert_eq!(scene.read().selection(), rect);
         assert_eq!(scene.read().desktop_selection(), None);
-        scene.change().control(input(COMMIT, 0));
+        assert!(scene.change().begin_delivery());
         assert_eq!(
             scene.presentation(Operation::Suspend),
             Some(Operation::Suspend)
@@ -1158,42 +837,40 @@ mod tests {
 
     #[test]
     fn detached_selection_retains_its_own_copy_intent_until_editor_close() {
-        let mut desktop = Scene::default();
-        let mut editor = Scene::default();
-        sync(&mut desktop, 1, false, true, false, false);
-        let receipt = desktop.edit().unwrap().read_intent();
+        let desktop = Lease::default();
+        let editor = Lease::default();
+        desktop.sync_editor(1, false, true, false, false);
+        let receipt = desktop.read().edit().unwrap().read_intent();
         receipt.copied();
-        assert_eq!(editor.control(input(EDITOR, 0)), Accepted);
-        desktop.transfer_to(&mut editor);
-        sync(&mut editor, 1, false, true, false, false);
-        sync(&mut desktop, 2, false, true, false, false);
+        assert!(editor.activate_editor());
+        desktop.read().transfer_to(&mut editor.change());
+        editor.sync_editor(1, false, true, false, false);
+        desktop.sync_editor(2, false, true, false, false);
         assert!(receipt.current());
-        assert!(editor.edit().unwrap().copied_text());
-        assert!(!desktop.edit().unwrap().copied_text());
-        assert_eq!(editor.control(input(CLOSE, 0)), Close);
+        assert!(editor.read().edit().unwrap().preserves_clipboard());
+        assert!(!desktop.read().edit().unwrap().preserves_clipboard());
+        assert!(editor.retire());
         assert!(!receipt.current());
     }
 
     #[test]
     fn editors_do_not_reserve_the_capture_shortcut() {
-        let mut editor = Scene::default();
-        assert_eq!(editor.control(input(EDITOR, 0)), Accepted);
+        let editor = Lease::default();
+        assert!(editor.activate_editor());
         assert!(!capturing());
-        let mut desktop = Scene::default();
-        assert_eq!(desktop.control(input(START, 0)), Freeze);
+        let desktop = Lease::default();
+        assert!(Freeze::begin(desktop.clone(), Mode::Select, None, false, vec![]).is_some());
         assert!(capturing());
-        assert_eq!(desktop.control(input(CLOSE, 0)), Close);
+        assert!(desktop.retire());
         assert!(!capturing());
-        assert_eq!(desktop.control(input(LAST, 0)), Freeze);
-        drop(desktop);
+        assert!(Freeze::begin(desktop, Mode::Previous, None, false, vec![]).is_some());
         assert!(!capturing());
     }
 
     #[test]
     fn transfer_keeps_the_origin_even_when_another_request_is_rejected() {
-        use super::freeze::{Freeze as Capture, Mode};
         let start = |scene: &Lease, name: Option<&str>| {
-            Capture::begin(
+            Freeze::begin(
                 scene.clone(),
                 Mode::Select,
                 name.map(str::to_owned),
@@ -1210,117 +887,68 @@ mod tests {
         assert!(start(&scene, Some("late")).is_none());
         scene.read().transfer_to(&mut editor);
         assert_eq!(editor.origin.as_deref(), Some("first"));
-        assert_eq!(scene.change().control(input(CLOSE, 0)), Close);
+        assert!(scene.retire());
         let _next = start(&scene, None).unwrap();
         assert!(scene.read().origin.is_none());
         assert_eq!(editor.origin.as_deref(), Some("first"));
     }
 
     #[test]
-    fn a_late_freeze_cannot_replace_a_newer_request() {
-        let mut scene = Scene::default();
-        let prior = scene.drive(input(START, 0));
-        assert_eq!(prior.effect, Freeze);
-        assert_eq!(scene.control(input(START, 0)), Ignore);
-        assert_eq!(scene.control(input(CLOSE, 0)), Close);
-        let next = scene.drive(input(LAST, 0));
-        assert_eq!(scene.control(input(FROZEN, prior.ticket)), Ignore);
-        assert_eq!(scene.control(input(FAILED, prior.ticket)), Ignore);
-        assert_eq!(scene.control(input(FROZEN, next.ticket)), Repeat);
-        assert_eq!(scene.control(input(FROZEN, next.ticket)), Ignore);
-    }
-
-    #[test]
-    fn thumbnail_click_waits_for_exactly_one_window_receipt() {
-        for early in [false, true] {
-            let mut scene = Scene::default();
-            let stale = scene.drive(input(WINDOW, 0));
-            assert_eq!(scene.control(input(CLOSE, 0)), Close);
-            let current = scene.drive(input(WINDOW, 0));
-            assert_eq!(scene.control(input(PIXELS, stale.ticket)), Ignore);
-            assert_eq!(scene.control(input(PIXELS, current.ticket)), Encode);
-            assert_eq!(scene.control(input(ENCODED, current.ticket)), Publish);
-            assert_eq!(scene.control(input(CLOSE, 0)), Ignore);
-            let click = input(CLICK, current.ticket);
-            if early {
-                assert_eq!(scene.control(click), Ignore)
-            }
-            assert_eq!(
-                scene.control(input(SAVED, current.ticket)),
-                if early { CloseAndEdit } else { Close }
-            );
-            assert_eq!(scene.control(input(CLOSE, 0)), Close);
-            if !early {
-                assert_eq!(scene.control(click), Edit)
-            }
-            assert_eq!(scene.control(click), Ignore);
-        }
-    }
-
-    #[test]
-    fn returning_to_capture_retires_only_that_recording_request() {
-        let mut scene = Scene::default();
-        assert_eq!(scene.control(input(RECORD, 0)), SelectFirst);
-        let rect = Rect::new(-150., 40., 132., 88.);
-        accept(&mut scene, rect);
-        let order = scene.drive(input(RECORD, 0));
-        assert!(order.suspended);
-        assert_eq!(scene.control(input(RECORD, 0)), Ignore);
-        assert_eq!(scene.control(input(BACK, order.ticket)), Resume);
-        let next = scene.drive(input(RECORD, 0));
-        assert_eq!(scene.control(input(LEAVE, order.ticket)), Ignore);
-        assert_eq!(scene.selection, rect);
-        assert_eq!(scene.control(input(LEAVE, next.ticket)), Close);
-    }
-
-    #[test]
     fn stale_ocr_and_passive_detection_do_not_override_explicit_actions() {
-        let mut scene = Scene::default();
-        let lookup = sync(&mut scene, 0, false, true, false, false);
-        let ocr = scene.drive(input(OCR, 0));
-        let mut codes = input(CODES, lookup.reads.ticket);
-        codes.has_result = true;
-        assert_eq!(scene.control(codes), DetectQuietly);
-        let mut text = input(TEXT, ocr.ticket);
-        assert_eq!(scene.control(text), NoText);
-        text.has_result = true;
-        assert_eq!(scene.control(text), CopyText);
-        text.visible = false;
-        assert_eq!(scene.control(text), Ignore);
-        scene.control(input(QR, 0));
-        assert_eq!(scene.control(codes), Ignore);
-        text.visible = true;
-        assert_eq!(scene.control(text), Ignore);
-        text.ticket = scene.drive(input(OCR, 0)).ticket;
-        let revised = sync(&mut scene, 1, false, false, true, false);
-        assert!(revised.show_mask && !scene.detected && revised.reads.cancel_text);
-        let masked = sync(&mut scene, 2, false, false, true, true);
+        let scene = Lease::default();
+        scene.bind_editor(Rc::new(Reader(scene.clone())));
+        let lookup = scene.sync_editor(0, false, true, false, false);
+        assert!(scene.recognize(Rect::default(), false));
+        let ocr = scene.read().reads.text;
+        assert!(scene.read().reads.accepts(ocr, 0, false));
+        assert_eq!(
+            scene.change().detected_codes(lookup.reads.ticket, 0, false),
+            Some(false)
+        );
+        assert!(!scene.recognize(Rect::default(), true));
+        assert_eq!(
+            scene.change().detected_codes(lookup.reads.ticket, 0, false),
+            None
+        );
+        assert!(!scene.read().reads.accepts(ocr, 0, false));
+        assert!(scene.recognize(Rect::default(), false));
+        let next = scene.read().reads.text;
+        let revised = scene.sync_editor(1, false, false, true, false);
+        assert!(revised.show_mask && !scene.read().detected && revised.reads.cancel_text);
+        let masked = scene.sync_editor(2, false, false, true, true);
         assert!(!masked.show_mask && !masked.clear_message);
-        let clean = sync(&mut scene, 3, false, false, false, true);
+        let clean = scene.sync_editor(3, false, false, false, true);
         assert!(clean.clear_message);
-        assert_eq!(scene.control(text), Ignore);
+        assert!(!scene.read().reads.accepts(next, 0, false));
+        assert!(scene.retire());
     }
 
     #[test]
-    fn native_composition_can_change_the_scene_before_delivery() {
-        let mut scene = Scene::default();
-        sync(&mut scene, 0, false, true, false, false);
-        let read = scene.drive(input(OCR, 0));
-        let mut submit = input(COMMIT, 0);
-        submit.editable = false;
-        assert_eq!(scene.control(submit), FinishEdits);
-        assert!(!scene.work().busy);
-        submit.editable = true;
-        submit.cropping = true;
-        assert_eq!(scene.control(submit), Ignore);
-        assert_eq!(scene.control(input(OWNS, read.ticket)), Accepted);
-        submit.cropping = false;
-        assert_eq!(scene.control(submit), Accepted);
-        assert_eq!(scene.control(input(TEXT, read.ticket)), Ignore);
-        for op in [COMMIT, DETACH, OCR, QR, RECORD, CLOSE] {
-            assert_eq!(scene.control(input(op, 0)), Ignore);
-        }
-        assert_eq!(scene.control(input(RELEASE, 0)), Accepted);
-        assert_eq!(scene.control(input(CLOSE, 0)), Close);
+    fn delivery_rechecks_the_scene_and_rejects_competing_commands() {
+        let scene = Lease::default();
+        scene.bind_editor(Rc::new(Reader(scene.clone())));
+        scene.sync_editor(0, false, true, false, false);
+        scene.change().selection = Rect::new(-20., 20., 100., 200.);
+        assert!(scene.can_detach());
+        assert!(scene.recognize(Rect::default(), false));
+        let read = scene.read().reads.text;
+        scene.change().pointer = Gesture::Mark;
+        assert!(!scene.submit(Destination::Confirm));
+        assert!(!scene.read().work().busy);
+        assert!(scene.read().reads.accepts(read, 0, false));
+        scene.change().abort_drag();
+        assert!(scene.submit(Destination::Confirm));
+        assert!(!scene.read().reads.accepts(read, 0, false));
+        assert!(!scene.submit(Destination::Confirm));
+        assert!(!scene.can_detach());
+        assert!(!scene.recognize(Rect::default(), false));
+        assert!(!scene.recognize(Rect::default(), true));
+        assert!(matches!(
+            movie::Loan::begin(scene.clone(), || panic!("busy")),
+            Err(movie::Issue::Inactive)
+        ));
+        assert!(!scene.retire());
+        scene.release_delivery();
+        assert!(scene.retire());
     }
 }

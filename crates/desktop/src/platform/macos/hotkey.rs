@@ -422,10 +422,8 @@ fn dispatch(key: &str, binding: Option<Shortcut>, delay: std::time::Duration) {
             origin: RefCell::default(),
             capture_source: RefCell::default(),
         };
-        if let Err(error) = app.activate(&port, key, binding, crate::english())
-            && let Some(message) = crate::feedback::failure(error)
-        {
-            super::send(super::Request::Feedback(message));
+        if let Err(error) = app.activate(&port, key, binding, crate::english()) {
+            super::send(super::Request::Feedback(error.message(crate::english())));
         }
     }
 }

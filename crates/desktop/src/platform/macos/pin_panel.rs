@@ -16,12 +16,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use std::ptr::null;
 
-pub(crate) fn output(
-    parent: gpui::AnyWindowHandle,
-    bytes: Vec<u8>,
-    copy: Option<andthen_application::input::output::CopyIntent>,
-) -> bool {
-    super::send(super::Request::PinOutput(parent, bytes, copy))
+pub(crate) fn save(parent: gpui::AnyWindowHandle, bytes: Vec<u8>) -> bool {
+    super::send(super::Request::SavePin(parent, bytes))
 }
 
 fn rect(r: NSRect) -> Rect {

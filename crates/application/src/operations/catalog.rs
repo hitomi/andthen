@@ -290,11 +290,22 @@ impl Choice {
     pub fn applies_to(&self, selection: &Selection) -> bool {
         self.selection.same_instance(selection) && selection.items().iter().all(Selected::current)
     }
-    fn candidates(self) -> Vec<Self> {
-        if self.offer.plans.len() <= 1 {
-            return vec![self];
+    fn candidates(
+        definition: &Arc<Definition>,
+        selection: &Selection,
+        caps: &Capabilities,
+    ) -> Vec<Self> {
+        let mut base = Self {
+            offer: definition.operation.offer(selection, caps),
+            selection: selection.clone(),
+            definition: definition.clone(),
+            trial: None,
+            alternative: None,
+            ai_model: caps.ai_model,
+        };
+        if base.offer.plans.len() <= 1 {
+            return vec![base];
         }
-        let mut base = self;
         std::mem::take(&mut base.offer.plans)
             .into_iter()
             .enumerate()
@@ -345,7 +356,7 @@ impl Binding {
     }
     pub(crate) fn authorized_slot(&self, index: usize) -> Result<&Selected, Error> {
         let item = self.materials.items().get(index).ok_or(Error::Invalid)?;
-        if !self.operation().purpose().permitted(|p| item.allows(p)) {
+        if !item.valid() {
             return Err(Error::Stale);
         }
         Ok(item)
@@ -512,6 +523,28 @@ impl Tasks {
         self.offers(selection, |_| *caps)
     }
 
+    /// Direct commands skip the menu's evaluation of unrelated operations.
+    pub(crate) fn choice_for(
+        &self,
+        id: OperationId,
+        selection: &Selection,
+        capabilities: impl FnOnce(&Operation) -> Capabilities,
+    ) -> Option<Choice> {
+        self.check_open().ok()?;
+        if !self.content.owns(selection) {
+            return None;
+        }
+        let directory = self.directory.try_borrow().ok()?;
+        let definition = directory.iter().find(|d| d.operation.id() == id)?;
+        let caps = self
+            .writes
+            .snapshot()
+            .effective(&capabilities(&definition.operation));
+        Choice::candidates(definition, selection, &caps)
+            .into_iter()
+            .next()
+    }
+
     pub(crate) fn offers(
         &self,
         selection: &Selection,
@@ -526,18 +559,10 @@ impl Tasks {
         };
         directory
             .iter()
-            .map(|definition| {
+            .flat_map(|definition| {
                 let caps = writes.effective(&capabilities(&definition.operation));
-                Choice {
-                    offer: definition.operation.offer(selection, &caps),
-                    selection: selection.clone(),
-                    definition: definition.clone(),
-                    trial: None,
-                    alternative: None,
-                    ai_model: caps.ai_model,
-                }
+                Choice::candidates(definition, selection, &caps)
             })
-            .flat_map(Choice::candidates)
             .collect()
     }
 
@@ -615,7 +640,7 @@ impl Tasks {
         caps: &Capabilities,
     ) -> Result<Binding, Error> {
         self.check_open()?;
-        if !self.content.owns(selection) || !choice.applies_to(selection) {
+        if !self.content.owns(selection) || !choice.selection.same_instance(selection) {
             return Err(Error::Stale);
         }
         let definition = &choice.definition;

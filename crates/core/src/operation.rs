@@ -1,7 +1,7 @@
 //! A catalog entry describes inputs, results and required capabilities.
 //! Matching never opens an asset or a device. The application rechecks the
 //! selected definition and the same facts when freezing an invocation.
-use crate::content::{Kind, Permission, Representation as Rep, Role};
+use crate::content::{Kind, Representation as Rep, Role};
 use crate::{ActionParameter, actions};
 use uuid::Uuid;
 
@@ -106,20 +106,6 @@ pub enum UsePurpose {
     Edit,
     Save,
 }
-impl UsePurpose {
-    /// A pin keeps its own recovery copy and an AI call keeps its own turn.
-    /// Their retention grant is required even when the source is temporary.
-    pub fn permitted(self, allows: impl Fn(Permission) -> bool) -> bool {
-        match self {
-            Self::Save | Self::Deliver(Delivery::Export) => allows(Permission::Save),
-            Self::Ai => allows(Permission::Model) && allows(Permission::Save),
-            Self::Deliver(Delivery::Pin) => allows(Permission::Process) && allows(Permission::Save),
-            Self::Deliver(Delivery::Copy | Delivery::Paste) => allows(Permission::Clipboard),
-            _ => allows(Permission::Process),
-        }
-    }
-}
-
 /// One call slot. Several slots may consume different representations of
 /// the same position. Only the position, never a digest, relates the two.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

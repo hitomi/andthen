@@ -1,7 +1,4 @@
-use super::{
-    super::submission::{Decision, Outcome},
-    t,
-};
+use super::t;
 use andthen_core::{
     ActionParameter, ParameterIssue,
     intelligence::{conversation::Route, request::PromptPath},
@@ -16,27 +13,50 @@ pub(super) fn input_changed(en: bool) -> String {
     .to_owned()
 }
 
-pub(super) fn admission(decision: &Decision, limit: isize, en: bool) -> String {
+pub(super) fn admission(path: PromptPath, route: Route, en: bool) -> String {
     use PromptPath::*;
-    match decision.path {
-        Unsaved=>t(en,"回答尚未写入资料库，请重试保存。","The answer is not saved. Retry saving first."),
-        MissingService=>t(en,"请先在设置中添加 AI 服务。","Add an AI service in Settings first."),
-        MissingTarget=>t(en,"模型不可用，请重新选择。","Select an available model."),
-        StaleTemplate=>t(en,"当前模板已更改或删除，请重新选择。","This template changed. Select it again."),
-        UnsupportedImages=>t(en,"当前模板在此条件下无法处理多张图片。请保留一张图片，或调整模板和参数。","This template cannot use multiple images with the current inputs. Keep one image or change the template or parameters."),
-        Blank=>t(en,"请输入追问。","Enter a follow-up question."),
-        _=>match decision.outcome {
-            Outcome::WrongRoute=>match decision.route {
-                Route::InvalidTurn=>t(en,"只能重试当前会话中已结束的调用。","Retry a finished request in this conversation."),
-                Route::Changed=>t(en,"原服务地址或模型已经更改，无法按旧快照重试。请用原文新建对话。","The endpoint or model has changed. Start a new conversation with the original text."),
-                _=>t(en,"原模型已不可用，请重新选择。","The original model is no longer available."),
-            },
-            Outcome::MissingContext=>t(en,"原调用上下文不完整，无法按快照重试。请使用原文新建对话。","The original context is incomplete. Start a new conversation."),
-            Outcome::TooManyImages=>return image_limit(decision.images, limit, en),
-            Outcome::TooLong=>t(en,"超过模型设置的上下文长度。请缩短输入、减少上下文或新建对话。","The context is too long. Shorten the input, exclude earlier replies or start a new chat."),
-            _=>return input_changed(en),
-        }
-    }.into()
+    let message = match path {
+        Unsaved => t(
+            en,
+            "回答尚未写入资料库，请重试保存。",
+            "The answer is not saved. Retry saving first.",
+        ),
+        MissingService => t(
+            en,
+            "请先在设置中添加 AI 服务。",
+            "Add an AI service in Settings first.",
+        ),
+        MissingTarget => t(en, "模型不可用，请重新选择。", "Select an available model."),
+        StaleTemplate => t(
+            en,
+            "当前模板已更改或删除，请重新选择。",
+            "This template changed. Select it again.",
+        ),
+        UnsupportedImages => t(
+            en,
+            "当前模板在此条件下无法处理多张图片。请保留一张图片，或调整模板和参数。",
+            "This template cannot use multiple images with the current inputs. Keep one image or change the template or parameters.",
+        ),
+        Blank => t(en, "请输入追问。", "Enter a follow-up question."),
+        _ => match route {
+            Route::InvalidTurn => t(
+                en,
+                "只能重试当前会话中已结束的调用。",
+                "Retry a finished request in this conversation.",
+            ),
+            Route::Changed => t(
+                en,
+                "原服务地址或模型已经更改，无法按旧快照重试。请用原文新建对话。",
+                "The endpoint or model has changed. Start a new conversation with the original text.",
+            ),
+            _ => t(
+                en,
+                "原模型已不可用，请重新选择。",
+                "The original model is no longer available.",
+            ),
+        },
+    };
+    message.into()
 }
 
 pub(super) fn image_limit(count: isize, limit: isize, en: bool) -> String {

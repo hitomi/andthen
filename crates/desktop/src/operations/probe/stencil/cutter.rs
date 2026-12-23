@@ -1,16 +1,18 @@
 //! Import a laser cutter's punch map. Each scan line is one byte, MSB
 //! first. The right two columns carry registration marks, never cut data.
 use super::*;
-use andthen_application::{content::Origin, content::access::Intent, content::access::Policy};
+use andthen_application::{content::Origin, content::access::Intent};
 use std::io::Cursor;
 
 pub(super) fn import(
     reader: &Reader,
-    initial: Policy,
+    connected: &std::cell::Cell<bool>,
     read: impl FnOnce() -> [u8; 8],
-    current: impl FnOnce() -> Policy,
 ) -> Result<Selection, Error> {
-    let permit = reader.begin(Origin::Import, Intent::Preview, initial)?;
+    if !connected.get() {
+        return Err(Error::Denied);
+    }
+    let permit = reader.begin(Origin::Import, Intent::Preview)?;
     let lines = read();
     let plate = image::RgbImage::from_fn(8, 8, |x, y| {
         let punched = lines[y as usize] & (0x80 >> x) != 0;
@@ -29,5 +31,8 @@ pub(super) fn import(
         8,
     )
     .ok_or(Error::Invalid)?;
-    permit.image(current(), png.into_inner().into(), Some(seal.into()))
+    if !connected.get() {
+        return Err(Error::Denied);
+    }
+    permit.image(png.into_inner().into(), Some(seal.into()))
 }

@@ -471,7 +471,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{Action, Event, control::Recorder, run::Signal};
+    use crate::recording::{control::Recorder, run::Signal};
     use Display::Preview;
 
     fn desktop() -> Scene {
@@ -637,7 +637,7 @@ mod tests {
         let recorder = Recorder::default();
         let lease = recorder.acquire(true).unwrap();
         assert!(!recorder.shortcut_scope());
-        assert_eq!(lease.event(Event::PreviewReady), Action::Present);
+        assert!(lease.preview_ready());
         assert!(recorder.shortcut_scope());
         lease.begin(Plan::default());
         let run = |signal| lease.run(signal, Default::default(), "", "", 0, false);

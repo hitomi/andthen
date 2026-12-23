@@ -52,164 +52,6 @@ pub struct Input {
     pub selection_app_mode: Mode,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Edit {
-    pub tab: String,
-    pub op: String,
-    pub id: String,
-    pub value: String,
-    pub trial: bool,
-    pub requesting: bool,
-    pub bundled: bool,
-    /// Supplied exclusively on return from the native picker. None entries
-    /// correspond to packages without a usable application identity.
-    pub picked: Option<Vec<Option<String>>>,
-}
-
-#[derive(Debug, Default, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum Effect {
-    #[default]
-    None,
-    AuthorizeHistory,
-    CheckAccessibility,
-    RefreshHistory,
-    ChooseApplications,
-    Language,
-    Fold,
-    Wheel(PinWheel),
-    OpenActions,
-    Notify,
-    DisableNotifications,
-    NoBundle,
-    PermissionAction,
-    Guide,
-    RefreshPermissions,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Receipt {
-    pub input: Input,
-    pub effect: Effect,
-    pub unrecognized: bool,
-}
-
-impl Input {
-    pub fn edited(mut self, command: Edit) -> Receipt {
-        use Effect::*;
-        let mut unrecognized = false;
-        let id = command.id.as_str();
-        let value = command.value.as_str();
-        let flag = value == "1";
-        let boolean = flag || value == "0";
-        let general = command.tab == "tab.general";
-        let privacy = command.tab == "tab.privacy";
-        let active = match self.selection_app_mode {
-            Mode::Allowlist => "allowlist",
-            Mode::Blocklist => "blocklist",
-        };
-        // A modal application picker can return after the list, mode or tab
-        // changed. Revalidate against today's destination and merge by ID.
-        let effect = match command.op.as_str() {
-            "disableSelection" if command.tab == "selection" && valid_bundle(value) => {
-                match self.selection_app_mode {
-                    Mode::Allowlist => self.allowed_selections.remove(value),
-                    Mode::Blocklist => self.ignored_selections.insert(value.to_owned()),
-                };
-                None
-            }
-            "add" | "remove" if (general && id == active) || (privacy && id == "history") => {
-                let list = if privacy {
-                    &mut self.ignored_copies
-                } else if id == "allowlist" {
-                    &mut self.allowed_selections
-                } else {
-                    &mut self.ignored_selections
-                };
-                let before = list.len();
-                if command.op == "add" {
-                    let Some(picked) = command.picked else {
-                        return Receipt {
-                            input: self,
-                            effect: ChooseApplications,
-                            unrecognized: false,
-                        };
-                    };
-                    for item in picked {
-                        if let Some(bundle) = item.filter(|x| valid_bundle(x)) {
-                            list.insert(bundle);
-                        } else {
-                            unrecognized = true;
-                        }
-                    }
-                } else if let Ok(ids) = serde_json::from_str::<Vec<String>>(value) {
-                    for item in ids {
-                        list.remove(&item);
-                    }
-                }
-                if privacy && before != list.len() {
-                    RefreshHistory
-                } else {
-                    None
-                }
-            }
-            "guide" if privacy => Guide,
-            "check" if privacy => RefreshPermissions,
-            op if privacy && op.starts_with("access.") => PermissionAction,
-            "history" if general && flag => AuthorizeHistory,
-            "history" if general && boolean => {
-                self.record = false;
-                None
-            }
-            "hint" if general && boolean && self.record => {
-                self.copy_hint = flag;
-                None
-            }
-            "bubble" if general && boolean => {
-                self.bubble = flag;
-                if flag { CheckAccessibility } else { None }
-            }
-            "list" if general => {
-                match value {
-                    "blocklist" => self.selection_app_mode = Mode::Blocklist,
-                    "allowlist" => self.selection_app_mode = Mode::Allowlist,
-                    _ => {}
-                }
-                None
-            }
-            "language"
-                if general && !command.trial && matches!(value, "system" | "zh-Hans" | "en") =>
-            {
-                Language
-            }
-            "notifications" if general && boolean && !command.requesting => {
-                if !flag {
-                    DisableNotifications
-                } else if command.bundled {
-                    Notify
-                } else {
-                    NoBundle
-                }
-            }
-            "fold" if general && boolean => Fold,
-            "pin.wheel" if general => PinWheel::ALL
-                .into_iter()
-                .find(|mode| mode.tag() == value)
-                .map(Wheel)
-                .unwrap_or_default(),
-            "manage" if general => OpenActions,
-            _ => None,
-        };
-        Receipt {
-            input: self,
-            effect,
-            unrecognized,
-        }
-    }
-}
-
 fn valid_bundle(id: &str) -> bool {
     if id.is_empty() || id.chars().any(char::is_control) || id.contains(['/', '\\', ':']) {
         return false;
@@ -231,46 +73,38 @@ mod tests {
         assert!(!valid_bundle("bad\nname.exe"));
     }
 
-    fn edit(op: &str, value: &str) -> Edit {
-        Edit {
-            tab: "tab.general".into(),
-            op: op.into(),
-            value: value.into(),
-            ..Edit::default()
-        }
-    }
     #[test]
     fn paused_history_never_enables_hints_or_bypasses_consent() {
-        let receipt = Input::default().edited(edit("hint", "1"));
-        assert!(!receipt.input.copy_hint);
-        let receipt = receipt.input.edited(edit("history", "1"));
-        assert_eq!(receipt.effect, Effect::AuthorizeHistory);
-        assert!(!receipt.input.record);
-        let input = Input {
-            record: true,
-            copy_hint: true,
-            ..Input::default()
-        };
-        assert!(input.edited(edit("history", "0")).input.copy_hint);
+        let root = std::env::temp_dir().join(crate::library::new_record_id());
+        let profile = Profile::open(&root);
+        profile.panel_edit("hint", "", "1", true);
+        assert!(!profile.panel().0.copy_hint);
+        assert_eq!(profile.panel_edit("history", "", "1", true), None);
+        assert!(!profile.panel().0.record && !root.exists());
+        assert!(profile.set_history(true));
+        profile.panel_edit("hint", "", "1", true);
+        profile.panel_edit("history", "", "0", true);
+        assert!(profile.panel().0.copy_hint && !profile.hints_enabled());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn modal_return_cannot_change_a_hidden_list() {
-        let mut add = edit("add", "");
-        add.id = "blocklist".into();
-        add.picked = Some(vec![Some("org.sample".into())]);
-        let input = Input::default().edited(edit("list", "allowlist")).input;
-        assert!(input.edited(add).input.ignored_selections.is_empty());
-        let add = || Edit {
-            tab: "tab.privacy".into(),
-            id: "history".into(),
-            picked: Some(vec![Some("org.sample".into()), None]),
-            ..edit("add", "")
-        };
-        let receipt = Input::default().edited(add());
-        assert_eq!(receipt.effect, Effect::RefreshHistory);
-        assert!(receipt.unrecognized);
-        let receipt = receipt.input.edited(add());
-        assert_eq!(receipt.effect, Effect::None);
-        assert_eq!(receipt.input.ignored_copies.len(), 1);
+        let root = std::env::temp_dir().join(crate::library::new_record_id());
+        let profile = Profile::open(&root);
+        let picked = || vec![Some("org.sample".to_owned()), None];
+        profile.panel_edit("list", "", "allowlist", true);
+        assert!(!profile.add_applications("blocklist", picked(), true));
+        assert!(profile.panel().0.ignored_selections.is_empty());
+        assert!(profile.notice().is_empty());
+        assert!(profile.add_applications("history", picked(), true));
+        assert!(profile.notice().contains("identifier"));
+        assert!(!profile.add_applications("history", picked(), true));
+        let ids = profile.panel().0.ignored_copies;
+        assert_eq!(ids.len(), 1);
+        assert!(!profile.remove_applications("blocklist", &ids, true));
+        assert!(profile.remove_applications("history", &ids, true));
+        assert!(!profile.remove_applications("history", &ids, true));
+        assert!(Profile::open(&root).panel().0.ignored_copies.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -260,7 +260,7 @@ impl Services {
                     Err(Failure::Stale)
                 };
                 if result.is_ok() && live() {
-                    crate::platform::services_changed();
+                    crate::library::routes::services_changed();
                 }
                 let _ = cx.update(|w, cx| {
                     this.update(cx, |view, cx| {

@@ -572,7 +572,7 @@ fn finish(token: u64, report: &Rc<Report>, dismiss: bool) {
                     Some(Recovery::ExportPng) => Action::ExportOnly,
                     None => return,
                 };
-                super::submit(*id, destination as u8);
+                super::submit(*id, destination);
             }
         }
     }

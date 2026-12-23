@@ -10,14 +10,13 @@ mod composer;
 use crate::{
     library::{
         notes,
-        routes::Envelope,
+        routes::{Binding, Envelope, schedule},
         runtime::{Connection, Hooks},
     },
     qr, shell,
 };
 use andthen_application::windows::{Section as LibrarySection, Windows};
 use andthen_application::{
-    Action, Services,
     startup::{Catalog, Choice, Entry, OpenResult, Platform, Preferences, Runtime},
     workspace::DesktopWorkspace,
 };
@@ -38,8 +37,8 @@ mod menu;
 pub(crate) mod recording;
 pub(crate) use library::{
     choose_capture, choose_watermark, decode_full, preview_pixels, probe_image, raster,
-    read_canvas, read_codes, read_image, recognize_image, seal_image,
-    thumbnail as window_thumbnail, verify_pin_movie,
+    read_canvas, read_codes, read_image, recognize_image, thumbnail as window_thumbnail,
+    verify_pin_movie,
 };
 mod observer;
 pub(crate) use observer::{input_delay, input_foreground, input_window_number};
@@ -117,75 +116,43 @@ pub(crate) fn show_conversation(request: u64) -> bool {
     send(Request::Reveal(request))
 }
 
-pub(crate) fn apply_filter(section: &str, update: andthen_application::filters::Update<'_>) {
-    schedule(library::Work::Filter {
-        section: section.into(),
-        scope: update.scope.into(),
-        revision: update.revision,
-        values: update.values.clone(),
-    });
+pub(crate) fn queue_library(binding: Binding, work: Box<Envelope>) {
+    send(Request::Library(binding, work));
 }
 
-fn schedule(work: impl Into<Envelope>) {
-    if let (Some(id), Some(window)) = (DesktopWorkspace::generation(), shell::library_window()) {
-        send(Request::Library(id, window, Box::new(work.into())));
+pub(crate) fn shell_command(name: &'static str) {
+    if name == "settings" || name.starts_with("tab.") {
+        send(Request::Navigate(name.into(), true));
+    } else if name.ends_with("-fallback") {
+        send(Request::Feedback(crate::feedback::window_error().into()));
+    } else {
+        andthen_application::pins::registry::managed::visibility(name);
     }
 }
-// Rebuild any native toolbars that project the workspace's action catalog.
-// The editor and its credentials stay entirely in Rust.
-pub(crate) fn services_changed() {
-    andthen_application::editor::menu::Projection::refresh_local();
-    schedule(library::Work::Project);
-}
 
-impl Services for System {
-    fn submit(&self, action: Action<'_>) {
-        match action {
-            Action::Shell(name) => {
-                if name == "settings" || name.starts_with("tab.") {
-                    send(Request::Navigate(name.into(), true));
-                    return;
-                }
-                if let Some(section) = LibrarySection::parse(name) {
-                    schedule(library::Work::Visit(section));
-                    return;
-                }
-                if name.ends_with("-fallback") {
-                    send(Request::Feedback(crate::feedback::window_error().into()));
-                } else {
-                    andthen_application::pins::registry::managed::visibility(name);
-                }
+pub(crate) fn panel_command(panel: u8, op: &str, id: &str, value: &str) {
+    match (panel, op, value) {
+        (1, "notifications", "0" | "1") => {
+            send(Request::Notifications(value == "1"));
+        }
+        (1, "restart", _) => {
+            if let Ok(expected) = id.parse() {
+                send(Request::RestartVision(expected));
             }
-            Action::Library(destination, command) => {
-                if let Some(work) = Envelope::plan(destination, command) {
-                    schedule(work);
-                }
-            }
-            Action::Catalog(edit) => schedule(library::Work::Catalog(edit)),
-            Action::Panel(1, cmd)
-                if cmd.op == "notifications" && matches!(cmd.value, "0" | "1") =>
-            {
-                send(Request::Notifications(cmd.value == "1"));
-            }
-            Action::Panel(1, cmd) if cmd.op == "restart" => {
-                if let Ok(expected) = cmd.id.parse() {
-                    send(Request::RestartVision(expected));
-                }
-            }
-            Action::Panel(1, cmd) if cmd.op == "add" => {
-                send(Request::AddApplications(cmd.id.into()));
-            }
-            Action::Panel(1, cmd) if cmd.op == "history" && cmd.value == "1" => {
-                send(Request::EnableHistory);
-            }
-            Action::Panel(id, cmd) => {
-                send(Request::Permission(permissions::Action::Command(
-                    id,
-                    cmd.op.into(),
-                    cmd.id.into(),
-                    cmd.value.into(),
-                )));
-            }
+        }
+        (1, "add", _) => {
+            send(Request::AddApplications(id.into()));
+        }
+        (1, "history", "1") => {
+            send(Request::EnableHistory);
+        }
+        _ => {
+            send(Request::Permission(permissions::Action::Command(
+                panel,
+                op.into(),
+                id.into(),
+                value.into(),
+            )));
         }
     }
 }
@@ -323,14 +290,10 @@ enum Request {
     RestartVision(u64),
     Generate,
     Export(composer::Delivery),
-    PinOutput(
-        gpui::AnyWindowHandle,
-        Vec<u8>,
-        Option<andthen_application::input::output::CopyIntent>,
-    ),
+    SavePin(gpui::AnyWindowHandle, Vec<u8>),
     Feedback(String),
-    Library(u64, gpui::WindowId, Box<Envelope>),
-    CloseLibrary(u64, gpui::AnyWindowHandle),
+    Library(Binding, Box<Envelope>),
+    CloseLibrary(Binding, gpui::AnyWindowHandle),
     Switched(u64),
     Permission(permissions::Action),
 }
@@ -342,19 +305,18 @@ pub(crate) fn async_app() -> Option<gpui::AsyncApp> {
 thread_local! { static PASTE_APP: std::cell::OnceCell<gpui::AsyncApp> = const { std::cell::OnceCell::new() }; }
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
 
-fn deliver_library(
+async fn deliver_library(
     session: Option<&Connection>,
     windows: &mut Windows,
-    id: u64,
-    window: gpui::WindowId,
+    binding: Binding,
     work: Envelope,
     cx: &mut gpui::AsyncApp,
 ) {
-    if DesktopWorkspace::generation() != Some(id) || shell::library_window() != Some(window) {
+    if !binding.current() {
         return;
     }
     if let Some(session) = session {
-        library::deliver(session, work, cx);
+        library::deliver(session, work, cx).await;
     }
     if let Some(library) = DesktopWorkspace::library() {
         windows.committed(library.section());
@@ -497,12 +459,8 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
                     Request::Feedback(message) => {
                         cx.update(|cx| crate::feedback::show(message, cx))
                     }
-                    Request::CloseLibrary(id, owner) => {
-                        let valid = || {
-                            DesktopWorkspace::generation() == Some(id)
-                                && shell::library_window() == Some(owner.window_id())
-                        };
-                        if valid() && library::may_close(cx) && valid() {
+                    Request::CloseLibrary(binding, owner) => {
+                        if binding.current() && library::may_close(cx) && binding.current() {
                             let _ = owner.update(cx, |_, w, _| w.remove_window());
                         }
                     }
@@ -511,11 +469,12 @@ pub fn run_mac(callbacks: Host, english: bool, entry: Entry) {
                             windows = Windows::default();
                         }
                     }
-                    Request::Library(id, window, work) => {
-                        deliver_library(launch.session.get(), &mut windows, id, window, *work, cx);
+                    Request::Library(binding, work) => {
+                        deliver_library(launch.session.get(), &mut windows, binding, *work, cx)
+                            .await;
                     }
-                    Request::PinOutput(parent, bytes, copy) => {
-                        cx.update(|cx| composer::pin_output(parent, bytes, copy, cx))
+                    Request::SavePin(parent, bytes) => {
+                        cx.update(|cx| composer::save_pin(parent, bytes, cx))
                     }
                     Request::Export(output) => cx.update(|cx| output.start(cx)),
                     Request::Generate => cx.update(qr::open),
@@ -562,35 +521,11 @@ fn recording_changed(cx: &mut gpui::AsyncApp) {
 }
 
 pub(crate) fn request_library_close(owner: gpui::AnyWindowHandle) -> bool {
-    DesktopWorkspace::generation().is_some_and(|id| send(Request::CloseLibrary(id, owner)))
-}
-pub(crate) fn refresh_library() {
-    schedule(library::Work::Reload);
+    Binding::for_window(owner.window_id())
+        .is_some_and(|binding| send(Request::CloseLibrary(binding, owner)))
 }
 pub(crate) fn notify(message: &str) {
     send(Request::Feedback(message.to_owned()));
-}
-
-pub(crate) fn copy_composite(
-    image: &[u8],
-    markup: Option<&[u8]>,
-    ticket: andthen_application::input::output::CopyIntent,
-) -> bool {
-    let masks = match markup {
-        None => None,
-        Some(marks) => {
-            let Some(data) = seal_image(image, marks) else {
-                return false;
-            };
-            (!data.is_empty()).then_some(data)
-        }
-    };
-    let mut output = andthen_application::pages::delivery::media::Output::generated(image.to_vec());
-    output.markup = masks;
-    matches!(
-        andthen_application::input::paste::native::copy_temporary_image(output, None, ticket),
-        andthen_application::input::output::Receipt::Copied
-    )
 }
 
 pub(crate) fn capture_saved() {

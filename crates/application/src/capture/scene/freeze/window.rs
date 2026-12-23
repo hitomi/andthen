@@ -1,14 +1,19 @@
 //! The locked mouse-down identity survives a live window list refresh. An
 //! encoding worker or delayed error cannot advance a different acquisition.
-use super::super::{Effect, Lease, Phase, Request, Review, event};
+use super::super::{Lease, Phase, Review, Scene};
 use andthen_core::Rect;
-use std::{rc::Weak, time::Duration};
+use std::{
+    cell::RefMut,
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 use crate::input::output::CopyIntent;
 pub struct WindowShot {
     copy: CopyIntent,
     scene: Lease,
-    pub ticket: u64,
+    ticket: u64,
+    origin: Option<String>,
     pub id: u32,
     pub owner: i32,
     pub source: Rect,
@@ -31,7 +36,7 @@ impl WindowShot {
         let mut live = scene.change();
         // Only a blank desktop can be replaced on a live-capture layout
         // failure. Existing selections always retain their own edit session.
-        if !live.live() || live.historical() || live.selection.width > 0. {
+        if !live.ready() || !live.live() || live.historical() || live.selection.width > 0. {
             return None;
         }
         let (id, owner, source) = live.locked_source()?;
@@ -39,17 +44,16 @@ impl WindowShot {
             return None;
         }
         let [x, y, w, h] = live.displays.get(live.active_monitor())?.frame;
-        if live.control(Request {
-            event: event::WINDOW,
-            ..Default::default()
-        }) != Effect::Accepted
-        {
-            return None;
-        }
+        live.review = None;
+        live.next(Phase::Window);
+        let ticket = live.ticket;
+        let origin = live.window_origin();
+        drop(live);
         Some(Self {
             copy: issue(),
             scene: scene.clone(),
-            ticket: live.ticket,
+            ticket,
+            origin,
             id,
             owner,
             source,
@@ -60,35 +64,44 @@ impl WindowShot {
         let live = self.scene.read();
         live.ticket == self.ticket && matches!(live.phase, Phase::Window | Phase::Encoding)
     }
-    fn receive(&self, event: u32) -> Effect {
-        self.scene.change().control(Request {
-            event,
-            ticket: self.ticket,
-            ..Default::default()
-        })
+    fn current(&self, phase: Phase) -> Option<RefMut<'_, Scene>> {
+        let live = self.scene.change();
+        (live.ticket == self.ticket && live.phase == phase).then_some(live)
     }
     pub fn acquired(&self) -> bool {
-        self.receive(event::PIXELS) == Effect::Encode
+        let Some(mut live) = self.current(Phase::Window) else {
+            return false;
+        };
+        live.phase = Phase::Encoding;
+        true
     }
     pub fn encoded(&self) -> Option<Publication> {
-        if self.receive(event::ENCODED) != Effect::Publish {
-            return None;
-        }
-        let (review, source) = self.scene.read().review(self.ticket)?;
+        let mut live = self.current(Phase::Encoding)?;
+        live.phase = Phase::Publishing;
+        let review = live.review.insert(Rc::default());
         Some(Publication {
-            review,
-            source,
+            review: Rc::downgrade(review),
+            source: self.origin.clone(),
             copy: self.copy,
         })
     }
     pub fn finish(&self) -> bool {
-        matches!(
-            self.receive(event::SAVED),
-            Effect::Close | Effect::CloseAndEdit
-        )
+        let Some(mut live) = self.current(Phase::Publishing) else {
+            return false;
+        };
+        let Some(review) = &live.review else {
+            return false;
+        };
+        review.settle();
+        live.phase = Phase::Ready;
+        true
     }
     pub fn recover(&self) -> bool {
-        self.receive(event::WINDOW_ERROR) == Effect::Recover
+        if !self.pending() {
+            return false;
+        }
+        self.scene.change().phase = Phase::Ready;
+        true
     }
 }
 
@@ -107,6 +120,40 @@ mod tests {
         scene.change().selection = area;
         assert!(WindowShot::begin(&scene, CopyIntent::fixture).is_none());
         assert_eq!(scene.read().selection, area);
+    }
+
+    #[test]
+    fn thumbnail_click_waits_for_exactly_one_window_receipt() {
+        for early in [false, true] {
+            let scene = Lease::default();
+            *scene.change() = aim::live_scene();
+            scene.change().point_at(Point::new(-120., 20.), false);
+            let begin = || WindowShot::begin(&scene, CopyIntent::fixture).unwrap();
+            let stale = begin();
+            assert!(stale.recover());
+            let current = begin();
+            assert!(!stale.acquired());
+            assert!(!stale.recover());
+            assert!(current.acquired());
+            assert!(!current.acquired());
+            let publication = current.encoded().unwrap();
+            assert!(current.encoded().is_none());
+            assert!(!current.recover());
+            assert!(!scene.retire());
+            let review = publication.review.upgrade().unwrap();
+            assert!(review.claim());
+            if early {
+                assert!(!review.take(true));
+            }
+            assert!(current.finish());
+            assert!(scene.retire());
+            assert_eq!(review.take(false), early);
+            assert_eq!(review.take(true), !early);
+            assert!(!review.take(true));
+            drop(review);
+            assert!(scene.activate_editor());
+            assert!(publication.review.upgrade().is_none());
+        }
     }
 
     #[test]

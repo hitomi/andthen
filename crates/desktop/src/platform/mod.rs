@@ -59,7 +59,7 @@ pub(crate) fn copy_selected_text(
     w: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    copy_selected_text_then(selection, w, cx, |_, _| {});
+    copy_selected_text_then(selection, copy_intent(), w, cx, |_, _| {});
 }
 
 /// GPUI's normal field actions write straight to the OS, bypassing history
@@ -94,7 +94,7 @@ pub(crate) fn copy_field_fragment(
     // A late write can never cut a newer selection, even in the same field.
     let field = field.clone();
     let original = selection.clone();
-    copy_selected_text_then(&selection, w, cx, move |w, cx| {
+    copy_selected_text_then(&selection, copy_intent(), w, cx, move |w, cx| {
         let state = field.read(cx);
         if field.focus_handle(cx).is_focused(w)
             && state.is_editable()
@@ -108,8 +108,9 @@ pub(crate) fn copy_field_fragment(
     });
 }
 
-fn copy_selected_text_then(
+pub(crate) fn copy_selected_text_then(
     selection: &andthen_application::content::Selection,
+    intent: andthen_application::input::output::CopyIntent,
     w: &mut gpui::Window,
     cx: &mut gpui::App,
     copied: impl FnOnce(&mut gpui::Window, &mut gpui::App) + 'static,
@@ -120,12 +121,12 @@ fn copy_selected_text_then(
     };
     let selection = selection.clone();
     #[cfg(feature = "operation-probe")]
-    let publish = |_: &mut gpui::Window, text: &str| crate::operations::probe::write_text(text);
-    #[cfg(not(feature = "operation-probe"))]
     let publish = {
-        let intent = copy_intent();
-        move |w: &mut gpui::Window, text: &str| publish_output_checked(w, text, intent)
+        let _ = intent;
+        |_: &mut gpui::Window, text: &str| crate::operations::probe::write_text(text)
     };
+    #[cfg(not(feature = "operation-probe"))]
+    let publish = move |w: &mut gpui::Window, text: &str| publish_output_checked(w, text, intent);
     let window = w.window_handle();
     cx.spawn(async move |cx| {
         let receipt = app

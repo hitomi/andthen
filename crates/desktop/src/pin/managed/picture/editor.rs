@@ -19,7 +19,7 @@ pub(super) struct Edit {
     art: Artwork,
     session: Rc<pins::ImageSession>,
     queue: RefCell<Queue>,
-    saved: Cell<u64>,
+    shown: Cell<u64>,
     pending: RefCell<Option<Task<()>>>,
 }
 
@@ -41,7 +41,7 @@ impl Edit {
         (revision, unfinished || cropping)
     }
     fn current(&self) -> bool {
-        self.state() == (self.saved.get(), false)
+        self.state() == (self.shown.get(), false)
     }
     fn live(&self) -> bool {
         WINDOWS.with_borrow(|m| m.contains_key(&self.window)) && self.session.active()
@@ -173,7 +173,7 @@ impl Decoder {
             base,
             art,
             session,
-            saved: Cell::new(state.0),
+            shown: Cell::new(state.0),
             queue: RefCell::new(Queue::new(state)),
             pending: Default::default(),
         })));
@@ -252,11 +252,11 @@ impl Decoder {
             || edit.state() != (frame.revision, false)
             || !edit
                 .session
-                .commit_shared(image.pixels.clone(), image.markup.clone())
+                .preview(image.pixels.clone(), image.markup.clone())
         {
             return false;
         }
-        edit.saved.set(frame.revision);
+        edit.shown.set(frame.revision);
         crate::recognition::pin_changed(&self.owner);
         self.render();
         true
@@ -264,7 +264,7 @@ impl Decoder {
 
     // Backup, quitting and sampling must see the latest settled pixels
     // before returning. Join an in-flight encoding instead of repeating it.
-    pub(super) fn checkpoint(&self) -> bool {
+    pub(in crate::pin::managed) fn checkpoint(&self) -> bool {
         let Some(edit) = self.edit.borrow().clone() else {
             return true;
         };
@@ -290,13 +290,13 @@ impl Decoder {
         edit.queue.borrow_mut().cancel();
         self.state.borrow_mut().editing = false;
         super::super::command(self.token, "stopSampling", "", "");
-        if !commit && edit.saved.get() != 0 && !edit.session.revert() {
+        if !edit.session.finish(commit) {
             post(Event::Feedback(label(
-                "贴图已更改，无法还原标注。",
-                "This pin changed. Its annotations could not be restored.",
+                "贴图已关闭，无法更新标注。",
+                "The pin closed before its annotations could be updated.",
             )));
         }
-        if !commit && edit.saved.get() != 0 || !edit.current() {
+        if !commit {
             self.render()
         }
         self.sampling.picture_changed();

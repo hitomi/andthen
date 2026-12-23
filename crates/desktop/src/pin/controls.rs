@@ -59,13 +59,13 @@ impl Sliders {
     }
 
     pub(super) fn sync(&mut self, data: &Snapshot, w: &mut Window, cx: &mut Context<Pin>) {
-        if data.surface == "menu" {
+        if data.surface == Some(Part::Menu) {
             self.track("opacity", (0.15, 1., 0.01), data.opacity, w, cx);
             self.track("speed", (0.25, 3., 0.25), data.speed, w, cx);
-            if data.kind == "text" {
+            if data.kind == Kind::Text {
                 self.track("font", (10., 48., 1.), data.font, w, cx);
             }
-        } else if data.surface == "tools" && data.kind == "video" {
+        } else if data.surface == Some(Part::Tools) && data.kind == Kind::Video {
             self.track("seek", (0., data.duration, 0.1), data.seconds, w, cx);
         }
     }
@@ -171,7 +171,7 @@ impl Pin {
                 .selected(s.effect == "gray"),
             "ocr" => self.button(key, ScanText, label("识别文字", "Read text")),
             "qr" => {
-                let (icon, title) = if s.kind == "text" {
+                let (icon, title) = if s.kind == Kind::Text {
                     (QrCode, label("生成二维码", "Generate QR code"))
                 } else {
                     (ScanQrCode, label("识别二维码", "Read QR code"))
@@ -197,9 +197,7 @@ impl Pin {
             "task" => self
                 .button(key, ListChecks, label("插入待办事项", "Insert task"))
                 .disabled(!s.editing || s.composing),
-            "convert" => self
-                .button(key, NotebookPen, label("转为笔记并编辑", "Convert to note"))
-                .disabled(!s.can_convert),
+            "convert" => self.button(key, NotebookPen, label("转为笔记并编辑", "Convert to note")),
             "options" => self.button(key, Ellipsis, label("贴窗选项", "Pin options")),
             "hide" => self.button(key, EyeOff, label("隐藏", "Hide")),
             "close" => self.button(key, X, label("关闭贴窗", "Close pin")),
@@ -208,10 +206,10 @@ impl Pin {
     }
 
     fn keys(&self) -> &'static [&'static str] {
-        match self.data.kind.as_str() {
-            "image" => &["edit", "sample", "gray", "ocr", "qr", "copy", "ai"],
-            "text" if self.data.note.is_empty() => &["convert", "copy", "qr", "ai"],
-            "text" => &["toggleEdit", "task", "copy", "qr", "ai"],
+        match self.data.kind {
+            Kind::Image => &["edit", "sample", "gray", "ocr", "qr", "copy", "ai"],
+            Kind::Text if self.data.note.is_empty() => &["convert", "copy", "qr", "ai"],
+            Kind::Text => &["toggleEdit", "task", "copy", "qr", "ai"],
             _ => &[],
         }
     }
@@ -228,7 +226,7 @@ impl Pin {
                     .h(px(16.))
                     .bg(style::edge(cx)),
             );
-        if self.data.kind == "video" {
+        if self.data.kind == Kind::Video {
             bar = bar.child(self.playback(full));
         } else {
             let capacity = ((f32::from(w.viewport_size().width) - 88.) / 32.).max(0.) as usize;
@@ -334,7 +332,7 @@ impl Pin {
                     .child(self.icon("hide", cx))
                     .child(self.icon("close", cx)),
             )
-            .child(if s.kind == "video" {
+            .child(if s.kind == Kind::Video {
                 self.playback(false)
             } else {
                 keys
@@ -386,7 +384,7 @@ impl Pin {
                     .line("speed", label("速度", "Speed"), format!("{}×", s.speed), cx),
             )
             .child(divider(cx));
-        if s.kind == "image" {
+        if s.kind == Kind::Image {
             let mut orientation = style::capsule(cx).w_full().justify_between();
             for (action, icon, title) in [
                 (
@@ -444,7 +442,7 @@ impl Pin {
                 })
                 .child(self.action_line("save", Save, label("另存为新截图", "Save as new capture")))
                 .child(self.action_line("export", Download, label("导出 PNG…", "Export PNG…")));
-        } else if s.kind == "text" {
+        } else if s.kind == Kind::Text {
             body = body.child(self.sliders.line(
                 "font",
                 label("字号", "Font size"),

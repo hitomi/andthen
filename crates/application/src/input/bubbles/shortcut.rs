@@ -39,7 +39,7 @@ pub fn shortcut(action: &str, binding: Option<Shortcut>) -> bool {
             if let Some(ui) = UI.get() {
                 (ui.cancel_hint)();
             }
-            peek::open(&d, true);
+            peek::open(&d, None);
         }
         "paste" | "cycle" => {
             let cycle = action == "cycle";
@@ -179,7 +179,7 @@ impl Driver {
     fn pin(self: &Rc<Self>) {
         self.close();
         let ticket = self.state.ticket();
-        let Some((source, mut material)) = self.read_board(ticket) else {
+        let Some((source, material)) = self.read_board(ticket) else {
             return;
         };
         if !self.live(ticket) {
@@ -192,11 +192,6 @@ impl Driver {
             self.alert(6);
             return;
         }
-        let Some((_, grant)) = self.state.grants.borrow().clone().filter(|v| v.0 == ticket) else {
-            self.native.release(ticket);
-            self.alert(6);
-            return;
-        };
         let d = self.clone();
         if !crate::workspace::jobs::task(async move {
             let open = async {
@@ -204,12 +199,8 @@ impl Driver {
                     return None;
                 }
                 let app = DesktopWorkspace::application()?;
-                if source.image {
-                    d.protect(ticket, &mut material).await?;
-                }
-                let input = app.preview_verified(material, grant).await.ok()?;
-                // The file gets the same frozen identity, per-use rights and
-                // final sequence check as a picture or a text selection.
+                let input = app.preview_verified(material).await.ok()?;
+                // Use the same frozen identity and final sequence check for files.
                 let input = if video {
                     input
                         .single()?

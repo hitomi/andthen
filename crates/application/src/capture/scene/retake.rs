@@ -20,10 +20,7 @@ impl Retake {
     pub fn begin(lease: &Lease) -> Option<Self> {
         let mut scene = lease.change();
         if !matches!(scene.active, Some(Session::Desktop))
-            || scene.phase != Phase::Ready
-            || scene.suspended
-            || scene.gesture_active()
-            || scene.picking()
+            || !scene.can_edit()
             || scene.live()
             || scene.historical()
             || scene

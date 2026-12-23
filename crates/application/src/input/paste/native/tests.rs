@@ -12,15 +12,17 @@ thread_local! {
 #[derive(Default)]
 struct Receiver {
     replace: bool,
+    image: bool,
     sent: Cell<usize>,
     problem: Cell<i32>,
 }
-impl Host for Receiver {
-    fn call(&self, _: Operation, _: Cursor) -> i32 {
-        1
-    }
-}
 impl Destination for Receiver {
+    fn validate(&self) -> Result<(), i32> {
+        Ok(())
+    }
+    fn active(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "文稿"
     }
@@ -34,34 +36,25 @@ impl Destination for Receiver {
         if self.replace {
             SEQ.set(SEQ.get() + 1);
         }
-        if text.is_some() && check() {
+        if text.is_none() == self.image && check() {
             self.sent.set(self.sent.get() + 1);
             Fact::Sent
         } else {
             Fact::Failed
         }
     }
-    fn reject(&self, code: i32) {
-        self.problem.set(code);
-    }
 }
 impl Receiver {
     fn submit(&self, entry: Entry) {
-        Job {
-            cursor: Cursor::default(),
-            count: 1,
-            current: entry,
-            expected: entry,
-            first: true,
-            skip: false,
-            local: false,
-        }
-        .run(&Attempt::new(
-            crate::workspace::jobs::runtime()
-                .unwrap()
-                .block_on(Request::selected(entry, false).prepare().reserve()),
-            self,
-        ));
+        let prepared = crate::workspace::jobs::runtime()
+            .unwrap()
+            .block_on(Request::selected(entry, false).prepare(Builtin::Paste));
+        self.problem.set(
+            prepared
+                .and_then(|p| p.send(Some(self)))
+                .err()
+                .unwrap_or_default(),
+        );
     }
 }
 
@@ -112,12 +105,13 @@ fn delivery_keeps_frozen_formats_and_only_records_consented_uses_after_the_nativ
     // clipboard, nor insert a keystroke into the target afterwards.
     let delayed = crate::workspace::jobs::runtime()
         .unwrap()
-        .block_on(Request::selected(entry, false).prepare().reserve());
+        .block_on(Request::selected(entry, false).prepare(Builtin::Paste));
     SEQ.set(SEQ.get() + 1);
     let target = Receiver::default();
-    let attempt = Attempt::new(delayed, &target);
-    let packet = attempt.material.take().unwrap().unwrap();
-    assert_eq!(attempt.send(packet), Err(STALE));
+    assert_eq!(
+        delayed.and_then(|packet| packet.send(Some(&target))),
+        Err(STALE)
+    );
     assert_eq!(target.sent.get(), 0);
     assert!(WRITES.take().is_empty());
     let private = Receiver::default();
@@ -140,7 +134,7 @@ fn delivery_keeps_frozen_formats_and_only_records_consented_uses_after_the_nativ
         ..entry
     });
     assert_eq!(replaced.sent.get(), 0);
-    assert_eq!(replaced.problem.get(), Outcome::Changed as i32);
+    assert_eq!(replaced.problem.get(), CHANGED);
     let inserted = Receiver::default();
     inserted.submit(entry);
     assert_eq!(inserted.sent.get(), 1);
@@ -179,6 +173,86 @@ fn delivery_keeps_frozen_formats_and_only_records_consented_uses_after_the_nativ
 }
 
 #[test]
+fn history_copy_and_paste_convert_the_frozen_non_png_before_checking_pixels() {
+    const TIFF: &[u8] = b"TIFF fixture";
+    let root = std::env::temp_dir().join(crate::library::new_record_id());
+    let live = andthen_storage::live::Live::open(&root, false, 4 << 20).unwrap();
+    let workspace = DesktopWorkspace::isolated(live.clone());
+    DesktopWorkspace::application()
+        .unwrap()
+        .preferences
+        .get_or_init(|| Rc::new(crate::preferences::Profile::open(&root.join("prefs"))))
+        .remember(false);
+    let event = Uuid::new_v4();
+    let owner = Content {
+        image: Some(TIFF),
+        ..Default::default()
+    }
+    .save(&live, event.to_string(), 100.)
+    .unwrap();
+    let entry = Entry {
+        id: Uuid::parse_str(&owner).unwrap().into_bytes(),
+        version: 1,
+        event: event.into_bytes(),
+        has_event: true,
+        ..Default::default()
+    };
+    let board = Board {
+        group: |_, _, _| panic!("unexpected multi-item write"),
+        generation: || SEQ.get(),
+        readable: |_| unreachable!(),
+        copied: || {},
+        png: |original| {
+            assert_eq!(original, TIFF);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(3, 2)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            Some(png.into_inner())
+        },
+        bitmap: Some(|png| {
+            assert_eq!(crate::local::decode(png).unwrap().width(), 3);
+            Some(vec![1, 2, 3])
+        }),
+        write: |value, bitmap, _| {
+            assert_eq!(crate::local::decode(&value.composite).unwrap().height(), 2);
+            assert_eq!(bitmap, Some([1, 2, 3].as_slice()));
+            assert!(value.markup.is_none());
+            SEQ.set(SEQ.get() + 1);
+            Write::Published {
+                generation: SEQ.get(),
+                application: None,
+            }
+        },
+    };
+    let runtime = crate::workspace::jobs::runtime().unwrap();
+    let initial = SEQ.get();
+    install(Board {
+        png: |_| Some(b"\x89PNG\r\n\x1a\ninvalid".to_vec()),
+        ..board
+    });
+    assert!(matches!(
+        runtime.block_on(Request::replay(entry, None).prepare(Builtin::Copy)),
+        Err(FORMAT)
+    ));
+    install(board);
+    runtime
+        .block_on(copy_entry(Request::replay(entry, None), || true))
+        .unwrap();
+    let receiver = Receiver {
+        image: true,
+        ..Default::default()
+    };
+    receiver.submit(entry);
+    assert_eq!(receiver.problem.get(), 0);
+    assert_eq!(receiver.sent.get(), 1);
+    assert_eq!(SEQ.get(), initial + 2);
+    BOARD.set(None);
+    drop((workspace, live));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn conversion_preserves_archive_bytes_and_seals_the_exact_published_png() {
     const TIFF: &[u8] = b"TIFF fixture";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
@@ -189,7 +263,7 @@ fn conversion_preserves_archive_bytes_and_seals_the_exact_published_png() {
     )
     .unwrap();
     let mut value = Output {
-        markup: Some(masks),
+        markup: Some(masks.clone()),
         composite: TIFF.to_vec(),
         ..Default::default()
     };
@@ -201,16 +275,13 @@ fn conversion_preserves_archive_bytes_and_seals_the_exact_published_png() {
         Some(TIFF)
     );
     assert_eq!(value.composite, PNG);
-    assert_eq!(
-        value.protected_key,
-        Some(andthen_storage::clipboard::index::match_key("", Some(PNG), None).unwrap())
-    );
+    assert_eq!(value.markup.as_ref(), Some(&masks));
     value.markup = Some(b"corrupt".to_vec());
     assert!(load::normalize(&mut value, |_| panic!()).is_err());
 }
 
 #[test]
-fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_enabled() {
+fn qr_and_sealed_pin_copies_publish_independent_pixels_without_history() {
     use crate::{
         content::Origin,
         input::monitor::NativeSnapshot,
@@ -248,6 +319,7 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
         copied: || unreachable!(),
         group: |_, _, _| unreachable!(),
         write: |value, _, _| {
+            assert!(value.markup.is_none());
             assert_eq!(
                 value.composite,
                 Artwork::encode("临时码图", 512)
@@ -267,22 +339,23 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
     };
     install(board);
     let read = || {
-        let mut items = [NativeSnapshot::Image {
-            data: std::sync::Arc::new(png.to_vec()),
-            masks: None,
-            preview: |_| None,
-        }];
+        let items = [NativeSnapshot::image(
+            std::sync::Arc::new(png.to_vec()),
+            |_| None,
+        )];
         let layout = if cfg!(windows) {
             Layout::Windows
         } else {
             Layout::Mac
         };
         let positions = layout.positions(&items).unwrap();
-        app.verify_clipboard_read(SEQ.get(), &positions, &mut items)?;
-        let [NativeSnapshot::Image { masks, .. }] = items else {
-            unreachable!()
-        };
-        Ok::<_, i32>(masks)
+        app.verify_clipboard_read(SEQ.get(), &positions, &items)?;
+        let [item] = items;
+        let copy = app.tasks.reader().unwrap().preview(item).unwrap();
+        let frame = copy.single().unwrap().session_image().unwrap();
+        assert_eq!(frame.pixels, png);
+        assert!(frame.markup.is_none());
+        Ok::<_, i32>(())
     };
     let queue = jobs::bind();
     app.tasks.connect(Devices {
@@ -296,12 +369,7 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
         recognize: |_, _, _| unreachable!(),
         copy_intent: || BOARD.get().unwrap().intent(),
         write: |_, intent, items| {
-            let [
-                NativeSnapshot::Image {
-                    data, masks: None, ..
-                },
-            ] = items.items
-            else {
+            let [NativeSnapshot::Image { data, .. }] = items.items else {
                 panic!("expected one QR image")
             };
             assert!(intent.consume(Some(Sequence(SEQ.get() as u64))));
@@ -314,7 +382,7 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
     assert_eq!(receipt.outcome, Fact::Confirmed);
     jobs::shutdown();
     assert_eq!(SEQ.get(), 9);
-    assert_eq!(read(), Ok(None));
+    read().unwrap();
 
     let mut masks = Vec::new();
     plist::to_writer_binary(
@@ -333,7 +401,7 @@ fn qr_and_sealed_pin_copies_preserve_proof_without_recording_even_with_history_e
     assert!(matches!(copy(current), Receipt::Copied));
     assert!(matches!(copy(current), Receipt::Failed));
     assert_eq!(SEQ.get(), 10);
-    assert_eq!(read(), Ok(Some(masks.clone())));
+    read().unwrap();
     assert!(matches!(copy(board.intent()), Receipt::Unknown));
     assert!(read().is_err());
     assert_eq!(SEQ.get(), 11);
@@ -376,6 +444,7 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         static INTENT:Cell<Uuid>=const{Cell::new(Uuid::nil())};
         static FAULT:Cell<Fault>=const{Cell::new(Fault::Clean)};
         static BOARDS:Cell<usize>=const{Cell::new(0)};
+        static FILE_CHECKS:Cell<usize>=const{Cell::new(0)};
     }
     fn steps() -> Vec<Option<Fact>> {
         DesktopWorkspace::store()
@@ -390,18 +459,17 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         gates: Cell<usize>,
         item: Uuid,
     }
-    impl Host for Endpoint {
-        fn call(&self, op: Operation, _: Cursor) -> i32 {
-            if op == Operation::Validate && FAULT.get() == Fault::LostTarget {
-                return -1;
-            }
-            if op == Operation::Authorized && FAULT.get() == Fault::Permission && BOARDS.get() > 0 {
-                return 0;
-            }
-            1
-        }
-    }
     impl Destination for Endpoint {
+        fn validate(&self) -> Result<(), i32> {
+            if FAULT.get() == Fault::LostTarget {
+                Err(-611)
+            } else {
+                Ok(())
+            }
+        }
+        fn active(&self) -> bool {
+            FAULT.get() != Fault::Permission || BOARDS.get() == 0
+        }
         fn local(&self) -> bool {
             FAULT.get() == Fault::Local
         }
@@ -410,9 +478,6 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         }
         fn bundle(&self) -> Option<&str> {
             Some("org.example.editor")
-        }
-        fn reject(&self, code: i32) {
-            self.problem.set(code)
         }
         fn insert(&self, text: Option<&Selection>, check: &dyn Fn() -> bool) -> Fact {
             self.gates.set(self.gates.get() + 1);
@@ -492,7 +557,10 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
     install(Board {
         group: |_, _, _| panic!(),
         generation: || SEQ.get(),
-        readable: |_| FAULT.get() != Fault::OfflineAfterCopy || BOARDS.get() == 0,
+        readable: |_| {
+            FILE_CHECKS.set(FILE_CHECKS.get() + 1);
+            FAULT.get() != Fault::OfflineAfterCopy || BOARDS.get() == 0
+        },
         copied: || {},
         png: |_| panic!(),
         bitmap: None,
@@ -575,6 +643,7 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         (Local, 0, 1, vec![Some(Fact::Confirmed)]),
     ] {
         BOARDS.set(0);
+        FILE_CHECKS.set(0);
         FAULT.set(fault);
         let one = if fault == OfflineAfterCopy { file } else { one };
         let queue = Session::freeze(&[one, two]).unwrap();
@@ -586,9 +655,17 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         INTENT.set(request.delivery_id);
         let prepared = crate::workspace::jobs::runtime()
             .unwrap()
-            .block_on(request.prepare().reserve());
+            .block_on(request.prepare(Builtin::Paste));
         assert_eq!(steps(), vec![None]);
-        queue.execute(prepared, false, endpoint.local(), &endpoint);
+        let result = queue
+            .submit(
+                one,
+                false,
+                || true,
+                || prepared?.send(Some(&endpoint)).map(|_| true),
+            )
+            .unwrap();
+        endpoint.problem.set(result.err().unwrap_or_default());
         assert_eq!(BOARDS.get(), boards, "{fault:?}");
         assert_eq!(endpoint.sent.get(), sent, "{fault:?}");
         assert!(endpoint.gates.get() <= 1);
@@ -601,11 +678,15 @@ fn real_queue_records_board_and_insertion_facts_and_never_replays_uncertain_send
         match fault {
             PartialWrite | SameGeneration => assert_eq!(endpoint.problem.get(), UNKNOWN),
             UnknownSend => assert_eq!(endpoint.problem.get(), UNKNOWN_INSERTION),
-            OfflineAfterCopy => assert_eq!(endpoint.problem.get(), COPIED_OFFLINE),
+            OfflineAfterCopy => {
+                // Check once before writing and again at the insertion boundary.
+                assert_eq!(FILE_CHECKS.get(), 2);
+                assert_eq!(endpoint.problem.get(), COPIED_OFFLINE);
+            }
             StaleAfterCopy => assert_eq!(endpoint.problem.get(), COPIED_STALE),
             LostReservationReply | Permission => {
                 assert_eq!(endpoint.gates.get(), 0);
-                assert_eq!(endpoint.problem.get(), Outcome::CopyOnly as i32);
+                assert_eq!(endpoint.problem.get(), COPY_ONLY);
             }
             _ => {}
         }

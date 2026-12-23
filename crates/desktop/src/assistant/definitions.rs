@@ -1,26 +1,18 @@
 use super::*;
 
-#[derive(PartialEq, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Definition {
-    pub(crate) id: String,
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) kind: String,
-    pub(crate) options: Vec<String>,
-    pub(crate) default_value: String,
-    pub(crate) default_source: Option<String>,
-}
+use andthen_core::{DefaultSource, ParameterKind};
+use uuid::Uuid;
+
 struct Draft {
     language: bool,
-    id: String,
-    kind: String,
+    id: Uuid,
+    kind: ParameterKind,
     fields: [Entity<InputState>; 3],
     options: Entity<TextareaState>,
 }
 pub(crate) struct DefinitionEditor(Vec<Draft>);
 impl Draft {
-    fn new(field: &Definition, w: &mut Window, cx: &mut App) -> Self {
+    fn new(field: &ActionParameter, w: &mut Window, cx: &mut App) -> Self {
         let fields = [
             (field.label.clone(), label("显示名称", "Display name")),
             (field.key.clone(), label("参数标识", "Parameter key")),
@@ -31,9 +23,9 @@ impl Draft {
         ]
         .map(|(v, p)| cx.new(|cx| InputState::new(w, cx).placeholder(p).default_value(v)));
         Self {
-            id: field.id.clone(),
-            language: field.default_source.as_deref() == Some("targetLanguage"),
-            kind: field.kind.clone(),
+            id: field.id,
+            language: field.default_source == Some(DefaultSource::TargetLanguage),
+            kind: field.kind,
             fields,
             options: cx.new(|cx| {
                 TextareaState::new(w, cx)
@@ -43,9 +35,9 @@ impl Draft {
             }),
         }
     }
-    fn value(&self, cx: &App) -> Definition {
+    fn value(&self, cx: &App) -> ActionParameter {
         let val = |i: usize| self.fields[i].read(cx).value().to_string();
-        let choice = self.kind == "choice";
+        let choice = self.kind == ParameterKind::Choice;
         let options: Vec<String> = if choice {
             self.options
                 .read(cx)
@@ -62,29 +54,29 @@ impl Draft {
         if choice && default_value.is_empty() {
             default_value = options.first().cloned().unwrap_or_default();
         }
-        if self.kind == "toggle" && default_value.is_empty() {
+        if self.kind == ParameterKind::Toggle && default_value.is_empty() {
             default_value = "false".into();
         }
-        Definition {
-            id: self.id.clone(),
+        ActionParameter {
+            id: self.id,
             key: val(1),
             label: val(0),
-            kind: self.kind.clone(),
+            kind: self.kind,
             options,
             default_value,
-            default_source: (choice && self.language).then(|| "targetLanguage".into()),
+            default_source: (choice && self.language).then_some(DefaultSource::TargetLanguage),
         }
     }
 }
 impl DefinitionEditor {
-    pub(crate) fn new(items: &[Definition], w: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn new(items: &[ActionParameter], w: &mut Window, cx: &mut App) -> Self {
         Self(items.iter().map(|field| Draft::new(field, w, cx)).collect())
     }
     pub(crate) fn focused(&self, w: &Window, cx: &App) -> Option<Editor> {
         if let Some(draft) = self
             .0
             .iter()
-            .find(|d| d.kind == "choice" && d.options.focus_handle(cx).is_focused(w))
+            .find(|d| d.kind == ParameterKind::Choice && d.options.focus_handle(cx).is_focused(w))
         {
             return Some(Editor::Area(draft.options.clone()));
         }
@@ -103,7 +95,12 @@ pub(crate) trait DefinitionHost: Sized + 'static {
     fn accepts_language(&self) -> bool {
         false
     }
-    fn save_definitions(&mut self, values: Vec<Definition>, w: &mut Window, cx: &mut Context<Self>);
+    fn save_definitions(
+        &mut self,
+        values: Vec<ActionParameter>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    );
     fn definition_dialog(&self, card: Div, cx: &mut Context<Self>) -> Div {
         let Some(editor) = self.editor_ref() else {
             return card;
@@ -153,13 +150,13 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                 })),
             );
             let mut types = row();
-            for (kind, title) in [
-                ("text", label("文本", "Text")),
-                ("choice", label("下拉", "Choice")),
-                ("toggle", label("开关", "Switch")),
+            for (tag, kind, title) in [
+                ("text", ParameterKind::Text, label("文本", "Text")),
+                ("choice", ParameterKind::Choice, label("下拉", "Choice")),
+                ("toggle", ParameterKind::Toggle, label("开关", "Switch")),
             ] {
                 types = types.child(
-                    Button::new((kind, i))
+                    Button::new((tag, i))
                         .small()
                         .label(title)
                         .when(draft.kind == kind, |b| b.primary())
@@ -167,7 +164,7 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                             if let Some(field) = s.editor_mut().and_then(|e| e.0.get_mut(i))
                                 && field.kind != kind
                             {
-                                field.kind = kind.into();
+                                field.kind = kind;
                                 field.fields[2].update(cx, |f, cx| f.set_value("", w, cx));
                                 cx.notify();
                             }
@@ -175,7 +172,7 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                 );
             }
             types = types.child(div().flex_1());
-            if self.accepts_language() && draft.kind == "choice" {
+            if self.accepts_language() && draft.kind == ParameterKind::Choice {
                 types = types.child(
                     Button::new(("linked-language", i))
                         .small()
@@ -194,7 +191,7 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                         })),
                 );
             }
-            if draft.kind == "toggle" {
+            if draft.kind == ParameterKind::Toggle {
                 let checked = draft.fields[2].read(cx).value() == "true";
                 let toggle = draft.fields[2].clone();
                 types = types.child(label("默认开启", "On by default")).child(
@@ -221,7 +218,7 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                     .gap(px(7.))
                     .bg(style::canvas(cx))
                     .child(bar)
-                    .when(draft.kind == "choice", |v| {
+                    .when(draft.kind == ParameterKind::Choice, |v| {
                         v.child(Textarea::new(&draft.options).small().w_full())
                     })
                     .child(types),
@@ -252,9 +249,14 @@ pub(crate) trait DefinitionHost: Sized + 'static {
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(editor) = s.editor_mut() {
                                     let field = Draft::new(
-                                        &Definition {
-                                            kind: "text".into(),
-                                            ..Default::default()
+                                        &ActionParameter {
+                                            id: Uuid::new_v4(),
+                                            key: String::new(),
+                                            label: String::new(),
+                                            kind: ParameterKind::Text,
+                                            options: Vec::new(),
+                                            default_value: String::new(),
+                                            default_source: None,
                                         },
                                         w,
                                         cx,
@@ -304,15 +306,15 @@ impl DefinitionHost for Assistant {
     }
     fn save_definitions(
         &mut self,
-        values: Vec<Definition>,
+        values: Vec<ActionParameter>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if values == self.data.definitions {
             self.dismiss(w, cx);
-        } else if let Ok(json) = serde_json::to_string(&values) {
+        } else {
             self.issue_hidden = false;
-            self.cmd("definitions", &json);
+            self.script_command(ScriptCommand::Definitions(values), cx);
             cx.notify();
         }
     }
@@ -329,11 +331,11 @@ pub(crate) fn populate(
     for field in fields {
         if field.options.is_empty() {
             inputs
-                .entry(field.id.clone())
+                .entry(field.key.clone())
                 .or_insert_with(|| cx.new(|cx| InputState::new(w, cx).default_value(&field.value)));
         } else {
             options
-                .entry(field.id.clone())
+                .entry(field.key.clone())
                 .or_insert_with(|| field.value.clone());
         }
     }
@@ -345,13 +347,13 @@ pub(crate) trait ArgumentHost: Sized + 'static {
     fn argument_values(&self, cx: &App) -> Option<HashMap<String, String>> {
         let mut values = HashMap::new();
         for field in self.arguments().0 {
-            if let Some(input) = self.arguments().1.get(&field.id) {
+            if let Some(input) = self.arguments().1.get(&field.key) {
                 if input.read(cx).is_composing() {
                     return None;
                 }
-                values.insert(field.id.clone(), input.read(cx).value().to_string());
-            } else if let Some(choice) = self.arguments().2.get(&field.id) {
-                values.insert(field.id.clone(), choice.clone());
+                values.insert(field.key.clone(), input.read(cx).value().to_string());
+            } else if let Some(choice) = self.arguments().2.get(&field.key) {
+                values.insert(field.key.clone(), choice.clone());
             }
         }
         Some(values)
@@ -366,16 +368,16 @@ pub(crate) trait ArgumentHost: Sized + 'static {
                 .h(px(33.))
                 .flex_shrink_0()
                 .child(flex_text(field.label.clone()));
-            if let Some(editor) = self.arguments().1.get(&field.id) {
+            if let Some(editor) = self.arguments().1.get(&field.key) {
                 line = line.child(div().w(relative(0.6)).child(Input::new(editor).small()));
             } else {
-                let key = field.id.clone();
+                let key = field.key.clone();
                 let choices = field.options.clone();
                 let current = self.arguments().2.get(&key).cloned().unwrap_or_default();
                 let value = choices
                     .iter()
-                    .find(|v| v.id == current)
-                    .map_or("", |v| v.label.as_str());
+                    .find(|(id, _)| *id == current)
+                    .map_or("", |(_, label)| label.as_str());
                 let weak = cx.weak_entity();
                 line = line.child(
                     Button::new(SharedString::from(format!("choice-{key}")))
@@ -383,11 +385,11 @@ pub(crate) trait ArgumentHost: Sized + 'static {
                         .label(clipped(value, 15))
                         .dropdown_caret(true)
                         .dropdown_menu(move |mut menu, _, _| {
-                            for opt in &choices {
-                                let (weak, key, pick) = (weak.clone(), key.clone(), opt.id.clone());
+                            for (id, title) in &choices {
+                                let (weak, key, pick) = (weak.clone(), key.clone(), id.clone());
                                 menu = menu.item(
-                                    PopupMenuItem::new(opt.label.clone())
-                                        .checked(current == opt.id)
+                                    PopupMenuItem::new(title.clone())
+                                        .checked(current == *id)
                                         .on_click(move |_, _, cx| {
                                             let _ = weak.update(cx, |s, cx| {
                                                 s.options_mut().insert(key.clone(), pick.clone());

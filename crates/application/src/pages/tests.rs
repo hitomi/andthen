@@ -1,298 +1,288 @@
 use super::*;
-use std::collections::VecDeque;
+use crate::{images::publication::Render, library::Mutation};
+use andthen_core::browse::query::{Decision, Row};
+use frame::Step;
+use std::sync::atomic::Ordering;
 
-#[derive(Default)]
-enum Fault {
-    #[default]
-    None,
-    Cancelled,
-    CancelAfterDetail,
-    Load,
-    Detail,
-    NoProgress,
+fn catalog() -> (a7_regression::Library, Adapter) {
+    let (root, store) = a7_regression::Library::fresh();
+    let port = Adapter {
+        store,
+        cancelled: Default::default(),
+        source: String::new(),
+        tag: String::new(),
+        localize: Some(catalog::LocalizeDate {
+            format: |_| Default::default(),
+            movie: |_| false,
+        }),
+    };
+    (root, port)
 }
 
-#[derive(Default)]
-struct Catalog {
-    records: Vec<Row>,
-    batches: Vec<(Vec<usize>, bool)>,
-    details: Vec<(usize, Decision)>,
-    page: VecDeque<usize>,
-    fault: Fault,
-}
-
-impl Source for Catalog {
-    fn cancelled(&self) -> bool {
-        matches!(self.fault, Fault::Cancelled)
-            || matches!(self.fault, Fault::CancelAfterDetail) && !self.details.is_empty()
-    }
-
-    fn load(&mut self, indices: &[usize], images: bool, rows: &mut [Row]) -> bool {
-        assert!((1..=BATCH).contains(&indices.len()));
-        assert_eq!(rows.len(), indices.len());
-        self.batches.push((indices.to_vec(), images));
-        if matches!(self.fault, Fault::Load) {
-            return false;
-        }
-        for (&index, slot) in indices.iter().zip(rows) {
-            let record = self.records[index];
-            // Like the storage adapter, leave deleted and excluded slots untouched.
-            if record.kind != 0 && (!images || record.image) {
-                *slot = record;
-            }
-        }
-        true
-    }
-
-    fn detail(&mut self, slot: usize, need: Decision, row: &mut Row) -> bool {
-        let index = self.batches.last().unwrap().0[slot];
-        self.details.push((index, need));
-        match self.fault {
-            Fault::Detail => return false,
-            Fault::NoProgress => {
-                assert!(self.details.len() <= 4, "unbounded hydration");
-                return true;
-            }
-            _ => {}
-        }
-        match self.details.last().unwrap().1 {
-            Decision::Details => {
-                row.details_loaded = true;
-                row.tag_match = true;
-            }
-            Decision::Latest | Decision::Matching => {
-                row.timeline = 2;
-                row.stamp.copy = true;
-                row.stamp.source_match = true;
-            }
-            Decision::Volumes => row.volumes = 1,
-            _ => panic!("unexpected hydration request"),
-        }
-        true
-    }
-
-    fn accept(&mut self, slots: &[usize], prepend: bool) -> bool {
-        let (indices, images) = self.batches.last().unwrap();
-        assert!(!images, "preview probe leaked into the page");
-        for &slot in slots {
-            if prepend {
-                self.page.push_front(indices[slot]);
-            } else {
-                self.page.push_back(indices[slot]);
-            }
-        }
-        true
-    }
-}
-
-fn ids(count: usize) -> Vec<Id> {
-    (0..count as u128).map(u128::to_le_bytes).collect()
-}
-
-fn reader(candidates: &[Id], limit: usize) -> Reader<'_, Catalog> {
-    Reader {
-        source: Catalog {
-            records: vec![
-                Row {
-                    kind: 3,
-                    ..Row::default()
-                };
-                candidates.len()
-            ],
-            ..Catalog::default()
-        },
+fn read(limit: usize) -> Read {
+    Read {
         query: Query::default(),
-        candidates,
-        loaded: 0,
-        visible: &[],
-        anchors: &[],
+        anchor: None,
+        target: None,
+        needle: String::new(),
+        retained: false,
+        status: String::new(),
         limit,
-        filtered: false,
+        newer: false,
+        preview: false,
+        backwards: false,
+        conversations: false,
     }
+}
+
+fn notes(port: &Adapter, count: usize, favorites: &[usize]) -> Vec<Id> {
+    (0..count)
+        .map(|i| {
+            let key = Uuid::from_u128(i as u128 + 1);
+            let id = key.to_string().to_ascii_uppercase();
+            port.store
+                .publish::<_, i32>(|db| {
+                    crate::notes::create_note(&db.catalog(), &id, (count - i) as f64, "note")
+                })
+                .unwrap();
+            if favorites.contains(&i) {
+                Mutation::ToggleFavorite { id }
+                    .publish(&port.store)
+                    .unwrap();
+            }
+            key.into_bytes()
+        })
+        .collect()
+}
+
+fn image(port: &Adapter, favorite: bool) -> Id {
+    let id = crate::library::new_record_id();
+    let key = Uuid::parse_str(&id).unwrap().into_bytes();
+    Render::import(
+        id.clone(),
+        "image".into(),
+        "10 × 20 px".into(),
+        b"pixels",
+        b"thumb",
+    )
+    .publish(&port.store)
+    .unwrap();
+    if favorite {
+        Mutation::ToggleFavorite { id }
+            .publish(&port.store)
+            .unwrap();
+    }
+    key
+}
+
+fn keys(frame: &Frame) -> Vec<Id> {
+    frame.cards.iter().map(|c| c.key).collect()
 }
 
 #[test]
 fn sparse_filtered_pages_resume_on_the_first_unconsumed_match() {
-    let keys = ids(310);
-    let mut r = reader(&keys, 2);
-    r.filtered = true;
-    r.query.favorites_only = true;
-    for i in [1, 106, 201, 305] {
-        r.source.records[i].favorite = true;
-    }
-    // Deleted rows occupy the same slots as hits in preceding batches.
-    for i in [101, 206, 301] {
-        r.source.records[i] = Row::default();
-    }
-    let first = r.read(0, 0, false, keys.len(), false).unwrap();
-    assert!(!first.reset);
-    assert_eq!((first.start, first.end), (0, 201));
-    assert_eq!(r.source.page, [1, 106]);
+    let (_root, port) = catalog();
+    let ids = notes(&port, 310, &[1, 106, 201, 305]);
+    let favorites = || {
+        let mut r = read(2);
+        r.query.favorites_only = true;
+        r
+    };
+    let first = favorites().run(&port, None).unwrap().frame;
+    assert_eq!(keys(&first), [ids[1], ids[106]]);
+    assert!(first.more && !first.newer);
+    let more = favorites().run(&port, Some(&first)).unwrap().frame;
+    assert_eq!(keys(&more), [ids[201], ids[305]]);
+    assert!(more.newer && !more.more);
+    let mut back = favorites();
+    back.newer = true;
+    assert_eq!(
+        keys(&back.run(&port, Some(&more)).unwrap().frame),
+        keys(&first)
+    );
 
-    r.loaded = r.source.page.len();
-    r.limit += 2;
-    let more = r
-        .read(first.start, first.end, false, keys.len(), false)
+    // Missing positions between key lookup and hydration must not shift hits.
+    let missing = Uuid::new_v4().into_bytes();
+    let (batch, consumed) = port
+        .cards(
+            &favorites(),
+            &[missing, ids[1], missing, ids[201]],
+            &Default::default(),
+            &mut Default::default(),
+        )
         .unwrap();
-    assert_eq!((more.start, more.end), (0, keys.len()));
-    assert_eq!(r.source.page, [1, 106, 201, 305]);
-    assert!(r.source.details.is_empty());
+    assert_eq!(consumed, 4);
+    assert_eq!(
+        batch.iter().map(|c| c.key).collect::<Vec<_>>(),
+        [ids[1], ids[201]]
+    );
 }
 
 #[test]
-fn filtered_anchor_at_the_tail_backfills_and_keeps_the_newer_lookahead() {
-    let keys = ids(240);
-    let mut r = reader(&keys, 5);
-    r.filtered = true;
+fn filtered_anchor_at_the_tail_keeps_the_newer_lookahead() {
+    let (_root, port) = catalog();
+    let ids = notes(&port, 240, &[7, 32, 102, 207, 234, 236, 239]);
+    let mut r = read(5);
     r.query.favorites_only = true;
-    for i in [7, 32, 102, 207, 234, 236, 239] {
-        r.source.records[i].favorite = true;
-    }
-    r.anchors = &keys[236..237];
-    let first = r.read(0, 0, false, keys.len(), false).unwrap();
-    assert_eq!(r.source.page, [102, 207, 234, 236, 239]);
-    assert_eq!((first.start, first.end), (33, 240));
-
-    r.loaded = r.source.page.len();
-    r.limit += 2;
-    let more = r
-        .read(first.start, first.end, true, keys.len(), false)
-        .unwrap();
-    assert_eq!(r.source.page, [7, 32, 102, 207, 234, 236, 239]);
-    assert_eq!((more.start, more.end), (0, 240));
+    r.anchor = Some(ids[236]);
+    let tail = r.run(&port, None).unwrap().frame;
+    assert_eq!(keys(&tail), [ids[236], ids[239]]);
+    assert!(tail.newer && !tail.more);
+    let mut newer = read(3);
+    newer.query.favorites_only = true;
+    newer.newer = true;
+    let middle = newer.run(&port, Some(&tail)).unwrap().frame;
+    assert_eq!(keys(&middle), [ids[102], ids[207], ids[234]]);
+    assert!(middle.newer && middle.more);
+    let mut newer = read(3);
+    newer.query.favorites_only = true;
+    newer.newer = true;
+    let first = newer.run(&port, Some(&middle)).unwrap().frame;
+    assert_eq!(keys(&first), [ids[7], ids[32]]);
+    assert!(!first.newer && first.more);
 }
 
 #[test]
 fn deleted_or_filtered_out_anchor_restarts_at_the_first_page() {
-    let keys = ids(30);
-    for deleted in [false, true] {
-        let mut r = reader(&keys, 3);
-        r.anchors = &keys[17..18];
-        r.filtered = true;
+    let (_root, port) = catalog();
+    let ids = notes(&port, 30, &[0, 1, 2, 3, 4]);
+    for anchor in [ids[17], Uuid::new_v4().into_bytes()] {
+        let mut r = read(3);
+        r.anchor = Some(anchor);
         r.query.favorites_only = true;
-        for row in &mut r.source.records[..5] {
-            row.favorite = true;
-        }
-        if deleted {
-            r.source.records[17] = Row::default();
-        }
-        let result = r.read(0, 0, false, keys.len(), false).unwrap();
-        assert_eq!(r.source.batches[0], (vec![17], false));
-        assert_eq!((result.start, result.end), (0, 3));
-        assert_eq!(r.source.page, [0, 1, 2]);
+        assert_eq!(keys(&r.run(&port, None).unwrap().frame), ids[..3]);
     }
 }
 
 #[test]
 fn forward_preview_wraps_through_the_filter_without_reloading_visible_rows() {
-    let keys = ids(9);
-    let mut r = reader(&keys, 3);
-    r.filtered = true;
+    let (_root, port) = catalog();
+    let note = notes(&port, 1, &[0])[0];
+    let last = image(&port, true);
+    let first = image(&port, true);
+    image(&port, false);
+    let mut r = read(3);
     r.query.favorites_only = true;
-    for i in [0, 2, 8] {
-        r.source.records[i].image = true;
-    }
-    for i in [1, 2, 8] {
-        r.source.records[i].favorite = true;
-    }
-    let visible = [keys[1], keys[2], keys[8]];
-    r.visible = &visible;
-    r.loaded = visible.len();
-    let result = r.read(1, 9, false, 8, false).unwrap();
-    assert_eq!((result.preview, result.start, result.end), (2, 1, 9));
-    assert!(!result.reset);
-    assert!(r.source.page.is_empty());
-    assert!(r.source.batches.iter().all(|(_, images)| *images));
-    assert_eq!(r.source.details, [(2, Decision::Volumes)]);
+    let visible = r.run(&port, None).unwrap().frame;
+    assert_eq!(keys(&visible), [first, last, note]);
+    assert_eq!(visible.step(&last, false), Step::Show(first));
+    assert_eq!(visible.step(&first, true), Step::Show(last));
 }
 
 #[test]
-fn backward_preview_outside_the_page_replaces_anchors_and_loaded_count() {
-    let keys = ids(25);
-    let mut r = reader(&keys, 4);
-    r.visible = &keys[..4];
-    r.loaded = r.visible.len();
-    r.anchors = &keys[8..9];
-    r.source.records[0].image = true;
-    r.source.records[20].image = true;
-    let result = r.read(0, 4, false, 0, true).unwrap();
-    assert!(result.reset);
-    assert_eq!((result.preview, result.start, result.end), (20, 18, 22));
-    assert_eq!(r.source.page, [18, 19, 20, 21]);
+fn cross_page_preview_wraps_in_both_directions_and_replaces_the_old_anchor() {
+    let (_root, port) = catalog();
+    let last = image(&port, true);
+    image(&port, false);
+    let first = image(&port, true);
+    for (target, destination, backwards) in [(first, last, true), (last, first, false)] {
+        let mut r = read(1);
+        r.query.favorites_only = true;
+        r.preview = true;
+        r.backwards = backwards;
+        r.target = Some(target);
+        r.anchor = Some(target);
+        let page = r.run(&port, None).unwrap();
+        assert_eq!(page.destination, Some(destination));
+        assert_eq!(keys(&page.frame), [destination]);
+        assert_eq!(page.frame.step(&destination, backwards), Step::Seek);
+    }
 }
 
 #[test]
 fn lone_image_stays_selected_after_one_bounded_pass() {
-    let keys = ids(210);
-    let mut r = reader(&keys, 5);
-    r.visible = &keys[3..8];
-    r.loaded = r.visible.len();
-    r.source.records[5].image = true;
-    let result = r.read(3, 8, false, 5, false).unwrap();
-    assert!(!result.reset);
-    assert_eq!((result.preview, result.start, result.end), (5, 3, 8));
-    let visited: Vec<_> = r
-        .source
-        .batches
-        .iter()
-        .flat_map(|(indices, _)| indices.iter().copied())
-        .collect();
-    assert_eq!(visited, (6..210).chain(0..5).collect::<Vec<_>>());
+    let (_root, port) = catalog();
+    notes(&port, 210, &[]);
+    let only = image(&port, false);
+    for backwards in [true, false] {
+        let mut r = read(5);
+        r.preview = true;
+        r.backwards = backwards;
+        r.target = Some(only);
+        let page = r.run(&port, None).unwrap();
+        assert_eq!(page.destination, Some(only));
+        assert_eq!(page.frame.cards[0].key, only);
+        assert!(page.frame.more);
+    }
 }
 
 #[test]
 fn clipboard_image_hydrates_only_after_cheap_filters_and_in_dependency_order() {
-    let keys = ids(2);
-    let mut r = reader(&keys, 2);
-    r.filtered = true;
-    r.query = Query {
+    let (_root, port) = catalog();
+    let query = Query {
         favorites_only: true,
         source: true,
         tag: true,
         online: 1,
         ..Query::default()
     };
-    r.source.records.fill(Row {
+    let mut row = Row {
         kind: 2,
         image: true,
         ..Row::default()
-    });
-    r.source.records[1].favorite = true;
-    r.read(0, 0, false, keys.len(), false).unwrap();
-    assert_eq!(r.source.page, [1]);
+    };
     assert_eq!(
-        r.source.details,
-        [
-            (1, Decision::Details),
-            (1, Decision::Matching),
-            (1, Decision::Volumes)
-        ]
+        port.matches(query, row, |_, _| panic!("rejected before lookup")),
+        Some(false)
+    );
+    row.favorite = true;
+    let mut details = vec![];
+    let matched = port.matches(query, row, |need, row| {
+        match need {
+            Decision::Details => {
+                row.details_loaded = true;
+                row.tag_match = true;
+            }
+            Decision::Matching => {
+                row.timeline = 2;
+                row.stamp.copy = true;
+                row.stamp.source_match = true;
+            }
+            Decision::Volumes => row.set_missing(false),
+            _ => panic!("unexpected hydration request"),
+        }
+        details.push(need);
+        true
+    });
+    assert_eq!(matched, Some(true));
+    assert_eq!(
+        details,
+        [Decision::Details, Decision::Matching, Decision::Volumes]
     );
 }
 
 #[test]
 fn cancellation_and_failed_or_stalled_callbacks_abort_the_read() {
-    let keys = ids(2);
-    for fault in [
-        Fault::Cancelled,
-        Fault::CancelAfterDetail,
-        Fault::Load,
-        Fault::Detail,
-        Fault::NoProgress,
-    ] {
-        let mut r = reader(&keys, 2);
-        r.source.fault = fault;
-        r.source.records[1].kind = 2;
-        assert!(r.read(0, 0, false, keys.len(), false).is_none());
-        assert!(r.source.page.is_empty());
-        match r.source.fault {
-            Fault::Cancelled => assert!(r.source.batches.is_empty()),
-            Fault::Load => assert!(r.source.details.is_empty()),
-            Fault::Detail | Fault::CancelAfterDetail => {
-                assert_eq!(r.source.details, [(1, Decision::Latest)])
-            }
-            Fault::NoProgress => assert!((1..=4).contains(&r.source.details.len())),
-            Fault::None => unreachable!(),
-        }
-    }
+    let (_root, mut port) = catalog();
+    let row = Row {
+        kind: 2,
+        ..Row::default()
+    };
+    let query = Query::default();
+    let mut details = 0;
+    assert!(
+        port.matches(query, row, |need, _| {
+            assert_eq!(need, Decision::Latest);
+            details += 1;
+            true
+        })
+        .is_none()
+    );
+    assert!((1..=4).contains(&details));
+    assert!(port.matches(query, row, |_, _| false).is_none());
+    assert!(
+        port.matches(query, row, |_, row| {
+            port.cancelled.store(true, Ordering::Release);
+            row.set_copy(None, false);
+            true
+        })
+        .is_none()
+    );
+    let mut r = read(1);
+    r.anchor = Some(Uuid::new_v4().into_bytes());
+    assert!(r.run(&port, None).is_none());
+    port.cancelled.store(false, Ordering::Release);
+    notes(&port, 2, &[]);
+    port.localize = None;
+    assert!(read(1).run(&port, None).is_none());
 }

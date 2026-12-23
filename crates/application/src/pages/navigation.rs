@@ -103,9 +103,11 @@ impl Library {
         self.media_updated.set(Some(media));
         self.committed.set(Some(notify));
     }
-    pub(crate) fn media_changed(&self, id: andthen_core::graphics::recognition::ImageId) {
+    pub(crate) fn media_changed(&self, id: Uuid) {
         if let Some(update) = self.media_updated.get()
-            && self.active_card().is_some_and(|c| id == c.key.into())
+            && self
+                .active_card()
+                .is_some_and(|c| id == Uuid::from_bytes(c.key))
         {
             update();
         }
@@ -151,7 +153,7 @@ impl Library {
             .unwrap_or_default()
     }
 
-    fn focused_draft(&self) -> Option<Uuid> {
+    pub(crate) fn focused_draft(&self) -> Option<Uuid> {
         if self.section() != "conversations" {
             return None;
         }
@@ -161,28 +163,13 @@ impl Library {
             .then_some(id)
     }
 
-    pub(super) fn listed_drafts(&self) -> Vec<Uuid> {
+    pub(crate) fn listed_drafts(&self) -> Vec<Uuid> {
         if self.section() != "conversations" || self.restricted() {
             return vec![];
         }
         crate::workspace::DesktopWorkspace::conversations()
             .map(|dir| dir.draft_ids(&self.query()))
             .unwrap_or_default()
-    }
-
-    pub fn browser_context(&self, target: Option<&str>) -> crate::BrowserContext {
-        let listed_draft = target
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .is_some_and(|id| self.listed_drafts().contains(&id));
-        crate::BrowserContext {
-            section: self.section().to_owned(),
-            query: self.query(),
-            draft: self
-                .focused_draft()
-                .map(|id| id.to_string().to_ascii_uppercase()),
-            listed_draft,
-            ..Default::default()
-        }
     }
 
     pub fn selection(&self) -> Selection {
@@ -202,9 +189,6 @@ impl Library {
             .borrow()
             .as_ref()
             .map(|page| page.frame.clone())
-    }
-    pub(crate) fn visible_revision(&self) -> Option<u64> {
-        self.visible.borrow().as_ref().map(|page| page.revision)
     }
 
     pub(crate) fn batch_version(&self, card: &super::Card) -> i64 {
@@ -249,7 +233,7 @@ impl Library {
         };
         let mut read = criteria.read(Mode::Refresh, false);
         read.limit = andthen_core::browse::navigation::PAGE;
-        read.anchors = self
+        read.anchor = self
             .state
             .borrow()
             .selection()
@@ -261,16 +245,14 @@ impl Library {
                     .first()
                     .filter(|_| prior.newer)
                     .map(|card| card.key)
-            })
-            .into_iter()
-            .collect();
+            });
         let epoch = self.bump_refresh();
         let (tx, rx) = async_channel::bounded(1);
         let current = store.clone();
         let queued = self.queue.submit(Duration::ZERO, move |cancelled| {
             let revision = store.revision();
             let adapter = criteria.adapter(store.clone(), cancelled.clone(), localize);
-            if let Some(page) = read.run(adapter, None)
+            if let Some(page) = read.run(&adapter, None)
                 && !cancelled.load(Ordering::Acquire)
                 && store.revision() == revision
             {
@@ -408,17 +390,13 @@ impl Library {
         read.limit = plan.limit;
         read.target = plan.target.map(|id| *id.as_bytes());
         if plan.preserve {
-            read.anchors = self
+            read.anchor = self
                 .state
                 .borrow()
                 .selection()
                 .focus
                 .or(top)
-                .map(Uuid::into_bytes)
-                .into_iter()
-                .collect();
-        } else {
-            read.anchors.clear();
+                .map(Uuid::into_bytes);
         }
         let previous = self
             .visible
@@ -454,12 +432,8 @@ impl Library {
                             .map(|(_, frame)| frame);
                         let port = criteria.adapter(store.clone(), cancelled.clone(), localize);
                         let previous = previous.filter(|p| port.current_volumes(p));
-                        let mut result = read.run(port, previous.as_deref())?;
-                        if store.revision() != revision {
-                            return None;
-                        }
-                        result.reset |= previous.is_none();
-                        Some(result)
+                        let result = read.run(&port, previous.as_deref())?;
+                        (store.revision() == revision).then_some(result)
                     });
                     let mut pending = inbox.lock().unwrap();
                     if pending.generation == Some(generation) && !cancelled.load(Ordering::Acquire)

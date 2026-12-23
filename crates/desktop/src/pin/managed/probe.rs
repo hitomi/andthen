@@ -155,24 +155,15 @@ pub(crate) async fn exercise(cx: &AsyncApp) {
     pixels(512, 256)
         .write_to(&mut png, image::ImageFormat::Png)
         .unwrap();
-    use andthen_application::content::{
-        Origin,
-        access::{Intent, Policy},
-    };
+    use andthen_application::content::{Origin, access::Intent};
     let app = DesktopWorkspace::application().unwrap();
-    let policy = Policy {
-        authorized: true,
-        same_library: true,
-        current: true,
-        ..Default::default()
-    };
     let input = app
         .tasks
         .reader()
         .unwrap()
-        .begin(Origin::Import, Intent::Preview, policy)
+        .begin(Origin::Import, Intent::Preview)
         .unwrap()
-        .image(policy, png.into_inner().into(), None)
+        .image(png.into_inner().into(), None)
         .unwrap();
     let pin = app.pin_selection(input).unwrap();
     pin.mounted().await.unwrap();

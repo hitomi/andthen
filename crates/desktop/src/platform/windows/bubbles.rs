@@ -162,11 +162,7 @@ fn publish(
     intent: CopyIntent,
 ) -> Write {
     let item = if !output.composite.is_empty() {
-        NativeSnapshot::Image {
-            data: Arc::new(output.composite.clone()),
-            masks: None,
-            preview: thumbnail,
-        }
+        NativeSnapshot::image(Arc::new(output.composite.clone()), thumbnail)
     } else if !output.files.is_empty() {
         NativeSnapshot::Files {
             paths: output.files.clone(),

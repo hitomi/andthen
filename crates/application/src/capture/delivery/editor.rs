@@ -1,7 +1,5 @@
-//! The same submission owns the requested document revision, the rendered
-//! pixels and the final receipt. A native render is a one-shot capability:
-//! consuming it either launches delivery or unwinds the editor. No second
-//! action selection or destination callback runs after the await.
+//! The editor freezes its revision and destination before rendering.
+//! A superseded completion cannot close a newer editor or overwrite its receipt.
 use super::*;
 use crate::capture::{
     edit::{Edit, Plan},
@@ -9,346 +7,291 @@ use crate::capture::{
 };
 use andthen_core::graphics::output::Outcome;
 
-pub struct Commit {
+pub(crate) struct Commit {
     owner: u64,
     source: crate::capture::scene::WeakLease,
-    source_revision: u64,
-    pub(super) process: Option<fn(Selection, Transfer)>,
-    pub(super) template: Option<crate::editor::menu::Selection>,
+    destination: Destination,
     publication: Option<Uuid>,
     pub(super) copy: Option<CopyIntent>,
     pub(super) edit: Edit,
     plan: Plan,
-    revision: i64,
-    shot: Shot,
-    pending: Cell<u64>,
-    raster: Option<PreparedPin>,
+    pub(super) revision: i64,
     frontmost: Option<String>,
-    desktop_selection: Option<andthen_core::Rect>,
-    pub(super) english: bool,
+    pub(super) desktop_selection: Option<andthen_core::Rect>,
+    region: Option<crate::capture::region::Region>,
     present: Presentation,
-}
-
-impl Host for Commit {
-    fn call(&self, op: Operation, ticket: u64) -> Response {
-        use Operation::*;
-        match op {
-            Prepare | Deliver => {
-                self.pending.set(ticket);
-                return Response::Pending;
-            }
-            Remember => return Response::Ok,
-            _ => (),
-        }
-        if matches!(op, Notice | Report) {
-            if op == Notice {
-                self.edit.notify(super::Notice::ExportOnly);
-            }
-            self.edit.present(Some(self.revision));
-            return Response::Ok;
-        }
-        (self.present)(op);
-        Response::Ok
-    }
-}
-impl Commit {
-    fn prepare(
-        edit: &Edit,
-        scene: &Lease,
-        revision: i64,
-        destination: Destination,
-        present: Presentation,
-        issue: fn() -> CopyIntent,
-    ) -> Option<Self> {
-        let owner = DesktopWorkspace::generation()?;
-        let mut process = None;
-        let (action, template) = match destination {
-            Destination::Process(open) => {
-                process = Some(open);
-                (Action::Save, None)
-            }
-            Destination::DoubleClick => {
-                scene.read().desktop_selection()?;
-                let mode = DesktopWorkspace::application()?
-                    .preferences
-                    .get()
-                    .map(|profile| profile.with_capture(|capture| capture.double_click))
-                    .unwrap_or_default();
-                (edit.double_click(mode, revision)?, None)
-            }
-            Destination::Command(command) => (edit.requested(command)?, None),
-            Destination::Template(selection) => (Action::Ai, Some(selection)),
-        };
-        if edit
-            .publication
-            .initial
-            .borrow()
-            .as_ref()
-            .is_some_and(|initial| initial.generation != owner)
-        {
-            return None;
-        }
-        let mut edit = edit.clone();
-        let plan = edit.begin(action, revision, revision)?;
-        // The native suspend callback may re-enter this same scene.
-        let (shot, frontmost, desktop_selection) = {
-            let snapshot = scene.read();
-            (
-                Shot::with_scene(action, true, Some(&snapshot)),
-                snapshot.capture_origin(),
-                snapshot.desktop_selection(),
-            )
-        };
-        let mut shot = shot;
-        if process.is_some() {
-            shot.output.retain_focus = true;
-            shot.region = None;
-        }
-        let commit = Self {
-            owner,
-            source: scene.downgrade(),
-            source_revision: scene.read().revision(),
-            process,
-            template,
-            // All attempts to submit this frozen capture share one receipt.
-            // Library edits and live window frames have their own lineage.
-            publication: (process.is_none()
-                && matches!(
-                    action,
-                    Action::Ai | Action::Pin | Action::Copy | Action::PinAndCopy | Action::Save
-                )
-                && edit.publication.first.is_none()
-                && edit.publication.owner.is_none()
-                && edit.publication.input.borrow().is_none()
-                && edit.publication.revision.borrow().is_none()
-                && edit
-                    .publication
-                    .initial
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|initial| initial.revision == revision))
-            .then(|| {
-                edit.publication
-                    .initial
-                    .borrow()
-                    .as_ref()
-                    .map_or_else(Uuid::new_v4, |initial| initial.publication)
-            }),
-            copy: Action::decode(plan.action)?.output().copy_after.then(issue),
-            edit,
-            plan,
-            revision,
-            shot,
-            pending: Cell::new(0),
-            raster: None,
-            frontmost,
-            desktop_selection,
-            english: false,
-            present,
-        };
-        commit.shot.drive(&commit, Event::Run, 0, false, false);
-        Some(commit)
-    }
-
-    pub(super) fn active(&self) -> bool {
-        DesktopWorkspace::generation() == Some(self.owner)
-            && self.edit.accepts(self.plan.ticket)
-            && self.source.upgrade().is_some_and(|source| {
-                let scene = source.read();
-                scene.edit().is_some_and(|edit| self.edit.same_edit(edit))
-                    && scene.revision() == self.source_revision
-            })
-    }
-    fn next(&self, success: bool, copied: bool, cancelled: bool) {
-        self.shot.drive(
-            self,
-            if success { Event::Ready } else { Event::Failed },
-            self.pending.take(),
-            copied,
-            cancelled,
-        )
-    }
-
-    pub(super) fn finish(mut self, op: Operation, status: i32) {
-        use Operation::*;
-        // A newer submit owns the visible editor and its focus. Never clear
-        // that lease or replace its receipt on a late callback.
-        if !self.edit.accepts(self.plan.ticket) {
-            return;
-        }
-        if matches!(op, Success | Cancelled) {
-            self.edit.settle(self.plan.ticket);
-            if op == Success && self.plan.action == Action::ExportOnly as u8 {
-                self.edit.dismiss_receipt();
-            }
-        } else if status == PRESENT_ERROR {
-            self.edit.settle(self.plan.ticket);
-            self.edit.notify(super::Notice::ResultWindow);
-        } else {
-            let (outcome, notice) = match op {
-                CopyError if status == super::WRITE_UNKNOWN => {
-                    (Outcome::CopyUnknown, super::Notice::Unknown)
-                }
-                BothError if status == super::WRITE_UNKNOWN => (
-                    Outcome::PinFailedCopyUnknown,
-                    super::Notice::UnknownWithPinFailure,
-                ),
-                BothError => (Outcome::BothFailed, super::Notice::Both),
-                CopyError => (Outcome::CopyFailed, super::Notice::Clipboard),
-                PinError => (Outcome::PinFailed, super::Notice::Pin),
-                ExportedError => (Outcome::Exported, super::Notice::Exported),
-                _ if status == STALE => (Outcome::StaleOrigin, super::Notice::Storage(status)),
-                _ if status == INVALID && self.raster.is_none() => {
-                    (Outcome::Failed, super::Notice::Render)
-                }
-                _ => (Outcome::Failed, super::Notice::Storage(status)),
-            };
-            self.edit.notify(notice);
-            self.edit.report_commit(
-                outcome,
-                self.revision,
-                self.plan.ticket,
-                std::mem::take(&mut self.raster),
-            );
-        }
-        self.next(
-            op == Success,
-            matches!(op, CopyError | PinError | BothError),
-            op == Cancelled,
-        );
-    }
 }
 
 impl Commit {
     pub fn begin(
         scene: &Lease,
         destination: impl Into<Destination>,
-        revision: i64,
-        present: Box<dyn Fn(Operation)>,
+        present: Presentation,
         issue: fn() -> CopyIntent,
     ) -> Option<Self> {
-        let edit = scene.read().edit().cloned()?;
-        Self::prepare(&edit, scene, revision, destination.into(), present, issue)
+        let owner = DesktopWorkspace::generation()?;
+        let mut edit = scene.read().edit().cloned()?;
+        let destination = destination.into();
+        if matches!(destination, Destination::DoubleClick) {
+            scene.read().desktop_selection()?;
+        }
+        let revision = scene.read().revision() as i64;
+        let action = edit.requested(&destination, revision)?;
+        let publication = {
+            let timeline = &edit.publication;
+            let initial = timeline.initial.borrow();
+            if initial
+                .as_ref()
+                .is_some_and(|first| first.generation != owner)
+            {
+                return None;
+            }
+            // Only a new screenshot owns a first publication. A changed draft
+            // must reconcile an earlier write before it can edit that result.
+            let fresh = timeline.first.is_none()
+                && timeline.owner.is_none()
+                && timeline.revision.borrow().is_none()
+                && !matches!(action, Action::Process | Action::ExportOnly);
+            match initial.as_ref() {
+                Some(first) => (fresh && first.revision == revision).then_some(first.publication),
+                None => fresh.then(Uuid::new_v4),
+            }
+        };
+        let plan = edit.begin(action, revision)?;
+        let copy = plan.action.copies().then(issue);
+        let snapshot = scene.read();
+        Some(Self {
+            owner,
+            source: scene.downgrade(),
+            destination,
+            publication,
+            copy,
+            edit,
+            plan,
+            revision,
+            frontmost: snapshot.capture_origin(),
+            desktop_selection: snapshot.desktop_selection(),
+            region: snapshot.region(),
+            present,
+        })
     }
 
+    pub(super) fn owns_submission(&self) -> bool {
+        DesktopWorkspace::generation() == Some(self.owner) && self.edit.accepts(self.plan.ticket)
+    }
+    pub(super) fn active(&self) -> bool {
+        self.owns_submission()
+            && self.source.upgrade().is_some_and(|source| {
+                let scene = source.read();
+                scene.edit().is_some_and(|edit| self.edit.same_edit(edit))
+                    && scene.revision() as i64 == self.revision
+            })
+    }
+    pub(super) fn action(&self) -> Action {
+        self.plan.action
+    }
     pub fn reuses_frame(&self) -> bool {
-        Action::decode(self.plan.action).is_some_and(|a| a.output().verify_receipt)
+        self.action().retry()
             || self
                 .edit
                 .publication
                 .initial
                 .borrow()
                 .as_ref()
-                .is_some_and(|initial| self.publication == Some(initial.publication))
+                .is_some_and(|first| self.publication == Some(first.publication))
     }
+
     #[cfg(test)]
     pub(crate) fn capture_identity(&self) -> (Uuid, Uuid) {
         (self.edit.publication.id, self.publication.unwrap())
     }
-}
 
-/// Consume a prepared revision once. A retry never asks a native canvas
-/// to regenerate the frame from a mutable document.
-pub fn rendered(
-    mut commit: Commit,
-    revision: i64,
-    english: bool,
-    title: String,
-    payload: Option<&Rendered<'_>>,
-    ports: Services,
-) {
-    if !commit.edit.accepts(commit.plan.ticket) {
-        return;
+    pub(super) fn freeze_first(&self, photo: &Arc<Picture>, title: &str, source: Option<String>) {
+        if let Some(publication) = self.publication {
+            self.edit
+                .publication
+                .initial
+                .borrow_mut()
+                .get_or_insert_with(|| Initial {
+                    revision: self.revision,
+                    publication,
+                    title: title.to_owned(),
+                    source,
+                    photo: photo.clone(),
+                    generation: self.owner,
+                });
+        }
     }
-    if DesktopWorkspace::generation() != Some(commit.owner) || revision != commit.revision {
-        commit.finish(Operation::Cancelled, INVALID);
-        return;
+
+    pub(super) fn remember(&self) {
+        if let Some(region) = &self.region
+            && DesktopWorkspace::generation() == Some(self.owner)
+            && let Some(app) = DesktopWorkspace::application()
+            && let Some(profile) = app.preferences.get()
+            && let Err(error) = profile.remember_region(region.clone())
+        {
+            eprintln!("Unable to save the last capture area ({:?})", error.kind());
+        }
     }
-    let Some(action) = Action::decode(commit.plan.action) else {
-        commit.finish(Operation::Error, INVALID);
-        return;
-    };
-    let Some(live) = DesktopWorkspace::store() else {
-        commit.finish(Operation::Error, STALE);
-        return;
-    };
-    let mut author = match Author::resolve(
-        &commit.edit.publication,
-        action,
-        live,
-        commit.frontmost.take(),
-    ) {
-        Ok(value) => value,
-        Err(code) => {
-            commit.finish(Operation::Error, code);
+    pub(super) fn success(&self) {
+        if !self.edit.accepts(self.plan.ticket) {
             return;
         }
-    };
-    author.publication = commit.publication;
-    let photo = if action.output().verify_receipt {
-        commit.edit.retry_image()
-    } else if commit.reuses_frame() {
-        commit
-            .edit
-            .publication
+        self.edit.settle(self.plan.ticket);
+        let action = self.action();
+        (self.present)(Operation::Release);
+        if action == Action::ExportOnly {
+            self.edit.dismiss_receipt();
+            self.edit.notify(Notice::ExportOnly);
+            (self.present)(Operation::Recover);
+            self.edit.present(Some(self.revision));
+            return;
+        }
+        if action.pins() || matches!(action, Action::Ai | Action::Process) {
+            (self.present)(Operation::RetainFocus);
+        }
+        (self.present)(if action.pins() {
+            Operation::PinClose
+        } else {
+            Operation::Close
+        });
+    }
+    pub(super) fn fail(&self, notice: Notice, photo: Option<Arc<Picture>>) {
+        if !self.edit.accepts(self.plan.ticket) {
+            return;
+        }
+        let outcome = match notice {
+            Notice::Unsaved(CopyOutcome::Confirmed | CopyOutcome::Unknown | CopyOutcome::Sent) => {
+                Outcome::KeepClipboard
+            }
+            Notice::Clipboard => Outcome::CopyFailed,
+            Notice::Unknown => Outcome::CopyUnknown,
+            Notice::Pin => Outcome::PinFailed,
+            Notice::Both => Outcome::BothFailed,
+            Notice::UnknownWithPinFailure => Outcome::PinFailedCopyUnknown,
+            Notice::Exported => Outcome::Exported,
+            Notice::Storage(STALE) => Outcome::StaleOrigin,
+            Notice::ResultWindow => Outcome::Dismissed,
+            _ => Outcome::Failed,
+        };
+        self.edit
+            .report_commit(outcome, self.revision, self.plan.ticket, photo);
+        self.edit.notify(notice);
+        (self.present)(Operation::Release);
+        (self.present)(Operation::Recover);
+        self.edit.present(Some(self.revision));
+    }
+}
+
+impl Drop for Commit {
+    fn drop(&mut self) {
+        // Also covers a cancelled chooser, discarded AI prompt or closed queue.
+        if self.edit.accepts(self.plan.ticket) {
+            self.edit.settle(self.plan.ticket);
+            (self.present)(Operation::Release);
+            (self.present)(Operation::Recover);
+        }
+    }
+}
+
+impl Commit {
+    pub(crate) fn submit(
+        self,
+        english: bool,
+        title: String,
+        ports: Services,
+        render: impl Future<Output = Option<Picture>> + 'static,
+    ) {
+        let Some(library) = DesktopWorkspace::library() else {
+            return self.fail(Notice::Storage(STALE), None);
+        };
+        let lease = library.begin_transfer();
+        jobs::task(async move {
+            let _lease = lease;
+            self.rendered(english, title, render.await, ports).await;
+            Ok(())
+        });
+    }
+
+    pub(crate) async fn rendered(
+        mut self,
+        english: bool,
+        mut title: String,
+        payload: Option<Picture>,
+        ports: Services,
+    ) {
+        if !self.active() {
+            return;
+        }
+        let action = self.action();
+        let timeline = &self.edit.publication;
+        let first = timeline
             .initial
             .borrow()
-            .as_ref()
-            .map(|initial| initial.photo.clone())
-    } else {
-        payload
-            .and_then(|value| PreparedPin::from_capture(value, author.id, commit.desktop_selection))
-    };
-    let Some(photo) = photo else {
-        commit.finish(Operation::Error, INVALID);
-        return;
-    };
-    if let Some(publication) = commit.publication
-        && action != Action::Ai
-    {
-        let mut first = commit.edit.publication.initial.borrow_mut();
-        let frame = first.get_or_insert_with(|| Initial {
-            revision,
-            publication,
-            title: title.clone(),
-            source: author.source.clone(),
-            photo: photo.clone(),
-            generation: commit.owner,
-        });
-        author.source = frame.source.clone();
-    }
-    commit.raster = Some(photo.clone());
-    commit.english = english;
-    commit.next(true, false, false);
-    if let Some(open) = commit.process {
-        Transfer::open(commit, photo, open);
-        return;
-    }
-    let title = commit
-        .edit
-        .publication
-        .initial
-        .borrow()
-        .as_ref()
-        .filter(|initial| commit.publication == Some(initial.publication))
-        .map_or(title, |initial| initial.title.clone());
-    launch(
-        action,
-        author,
-        Frame {
+            .clone()
+            .filter(|first| Some(first.publication) == self.publication);
+        let photo = if action.retry() {
+            self.edit.retry_image()
+        } else if let Some(first) = &first {
+            title = first.title.clone();
+            self.frontmost = first.source.clone();
+            Some(first.photo.clone())
+        } else {
+            payload.map(Arc::new)
+        };
+        let Some(photo) = photo.filter(|photo| {
+            !photo.png.is_empty()
+                && photo.png.len() <= 64 * 1024 * 1024
+                && photo
+                    .markup
+                    .as_ref()
+                    .is_none_or(|marks| marks.len() <= 16 * 1024 * 1024)
+        }) else {
+            self.fail(Notice::Render, None);
+            return;
+        };
+        if let Destination::Process(open) = self.destination {
+            Transfer::open(self, photo, open).await;
+            return;
+        }
+        let author = DesktopWorkspace::store()
+            .ok_or(STALE)
+            .and_then(|live| Author::resolve(timeline, action, live, self.frontmost.take()));
+        let mut author = match author {
+            Ok(value) => value,
+            Err(code) => return self.fail(Notice::Storage(code), None),
+        };
+        author.publication = self.publication;
+        if matches!(action, Action::Ai | Action::Export | Action::ExportOnly) {
+            (self.present)(Operation::Suspend);
+        }
+        if !self.active() {
+            return;
+        }
+        let template = match &self.destination {
+            Destination::Template(selection) => Some(selection.clone()),
+            _ => None,
+        };
+        let capture = Rc::new(Capture {
+            commit: self,
+            author,
             photo,
             title,
             ports,
-        },
-        commit,
-    );
+        });
+        if action == Action::Ai {
+            Prompt::open(capture, template, english);
+        } else {
+            capture.deliver().await;
+        }
+    }
 }
 
 /// The receiving window owns this ticket until its controls have painted.
 /// Dropping the ticket before that point restores the source editor.
 pub struct Transfer(RefCell<Option<Commit>>);
 impl Transfer {
-    fn open(commit: Commit, photo: PreparedPin, open: fn(Selection, Transfer)) {
+    async fn open(commit: Commit, photo: Arc<Picture>, open: fn(Selection, Transfer)) {
         let timeline = &commit.edit.publication;
         let input = timeline.input.borrow().clone();
         let origin = timeline.origin;
@@ -360,28 +303,15 @@ impl Transfer {
         else {
             return;
         };
-        crate::workspace::jobs::task(async move {
-            let selected = runtime
-                .spawn_blocking(move || {
-                    let pixels = photo.composite().clone();
-                    let markup = photo.markup().cloned();
-                    if let Some(source) = input {
-                        let original = reader.rendered(&source)?;
-                        if original.pixels == pixels && original.markup == markup {
-                            return Ok(source);
-                        }
-                    }
-                    reader.temporary_image(pixels, markup, origin)
-                })
-                .await;
-            if let Ok(Ok(input)) = selected
-                && input.valid()
-                && transfer.current()
-            {
-                open(input, transfer);
-            }
-            Ok(())
-        });
+        let selected = runtime
+            .spawn_blocking(move || reader.picture_input(&photo, input, origin))
+            .await;
+        if let Ok(Ok(input)) = selected
+            && input.valid()
+            && transfer.current()
+        {
+            open(input, transfer);
+        }
     }
     pub fn current(&self) -> bool {
         self.0.borrow().as_ref().is_some_and(|commit| {
@@ -399,19 +329,16 @@ impl Transfer {
         if self.current()
             && let Some(commit) = self.0.take()
         {
-            commit.finish(Operation::Success, 0);
+            commit.success();
         }
     }
 }
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if let Some(commit) = self.0.take() {
-            let operation = if commit.active() {
-                Operation::Error
-            } else {
-                Operation::Cancelled
-            };
-            commit.finish(operation, PRESENT_ERROR);
+        if let Some(commit) = self.0.take()
+            && commit.active()
+        {
+            commit.fail(Notice::ResultWindow, None);
         }
     }
 }

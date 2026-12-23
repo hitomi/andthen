@@ -2,7 +2,7 @@
 //! lease on the exact source and its attribution, independently of later list
 //! refreshes. Picking the release display and choosing an intersecting fallback
 //! use the same top-left / bottom-left boundaries as the frozen compositor.
-use super::{Gesture, Phase, Scene};
+use super::{Gesture, Phase, Scene, movie::Issue};
 use andthen_core::{
     Point, Rect,
     graphics::{
@@ -51,13 +51,15 @@ impl Scene {
             None => self.origin.clone(),
         }
     }
-    pub fn recording_target(&self, ticket: u64) -> Result<super::RecordingTarget, u8> {
+    pub(super) fn recording_target(&self, ticket: u64) -> Result<super::RecordingTarget, Issue> {
         if self.phase != Phase::Recording || ticket != self.ticket || !self.suspended {
-            return Err(3);
+            return Err(Issue::Missing);
         }
         let window = match self.aim.accepted.as_ref() {
-            Some(w) if w.pin => return Err(4),
-            Some(w) if w.frame != self.selection || w.pid <= 0 || w.id == 0 => return Err(3),
+            Some(w) if w.pin => return Err(Issue::Reference),
+            Some(w) if w.frame != self.selection || w.pid <= 0 || w.id == 0 => {
+                return Err(Issue::Missing);
+            }
             Some(w) => Some((w.id, w.pid)),
             None => None,
         };
@@ -201,7 +203,7 @@ impl Scene {
         let live = self.aim.live;
         let hover = self.aim.highlight;
         let index = self.aim.active;
-        let idle = !self.pointer.dragging() && self.phase == Phase::Ready && !self.suspended;
+        let idle = self.idle();
         let blank = !self.historical() && self.selection.width <= 0. && !self.displays.is_empty();
         let ready = idle && blank && !self.picking();
         let change = self.aim.keys.transition(
@@ -576,11 +578,11 @@ mod tests {
         assert!(scene.recording_target(4).is_err());
         let selected = scene.aim.accepted.as_mut().unwrap();
         selected.pin = true;
-        assert_eq!(scene.recording_target(5).unwrap_err(), 4);
+        assert_eq!(scene.recording_target(5).unwrap_err(), Issue::Reference);
         let selected = scene.aim.accepted.as_mut().unwrap();
         selected.pin = false;
         selected.pid = 0;
-        assert_eq!(scene.recording_target(5).unwrap_err(), 3);
+        assert_eq!(scene.recording_target(5).unwrap_err(), Issue::Missing);
         assert!(scene.capture_origin().is_none());
         scene.aim.accepted = None;
         assert!(scene.recording_target(5).unwrap().window.is_none());

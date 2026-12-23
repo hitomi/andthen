@@ -47,43 +47,6 @@ pub fn andthen_pin_access(s: Activity) -> Access {
 }
 
 #[repr(C)]
-pub struct Checkpoint {
-    pub shutdown: bool,
-    pub composing: bool,
-    pub editing: bool,
-    pub unfinished: bool,
-    pub changed: bool,
-    pub pending: bool,
-}
-
-#[repr(u8)]
-pub enum Save {
-    Skip,
-    State,
-    Document,
-    FinishText,
-    FinishMarkup,
-}
-
-/// Only user-visible draft edits require the expensive pixel snapshot.
-/// Motion and automatic display relocation never dirty the saved frame.
-pub fn andthen_pin_checkpoint(state: Checkpoint) -> Save {
-    if state.shutdown {
-        Save::Skip
-    } else if state.composing {
-        Save::FinishText
-    } else if state.editing && state.unfinished {
-        Save::FinishMarkup
-    } else if state.editing && state.changed {
-        Save::Document
-    } else if state.pending {
-        Save::State
-    } else {
-        Save::Skip
-    }
-}
-
-#[repr(C)]
 pub struct Adjustment {
     pub font: f64,
     pub opacity: f64,

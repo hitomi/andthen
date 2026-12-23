@@ -2,6 +2,7 @@
 //! A native port may pump a nested event loop. Only short transitions borrow
 //! lifecycle state; never retain a borrow (or a port) across a host call.
 mod activation;
+pub use activation::ActivationError;
 mod application;
 mod catalog_session;
 pub mod tasks;

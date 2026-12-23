@@ -6,7 +6,8 @@ pub use archive::quick::{QuickCommand, QuickEffect};
 pub mod bubbles;
 pub mod copy;
 pub mod history;
-pub mod incoming;
+#[cfg(test)]
+pub(crate) mod incoming;
 mod journal;
 pub mod monitor;
 pub mod output;

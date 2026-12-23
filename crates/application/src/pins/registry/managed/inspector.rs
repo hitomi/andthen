@@ -1,7 +1,18 @@
 //! A single color inspector follows the selected picture. Suspending it
 //! preserves only its owner, never a stale decoder or a platform window.
 use super::{DesktopWorkspace, Key};
-use crate::pins::registry::{Effect, Inspect, Inspector, Source};
+use crate::pins::registry::Inspector;
+
+#[derive(Clone, Copy)]
+struct Source {
+    id: Key,
+    hidden: bool,
+    folded: bool,
+    pass: bool,
+    held: bool,
+    editing: bool,
+    available: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sampling {
@@ -80,40 +91,53 @@ fn transition(inspector: &mut Inspector, requested: Sampling, src: Source) -> Ch
         Inspector::Attached(id) => Some(id),
         _ => None,
     };
-    let mut change = Change::default();
-    let event = match requested {
-        Stop => Inspect::Cancel,
-        Toggle if current == Some(src.id) => Inspect::Cancel,
-        Follow if current.is_none() || current == Some(src.id) => return change,
-        Visibility => Inspect::Visibility,
-        _ => {
-            if src.hidden || src.folded || (src.pass && !src.held && !src.editing) {
-                return change;
-            }
-            if !src.available {
-                return Change {
-                    blocked: true,
-                    consumed: true,
-                    ..change
-                };
-            }
-            Inspect::Select
-        }
+    let stop = |id: Key| Change {
+        stop: Some(id.name()),
+        consumed: true,
+        ..Default::default()
     };
-    let mut effect = inspector.apply(event, src);
-    if matches!(effect, Effect::Resume) {
-        effect = inspector.apply(Inspect::Select, src);
-    }
-    match effect {
-        Effect::Attach | Effect::Refresh => {
-            change.start = true;
-            change.stop = current.filter(|id| *id != src.id).map(Key::name);
+    let hidden = src.hidden || src.folded;
+    let accessible = !src.pass || src.held || src.editing;
+    match requested {
+        Stop | Toggle if current == Some(src.id) => {
+            *inspector = Inspector::Closed;
+            return stop(src.id);
         }
-        Effect::Detach => change.stop = current.map(Key::name),
+        Stop => {
+            inspector.cancel(src.id);
+            return Change::default();
+        }
+        Follow if current.is_none() || current == Some(src.id) => return Change::default(),
+        Visibility if hidden && current == Some(src.id) => {
+            *inspector = Inspector::Suspended(src.id);
+            return stop(src.id);
+        }
+        Visibility => {
+            if hidden || *inspector != Inspector::Suspended(src.id) {
+                return Change::default();
+            }
+            if !src.available || !accessible {
+                *inspector = Inspector::Closed;
+                return Change::default();
+            }
+        }
+        _ if hidden || !accessible => return Change::default(),
+        _ if !src.available => {
+            return Change {
+                blocked: true,
+                consumed: true,
+                ..Default::default()
+            };
+        }
         _ => {}
     }
-    change.consumed = change.start || change.stop.is_some();
-    change
+    *inspector = Inspector::Attached(src.id);
+    Change {
+        start: true,
+        stop: current.filter(|id| *id != src.id).map(Key::name),
+        consumed: true,
+        blocked: false,
+    }
 }
 
 #[cfg(test)]

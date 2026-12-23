@@ -34,7 +34,8 @@ fn original_and_preview_share_safe_coordinates_and_clip_the_palette() {
     assert!(Raster::rgba(&[255; 4], 1, 1, Some(b"unreadable exclusions")).is_none());
     assert!(Raster::rgba(&[255; 4], 2, 1, None).is_none());
     let colors = [Rgb([20, 40, 130]), Rgb([237, 2, 1])];
-    let png = strip(&colors, true).unwrap();
+    let mut strip = strip(&colors, true).unwrap();
+    let png = crate::markup::portable::visible_png(&mut strip).unwrap();
     let decoded = Raster::decode(&png, None, false).unwrap();
     assert_eq!(decoded.size(), (320, 192));
     assert_eq!(decoded.at(Pixel { x: 159, y: 0 }), Some(colors[0]));

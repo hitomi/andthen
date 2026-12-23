@@ -2,10 +2,13 @@
 //! main list. Commands contain the frozen session and record IDs, never rows.
 mod routing;
 use super::*;
-use andthen_core::browse::batch::{self, SEPARATORS};
-pub(crate) use routing::{Next, begin, route};
+use andthen_core::browse::batch::{self, SEPARATORS, Submission};
+pub(crate) use routing::{Request, begin, route};
+use std::rc::Rc;
 
 use andthen_application::BatchRecord as Record;
+type Fragment = (SharedString, std::ops::Range<usize>);
+
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub id: String,
@@ -70,6 +73,9 @@ impl super::Library {
         let mut frame = super::Snapshot::default();
         frame.project_batch();
         if frame.sheet.id != id {
+            // Finishing the previous batch may admit a pending removal.
+            // A sheet switch also changes the parent view and keyboard focus.
+            routes::schedule(andthen_application::library::Work::Project);
             return;
         }
         self.sheet.update(cx, |sheet, cx| {
@@ -226,7 +232,7 @@ impl Sheet {
                                     id,
                                     title,
                                     tag: String::new(),
-                                    text: String::new(),
+                                    text: Default::default(),
                                     problem: String::new(),
                                 }));
                             this.order = (0..this.records.len()).collect();
@@ -301,7 +307,7 @@ impl Sheet {
                 if more {
                     this.drive(cx)
                 } else {
-                    send("batch.finished", &token, "")
+                    routes::batch("batch.finished", &token, None, None)
                 }
                 cx.notify();
             });
@@ -311,7 +317,7 @@ impl Sheet {
         self.revision += 1;
         if self.data.mode == "merge" {
             let text = batch::merged(
-                self.order.iter().map(|&i| self.records[i].text.as_str()),
+                self.order.iter().map(|&i| self.records[i].text.as_ref()),
                 SEPARATORS[self.index],
             );
             self.reading.update(cx, |f, cx| f.set_value(text, w, cx));
@@ -359,13 +365,86 @@ impl Sheet {
                     || (!self.tag_list(cx).is_empty() && !self.tags.read(cx).is_composing()),
             )
     }
-    fn payload(&self, cx: &App) -> String {
-        serde_json::json!({
-            "confirmation":self.data.confirmation,
-            "ids":self.order.iter().map(|&i|&self.records[i].id).collect::<Vec<_>>(),
-            "separator":SEPARATORS[self.index],"tags":self.tag_list(cx),"revision":self.revision.to_string(),
-        }).to_string()
+    fn payload(&self, cx: &App) -> Option<Submission> {
+        if self.removing() {
+            return None;
+        }
+        Some(Submission {
+            confirmation: self.data.confirmation,
+            ids: self
+                .order
+                .iter()
+                .map(|&i| self.records[i].id.parse().ok())
+                .collect::<Option<_>>()?,
+            separator: SEPARATORS[self.index].into(),
+            tags: self.tag_list(cx),
+            revision: self.revision.to_string(),
+            command: None,
+        })
     }
+
+    // Only a valid, collapsed caret means the whole preview. A menu can
+    // outlive the ordering or separator that produced its submission.
+    pub(super) fn preview_selection(
+        &self,
+        id: &str,
+        revision: &str,
+        cx: &App,
+    ) -> Result<Option<Fragment>, ()> {
+        if self.data.mode != "merge"
+            || self.data.id != id
+            || self.revision.to_string() != revision
+            || !self.submit(cx)
+        {
+            return Err(());
+        }
+        let field = self.reading.read(cx);
+        let ranges = field.selections();
+        let [(range, _)] = ranges.as_slice() else {
+            return Err(());
+        };
+        let text = field.text();
+        if field.is_composing()
+            || range.start > range.end
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return Err(());
+        }
+        if range.is_empty() {
+            return Ok(None);
+        }
+        if !field.is_copyable() {
+            return Err(());
+        }
+        Ok(Some((field.value(), range.clone())))
+    }
+
+    fn copy_fragment(&self, id: &str, revision: &str, w: &mut Window, cx: &mut App) {
+        cx.stop_propagation();
+        if self.data.busy {
+            return crate::feedback::show(
+                label(
+                    "请等待本次操作完成后再复制。",
+                    "Wait for the current operation to finish before copying.",
+                )
+                .into(),
+                cx,
+            );
+        }
+        if !self.reading.read(cx).is_copyable() {
+            return;
+        }
+        if let Ok(Some(fragment)) = self.preview_selection(id, revision, cx)
+            && let Some(payload) = self.payload(cx)
+        {
+            routes::batch("batch.copy", id, Some(payload), Some(fragment));
+        } else {
+            crate::platform::show_copy(None, w, cx);
+        }
+    }
+
     fn primary(&self) -> (&'static str, String) {
         match self.data.mode.as_str() {
             "tag" => (
@@ -408,12 +487,15 @@ impl Sheet {
         let key = event.keystroke.key.as_str();
         if key == "escape" || key == "w" && event.keystroke.modifiers.platform {
             if batch::allows_close(&self.data.mode, self.data.busy) {
-                send("batch.cancel", &self.data.id, "")
+                routes::batch("batch.cancel", &self.data.id, None, None)
             }
             cx.stop_propagation();
         } else if key == "enter" && !event.keystroke.modifiers.modified() {
-            if self.submit(cx) && !event.is_held {
-                send(self.primary().0, &self.data.id, &self.payload(cx))
+            if self.submit(cx)
+                && !event.is_held
+                && let Some(payload) = self.payload(cx)
+            {
+                routes::batch(self.primary().0, &self.data.id, Some(payload), None)
             }
             cx.stop_propagation();
         }
@@ -527,24 +609,28 @@ impl Sheet {
         }
         row
     }
-    fn footer(&self, width: f32, cx: &App) -> Div {
+    fn footer(&self, width: f32, cx: &Context<Self>) -> Div {
         let d = &self.data;
         let (op, title) = self.primary();
         let id = d.id.clone();
-        let payload = if self.removing() {
-            String::new()
-        } else {
-            self.payload(cx)
-        };
-        let ready = self.submit(cx);
+        let payload = self.payload(cx).map(Rc::new);
+        let ready = payload.is_some() && self.submit(cx);
+        let cancel = id.clone();
         let mut bar = div().flex().items_center().gap_2().flex_shrink_0().child(
-            command("batch.cancel", IconName::X, label("关闭", "Close"), &d.id)
-                .disabled(!batch::allows_close(&d.mode, d.busy)),
+            tool("batch.cancel", IconName::X, label("关闭", "Close"))
+                .disabled(!batch::allows_close(&d.mode, d.busy))
+                .on_click(move |_, _, _| routes::batch("batch.cancel", &cancel, None, None)),
         );
-        if d.mode == "merge" && ready {
-            let mut strip = d.strip.clone();
-            strip.id = format!("{id}/{payload}");
-            bar = bar.child(strip::render(&strip, cx, width - 208.));
+        if d.mode == "merge"
+            && ready
+            && let Some(payload) = &payload
+        {
+            bar = bar.child(strip::render_batch(
+                &d.strip,
+                payload.clone(),
+                cx,
+                width - 208.,
+            ));
         }
         bar = bar.child(div().flex_1());
         if d.confirmation.is_some() {
@@ -555,7 +641,9 @@ impl Sheet {
                     .small()
                     .label(label("更换目录…", "Change folder…"))
                     .disabled(d.busy)
-                    .on_click(move |_, _, _| send("batch.export", &key, &value)),
+                    .on_click(move |_, _, _| {
+                        routes::batch("batch.export", &key, value.as_deref().cloned(), None)
+                    }),
             );
         }
         if d.directory || d.mode == "merge" {
@@ -575,7 +663,9 @@ impl Sheet {
                     .small()
                     .label(title)
                     .disabled(disabled)
-                    .on_click(move |_, _, _| send(extra, &key, &body)),
+                    .on_click(move |_, _, _| {
+                        routes::batch(extra, &key, body.as_deref().cloned(), None)
+                    }),
             );
         }
         bar.child(
@@ -591,7 +681,7 @@ impl Sheet {
                     )
                 })
                 .when(!self.removing(), |b| b.primary().disabled(!ready))
-                .on_click(move |_, _, _| send(op, &id, &payload)),
+                .on_click(move |_, _, _| routes::batch(op, &id, payload.as_deref().cloned(), None)),
         )
     }
 }
@@ -630,9 +720,11 @@ impl Render for Sheet {
                     label("重新检查图片卷", "Recheck volumes"),
                 )
                 .disabled(d.busy)
-                .on_click(
-                    cx.listener(|s, _, _, cx| send("batch.inspect", &s.data.id, &s.payload(cx))),
-                ),
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(payload) = s.payload(cx) {
+                        routes::batch("batch.inspect", &s.data.id, Some(payload), None);
+                    }
+                })),
             );
         }
         let mut body = div()
@@ -693,7 +785,9 @@ impl Render for Sheet {
                             .ghost()
                             .label(label("载入更多", "Load more"))
                             .disabled(d.busy)
-                            .on_click(cx.listener(|s, _, _, _| send("batch.more", &s.data.id, ""))),
+                            .on_click(cx.listener(|s, _, _, _| {
+                                routes::batch("batch.more", &s.data.id, None, None)
+                            })),
                     )
                 }),
         );
@@ -730,7 +824,7 @@ impl Render for Sheet {
             );
             if self.pending() == self.order.len() && !self.order.is_empty() {
                 let id = self.data.id.clone();
-                let revision = self.revision;
+                let revision = self.revision.to_string();
                 body = body.child(
                     div()
                         .child(
@@ -741,29 +835,7 @@ impl Render for Sheet {
                         )
                         .capture_action(cx.listener(
                             move |sheet, _: &gpui_component::input::Copy, w, cx| {
-                                let id = id.clone();
-                                let current = sheet.data.id == id && sheet.revision == revision;
-                                let payload = sheet.payload(cx);
-                                crate::platform::copy_field_fragment(
-                                    &sheet.reading,
-                                    false,
-                                    w,
-                                    cx,
-                                    move |text, range| {
-                                        use andthen_application::workspace::DesktopWorkspace;
-                                        if !current {
-                                            return None;
-                                        }
-                                        let app = DesktopWorkspace::application()?;
-                                        let input = app
-                                            .batch
-                                            .perform("batch.copy", &id, payload.clone())?
-                                            .copy?;
-                                        let item =
-                                            input.single().filter(|s| s.text() == Some(text))?;
-                                        Some(item.clone().fragment(range).ok()?.into())
-                                    },
-                                );
+                                sheet.copy_fragment(&id, &revision, w, cx);
                             },
                         )),
                 );

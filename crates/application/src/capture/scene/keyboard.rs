@@ -16,8 +16,8 @@ fn profile<T>(read: impl FnOnce(&Capture) -> T) -> Option<T> {
     Some(app.preferences.get()?.with_capture(read))
 }
 
-pub(super) fn include_pins(detached: bool) -> bool {
-    profile(|capture| capture.include_pins).unwrap_or(detached)
+pub(super) fn include_pins() -> bool {
+    profile(|capture| capture.include_pins).unwrap_or(false)
 }
 
 #[repr(C)]
@@ -61,7 +61,10 @@ pub fn resolve_key(context: Context, key: Key) -> Decision {
 mod tests {
     use super::*;
     use crate::{
-        capture::scene::{Request, Scene, event},
+        capture::scene::{
+            Lease,
+            freeze::{Freeze, Mode},
+        },
         preferences::Profile,
     };
     use andthen_storage::live::Live;
@@ -154,22 +157,14 @@ mod tests {
             let profile = app
                 .preferences
                 .get_or_init(|| Rc::new(Profile::open(&dir.join("profile"))));
-            let mut scene = Scene::default();
-            scene.drive(Request {
-                event: event::START,
-                pins: false,
-                ..Default::default()
-            });
-            assert!(scene.pins());
+            let scene = Lease::default();
+            let shot = Freeze::begin(scene.clone(), Mode::Select, None, false, vec![]).unwrap();
+            assert!(scene.read().pins() && shot.pins().1);
             profile.panel_edit("includePins", "", "0", true);
-            assert!(scene.pins());
-            let mut next = Scene::default();
-            next.drive(Request {
-                event: event::LAST,
-                pins: true,
-                ..Default::default()
-            });
-            assert!(!next.pins());
+            assert!(scene.read().pins() && shot.pins().1);
+            let next = Lease::default();
+            let repeat = Freeze::begin(next.clone(), Mode::Previous, None, false, vec![]).unwrap();
+            assert!(!next.read().pins() && !repeat.pins().1);
 
             let select = |code, repeat| {
                 resolve_key(

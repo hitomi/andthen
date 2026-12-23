@@ -2,14 +2,13 @@
 //! No mutable borrow of a session crosses even a synchronous notification.
 
 use super::{
-    Stream, StreamEvent, TurnId,
+    Stream, StreamEvent,
     archive::{Journal, Status},
     session::Session,
-    submission::{self, Feedback, Opening, Work},
 };
 use andthen_core::intelligence::{
     Phase,
-    request::{Directive, Input, event},
+    request::{Directive, Input, andthen_call_step, event},
 };
 
 use std::{cell::Cell, rc::Rc};
@@ -31,13 +30,9 @@ pub(super) enum Kind {
 pub(super) enum Op {
     Start,
     Capture,
-    Captured,
     Prepare,
     Record,
     Publish,
-    ClearQuestion,
-    ClearFields,
-    RetireInput,
     Send,
     Cancel,
     Changed,
@@ -60,7 +55,6 @@ pub(super) struct Event {
     pub kind: Kind,
     pub now: f64,
     pub capture: bool,
-    pub english: bool,
 }
 #[derive(Clone, Copy, Default)]
 pub(super) struct Receipt {
@@ -71,20 +65,24 @@ pub(super) struct Receipt {
 }
 pub(super) trait Port {
     fn send(&mut self, op: Op, text: &str, record: Option<&Journal>) -> Receipt;
-    fn stage(
-        &mut self,
-        session: &Session,
-        turn: TurnId,
-        json: &str,
-        english: bool,
-    ) -> Option<Journal>;
+    fn prepared(&self, session: &Session) -> Option<Journal>;
     fn emit(&mut self, op: Op) -> Receipt {
         self.send(op, "", None)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Capture,
+    Prepare,
+    Register,
+    Transmit,
+    Stop,
+}
+
 pub(super) struct Run {
     input: Input,
+    question: String,
     phase: Cell<Work>,
     stream: Stream,
 }
@@ -111,88 +109,74 @@ impl Run {
         port.send(reason, message, None);
         self.end(s, port);
     }
-    fn ready(&self, s: &Session, port: &mut dyn Port, e: &Event, json: &str) {
-        if self.phase.replace(Work::Ignore) != Work::Prepare {
-            return;
-        }
-        let state = s.draft.borrow().call;
-        let mut staged = None;
-        let mut failed = false;
-        let input = Input {
+    fn ready(&self, s: &Session, port: &mut dyn Port, e: &Event) {
+        // Claim before writing. The store can synchronously reenter Cancel,
+        // which must leave this turn in charge until registration settles.
+        self.phase.set(Work::Register);
+        let mut input = Input {
             revision: e.input.revision,
             ..self.input
         };
-        let decision = submission::open(state, input, |step, claim| {
-            if matches!(step, Opening::Record | Opening::Publish) {
-                s.draft.borrow_mut().call = claim;
-            }
-            let receipt = match step {
-                Opening::Record => {
-                    staged = port.stage(s, self.input.id, json, e.english);
-                    let receipt = if let Some(journal) = staged.as_ref() {
-                        port.send(Op::Record, "", Some(journal))
-                    } else {
-                        Receipt::default()
-                    };
-                    failed = !receipt.ok;
-                    receipt
-                }
-                Opening::Publish => {
-                    if let Some(record) = staged.as_mut() {
-                        record.publish(s, self.input.id);
-                        if let Some(turn) = record.turns.last_mut() {
-                            let turn = std::sync::Arc::make_mut(turn);
-                            turn.inputs = None;
-                        }
-                    }
-                    *s.journal.borrow_mut() = staged.take();
-                    // The journal now owns the checked image identities. Retries
-                    // never consult the draft or retain its annotation buffers.
-                    s.batch.take();
-                    self.stream.timeline.borrow_mut().update(
-                        self.input.id,
-                        StreamEvent::Checkpoint,
-                        "",
-                        e.now,
-                    );
-                    self.phase.set(Work::Transmit);
-                    port.emit(Op::Publish)
-                }
-                Opening::ClearQuestion => {
-                    s.draft.borrow_mut().set_question("");
-                    port.emit(Op::ClearQuestion)
-                }
-                Opening::ClearFields => {
-                    if let Some(e) = s.editor.borrow_mut().as_mut() {
-                        e.fields.clear();
-                        e.arguments.clear();
-                    }
-                    port.emit(Op::ClearFields)
-                }
-                Opening::RetireInput => port.emit(Op::RetireInput),
-            };
-            let draft = s.draft.borrow();
-            Feedback {
-                state: draft.call,
-                revision: receipt.revision,
-                current: self.alive(s) && receipt.current && receipt.ok,
-                same_question: draft
-                    .execution
-                    .as_ref()
-                    .is_some_and(|job| job.question == draft.question),
-            }
-        });
+        let claim = s.draft.borrow_mut().step(event::PREPARED, input);
+        match claim.directive {
+            Directive::Persist => (),
+            Directive::SettingsChanged => return self.fail(s, port, Op::Changed, ""),
+            _ => return self.fail(s, port, Op::Stopped, ""),
+        }
+        let Some(mut journal) = port.prepared(s) else {
+            return self.fail(s, port, Op::Failure, "");
+        };
+        let written = port.send(Op::Record, "", Some(&journal));
         if !self.alive(s) {
             return;
         }
-        match decision {
-            Directive::Transmit => {
-                port.emit(Op::Send);
-            }
-            Directive::Stop => self.stream(s, port, StreamEvent::Stop, "", e.now),
-            Directive::SettingsChanged => self.fail(s, port, Op::Changed, ""),
-            _ if failed => self.fail(s, port, Op::Failure, ""),
-            _ => self.fail(s, port, Op::Stopped, ""),
+        if !written.ok || !written.current {
+            return self.fail(s, port, Op::Failure, "");
+        }
+        let commit = {
+            let mut draft = s.draft.borrow_mut();
+            input.revision = written.revision;
+            input.same_question = self.question == draft.question;
+            draft.step(event::DURABLE, input)
+        };
+        if !matches!(commit.directive, Directive::Transmit | Directive::Stop) {
+            return self.fail(s, port, Op::Stopped, "");
+        }
+        journal.publish(s, self.input.id);
+        if let Some(turn) = journal.turns.last_mut() {
+            std::sync::Arc::make_mut(turn).inputs = None;
+        }
+        *s.journal.borrow_mut() = Some(journal);
+        // A retry uses only the frozen journal, never the original draft.
+        if commit.retire_input {
+            s.batch.take();
+        }
+        if commit.clear_question {
+            s.draft.borrow_mut().set_question("");
+        }
+        if commit.clear_fields
+            && let Some(editor) = s.editor.borrow_mut().as_mut()
+        {
+            editor.fields.clear();
+            editor.arguments.clear();
+        }
+        self.stream
+            .timeline
+            .borrow_mut()
+            .update(self.input.id, StreamEvent::Checkpoint, "", e.now);
+        self.phase.set(Work::Transmit);
+        let published = port.emit(Op::Publish);
+        if !self.alive(s) {
+            return;
+        }
+        if commit.directive == Directive::Transmit
+            && published.current
+            && published.ok
+            && published.revision == commit.state.revision
+        {
+            port.emit(Op::Send);
+        } else {
+            self.stream(s, port, StreamEvent::Stop, "", e.now);
         }
     }
 
@@ -282,14 +266,25 @@ impl Run {
 impl Session {
     pub(super) fn perform(&self, e: Event, text: &str, port: &mut dyn Port) {
         if e.kind == Kind::Begin {
-            let phase = self.draft.borrow_mut().begin(e.input, e.capture);
-            if phase == Work::Ignore {
+            if self
+                .draft
+                .borrow_mut()
+                .step(event::BEGIN, e.input)
+                .directive
+                != Directive::Accept
+            {
                 return;
             }
+            let phase = if e.capture {
+                Work::Capture
+            } else {
+                Work::Prepare
+            };
             let mut stream = Stream::new(e.input.id, e.now);
             stream.transcript = self.transcript.clone();
             let run = Rc::new(Run {
                 input: e.input,
+                question: self.draft.borrow().question.clone(),
                 phase: Cell::new(phase),
                 stream,
             });
@@ -326,7 +321,7 @@ impl Session {
                     job.stream(self, port, StreamEvent::Stop, "", e.now);
                 }
                 Directive::Wait => {
-                    if job.phase.get() != Work::Ignore {
+                    if job.phase.get() != Work::Register {
                         job.phase.set(Work::Stop);
                     }
                     port.emit(Op::Cancel);
@@ -334,19 +329,14 @@ impl Session {
                 _ => (),
             },
             Kind::Captured if matches!(job.phase.get(), Work::Capture | Work::Stop) => {
-                if !port.emit(Op::Captured).current || !job.alive(self) {
-                    return;
-                }
-                let next = self
-                    .draft
-                    .borrow_mut()
-                    .captured(e.input.id, e.input.revision);
-                job.phase.set(next);
-                match next {
-                    Work::Prepare => {
+                // Inspect the claim without taking it until media preparation ends.
+                let next = andthen_call_step(self.draft.borrow().call, event::PREPARED, e.input);
+                match next.directive {
+                    Directive::Persist => {
+                        job.phase.set(Work::Prepare);
                         port.emit(Op::Prepare);
                     }
-                    Work::Changed => job.fail(self, port, Op::Changed, ""),
+                    Directive::SettingsChanged => job.fail(self, port, Op::Changed, ""),
                     _ => job.fail(self, port, Op::Stopped, ""),
                 }
             }
@@ -359,7 +349,7 @@ impl Session {
                 job.fail(self, port, issue, text);
             }
             Kind::Ready if job.phase.get() == Work::Stop => job.fail(self, port, Op::Stopped, ""),
-            Kind::Ready if job.phase.get() == Work::Prepare => job.ready(self, port, &e, text),
+            Kind::Ready if job.phase.get() == Work::Prepare => job.ready(self, port, &e),
             Kind::Stream(signal) => job.stream(self, port, signal, text, e.now),
             Kind::Written(ok) if job.stream.written(e.input.id) => {
                 port.emit(if ok { Op::Saved } else { Op::Unsaved });
@@ -369,12 +359,10 @@ impl Session {
     }
 }
 
-// The host holds a lease on this session and all input spans until return.
-// Callback spans, including the journal, cannot escape the synchronous call.
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::TurnId;
     use Op::*;
     use serde_json::json;
 
@@ -394,7 +382,6 @@ mod tests {
             kind,
             now: 1.,
             capture: false,
-            english: false,
         }
     }
     fn prepared() -> String {
@@ -410,20 +397,21 @@ mod tests {
     struct Adapter {
         log: Vec<Op>,
         fail: Option<Op>,
+        stop_on_record: Option<Rc<Session>>,
     }
     impl Port for Adapter {
-        fn stage(
-            &mut self,
-            session: &Session,
-            turn: TurnId,
-            json: &str,
-            english: bool,
-        ) -> Option<Journal> {
-            Journal::stage(session, turn, json, english)
+        fn prepared(&self, session: &Session) -> Option<Journal> {
+            Journal::stage(session, TURN, &prepared(), false)
         }
         fn send(&mut self, op: Op, _: &str, record: Option<&Journal>) -> Receipt {
             assert_eq!(record.is_some(), matches!(op, Record | Write));
             self.log.push(op);
+            if op == Record
+                && let Some(s) = self.stop_on_record.take()
+            {
+                s.set_question("下一条问题");
+                s.perform(event(Kind::Cancel, TURN), "", self);
+            }
             Receipt {
                 revision: 4,
                 current: true,
@@ -431,6 +419,38 @@ mod tests {
                 tip: false,
             }
         }
+    }
+
+    #[test]
+    fn reentrant_stop_publishes_the_registered_turn_but_never_reaches_transport() {
+        let s = Rc::new(Session::new(CHAT));
+        s.batch.replace(Some(Default::default()));
+        s.set_question("你好");
+        let mut adapter = Adapter {
+            stop_on_record: Some(s.clone()),
+            ..Default::default()
+        };
+        s.perform(event(Kind::Begin, TURN), "", &mut adapter);
+        s.perform(event(Kind::Ready, TURN), "", &mut adapter);
+        assert_eq!(
+            adapter.log,
+            [
+                Start,
+                Prepare,
+                Record,
+                Cancel,
+                Publish,
+                Claim,
+                Finalize(Phase::Stopped),
+                Write,
+                Saved,
+                End
+            ]
+        );
+        assert!(s.batch.borrow().is_none());
+        assert_eq!(s.draft.borrow().question, "下一条问题");
+        assert!(s.running.borrow().is_none());
+        assert_eq!(s.checkpoint().unwrap().turns[0].status, Status::Stopped);
     }
 
     #[test]
@@ -442,7 +462,7 @@ mod tests {
         };
         s.draft.borrow_mut().set_question("尚未发送");
         s.perform(event(Kind::Begin, TURN), "", &mut adapter);
-        s.perform(event(Kind::Ready, TURN), &prepared(), &mut adapter);
+        s.perform(event(Kind::Ready, TURN), "", &mut adapter);
         assert_eq!(adapter.log, [Start, Prepare, Record, Failure, End]);
         assert_eq!(s.draft.borrow().question, "尚未发送");
         assert!(s.checkpoint().is_none());
@@ -457,7 +477,7 @@ mod tests {
                 },
                 ..event(Kind::Ready, TURN)
             },
-            &prepared(),
+            "",
             &mut adapter,
         );
         assert_eq!(adapter.log, [Start, Prepare, Changed, End]);
@@ -472,20 +492,8 @@ mod tests {
         };
         s.draft.borrow_mut().set_question("你好");
         s.perform(event(Kind::Begin, TURN), "", &mut adapter);
-        s.perform(event(Kind::Ready, TURN), &prepared(), &mut adapter);
-        assert_eq!(
-            adapter.log,
-            [
-                Start,
-                Prepare,
-                Record,
-                Publish,
-                ClearQuestion,
-                ClearFields,
-                RetireInput,
-                Send
-            ]
-        );
+        s.perform(event(Kind::Ready, TURN), "", &mut adapter);
+        assert_eq!(adapter.log, [Start, Prepare, Record, Publish, Send]);
         assert!(s.draft.borrow().question.is_empty());
         adapter.log.clear();
         s.perform(
@@ -546,8 +554,34 @@ mod tests {
         }
         assert_eq!(adapter.log, [Start, Prepare]);
         s.perform(event(Kind::Remove, NEXT), "", &mut adapter);
-        s.perform(event(Kind::Ready, NEXT), &prepared(), &mut adapter);
+        s.perform(event(Kind::Ready, NEXT), "", &mut adapter);
         assert_eq!(adapter.log, [Start, Prepare, Cancel]);
+    }
+
+    #[test]
+    fn capture_cannot_be_skipped_or_replayed_after_cancel() {
+        let s = Session::new(CHAT);
+        let mut adapter = Adapter::default();
+        let begin = || Event {
+            capture: true,
+            ..event(Kind::Begin, TURN)
+        };
+        s.perform(begin(), "", &mut adapter);
+        s.perform(event(Kind::Ready, TURN), "", &mut adapter);
+        s.perform(event(Kind::Captured, NEXT), "", &mut adapter);
+        assert_eq!(adapter.log, [Start, Capture]);
+        let mut changed = event(Kind::Captured, TURN);
+        changed.input.revision += 1;
+        s.perform(changed, "", &mut adapter);
+        assert_eq!(adapter.log, [Start, Capture, Changed, End]);
+        adapter.log.clear();
+        s.perform(begin(), "", &mut adapter);
+        s.perform(event(Kind::Captured, TURN), "", &mut adapter);
+        s.perform(event(Kind::Captured, TURN), "", &mut adapter);
+        assert_eq!(adapter.log, [Start, Capture, Prepare]);
+        s.perform(event(Kind::Cancel, TURN), "", &mut adapter);
+        s.perform(event(Kind::Ready, TURN), "", &mut adapter);
+        assert_eq!(adapter.log, [Start, Capture, Prepare, Cancel, Stopped, End]);
     }
 
     #[test]
@@ -565,10 +599,7 @@ mod tests {
         s.perform(event(Kind::Cancel, TURN), "", &mut adapter);
         s.perform(event(Kind::Begin, NEXT), "", &mut adapter);
         s.perform(event(Kind::Captured, TURN), "", &mut adapter);
-        assert_eq!(
-            adapter.log,
-            [Start, Capture, Cancel, Captured, Stopped, End]
-        );
+        assert_eq!(adapter.log, [Start, Capture, Cancel, Stopped, End]);
         assert!(s.running.borrow().is_none());
     }
 }

@@ -51,10 +51,24 @@ struct Input {
     source: Option<Selection>,
 }
 enum Composer {
-    Opening(Input),
+    Opening(Option<Input>),
     Live(AnyWindowHandle, WeakEntity<Generator>),
 }
 impl Global for Composer {}
+
+/// A draft and its paste target belong to the library that opened them.
+pub(crate) fn retire(cx: &mut App) {
+    match cx.try_global::<Composer>() {
+        Some(Composer::Opening(_)) => cx.set_global(Composer::Opening(None)),
+        Some(Composer::Live(handle, _)) => {
+            let handle = *handle;
+            cx.remove_global::<Composer>();
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        None => return,
+    }
+    platform::qr_state(None, 0);
+}
 
 fn with_composer<T>(
     cx: &mut App,
@@ -93,7 +107,7 @@ fn present(input: Selection, mount: Option<andthen_application::qr::Mount>, cx: 
     let Some(app) = DesktopWorkspace::application() else {
         return false;
     };
-    if !app.tasks.owns(&input) || !input.allows(andthen_application::content::Permission::Process) {
+    if !app.tasks.owns(&input) {
         return false;
     }
     let Some(text) = input.single().and_then(|item| item.text()) else {
@@ -117,7 +131,7 @@ fn open_input(text: Input, cx: &mut App) {
         app.qr_target.replace();
     }
     if let Some(Composer::Opening(_)) = cx.try_global::<Composer>() {
-        cx.set_global(Composer::Opening(text));
+        cx.set_global(Composer::Opening(Some(text)));
         return;
     }
     let mut request = Some(text);
@@ -129,7 +143,7 @@ fn open_input(text: Input, cx: &mut App) {
     {
         return;
     }
-    cx.set_global(Composer::Opening(request.unwrap()));
+    cx.set_global(Composer::Opening(request));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -141,8 +155,10 @@ fn open_input(text: Input, cx: &mut App) {
     };
     let opening = cx.open_window(options, |w, cx| {
         crate::chrome::install(w, cx);
-        let Composer::Opening(text) = cx.remove_global::<Composer>() else {
-            unreachable!()
+        let Composer::Opening(Some(text)) = cx.remove_global::<Composer>() else {
+            w.remove_window();
+            let empty = cx.new(|_| Empty);
+            return cx.new(|cx| Root::new(empty, w, cx));
         };
         platform::qr_window(w);
         let state = cx.new(|cx| Generator::new(text, w, cx));
@@ -207,29 +223,21 @@ pub fn paste_selection(expected: u64, input: &Selection, cx: &mut App) -> bool {
         let Some(app) = DesktopWorkspace::application() else {
             return false;
         };
-        if view.paste_id != Some(expected) {
+        if view.paste_id != Some(expected) || !app.tasks.owns(input) {
             return false;
         }
-        let Some(text) = input.single().and_then(|s| s.text()) else {
+        let Some(text) = input
+            .single()
+            .and_then(|s| s.text())
+            .filter(|text| !text.is_empty())
+        else {
             return false;
         };
-        let draft = app.tasks.qr_insert(
-            original(&view.sources, &view.input.text),
-            &view.input.text,
-            view.input.selections[0].0.clone(),
-            input,
-        );
-        let source = match draft {
-            Ok(source) => source,
-            Err(error) => {
-                w.push_notification(Notification::warning(error.message(crate::english())), cx);
-                return false;
-            }
-        };
+        // A paste edits the draft, including a full replacement by identical text.
+        view.source = None;
         view.editor
             .update(cx, |edit, cx| edit.replace(text.to_owned(), w, cx));
         view.input = InputSnapshot::read(&view.editor, w, cx);
-        view.sources.push(source);
         view.refresh(w, cx);
         true
     })
@@ -245,6 +253,12 @@ struct InputSnapshot {
 }
 
 impl InputSnapshot {
+    fn can_paste(&self) -> bool {
+        self.focused
+            && !self.composing
+            && matches!(self.selections.as_slice(), [(range, _)] if self.text.get(range.clone()).is_some())
+    }
+
     fn read(editor: &Entity<TextareaState>, w: &Window, cx: &App) -> Self {
         let state = editor.read(cx);
         Self {
@@ -256,20 +270,11 @@ impl InputSnapshot {
     }
 }
 
-// GPUI owns undo/redo and IME cancellation. Keep the provenance of each
-// supplied draft until set_value clears that editor’s undo history.
-fn original<'a>(sources: &'a [Selection], draft: &str) -> Option<&'a Selection> {
-    sources
-        .iter()
-        .rev()
-        .find(|input| input.single().and_then(|item| item.text()) == Some(draft))
-}
-
 struct Generator {
     mount: Option<andthen_application::qr::Mount>,
     editor: Entity<TextareaState>,
     input: InputSnapshot,
-    sources: Vec<Selection>,
+    source: Option<Selection>,
     edit: std::rc::Rc<()>,
     paste_id: Option<u64>,
     revision: u64,
@@ -291,6 +296,15 @@ impl Generator {
                 .placeholder(label("输入文字或网址", "Enter text or a URL"))
                 .default_value(text.text)
         });
+        // Even an edit that restores the same bytes ends the direct selection.
+        // Resetting the editor for a new opening does not emit Change.
+        cx.subscribe_in(&editor, w, |view, _, event: &input::InputEvent, w, cx| {
+            if matches!(event, input::InputEvent::Change) && view.source.take().is_some() {
+                view.input = InputSnapshot::read(&view.editor, w, cx);
+                view.refresh(w, cx);
+            }
+        })
+        .detach();
         // Marked text changes during Chinese input don't emit an edit event.
         cx.observe_in(&editor, w, |view, _, w, cx| view.sync_input(w, cx))
             .detach();
@@ -312,7 +326,7 @@ impl Generator {
         let input = InputSnapshot::read(&editor, w, cx);
         let mut view = Self {
             editor,
-            sources: text.source.into_iter().collect(),
+            source: text.source,
             mount: text.mount,
             input,
             edit: std::rc::Rc::default(),
@@ -336,7 +350,7 @@ impl Generator {
             edit.focus(w, cx);
         });
         self.input = InputSnapshot::read(&self.editor, w, cx);
-        self.sources = text.source.into_iter().collect();
+        self.source = text.source;
         self.mount = text.mount;
         self.side = 512;
         self.refresh(w, cx);
@@ -347,7 +361,13 @@ impl Generator {
         if next == self.input {
             return;
         }
-        let redraw = next.text != self.input.text || next.composing != self.input.composing;
+        let changed = next.text != self.input.text;
+        let redraw = changed || next.composing != self.input.composing;
+        // A cancelled IME preedit is not a committed edit. Silent replacements
+        // outside composition (for example a cut) still detach the source.
+        if changed && !next.composing && !self.input.composing {
+            self.source = None;
+        }
         self.input = next;
         if redraw {
             self.refresh(w, cx);
@@ -358,14 +378,12 @@ impl Generator {
     }
 
     fn material(&self, tasks: &andthen_application::workspace::tasks::Tasks) -> Selection {
-        original(&self.sources, &self.input.text)
-            .cloned()
-            .unwrap_or_else(|| {
-                tasks.temporary(
-                    self.input.text.as_ref(),
-                    andthen_application::content::Origin::Authored,
-                )
-            })
+        self.source.clone().unwrap_or_else(|| {
+            tasks.temporary(
+                self.input.text.as_ref(),
+                andthen_application::content::Origin::Authored,
+            )
+        })
     }
 
     fn copy_input(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -392,9 +410,7 @@ impl Generator {
     fn publish_paste(&mut self) {
         // Textarea.replace duplicates a string at every active caret. History
         // is a single-target operation, even in a multi-line editor.
-        self.paste_id =
-            (self.input.focused && !self.input.composing && self.input.selections.len() == 1)
-                .then(token);
+        self.paste_id = self.input.can_paste().then(token);
         // Cursor changes invalidate a paste but not an open PNG save dialog.
         platform::qr_state(self.paste_id, self.revision);
     }
@@ -733,11 +749,11 @@ impl Generator {
         if self.revision != revision || self.input.composing {
             return;
         }
-        let Some(image) = self
-            .artwork
-            .as_ref()
-            .map(|generated| generated.image.clone())
-        else {
+        let Some(image) = self.artwork.as_ref().and_then(|generated| {
+            generated
+                .selection(&DesktopWorkspace::application()?.tasks)
+                .ok()
+        }) else {
             return;
         };
         let Some(frame) = image
@@ -970,31 +986,104 @@ impl Render for Generator {
     }
 }
 
+#[cfg(feature = "operation-probe")]
+pub(crate) async fn probe(cx: &AsyncApp) {
+    use crate::operations::probe::wait;
+    use andthen_application::content::{Origin, Retention};
+
+    let app = DesktopWorkspace::application().unwrap();
+    let original = app.tasks.temporary("测试", Origin::Clipboard);
+    let pasted = app.tasks.temporary("second", Origin::Clipboard);
+    let opening = cx.update(|cx| receive(original.clone(), cx).unwrap());
+    let rendered = |expected: &str| {
+        cx.update(|cx| {
+            with_composer(cx, |view, w, cx| {
+                view.sync_input(w, cx);
+                view.artwork.as_ref()?;
+                (view.input.text.as_ref() == expected && view.paste_id.is_some())
+                    .then(|| view.material(&app.tasks))
+            })
+            .flatten()
+        })
+    };
+    let direct = wait(cx, "QR first render", || rendered("测试")).await;
+    assert!(opening.accepted().await);
+    assert!(direct.same_instance(&original));
+    let select_all = |cx: &mut App| {
+        with_composer(cx, |view, w, cx| {
+            view.editor
+                .update(cx, |editor, cx| editor.select_all(w, cx));
+        })
+        .unwrap();
+        paste_token(cx).unwrap()
+    };
+    cx.update(|cx| {
+        let stale = paste_token(cx).unwrap();
+        let current = select_all(cx);
+        assert_ne!(stale, current);
+        assert!(!paste_selection(stale, &pasted, cx));
+        assert!(paste_selection(current, &pasted, cx));
+        assert!(!paste_selection(current, &pasted, cx));
+    });
+    let edited = wait(cx, "QR pasted draft", || rendered("second")).await;
+    assert!(!edited.same_instance(&pasted));
+    assert_eq!(edited.retention(), Retention::Session);
+    assert_eq!(edited.single().unwrap().origin(), Origin::Authored);
+    cx.update(|cx| {
+        with_composer(cx, |_, w, cx| w.dispatch_action(Box::new(input::Undo), cx)).unwrap()
+    });
+    let undone = wait(cx, "QR undo", || rendered("测试")).await;
+    assert!(!undone.same_instance(&original));
+    assert_eq!(undone.single().unwrap().origin(), Origin::Authored);
+    cx.update(|cx| {
+        with_composer(cx, |_, w, cx| w.dispatch_action(Box::new(input::Redo), cx)).unwrap()
+    });
+    let redone = wait(cx, "QR redo", || rendered("second")).await;
+    assert!(!redone.same_instance(&pasted));
+    assert_eq!(redone.single().unwrap().origin(), Origin::Authored);
+    let reopened = cx.update(|cx| receive(original.clone(), cx).unwrap());
+    let direct = wait(cx, "QR restored selection", || rendered("测试")).await;
+    assert!(reopened.accepted().await);
+    assert!(direct.same_instance(&original));
+    cx.update(|cx| {
+        let current = select_all(cx);
+        assert!(paste_selection(current, &original, cx));
+        assert!(!paste_selection(current, &original, cx));
+    });
+    let same = wait(cx, "QR same-text paste", || rendered("测试")).await;
+    assert!(!same.same_instance(&original));
+    assert_eq!(same.single().unwrap().origin(), Origin::Authored);
+    cx.update(|cx| {
+        with_composer(cx, |_, w, _| w.remove_window()).unwrap();
+    });
+    wait(cx, "QR closed", || {
+        cx.update(|cx| cx.try_global::<Composer>().is_none().then_some(()))
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::original;
-    use andthen_application::{content::Origin, workspace::tasks::Tasks};
+    use super::InputSnapshot;
 
     #[test]
-    fn restoring_unchanged_text_restores_its_original_selection() {
-        let tasks = Tasks::default();
-        let input = tasks.temporary("测试", Origin::Clipboard);
-        let second = tasks.temporary("second", Origin::Clipboard);
-        let appended = tasks
-            .qr_insert(Some(&input), "测试", 6..6, &second)
-            .unwrap();
-        let replaced = tasks
-            .qr_insert(Some(&appended), "测试second", 0..12, &second)
-            .unwrap();
-        let sources = [input.clone(), appended.clone(), replaced];
-        assert!(original(&sources, "测试a").is_none());
-        assert!(
-            original(&sources, "测试second")
-                .unwrap()
-                .same_instance(&appended)
-        );
-        assert!(original(&sources, "测试").unwrap().same_instance(&input));
-        assert!(original(&sources, "second").unwrap().same_instance(&second));
-        assert!(original(&[], "测试").is_none());
+    fn only_one_focused_utf8_range_accepts_a_paste_outside_composition() {
+        let mut input = InputSnapshot {
+            text: "甲乙".into(),
+            selections: vec![(3..6, true)],
+            composing: false,
+            focused: true,
+        };
+        assert!(input.can_paste());
+        input.focused = false;
+        assert!(!input.can_paste());
+        input.focused = true;
+        input.composing = true;
+        assert!(!input.can_paste());
+        input.composing = false;
+        input.selections.push((0..0, false));
+        assert!(!input.can_paste());
+        input.selections = vec![(1..3, false)];
+        assert!(!input.can_paste());
     }
 }

@@ -106,9 +106,9 @@ pub fn andthen_revalidate(
 ) -> Destination {
     match mode {
         SELECTION if !selection_matches => Destination::Close,
-        QUICK | SELECTION | SPECIAL | CYCLE if !current => Destination::Close,
+        QUICK | SELECTION | CYCLE if !current => Destination::Close,
         HISTORY if !current && denied => Destination::Permission,
-        HISTORY if !current => Destination::Detach,
+        HISTORY | SPECIAL if !current => Destination::Detach,
         _ => Destination::Keep,
     }
 }

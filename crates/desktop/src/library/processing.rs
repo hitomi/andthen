@@ -242,7 +242,7 @@ impl Library {
         let panel = cx.new(|cx| {
             let mut panel = Panel::new(app.tasks.clone(), window, cx, Host::Dialog);
             if let Some((source, read)) = input {
-                panel.open(read, move || source.is_current(), shortcut, window, cx);
+                panel.open(read, move || source.is_selected(), shortcut, window, cx);
             }
             panel
         });

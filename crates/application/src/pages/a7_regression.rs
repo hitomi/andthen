@@ -2,7 +2,7 @@
 use crate::{input::history::browser::Browser, workspace::CatalogSession};
 use andthen_core::content::{
     Origin,
-    access::{Access, History, Intent, Policy, ReadGrant},
+    access::{Access, Intent, ReadGrant},
 };
 use andthen_storage::{
     content::{Chapter, HistoryInfo, HistoryMember, Material, Query},
@@ -11,9 +11,9 @@ use andthen_storage::{
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
-struct Library(PathBuf);
+pub(super) struct Library(PathBuf);
 impl Library {
-    fn fresh() -> (Self, Arc<Live>) {
+    pub(super) fn fresh() -> (Self, Arc<Live>) {
         let root = std::env::temp_dir().join(format!("AndThen-a7-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let live = Live::open(&root, false, 1 << 20).unwrap();
@@ -28,18 +28,7 @@ impl Drop for Library {
 }
 
 fn grant() -> ReadGrant {
-    let policy = Policy {
-        authorized: true,
-        same_library: true,
-        focused: true,
-        current: true,
-        history: History::Enabled,
-        ..Policy::default()
-    };
-    Access::begin(Origin::Clipboard, Intent::Observe, policy)
-        .unwrap()
-        .grant(policy)
-        .unwrap()
+    Access::acquire(Origin::Clipboard, Intent::Observe).unwrap()
 }
 
 fn copy(live: &Live, event: u128, values: &[String]) -> Uuid {

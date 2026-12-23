@@ -17,12 +17,11 @@ use andthen_application::{
         movie::{Issue, Loan},
     },
     recording::{
-        Action, Event,
         control::Display,
-        driver::{Deadline, Exit, Foreground, Next},
+        driver::{Deadline, Exit, Foreground},
         panel::{Effect, Intent, Mode, Snapshot},
         register::take::{Audio, Registration, Verified},
-        run::Signal,
+        run::{Job, Signal},
     },
     workspace::{DesktopWorkspace, events::Event as WorkspaceEvent},
 };
@@ -191,7 +190,7 @@ pub(crate) fn inherit(expected: Option<&Capture>) {
     };
 
     if busy() {
-        if loan.settle(true).is_some() {
+        if loan.settle().is_some() {
             reject(&scene, Issue::Busy)
         }
         return;
@@ -199,7 +198,7 @@ pub(crate) fn inherit(expected: Option<&Capture>) {
     let driver = match recording::from_scene(&scene, loan.target) {
         Ok(d) => d,
         Err(issue) => {
-            if loan.settle(true).is_some() {
+            if loan.settle().is_some() {
                 reject(&scene, issue);
             }
             return;
@@ -224,7 +223,7 @@ impl Driver {
         });
         DRIVER.with_borrow_mut(|slot| *slot = Some(d.clone()));
         d.later(30_000, |d| {
-            if d.take.event(Event::PreviewTimeout) == Action::PreviewExpired {
+            if d.take.preview_pending() {
                 d.retire(Exit::Return);
                 toast(
                     label(
@@ -238,14 +237,14 @@ impl Driver {
         d
     }
     pub(crate) fn preview_ready(self: &Rc<Self>) {
-        if self.bound() && self.take.event(Event::PreviewReady) == Action::Present {
+        if self.bound() && self.take.preview_ready() {
             self.ready.set(true);
             self.bitmap();
             self.refresh();
         }
     }
     fn settle_capture(&self, back: bool) {
-        if let Some(scene) = self.session.settle(back)
+        if let Some(scene) = self.session.settle()
             && !(back && crate::platform::recover_desktop(&scene))
         {
             if back {
@@ -460,23 +459,24 @@ impl Driver {
         {
             update(self)
         }
-        if effects.refresh {
+        if effects.refresh() {
             self.refresh()
         }
-        match effects.next {
-            Next::None => (),
-            Next::Controls => self.await_controls(),
-            Next::Construct => self.construct(),
-            Next::Start => self.start_stream(),
-            Next::Monitor => {
+        match effects.job {
+            // Launch is synchronous. Registration requires an owned Verified file.
+            Job::Idle | Job::BindDirectory | Job::Register => (),
+            Job::AwaitControls => self.await_controls(),
+            Job::Construct => self.construct(),
+            Job::Start => self.start_stream(),
+            Job::Monitor => {
                 self.settle_capture(false);
                 self.poll(0)
             }
-            Next::Poll => self.poll(400),
-            Next::Save if self.take.display() == Display::Saving => self.finish_stream(),
-            Next::Save => (),
-            Next::Review => self.review(),
-            Next::Exit(exit) => self.retire(exit),
+            Job::Clock | Job::Poll => self.poll(400),
+            Job::Saving if self.take.display() == Display::Saving => self.finish_stream(),
+            Job::Saving => (),
+            Job::Review => self.review(),
+            Job::Deliver(outcome) => self.retire(outcome.exit()),
         }
     }
     fn poll(self: &Rc<Self>, ms: u64) {

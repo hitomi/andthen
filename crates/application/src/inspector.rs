@@ -39,7 +39,6 @@ struct Metadata {
 
 pub struct Controls {
     pub events: Arc<Vec<Arc<Event>>>,
-    pub revision: String,
     pub requested: bool,
     pub loading: bool,
     pub failed: bool,

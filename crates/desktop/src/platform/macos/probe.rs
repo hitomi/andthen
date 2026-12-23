@@ -22,10 +22,10 @@ pub(crate) fn install(session: Session, cx: &gpui::AsyncApp) -> Rc<Connection> {
         cx.spawn(async move |cx| {
             let mut windows = Windows::default();
             while let Ok(request) = rx.recv().await {
-                if let Request::Library(id, window, work) = request
+                if let Request::Library(binding, work) = request
                     && let Some(session) = ACTIVE.with_borrow(Weak::upgrade)
                 {
-                    deliver_library(Some(&session), &mut windows, id, window, *work, cx);
+                    deliver_library(Some(&session), &mut windows, binding, *work, cx).await;
                 }
             }
         })

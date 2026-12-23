@@ -1,25 +1,28 @@
 use super::*;
 use crate::{
-    capture::edit::{ALTERNATE, CONFIRM},
+    content::ContentRef,
+    input::output::{ClipboardWrite, Write},
     library::new_record_id,
+    markup::portable::{Picture, Restored},
     workspace::jobs,
 };
 use andthen_core::Point;
+use andthen_storage::content::OutputState;
 
-thread_local! { static EVENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; }
+thread_local! { static EVENTS: RefCell<Vec<Operation>> = const { RefCell::new(Vec::new()) }; }
 struct Viewer;
 impl crate::capture::edit::ReceiptView for Viewer {
     fn update(&self, edit: &Edit, revision: Option<i64>) {
         if revision.is_some() {
             assert!(edit.delivery_message(false).is_some());
-            record(Operation::Report as i32);
+            record(Operation::Report);
         }
     }
 }
-fn events() -> Vec<i32> {
+fn events() -> Vec<Operation> {
     EVENTS.take()
 }
-fn record(op: i32) {
+fn record(op: Operation) {
     EVENTS.with_borrow_mut(|v| v.push(op));
 }
 
@@ -50,7 +53,7 @@ impl Probe {
                 Operation::Report,
                 "native host must not present editor errors"
             );
-            record(op as i32);
+            record(op);
         })
     }
 }
@@ -61,58 +64,112 @@ fn pixels(shade: u8) -> Vec<u8> {
         .unwrap();
     png.into_inner()
 }
+fn annotated(tool: &str) -> crate::markup::Artwork {
+    use crate::markup::{Action, PointerLayout, gestures::Input};
+    let art = Restored::decode(22, 27, None)
+        .unwrap()
+        .artwork(|_, _, _, _| panic!("no text"));
+    let tools = PointerLayout::new(art.clone(), Default::default());
+    tools.command("tool", tool, "", 0.);
+    tools.command("style", "color", "000000", 0.);
+    for (action, point) in [
+        (Action::Press, Point::new(0., 0.)),
+        (Action::End, Point::new(22., 27.)),
+    ] {
+        art.change().pointer_event(
+            action,
+            Input {
+                point,
+                clicks: 1,
+                scale: 1.,
+                ..Default::default()
+            },
+            &[],
+        );
+    }
+    art
+}
+static SAMPLE: std::sync::LazyLock<Picture> = std::sync::LazyLock::new(|| {
+    let art = annotated("实色遮挡");
+    let raw = image::RgbaImage::from_pixel(22, 27, image::Rgba([180, 180, 180, 255]));
+    let picture = art
+        .snapshot(false, false)
+        .unwrap()
+        .export(raw, |_, _| false)
+        .unwrap();
+    assert_eq!(picture.original.as_deref().unwrap(), pixels(180));
+    assert_eq!(picture.png.as_ref(), pixels(0));
+    assert_eq!(
+        crate::markup::recognition_masks(picture.markup.as_deref(), 22, 27).unwrap(),
+        [andthen_core::Rect::new(0., 0., 22., 27.)]
+    );
+    picture
+});
 fn original() -> &'static [u8] {
-    static DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| pixels(180));
-    &DATA
+    SAMPLE.original.as_deref().unwrap()
 }
 fn masked() -> &'static [u8] {
-    static DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| pixels(0));
-    &DATA
+    &SAMPLE.png
 }
 fn mask_bytes() -> &'static [u8] {
-    static DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-        crate::input::archive::encode_seal(&[andthen_core::Rect::new(0.0, 0.0, 1., 1.)]).unwrap()
-    });
-    &DATA
+    SAMPLE.markup.as_deref().unwrap()
 }
-fn sample() -> Rendered<'static> {
-    Rendered {
-        base: original(),
-        composite: masked(),
-        markup: Some(mask_bytes()),
+fn sample() -> Picture {
+    SAMPLE.clone()
+}
+fn record_copy(items: ClipboardWrite<'_>) {
+    let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = items.items else {
+        panic!("expected one image")
+    };
+    assert_eq!(data.as_slice(), masked());
+    assert_ne!(data.as_slice(), original());
+    record(Operation::Copy);
+}
+
+fn assert_redacted(first: ContentRef) {
+    let app = DesktopWorkspace::application().unwrap();
+    let reader = app.tasks.reader().unwrap();
+    let image = reader
+        .rendered(&reader.select(first, None, None).unwrap())
+        .unwrap();
+    assert_eq!(image.pixels.as_ref(), masked());
+    assert_eq!(image.markup.as_deref(), Some(mask_bytes()));
+}
+
+fn published() -> Write {
+    Write::Published {
+        generation: 1,
+        application: None,
     }
 }
+
 fn services() -> Services {
     Services {
+        intent: CopyIntent::fixture,
+        stamp: |_, _| panic!("no text"),
         choose: || panic!("no export requested"),
-        saved: || record(Operation::Notice as i32),
-        measure: |pixels, base, marks| {
-            assert_eq!(pixels, masked());
-            assert_eq!(base, original());
-            assert_eq!(marks, Some(mask_bytes()));
-            Some(RasterInfo {
-                size: Point::new(22., 27.),
-                labels: vec!["ok".into()],
-                thumbnail: vec![],
-            })
-        },
+        saved: || record(Operation::Notice),
         recognize: |_, _, _, masks| {
             assert_eq!(masks, Some(mask_bytes()));
-            record(Operation::Save as i32);
+            record(Operation::Save);
         },
         copy: |_, intent, items| {
             assert!(intent.accepts(Some(crate::platform::Sequence(14))));
-            let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] = items.items
-            else {
-                panic!()
-            };
-            assert_eq!(data.as_slice(), masked());
-            assert_eq!(masks.as_deref(), Some(mask_bytes()));
-            record(Operation::Copy as i32);
-            crate::input::output::Write::Failed
+            record_copy(items);
+            Write::Failed
         },
         read: |_, _, _| panic!("copy should not send an image to AI"),
     }
+}
+
+fn rendered(
+    commit: Commit,
+    english: bool,
+    title: String,
+    picture: Option<Picture>,
+    ports: Services,
+) {
+    commit.submit(english, title, ports, std::future::ready(picture));
 }
 
 #[test]
@@ -155,21 +212,21 @@ fn template_choice_belongs_to_one_render_and_cancel_releases_the_editor() {
             },
         }));
         let submit = |destination: Destination, revision| {
-            let commit = Commit::begin(&scene, destination, 5, probe.mount(), || panic!()).unwrap();
+            scene.sync_editor(5, false, false, false, false);
+            let commit = Commit::begin(&scene, destination, probe.mount(), || panic!()).unwrap();
             let (id, key) = commit.capture_identity();
-            rendered(
-                commit,
-                revision,
+            scene.sync_editor(revision, false, false, false, false);
+            jobs::runtime().unwrap().block_on(commit.rendered(
                 false,
                 "capture".into(),
-                Some(&sample()),
+                Some(sample()),
                 services(),
-            );
+            ));
             if revision == 5 {
-                assert_eq!(events(), [Suspend as i32, Release as i32, Recover as i32]);
+                assert_eq!(events(), [Suspend, Release, Recover]);
             } else {
                 // A superseded render is discarded before the editor is suspended.
-                assert_eq!(events(), [Release as i32, Recover as i32]);
+                assert_eq!(events(), [Release, Recover]);
             }
             assert_eq!(
                 live.commit_fact(key),
@@ -186,7 +243,7 @@ fn template_choice_belongs_to_one_render_and_cancel_releases_the_editor() {
         assert_eq!(selected.template, Some(selection.id));
         assert_eq!(selected.arguments, selection.overrides);
         assert!(app.conversations.take_images(selected.ticket).is_none());
-        let free = submit((Action::Ai as u8).into(), 5).unwrap();
+        let free = submit(Action::Ai.into(), 5).unwrap();
         assert!(free.template.is_none() && free.arguments.is_none());
         assert_eq!(probe.releases.get(), 4);
         presenter::install(None);
@@ -244,18 +301,16 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
             .select_region(selection, selection.origin(), false);
         scene.change().edit = Some(edit.clone());
         let probe = Rc::new(Probe::default());
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(150, 180)
-            .write_to(&mut bytes, image::ImageFormat::Png)
+        let payload = Restored::decode(150, 180, None)
+            .unwrap()
+            .artwork(|_, _, _, _| panic!("no text"))
+            .snapshot(false, false)
+            .unwrap()
+            .export(image::RgbaImage::new(150, 180), |_, _| false)
             .unwrap();
-        let payload = Rendered {
-            base: bytes.get_ref(),
-            composite: bytes.get_ref(),
-            markup: None,
-        };
+        scene.sync_editor(5, false, false, false, false);
         let submit = |action: Action, retry: bool| {
-            let next =
-                Commit::begin(&scene, action as u8, 5, probe.mount(), CopyIntent::fixture).unwrap();
+            let next = Commit::begin(&scene, action, probe.mount(), CopyIntent::fixture).unwrap();
             assert_eq!(next.reuses_frame(), retry);
             // A later change to scene geometry cannot move this submission.
             scene.change().select_region(
@@ -264,24 +319,12 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
                 false,
             );
             let mut ports = services();
-            ports.recognize = |_, _, _, _| record(Save as i32);
-            ports.measure = if retry {
-                |_, _, _| panic!("pin retry attempted another publication")
-            } else {
-                |_, _, _| {
-                    Some(RasterInfo {
-                        size: Point::new(150., 180.),
-                        labels: vec![],
-                        thumbnail: vec![],
-                    })
-                }
-            };
+            ports.recognize = |_, _, _, _| record(Save);
             rendered(
                 next,
-                5,
                 false,
                 "capture".into(),
-                (!retry).then_some(&payload),
+                (!retry).then(|| payload.clone()),
                 ports,
             );
             jobs::runtime()
@@ -294,7 +337,7 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
         let first = submit(Action::Pin, false);
         assert!(pins::awaiting_frame(&first));
         assert_eq!(pins::view(&first).unwrap().frame, selection);
-        assert_eq!(events(), [Save as i32]);
+        assert_eq!(events(), [Save]);
         assert_eq!(probe.releases.get(), 0);
         let saved = edit.publication.revision.borrow().clone().unwrap();
         saved
@@ -302,7 +345,7 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
             .verify(&live, &edit.publication.id.to_string().to_uppercase(), None)
             .unwrap();
         pins::failed(&first);
-        assert_eq!(events(), [Release as i32, Recover as i32, Report as i32]);
+        assert_eq!(events(), [Release, Recover, Report]);
         assert_eq!(edit.recovery(5), Some(Recovery::RetryPin));
         assert_eq!(edit.recovery(6), None);
         assert_eq!(
@@ -313,7 +356,7 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
 
         ACCEPT.set(false);
         let rejected = submit(Action::RetryPin, true);
-        assert_eq!(events(), [Release as i32, Recover as i32, Report as i32]);
+        assert_eq!(events(), [Release, Recover, Report]);
         assert!(pins::view(&rejected).is_none());
         ACCEPT.set(true);
         let retry = submit(Action::Pin, true);
@@ -323,10 +366,7 @@ fn a_rejected_pin_keeps_the_saved_frame_until_the_retry_is_mounted() {
         pins::failed(&rejected);
         assert!(events().is_empty());
         pins::mounted(&retry);
-        assert_eq!(
-            events(),
-            [Release as i32, RetainFocus as i32, PinClose as i32]
-        );
+        assert_eq!(events(), [Release, RetainFocus, PinClose]);
         assert!(!pins::awaiting_frame(&retry));
         pins::mounted(&retry);
         assert!(events().is_empty());
@@ -357,19 +397,14 @@ fn transfer_uses_the_saved_receipt_but_follows_new_readout_intent() {
 
         let probe = Rc::new(Probe::default());
         let render = |command| {
-            Commit::begin(&scene, command, 5, probe.mount(), CopyIntent::fixture).unwrap()
+            scene.sync_editor(5, false, false, false, false);
+            Commit::begin(&scene, command, probe.mount(), CopyIntent::fixture).unwrap()
         };
         let submit = |next: Commit, revision| {
+            scene.sync_editor(revision, false, false, false, false);
             // A retry must use Rust's saved frame even with no supplied image.
             let payload = (!next.reuses_frame()).then(sample);
-            rendered(
-                next,
-                revision,
-                false,
-                "capture".into(),
-                payload.as_ref(),
-                services(),
-            );
+            rendered(next, false, "capture".into(), payload, services());
         };
         let finish = || {
             jobs::runtime()
@@ -378,24 +413,17 @@ fn transfer_uses_the_saved_receipt_but_follows_new_readout_intent() {
                 .unwrap()
         };
         use Operation::*;
-        let first = render(CONFIRM);
-        let next = render(CONFIRM);
+        let first = render(Destination::Confirm);
+        let next = render(Destination::Confirm);
         submit(first, 5);
+        finish();
         assert!(events().is_empty());
         submit(next, 6);
-        assert_eq!(events(), [Release as i32, Recover as i32]);
-        submit(render(CONFIRM), 5);
         finish();
-        assert_eq!(
-            events(),
-            [
-                Save as i32,
-                Copy as i32,
-                Release as i32,
-                Recover as i32,
-                Report as i32
-            ]
-        );
+        assert_eq!(events(), [Release, Recover]);
+        submit(render(Destination::Confirm), 5);
+        finish();
+        assert_eq!(events(), [Copy, Save, Release, Recover, Report]);
         assert!(
             edit.publication
                 .revision
@@ -407,16 +435,13 @@ fn transfer_uses_the_saved_receipt_but_follows_new_readout_intent() {
                 .is_none()
         );
         edit.read_intent().copied();
-        let alternate = render(ALTERNATE);
+        let alternate = render(Destination::Alternate);
         assert!(alternate.reuses_frame());
         submit(alternate, 5);
         finish();
-        assert_eq!(
-            events(),
-            [Copy as i32, Release as i32, Recover as i32, Report as i32]
-        );
+        assert_eq!(events(), [Copy, Release, Recover, Report]);
         let saved = edit.publication.revision.borrow().clone().unwrap();
-        let normal = render(CONFIRM);
+        let normal = render(Destination::Confirm);
         assert!(!normal.reuses_frame());
         submit(normal, 5);
         finish();
@@ -436,8 +461,311 @@ fn transfer_uses_the_saved_receipt_but_follows_new_readout_intent() {
                 confirmed.markup.as_deref(),
             )
             .unwrap();
-        assert_eq!(events(), [Notice as i32, Release as i32, Close as i32]);
+        assert_eq!(events(), [Notice, Release, Close]);
         assert_eq!(probe.releases.get(), 5);
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn processing_a_capture_hands_off_only_the_composite_without_saving_or_copying() {
+    use Operation::*;
+    let root = std::env::temp_dir().join(new_record_id());
+    {
+        let live = Live::open(&root, false, 1 << 28).unwrap();
+        let _owner = DesktopWorkspace::isolated(live.clone());
+        let queue = jobs::bind();
+        let scene = Lease::default();
+        let edit = Edit::default();
+        scene.change().edit = Some(edit.clone());
+        let probe = Rc::new(Probe::default());
+        let process = Destination::Process(|selection, ticket| {
+            let item = selection.single().unwrap();
+            assert!(item.reference().version().is_none());
+            let frame = item.session_image().unwrap();
+            assert!(Arc::ptr_eq(&frame.pixels, &SAMPLE.png));
+            assert_eq!(
+                frame.markup.as_deref(),
+                crate::markup::flattened(mask_bytes(), 22, 27).as_deref()
+            );
+            assert_ne!(frame.markup.as_deref(), Some(mask_bytes()));
+            ticket.accept();
+        });
+        let commit =
+            Commit::begin(&scene, process, probe.mount(), || panic!("unexpected copy")).unwrap();
+        rendered(commit, false, "process".into(), Some(sample()), services());
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        assert_eq!(events(), [Release, RetainFocus, Close]);
+        assert!(
+            live.read(|db, _| db.current(edit.publication.id))
+                .unwrap()
+                .is_none()
+        );
+        assert!(edit.publication.initial.borrow().is_none());
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn confirm_an_arrow_copies_and_saves_the_same_composite_once() {
+    use crate::capture::scene::{EditorPort, EditorSession};
+    use Operation::*;
+    thread_local! { static BOARD: Cell<Option<Arc<Vec<u8>>>> = const { Cell::new(None) }; }
+    struct Canvas(Rc<EditorSession>);
+    impl EditorPort for Canvas {
+        fn visible(&self) -> bool {
+            false
+        }
+        fn dismiss(&self) {}
+        fn open(
+            self: Rc<Self>,
+            _: andthen_core::Rect,
+            _: bool,
+            _: crate::capture::edit::ReadIntent,
+        ) -> bool {
+            panic!("unexpected recognition panel")
+        }
+        fn deliver(self: Rc<Self>, command: Destination) -> bool {
+            let mut ports = services();
+            ports.copy = |_, _, items| {
+                let [crate::input::monitor::NativeSnapshot::Image { data, preview }] = items.items
+                else {
+                    panic!()
+                };
+                // Small pictures reuse their encoded PNG even for history.
+                assert_eq!(preview(&[]).unwrap().1, data.as_slice());
+                assert!(BOARD.replace(Some(data.clone())).is_none());
+                record(Copy);
+                published()
+            };
+            ports.recognize = |_, _, _, marks| {
+                assert!(marks.is_some());
+                record(Save);
+            };
+            self.0
+                .deliver(command, |_, op| record(op), "Arrow".into(), true, ports)
+        }
+    }
+
+    let root = std::env::temp_dir().join(new_record_id());
+    {
+        let live = Live::open(&root, false, 1 << 28).unwrap();
+        let _owner = DesktopWorkspace::isolated(live.clone());
+        let queue = jobs::bind();
+        let scene = Lease::default();
+        let edit = Edit::default();
+        assert!(scene.activate_editor());
+        assert!(scene.install_editor(edit.clone()));
+        let base = image::RgbaImage::from_pixel(22, 27, image::Rgba([180, 180, 180, 255]));
+        let doc = scene.install_document(annotated("箭头"), Arc::new(base));
+        scene.bind_editor(Rc::new(Canvas(doc)));
+        assert!(scene.submit(Destination::Confirm));
+        assert!(!scene.submit(Destination::Confirm));
+        jobs::drive(queue.try_recv().unwrap()).unwrap();
+        assert_eq!(events(), [Prepare, Copy, Save, Release, Close]);
+        let reference = ContentRef::new(edit.publication.id, 1).unwrap();
+        let reader = DesktopWorkspace::application()
+            .unwrap()
+            .tasks
+            .reader()
+            .unwrap();
+        let saved = reader
+            .rendered(&reader.select(reference, None, None).unwrap())
+            .unwrap();
+        assert_ne!(saved.pixels.as_ref(), original());
+        assert_eq!(saved.pixels.as_ref(), BOARD.take().unwrap().as_slice());
+        assert_eq!(
+            live.read(|db, _| db.revisions(reference.id())).unwrap(),
+            [reference]
+        );
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn closing_the_last_scene_during_copy_does_not_cancel_publication() {
+    thread_local! {
+        static WINDOW: Cell<Option<Lease>> = const { Cell::new(None) };
+    }
+    let root = std::env::temp_dir().join(new_record_id());
+    {
+        let live = Live::open(&root, false, 1 << 28).unwrap();
+        let _owner = DesktopWorkspace::isolated(live.clone());
+        let queue = jobs::bind();
+        let scene = Lease::default();
+        scene.sync_editor(5, false, true, true, false);
+        let commit = Commit::begin(
+            &scene,
+            Destination::Confirm,
+            Box::new(|_| {}),
+            CopyIntent::fixture,
+        )
+        .unwrap();
+        let (id, key) = commit.capture_identity();
+        WINDOW.set(Some(scene));
+        let mut ports = services();
+        ports.copy = |_, _, items| {
+            record_copy(items);
+            let window = WINDOW.take().unwrap();
+            let weak = window.downgrade();
+            drop(window);
+            assert!(weak.upgrade().is_none());
+            published()
+        };
+        rendered(commit, true, "Shot".into(), Some(sample()), ports);
+        while let Ok(job) = queue.try_recv() {
+            jobs::drive(job).unwrap();
+        }
+        assert_eq!(events(), [Operation::Copy, Operation::Save]);
+        let first = ContentRef::new(id, 1).unwrap();
+        assert_eq!(
+            live.output_state(key, 0).unwrap(),
+            OutputState::Available(first)
+        );
+        assert_eq!(live.read(|db, _| db.revisions(id)).unwrap(), [first]);
+        assert_redacted(first);
+        jobs::shutdown();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn confirm_copies_despite_a_blocked_image_volume_and_retries_only_the_save() {
+    retry_blocked_capture(CopyOutcome::Confirmed, false);
+}
+
+#[test]
+fn confirming_a_new_draft_recovers_the_first_version_without_recopying() {
+    for outcome in [CopyOutcome::Confirmed, CopyOutcome::Unknown] {
+        retry_blocked_capture(outcome, true);
+    }
+}
+
+fn retry_blocked_capture(outcome: CopyOutcome, edited: bool) {
+    use Operation::*;
+    let root = std::env::temp_dir().join(new_record_id());
+    {
+        let live = Live::open(&root, false, 1 << 28).unwrap();
+        let _owner = DesktopWorkspace::isolated(live.clone());
+        let app = DesktopWorkspace::application().unwrap();
+        let queue = jobs::bind();
+        let drain = || {
+            while let Ok(job) = queue.try_recv() {
+                jobs::drive(job).unwrap();
+            }
+        };
+        // The catalog can still journal the copy, but neither layer can be appended.
+        live.capacity(1).unwrap();
+        live.put_image(&pixels(111), 1.).unwrap();
+        let blocker = root.join("Images-0002.sqlite");
+        std::fs::write(&blocker, b"occupied").unwrap();
+        let scene = Lease::default();
+        scene.sync_editor(5, false, true, true, false);
+        let edit = scene.read().edit().unwrap().clone();
+        let view: Rc<dyn crate::capture::edit::ReceiptView> = Rc::new(Viewer);
+        edit.observe(&view);
+        let probe = Rc::new(Probe::default());
+        let first = Commit::begin(
+            &scene,
+            Destination::Confirm,
+            probe.mount(),
+            CopyIntent::fixture,
+        )
+        .unwrap();
+        let (id, key) = first.capture_identity();
+        assert!(!first.reuses_frame());
+        let mut ports = services();
+        ports.copy = if outcome == CopyOutcome::Unknown {
+            |_, _, items| {
+                record_copy(items);
+                Write::Unknown(77)
+            }
+        } else {
+            |_, _, items| {
+                record_copy(items);
+                published()
+            }
+        };
+        rendered(first, true, "Shot".into(), Some(sample()), ports);
+        drain();
+        assert_eq!(events(), [Copy, Release, Recover, Report]);
+        assert_eq!(
+            edit.delivery_message(true),
+            Some(super::super::Notice::Unsaved(outcome).message(true))
+        );
+        assert!(live.read(|db, _| db.current(id)).unwrap().is_none());
+        assert_eq!(live.output_state(key, 0).unwrap(), OutputState::Pending);
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"occupied");
+        std::fs::remove_file(blocker).unwrap();
+
+        // Remove the redaction on the new draft. The original key must still
+        // publish the redacted version, and the new pixels must stay off the board.
+        let payload = edited.then(|| {
+            scene.sync_editor(6, false, false, false, false);
+            let raw = crate::local::decode(original()).unwrap().into_rgba8();
+            Restored::decode(22, 27, None)
+                .unwrap()
+                .artwork(|_, _, _, _| panic!("no text"))
+                .snapshot(false, false)
+                .unwrap()
+                .export(raw, |_, _| false)
+                .unwrap()
+        });
+        let next = Commit::begin(&scene, Destination::Confirm, probe.mount(), || {
+            panic!("save retry issued a second clipboard intent")
+        })
+        .unwrap();
+        assert_eq!(next.reuses_frame(), !edited);
+        if !edited {
+            assert_eq!(next.capture_identity(), (id, key));
+        }
+        ports.copy = |_, _, _| panic!("recovery wrote the clipboard again");
+        ports.recognize = |_, version, _, marks| {
+            assert_eq!(marks, (version == 1).then(mask_bytes));
+            record(Save);
+        };
+        rendered(next, true, "Shot".into(), payload, ports);
+        drain();
+        let log = events();
+        assert_eq!(
+            log.iter().filter(|&&op| op == Save).count(),
+            1 + usize::from(edited)
+        );
+        assert!(!log.contains(&Copy));
+        assert!(log.ends_with(&[Release, Close]));
+        assert!(edit.delivery_message(true).is_none());
+        let first = ContentRef::new(id, 1).unwrap();
+        assert_eq!(
+            live.output_state(key, 0).unwrap(),
+            OutputState::Available(first)
+        );
+        assert_redacted(first);
+        let versions = live.read(|db, _| db.revisions(id)).unwrap();
+        if edited {
+            let second = ContentRef::new(id, 2).unwrap();
+            assert_eq!(versions, [second, first]);
+            let reader = app.tasks.reader().unwrap();
+            let changed = reader
+                .rendered(&reader.select(second, None, None).unwrap())
+                .unwrap();
+            assert_eq!(changed.pixels.as_ref(), original());
+            assert!(changed.markup.is_none());
+        } else {
+            assert_eq!(versions, [first]);
+        }
+        let pending = app.tasks.pending();
+        if outcome == CopyOutcome::Unknown {
+            assert_eq!(pending.len(), 1);
+            assert!(pending[0].is_unknown() && !pending[0].can_retry());
+            let receipts = live.read(|db, _| db.pending_deliveries()).unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].materials[0].source, first);
+        } else {
+            assert!(pending.is_empty());
+        }
         jobs::shutdown();
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -457,27 +785,21 @@ fn failed_clipboard_keeps_the_committed_revision_and_stale_retries_do_not_copy()
         scene.change().edit = Some(edit.clone());
         scene.change().origin = Some("editor".into());
         let probe = Rc::new(Probe::default());
+        scene.sync_editor(2, false, false, false, false);
         let run = |command, services| {
-            let next =
-                Commit::begin(&scene, command, 2, probe.mount(), CopyIntent::fixture).unwrap();
+            let next = Commit::begin(&scene, command, probe.mount(), CopyIntent::fixture).unwrap();
 
-            rendered(next, 2, false, "capture".into(), Some(&sample()), services);
+            rendered(next, false, "capture".into(), Some(sample()), services);
             while let Ok(task) = queue.try_recv() {
                 jobs::runtime().unwrap().block_on(task).unwrap();
             }
             events()
         };
         use Operation::*;
-        assert!(edit.requested(Action::ExportOnly as u8).is_none());
+        assert!(edit.requested(&Action::ExportOnly.into(), 2).is_none());
         assert_eq!(
-            run(CONFIRM, services()),
-            [
-                Save as i32,
-                Copy as i32,
-                Release as i32,
-                Recover as i32,
-                Report as i32
-            ]
+            run(Destination::Confirm, services()),
+            [Copy, Save, Release, Recover, Report]
         );
         assert_eq!(
             edit.publication
@@ -496,8 +818,8 @@ fn failed_clipboard_keeps_the_committed_revision_and_stale_retries_do_not_copy()
         )
         .unwrap();
         assert_eq!(
-            run(CONFIRM, services()),
-            [Release as i32, Recover as i32, Report as i32]
+            run(Destination::Confirm, services()),
+            [Release, Recover, Report]
         );
         assert_eq!(
             edit.delivery_message(false),
@@ -514,13 +836,8 @@ fn failed_clipboard_keeps_the_committed_revision_and_stale_retries_do_not_copy()
             ..services()
         };
         assert_eq!(
-            run(Action::ExportOnly as u8, rescue),
-            [
-                Suspend as i32,
-                Release as i32,
-                Recover as i32,
-                Report as i32
-            ]
+            run(Action::ExportOnly.into(), rescue),
+            [Suspend, Release, Recover, Report]
         );
         assert!(
             edit.delivery_message(true)
@@ -553,39 +870,31 @@ fn export_is_a_single_masked_write_and_cancellation_retains_the_selection() {
         });
         let library = DesktopWorkspace::library().unwrap();
         let run = |choose: fn() -> PngChooser| {
-            let next = Commit::begin(
-                &scene,
-                Action::Export as u8,
-                1,
-                probe.mount(),
-                CopyIntent::fixture,
-            )
-            .unwrap();
+            let next =
+                Commit::begin(&scene, Action::Export, probe.mount(), CopyIntent::fixture).unwrap();
             let ports = Services {
                 choose,
                 ..services()
             };
-            rendered(next, 1, false, "capture".into(), Some(&sample()), ports);
-            assert_eq!(events(), [Suspend as i32]);
-            assert!(probe.suspended.take());
+            rendered(next, false, "capture".into(), Some(sample()), ports);
             while let Ok(job) = queue.try_recv() {
                 assert!(library.transferring());
                 jobs::runtime().unwrap().block_on(job).unwrap();
             }
             assert!(!library.transferring());
-            events()
+            assert!(probe.suspended.take());
+            let mut log = events();
+            assert_eq!(log.remove(0), Suspend);
+            log
         };
-        assert_eq!(
-            run(|| Box::pin(async { None })),
-            [Release as i32, Recover as i32]
-        );
+        assert_eq!(run(|| Box::pin(async { None })), [Release, Recover]);
         assert!(edit.publication.revision.borrow().is_none());
         assert_eq!(
             run(|| Box::pin(async {
                 let write: PngWriter = Box::new(|_| false);
                 Some(write)
             })),
-            [Release as i32, Recover as i32, Report as i32]
+            [Release, Recover, Report]
         );
         assert_eq!(
             edit.delivery_message(true),
@@ -597,7 +906,7 @@ fn export_is_a_single_masked_write_and_cancellation_retains_the_selection() {
                 let write: PngWriter = Box::new(|png| png == masked());
                 Some(write)
             })),
-            [Save as i32, Notice as i32, Release as i32, Close as i32]
+            [Save, Notice, Release, Close]
         );
         assert!(edit.publication.revision.borrow().is_some());
         assert_eq!(probe.releases.get(), 3);
@@ -608,7 +917,7 @@ fn export_is_a_single_masked_write_and_cancellation_retains_the_selection() {
 
 #[test]
 fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
-    use crate::{capture::delivery::window::Window, capture::scene::Review, content::ContentRef};
+    use crate::capture::{delivery::window::Window, scene::Review};
     for order in ["early", "late", "conflict", "removed"] {
         let root = std::env::temp_dir().join(new_record_id());
         {
@@ -636,10 +945,7 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
                             .tasks
                             .blocks_close()
                     );
-                    crate::input::output::Write::Published {
-                        generation: 1,
-                        application: None,
-                    }
+                    published()
                 },
             )
             .unwrap();
@@ -665,7 +971,12 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
             assert!(pending.handled_by(&crate::capture::first::REPAIR));
             let run = || jobs::drive(queue.try_recv().unwrap()).unwrap();
             let probe = Rc::new(Probe::default());
-            let mut job = Commit::begin(&scene, CONFIRM, 8, probe.mount(), CopyIntent::fixture);
+            let mut job = Commit::begin(
+                &scene,
+                Destination::Confirm,
+                probe.mount(),
+                CopyIntent::fixture,
+            );
             app.tasks.retry(pending).unwrap();
             assert!(app.tasks.retry(pending).is_err());
             let first = queue.try_recv().unwrap();
@@ -683,10 +994,9 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
                         assert!(first.as_mut().poll(&mut cx).is_pending());
                         rendered(
                             job.take().unwrap(),
-                            8,
                             false,
                             "Edit".into(),
-                            Some(&sample()),
+                            Some(sample()),
                             services(),
                         );
                         let mut editing = queue.try_recv().unwrap();
@@ -726,10 +1036,9 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
             if order != "late" {
                 rendered(
                     job.take().unwrap(),
-                    8,
                     false,
                     "Edit".into(),
-                    Some(&sample()),
+                    Some(sample()),
                     services(),
                 );
                 run();
@@ -770,7 +1079,6 @@ fn live_capture_recovery_serializes_first_publication_and_edited_revision() {
 
 fn reopen_transformed_copy(owner: &str, source: Uuid, queue: &async_channel::Receiver<jobs::Job>) {
     use crate::{images::vision, pins::registry::managed as pins};
-    use andthen_core::content::ContentRef;
     let drain = || {
         while let Ok(job) = queue.try_recv() {
             jobs::drive(job).unwrap();
@@ -786,8 +1094,11 @@ fn reopen_transformed_copy(owner: &str, source: Uuid, queue: &async_channel::Rec
     assert!(picture.save_copy(
         |pixels, base, seal| {
             assert_eq!(pixels, base);
-            assert_eq!(seal, Some(mask_bytes()));
-            Some(RasterInfo {
+            assert_eq!(
+                seal.unwrap(),
+                crate::markup::flattened(mask_bytes(), 22, 27).unwrap()
+            );
+            Some(pins::RasterInfo {
                 size: Point::new(27., 22.),
                 labels: vec![],
                 thumbnail: vec![],
@@ -809,13 +1120,18 @@ fn reopen_transformed_copy(owner: &str, source: Uuid, queue: &async_channel::Rec
         .tasks
         .reader()
         .unwrap();
-    for (id, pixels) in [(source, masked()), (copy.id, picture.pixels().as_ref())] {
+    let seal = picture.markup().unwrap();
+    assert_ne!(seal.as_ref(), mask_bytes());
+    for (id, pixels, layers) in [
+        (source, masked(), mask_bytes()),
+        (copy.id, picture.pixels().as_ref(), seal.as_ref()),
+    ] {
         let selected = reader
             .select(ContentRef::new(id, 1).unwrap(), None, None)
             .unwrap();
         let rendered = reader.rendered(&selected).unwrap();
         assert_eq!(rendered.pixels.as_ref(), pixels);
-        assert_eq!(rendered.markup.as_deref(), Some(mask_bytes()));
+        assert_eq!(rendered.markup.as_deref(), Some(layers));
     }
     let completed = Rc::new(Cell::new(false));
     let finished = completed.clone();
@@ -835,7 +1151,7 @@ fn reopen_transformed_copy(owner: &str, source: Uuid, queue: &async_channel::Rec
         },
         true,
         Some(Box::new(move |outcome| {
-            assert!(matches!(outcome,Ok(text) if text.is_empty()));
+            assert!(matches!(outcome, Ok(None)));
             finished.set(true);
         })),
     );
@@ -850,7 +1166,6 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
             edit::Recovery,
             scene::freeze::{Freeze, Mode},
         },
-        input::output::Write,
         pins::registry::managed as pins,
         preferences::Profile,
     };
@@ -915,8 +1230,9 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
             edit.observe(&view);
             scene.change().edit = Some(edit.clone());
             let probe = Rc::new(Probe::default());
+            scene.sync_editor(5, false, false, false, false);
             let issue = |retry: bool| {
-                let job = Commit::begin(&scene, Destination::DoubleClick, 5, probe.mount(), || {
+                let job = Commit::begin(&scene, Destination::DoubleClick, probe.mount(), || {
                     ATTEMPTS.set(ATTEMPTS.get() + 1);
                     CopyIntent::fixture()
                 })
@@ -924,13 +1240,12 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
                 assert_eq!(job.reuses_frame(), retry);
                 let mut ports = services();
                 ports.copy = |_, _, items| {
-                    let [crate::input::monitor::NativeSnapshot::Image { data, masks, .. }] =
-                        items.items
+                    let [crate::input::monitor::NativeSnapshot::Image { data, .. }] = items.items
                     else {
                         panic!()
                     };
                     assert_eq!(data.as_slice(), masked());
-                    assert_eq!(masks.as_deref(), Some(mask_bytes()));
+                    assert_ne!(data.as_slice(), original());
                     WRITES.set(WRITES.get() + 1);
                     if ERROR.replace(false) {
                         Write::Failed
@@ -941,11 +1256,14 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
                         }
                     }
                 };
-                if retry {
-                    ports.measure = |_, _, _| panic!("duplicate save");
-                }
+                // Retry must use the original position even if the scene moved.
+                scene.change().select_region(
+                    Rect::new(220., 200., 22., 27.),
+                    Point::new(220., 200.),
+                    false,
+                );
                 let payload = (!retry).then(sample);
-                rendered(job, 5, true, "Saved".into(), payload.as_ref(), ports);
+                rendered(job, true, "Saved".into(), payload, ports);
                 while let Ok(work) = queue.try_recv() {
                     jobs::drive(work).unwrap();
                 }
@@ -998,8 +1316,8 @@ fn double_click_publishes_one_masked_frame_and_only_retries_failed_destinations(
                 edit.publication.revision.borrow().as_ref().unwrap()
             ));
             let log = events();
-            assert_eq!(log.iter().filter(|v| **v == Save as i32).count(), 1);
-            assert!(matches!(log.last(),Some(v) if *v==Close as i32 || *v==PinClose as i32));
+            assert_eq!(log.iter().filter(|v| **v == Save).count(), 1);
+            assert!(matches!(log.last(), Some(Close | PinClose)));
         }
         assert!(pins::checkpoint_workspace());
         jobs::shutdown();

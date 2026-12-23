@@ -1,6 +1,6 @@
-//! Contextual actions for a single text record. Labels are display-only.
+//! Contextual actions for a text record or a frozen batch merge.
 //! Selection tokens bind menu commands to the original, untranslated options.
-use super::{label, tool};
+use super::{batch::Sheet, label, routes, tool};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Icon, Sizable,
@@ -10,12 +10,13 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::quick::Choice as Action;
-
 use andthen_application::{editor::menu::Projection, pages::delivery::ActiveSource};
+use andthen_core::browse::batch::Submission;
+use std::rc::Rc;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct StripSnapshot {
-    pub(super) id: String,
+    id: String,
     items: Vec<Action>,
     pinned: usize,
     projection: Option<Projection>,
@@ -39,9 +40,53 @@ impl StripSnapshot {
 }
 
 #[derive(Clone)]
-struct Target {
-    id: String,
-    binding: Option<(ActiveSource, Projection)>,
+enum Target {
+    Record(Option<Rc<(ActiveSource, Projection)>>),
+    Batch(SharedString, Rc<Submission>, WeakEntity<Sheet>),
+}
+
+impl Target {
+    fn run(&self, choice: Option<String>, cx: &mut App) {
+        match self {
+            Self::Batch(id, payload, sheet) => {
+                let Some(sheet) = sheet.upgrade() else {
+                    return;
+                };
+                let Ok(fragment) = sheet.read(cx).preview_selection(id, &payload.revision, cx)
+                else {
+                    return crate::feedback::show(
+                        label(
+                            "请重新选择合并预览中的文本。",
+                            "Select the merged text again.",
+                        )
+                        .into(),
+                        cx,
+                    );
+                };
+                let mut submission = payload.as_ref().clone();
+                submission.command = Some(choice.unwrap_or_else(|| "ai".into()));
+                routes::batch("batch.follow", id, Some(submission), fragment);
+            }
+            Self::Record(Some(binding)) => {
+                let (source, menu) = binding.as_ref().clone();
+                cx.defer(move |cx| {
+                    crate::shell::with_library(cx, |library, w, cx| {
+                        library.process_with(Some(source), Some((menu, choice)), w, cx);
+                    });
+                });
+            }
+            Self::Record(None) => {}
+        }
+    }
+
+    fn manage(&self) {
+        match self {
+            Self::Batch(id, submission, _) => {
+                routes::batch("batch.manage", id, Some(submission.as_ref().clone()), None)
+            }
+            Self::Record(_) => super::send("followUps", "", ""),
+        }
+    }
 }
 
 trait StripAction {
@@ -71,7 +116,7 @@ impl StripAction for Action {
                 PopupMenuItem::new(caption)
                     .disabled(choice.unavailable.is_some())
                     .checked(choice.selected)
-                    .on_click(move |_, _, cx| send(cx, "strip.run", &token, &value)),
+                    .on_click(move |_, _, cx| token.run(Some(value.clone()), cx)),
             );
         }
         menu
@@ -103,7 +148,7 @@ impl StripAction for Action {
             );
         if self.choices.is_empty() {
             button
-                .on_click(move |_, _, cx| send(cx, "strip.run", &token, &index.to_string()))
+                .on_click(move |_, _, cx| token.run(Some(index.to_string()), cx))
                 .into_any_element()
         } else {
             let item = self.clone();
@@ -115,6 +160,23 @@ impl StripAction for Action {
 }
 
 pub(super) fn render(s: &StripSnapshot, cx: &App, width: f32) -> Div {
+    let binding = s
+        .projection
+        .and_then(|menu| ActiveSource::bound(&s.id).map(|source| Rc::new((source, menu))));
+    render_target(s, Target::Record(binding), cx, width)
+}
+
+pub(super) fn render_batch(
+    s: &StripSnapshot,
+    payload: Rc<Submission>,
+    cx: &Context<Sheet>,
+    width: f32,
+) -> Div {
+    let target = Target::Batch(s.id.clone().into(), payload, cx.weak_entity());
+    render_target(s, target, cx, width)
+}
+
+fn render_target(s: &StripSnapshot, token: Target, cx: &App, width: f32) -> Div {
     if s.id.is_empty() {
         return div();
     }
@@ -122,12 +184,6 @@ pub(super) fn render(s: &StripSnapshot, cx: &App, width: f32) -> Div {
     let mut room = width - 39.;
     let mut row = div().flex().items_center().gap(px(2.)).flex_shrink_0();
     let mut shown = 0;
-    let token = Target {
-        id: s.id.clone(),
-        binding: s
-            .projection
-            .and_then(|menu| ActiveSource::bound(&s.id).map(|source| (source, menu))),
-    };
     for (index, action) in s.items.iter().take(s.pinned.min(4)).enumerate() {
         let text: f32 = action
             .title
@@ -166,9 +222,7 @@ pub(super) fn render(s: &StripSnapshot, cx: &App, width: f32) -> Div {
                     menu.item(
                         PopupMenuItem::new(item.detail.clone())
                             .icon(item.icon())
-                            .on_click(move |_, _, cx| {
-                                send(cx, "strip.run", &token, &index.to_string())
-                            }),
+                            .on_click(move |_, _, cx| token.run(Some(index.to_string()), cx)),
                     )
                 } else {
                     let item = item.clone();
@@ -182,63 +236,19 @@ pub(super) fn render(s: &StripSnapshot, cx: &App, width: f32) -> Div {
                 };
             }
             let ai = token.clone();
-            let manage = token.clone();
+            let manager = token.clone();
             menu.separator()
                 .item(
                     PopupMenuItem::new(label("更多 AI 选项…", "More AI options…"))
                         .icon(IconName::Sparkles)
-                        .on_click(move |_, _, cx| send(cx, "strip.ai", &ai, "")),
+                        .on_click(move |_, _, cx| ai.run(None, cx)),
                 )
                 .item(
                     PopupMenuItem::new(label("管理后续操作…", "Manage follow-up actions…"))
                         .icon(IconName::SlidersHorizontal)
-                        .on_click(move |_, _, cx| send(cx, "strip.manage", &manage, "")),
+                        .on_click(move |_, _, _| manager.manage()),
                 )
         }),
     )
     .child(div().mx(px(3.)).w_px().h(px(16.)).bg(cx.theme().border))
-}
-
-fn send(cx: &mut App, op: &str, target: &Target, value: &str) {
-    let id = &target.id;
-    if let Some((session, payload)) = id.split_once('/') {
-        let Ok(mut data) = serde_json::from_str::<serde_json::Value>(payload) else {
-            return;
-        };
-        let command = match op {
-            "strip.manage" => "batch.manage",
-            "strip.ai" => {
-                data["command"] = "ai".into();
-                "batch.follow"
-            }
-            "strip.run" => {
-                data["command"] = value.into();
-                "batch.follow"
-            }
-            _ => return,
-        };
-        super::send(command, session, &data.to_string());
-    } else {
-        if let Some((source, menu)) = &target.binding
-            && matches!(op, "strip.run" | "strip.ai")
-        {
-            let source = source.clone();
-            let shortcut = Some((*menu, (op == "strip.run").then(|| value.to_owned())));
-            cx.defer(move |cx| {
-                crate::shell::with_library(cx, |library, w, cx| {
-                    library.process_with(Some(source), shortcut, w, cx);
-                });
-            });
-            return;
-        }
-        if op == "strip.manage" {
-            andthen_application::dispatch(
-                &crate::platform::System,
-                andthen_application::Surface::Shell,
-                "followUps",
-                "",
-                "",
-            );
-        }
-    }
 }

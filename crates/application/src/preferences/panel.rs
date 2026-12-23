@@ -2,12 +2,14 @@
 //! GPUI consumes a coalesced invalidation. Native adapters observe only
 //! changes requiring a system side effect, even when no panel is open.
 use super::{
-    Edit, Effect, Profile,
+    Mode, Profile,
     tools::{Command, Updated},
+    valid_bundle,
 };
 use crate::workspace::DesktopWorkspace;
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     rc::Rc,
 };
 
@@ -26,18 +28,17 @@ impl Profile {
         }
     }
     pub(crate) fn exclude_selection(&self, id: &str) {
-        if self.allowed(true, id) {
-            let _ = self.edit(Edit {
-                tab: "selection".into(),
-                op: "disableSelection".into(),
-                value: id.into(),
-                ..Default::default()
+        if valid_bundle(id) && self.allowed(true, id) {
+            self.update_input(|input| match input.selection_app_mode {
+                Mode::Allowlist => {
+                    input.allowed_selections.remove(id);
+                }
+                Mode::Blocklist => {
+                    input.ignored_selections.insert(id.into());
+                }
             });
         }
     }
-}
-
-impl Profile {
     pub fn observe(&self, redraw: impl Fn() + 'static) {
         *self.signals.view.borrow_mut() = Some(Rc::new(redraw));
     }
@@ -66,32 +67,18 @@ impl Profile {
         *self.signals.notice.borrow_mut() = message;
         self.changed(0);
     }
-    /// Revalidate the destination on return from the native chooser. This also
-    /// prevents a delayed response from adding to a list whose mode changed.
     pub fn add_applications(&self, list: &str, picked: Vec<Option<String>>, en: bool) -> bool {
-        self.dismiss();
-        let result = self.edit(Edit {
-            tab: if list == "history" {
-                "tab.privacy"
-            } else {
-                "tab.general"
-            }
-            .into(),
-            op: "add".into(),
-            id: list.into(),
-            picked: Some(picked),
-            ..Default::default()
-        });
-        if result.failed {
-            self.notice_change(
-                if en {
-                    "Settings could not be saved."
+        let mut unrecognized = false;
+        let refresh = self.edit_applications(list, en, |apps| {
+            for item in picked {
+                if let Some(id) = item.filter(|id| valid_bundle(id)) {
+                    apps.insert(id);
                 } else {
-                    "无法保存设置。"
+                    unrecognized = true;
                 }
-                .into(),
-            );
-        } else if result.receipt.unrecognized {
+            }
+        });
+        if unrecognized && !self.invalid() {
             self.notice_change(
                 if en {
                     "Some applications had no usable identifier."
@@ -101,17 +88,51 @@ impl Profile {
                 .into(),
             );
         }
-        !result.failed && result.receipt.effect == Effect::RefreshHistory
+        refresh
+    }
+
+    pub fn remove_applications(&self, list: &str, ids: &BTreeSet<String>, en: bool) -> bool {
+        self.edit_applications(list, en, |apps| {
+            for id in ids {
+                apps.remove(id);
+            }
+        })
+    }
+
+    // Recheck the destination after the chooser returns. Only changes to the
+    // history exclusions need to restart observation from the current board.
+    fn edit_applications(
+        &self,
+        list: &str,
+        en: bool,
+        edit: impl FnOnce(&mut BTreeSet<String>),
+    ) -> bool {
+        self.dismiss();
+        let mut refresh = false;
+        if !self.update_input(|input| {
+            let apps = match list {
+                "history" => &mut input.ignored_copies,
+                "allowlist" if input.selection_app_mode == Mode::Allowlist => {
+                    &mut input.allowed_selections
+                }
+                "blocklist" if input.selection_app_mode == Mode::Blocklist => {
+                    &mut input.ignored_selections
+                }
+                _ => return,
+            };
+            let before = apps.len();
+            edit(apps);
+            refresh = list == "history" && apps.len() != before;
+        }) {
+            self.notice_change(save_error(en).into());
+            return false;
+        }
+        refresh
     }
 
     /// Execute workspace-owned edits here. The caller handles requests that
     /// need an OS panel or a live platform permission check.
     pub fn panel_edit(&self, op: &str, id: &str, value: &str, en: bool) -> Option<&'static str> {
-        let failure = if en {
-            "Settings could not be saved."
-        } else {
-            "无法保存设置。"
-        };
         let bad = || {
             if en {
                 "Invalid setting."
@@ -167,30 +188,14 @@ impl Profile {
                 return Some("");
             }
             "history" if value == "1" => return None,
-            "history" | "hint" | "bubble" | "fold" | "pin.wheel" | "list" | "remove"
-            | "language" => {
+            "history" | "hint" | "bubble" | "fold" | "pin.wheel" | "list" | "language" => {
                 self.dismiss();
-                let tab = if op == "remove" && id == "history" {
-                    "tab.privacy"
-                } else {
-                    "tab.general"
-                };
-                let snapshot = self.edit(Edit {
-                    tab: tab.into(),
-                    trial: DesktopWorkspace::is_trial(),
-                    op: op.into(),
-                    id: id.into(),
-                    value: value.into(),
-                    ..Default::default()
-                });
-                if snapshot.failed {
-                    self.notice_change(failure.into());
+                if !self.general(op, value, DesktopWorkspace::is_trial()) {
+                    self.notice_change(save_error(en).into());
+                } else if op == "bubble" && value == "1" {
+                    return Some("checkControl");
                 }
-                return Some(match snapshot.receipt.effect {
-                    Effect::CheckAccessibility => "checkControl",
-                    Effect::RefreshHistory => "refreshHistory",
-                    _ => "",
-                });
+                return Some("");
             }
             _ => return None,
         };
@@ -208,8 +213,16 @@ impl Profile {
                     format!("按键 {value} 已用于「{name}」，原绑定已保留。")
                 });
             }
-            _ => self.notice_change(failure.into()),
+            _ => self.notice_change(save_error(en).into()),
         }
         Some("")
+    }
+}
+
+fn save_error(en: bool) -> &'static str {
+    if en {
+        "Settings could not be saved."
+    } else {
+        "无法保存设置。"
     }
 }

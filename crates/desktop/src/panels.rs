@@ -7,13 +7,7 @@ use gpui_component::input::InputEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) fn send(panel: u8, op: &str, id: &str, value: &str) {
-    andthen_application::dispatch(
-        &crate::platform::System,
-        andthen_application::Surface::Panel(panel),
-        op,
-        id,
-        value,
-    );
+    crate::platform::panel_command(panel, op, id, value);
 }
 
 // While the history picker is key, the document or selection can change.

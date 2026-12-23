@@ -53,8 +53,7 @@ impl Session {
             .visit_library(section, Uuid::parse_str(id).ok());
     }
 
-    /// Capture both grants before the native read. The original image may
-    /// further narrow recognition, independently of this explicit save.
+    /// Bind the workspace and its write access before requesting native data.
     pub async fn clipboard(
         &mut self,
         expected: std::result::Result<Sequence, ReadError>,
@@ -65,7 +64,6 @@ impl Session {
         let generation = expected?;
         let app = self.application();
         let access = app.tasks.history_access();
-        let recognition = app.tasks.recognition_grant();
         if !port.active() || !access.valid() || app.tasks.check_open().is_err() {
             return Err(ReadError::Unavailable);
         }
@@ -73,34 +71,23 @@ impl Session {
         if generation != current()? || !port.active() || !access.valid() {
             return Err(ReadError::Changed);
         }
-        let (item, original) = input
+        let item = input
             .verified(app, generation.0 as i64)
             .map_err(|_| ReadError::Unsupported)?;
-        if !original
-            .iter()
-            .all(|grant| grant.allows(crate::content::Permission::Save))
-        {
-            return Err(ReadError::Unsupported);
-        }
         let origin = app
             .clipboard(generation.0 as i64)
             .identity(generation.0 as i64);
         let image = matches!(item, crate::input::monitor::NativeSnapshot::Image { .. });
-        let uses = original.clone();
         match self
-            .run(move |db| db.publish_snapshot(item, origin, access, uses))
+            .run(move |db| db.publish_snapshot(item, origin, access))
             .await
         {
             Ok(publication::Saved { id, scan }) => {
-                // The synchronous handoff captures the current vision grant.
-                // Neither an old board nor a grant renewed during I/O can
-                // authorize a scan of the newly saved version.
                 if let Some(scan) = scan
-                    && recognition.valid()
-                    && original.iter().all(|grant| {
-                        grant.can_recognize() && grant.allows(crate::content::Permission::Save)
-                    })
+                    && port.active()
                     && app.tasks.check_open().is_ok()
+                    && crate::workspace::DesktopWorkspace::application()
+                        .is_some_and(|owner| std::ptr::eq(owner.as_ref(), app))
                 {
                     port.index(scan);
                 }
@@ -322,7 +309,7 @@ mod tests {
         );
         let browse = |cmd| {
             let job = BrowserCommand::parse(cmd)?;
-            job.resolve_library(library.browser_context(Some(&id)), library)
+            job.resolve_library(library)
         };
         let cmd = Command {
             op: "delete",

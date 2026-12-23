@@ -1,19 +1,13 @@
 use super::*;
-use crate::workspace::DesktopWorkspace;
+use crate::workspace::{DesktopWorkspace, tasks::Error};
 
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 pub(crate) struct Request {
-    #[serde(skip)]
     pub(crate) intent: Option<Uuid>,
-    pub(crate) script: Option<Uuid>,
-    pub(crate) revision: Option<String>,
+    pub(crate) script: Option<menu::Selection>,
     pub(crate) anchor: Option<[f64; 4]>,
-    pub(crate) arguments: Option<Values>,
-    #[serde(skip)]
     pub(crate) english: bool,
-    #[serde(skip)]
     pub(crate) mounted: Option<async_channel::Sender<()>>,
-    #[serde(skip)]
     pub(crate) current: Option<Box<dyn FnOnce() -> bool>>,
 }
 
@@ -60,19 +54,23 @@ impl Pad {
     }
 }
 
-pub(crate) fn open(mut request: Request, input: Selection) -> bool {
-    let start = || {
-        let session = DesktopWorkspace::editor()?;
-        let host = windows::host()?;
-        let token = (host.reserve)();
-        request.english = (host.english)();
-        let pad = Pad::open(session, token, request, input)?;
-        WINDOWS.with_borrow_mut(|all| all.insert(token, pad));
-        if !present(token) {
-            closed(token);
-            return None;
-        }
-        Some(())
-    };
-    start().is_some()
+pub(crate) fn open(mut request: Request, input: Selection) -> Result<(), Error> {
+    let app = DesktopWorkspace::application().ok_or(Error::Retired)?;
+    let script = request
+        .script
+        .as_ref()
+        .map(|selected| selected.resolve(&app, true, &input))
+        .transpose()?;
+    let host = windows::host().ok_or(Error::Missing)?;
+    let token = (host.reserve)();
+    request.english = (host.english)();
+    let intent = request.intent;
+    let mut pad = Pad::open(app.editor(), token, request, input).ok_or(Error::Stale)?;
+    pad.prepared = script.map(|choice| (intent.unwrap_or_else(Uuid::new_v4), choice));
+    WINDOWS.with_borrow_mut(|all| all.insert(token, pad));
+    if !present(token) {
+        closed(token);
+        return Err(Error::Missing);
+    }
+    Ok(())
 }

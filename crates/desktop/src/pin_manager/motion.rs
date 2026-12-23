@@ -23,65 +23,53 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-#[derive(Clone, PartialEq)]
-struct Key {
-    id: String,
-    title: String,
-}
-
+#[cfg(windows)]
+const KEYS: [(u8, &str); 10] = [
+    (4, "Alt"),
+    (8, "Ctrl"),
+    (2, "Shift"),
+    (1, "Win"),
+    (12, "Ctrl + Alt"),
+    (10, "Ctrl + Shift"),
+    (9, "Ctrl + Win"),
+    (6, "Alt + Shift"),
+    (5, "Alt + Win"),
+    (3, "Shift + Win"),
+];
+#[cfg(target_os = "macos")]
+const KEYS: [(u8, &str); 10] = [
+    (4, "⌥ Option"),
+    (8, "⌃ Control"),
+    (2, "⇧ Shift"),
+    (1, "⌘ Command"),
+    (12, "⌃⌥"),
+    (10, "⌃⇧"),
+    (9, "⌃⌘"),
+    (6, "⌥⇧"),
+    (5, "⌥⌘"),
+    (3, "⇧⌘"),
+];
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct MotionDefaults {
-    keys: Vec<Key>,
-    pause: String,
+    pause: u8,
     pub(super) speed: f32,
 }
 
 impl MotionDefaults {
     pub(crate) fn from_profile(profile: &Profile) -> Self {
         let motion = profile.motion();
-        #[cfg(windows)]
-        let keys = [
-            (4, "Alt"),
-            (8, "Ctrl"),
-            (2, "Shift"),
-            (1, "Win"),
-            (12, "Ctrl + Alt"),
-            (10, "Ctrl + Shift"),
-            (9, "Ctrl + Win"),
-            (6, "Alt + Shift"),
-            (5, "Alt + Win"),
-            (3, "Shift + Win"),
-        ];
-        #[cfg(target_os = "macos")]
-        let keys = [
-            (4, "⌥ Option"),
-            (8, "⌃ Control"),
-            (2, "⇧ Shift"),
-            (1, "⌘ Command"),
-            (12, "⌃⌥"),
-            (10, "⌃⇧"),
-            (9, "⌃⌘"),
-            (6, "⌥⇧"),
-            (5, "⌥⌘"),
-            (3, "⇧⌘"),
-        ];
         Self {
-            keys: keys
-                .into_iter()
-                .map(|(mask, title)| Key {
-                    id: mask.to_string(),
-                    title: title.into(),
-                })
-                .collect(),
-            pause: motion.pause.to_string(),
+            pause: motion.pause,
             speed: motion.speed as f32,
         }
     }
-    pub(crate) fn title(&self) -> &str {
-        self.keys
-            .iter()
-            .find(|key| key.id == self.pause)
-            .map_or("—", |key| &key.title)
+    pub(crate) fn key_title(pause: u8) -> &'static str {
+        KEYS.iter()
+            .find(|(mask, _)| *mask == pause)
+            .map_or("—", |(_, title)| *title)
+    }
+    pub(crate) fn title(&self) -> &'static str {
+        Self::key_title(self.pause)
     }
 
     pub(super) fn hint(&self) -> String {
@@ -210,7 +198,7 @@ impl Render for Speed {
                         if s.id.is_empty() {
                             send(s.panel, "pin.defaultSpeed", "", "1")
                         } else {
-                            send(s.panel, "speed", &s.id, "")
+                            send(s.panel, "speedDefault", &s.id, "")
                         }
                     })),
             )
@@ -252,20 +240,21 @@ impl Render for MotionSettings {
         let title = label("暂停键", "Pause key");
         let key = Button::new("pause-key")
             .small()
-            .label(data.title().to_string())
+            .label(data.title())
             .accessibility_label(title)
             .dropdown_caret(true)
             .tooltip(data.hint())
             .dropdown_menu(move |mut menu, _, _| {
-                for (index, key) in data.keys.iter().enumerate() {
+                for (index, (mask, title)) in KEYS.into_iter().enumerate() {
                     if index == 4 {
                         menu = menu.separator();
                     }
-                    let id = key.id.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(key.title.clone())
-                            .checked(key.id == data.pause)
-                            .on_click(move |_, _, _| send(panel, "pin.pauseKey", "", &id)),
+                        PopupMenuItem::new(title)
+                            .checked(mask == data.pause)
+                            .on_click(move |_, _, _| {
+                                send(panel, "pin.pauseKey", "", &mask.to_string())
+                            }),
                     );
                 }
                 menu
