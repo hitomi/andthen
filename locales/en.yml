@@ -1,0 +1,30 @@
+language_name: English
+
+global:
+  quit: Quit AndThen Next
+
+window:
+  close: Close Window
+
+sidebar:
+  expand: Expand sidebar
+  collapse: Collapse sidebar
+
+library:
+  title: Library
+
+settings:
+  title: Settings
+  language: Language
+  system: Follow System
+
+shortcuts:
+  title: Global shortcuts
+  toggle_library: Show or hide Library
+  record: Press a shortcut…
+  invalid: Use Ctrl, Alt or the system key with another key.
+  failed: Registration failed
+  retry: Retry
+  assign: Set shortcut
+  clear: Clear
+  clear_failed: Could not clear shortcut

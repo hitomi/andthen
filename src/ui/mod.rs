@@ -1,0 +1,91 @@
+mod components;
+mod main_window;
+mod panels;
+
+use crate::{hotkeys::Hotkeys, platform::TrayMenu};
+use gpui::{prelude::*, *};
+use gpui_component::{Root, Theme};
+use main_window::MainWindow;
+
+const TRAFFIC_LIGHT_INSET: f32 = 14.;
+
+struct MainView(Entity<MainWindow>);
+impl Global for MainView {}
+
+pub fn init(cx: &mut App, tray: &mut TrayMenu) {
+    let view = cx.new(MainWindow::new);
+    cx.set_global(MainView(view));
+    tray.register("library.title", show);
+    Hotkeys::register(
+        cx,
+        "toggle-library",
+        "shortcuts.toggle_library",
+        Some("secondary-alt-l"),
+        |cx| {
+            if !hide_active(cx) {
+                show(cx);
+            }
+        },
+    );
+}
+
+fn hide_active(cx: &mut App) -> bool {
+    let Some(handle) = cx.active_window() else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, _| {
+            let active = window.is_window_active();
+            if active {
+                window.remove_window();
+            }
+            active
+        })
+        .unwrap_or(false)
+}
+
+pub fn show(cx: &mut App) {
+    let view = cx.global::<MainView>().0.clone();
+    cx.spawn(async move |cx| open(cx, view).await).detach();
+}
+
+async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
+    if let Some(handle) = cx.update(|cx| cx.windows().first().copied()) {
+        cx.update(|cx| {
+            cx.activate(true);
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        });
+        return;
+    }
+
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1110.), px(740.)), cx));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(690.), px(560.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("AndThen Next".into()),
+            appears_transparent: true,
+            traffic_light_position: cfg!(target_os = "macos").then(|| {
+                // AppKit's button bounds extend 1 pt beyond GPUI's origin.
+                let origin = px(TRAFFIC_LIGHT_INSET + 1.);
+                point(origin, origin)
+            }),
+        }),
+        app_owns_titlebar_drag: cfg!(windows),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        #[cfg(target_os = "macos")]
+        cx.set_activation_policy(ActivationPolicy::Regular);
+        Theme::sync_system_appearance(Some(window), cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            })
+            .detach();
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+    .await
+    .expect("Could not open the AndThen window");
+    cx.update(|cx| cx.activate(true));
+}

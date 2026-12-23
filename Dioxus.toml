@@ -1,0 +1,5 @@
+[application]
+name = "AndThen Next"
+
+[bundle]
+identifier = "app.hitomi.AndThen.Next"

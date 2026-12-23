@@ -1,0 +1,30 @@
+language_name: 简体中文
+
+global:
+  quit: 退出 AndThen Next
+
+window:
+  close: 关闭窗口
+
+sidebar:
+  expand: 展开侧栏
+  collapse: 收起侧栏
+
+library:
+  title: 资料库
+
+settings:
+  title: 设置
+  language: 语言
+  system: 跟随系统
+
+shortcuts:
+  title: 全局快捷键
+  toggle_library: 显示或隐藏资料库
+  record: 请按下快捷键…
+  invalid: 请使用 Ctrl、Alt 或系统键搭配其他按键
+  failed: 注册失败
+  retry: 重试注册
+  assign: 设置快捷键
+  clear: 清除
+  clear_failed: 无法清除快捷键
