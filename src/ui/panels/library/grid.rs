@@ -117,13 +117,10 @@ impl LibraryPanel {
             .flex_shrink_0()
             .rounded(RADIUS)
             .overflow_hidden()
-            .border_1()
-            .border_color(if selected { tint } else { edge })
+            .relative()
+            .p(px(1.))
             .bg(rgb(if dark { 0x303135 } else { 0xffffff }))
             .shadow(shadows)
-            .when(!selected, |d| {
-                d.hover(move |s| s.border_color(tint.opacity(0.35)))
-            })
             .child(self.preview(ix, width, RADIUS - px(1.), cx))
             .child(
                 h_flex()
@@ -143,6 +140,18 @@ impl LibraryPanel {
                             .truncate()
                             .child(title(&self.items[ix])),
                     ),
+            )
+            .child(
+                div()
+                    .id(("asset-border", ix))
+                    .absolute()
+                    .inset_0()
+                    .rounded(RADIUS)
+                    .border_1()
+                    .border_color(if selected { tint } else { edge })
+                    .when(!selected, |d| {
+                        d.hover(move |s| s.border_color(tint.opacity(0.35)))
+                    }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = Some(ix);
@@ -223,7 +232,6 @@ impl LibraryPanel {
             None if item.kind == "image" => loading(),
             Some(Some(image)) => img(image.clone())
                 .object_fit(ObjectFit::Contain)
-                .rounded_t(top_radius)
                 .size_full()
                 .into_any_element(),
             _ => {
@@ -244,8 +252,21 @@ impl LibraryPanel {
             .w_full()
             .h(height)
             .justify_center()
+            .relative()
             .overflow_hidden()
             .child(content)
+            // GPUI clips to a rectangle. Only the inside corners of this border
+            // fall inside the preview, independent of the fitted image bounds.
+            .when(top_radius > px(0.), |preview| {
+                preview.child(
+                    div()
+                        .absolute()
+                        .inset(-top_radius)
+                        .rounded_t(top_radius * 2.)
+                        .border(top_radius)
+                        .border_color(crate::ui::main_window::panel_background(cx)),
+                )
+            })
     }
 
     pub(super) fn info(&self, cx: &Context<Self>) -> impl IntoElement {

@@ -19,6 +19,14 @@ pub(super) struct MainWindow {
     collapsed: bool,
 }
 
+pub(super) fn panel_background(cx: &App) -> Rgba {
+    rgb(if cx.theme().is_dark() {
+        0x1d1e21
+    } else {
+        0xf7f8fa
+    })
+}
+
 pub(super) fn sidebar_style(cx: &App) -> Div {
     let dark = cx.theme().is_dark();
     div()
@@ -164,6 +172,7 @@ impl Render for MainWindow {
         } else {
             active.view.clone()
         };
+        #[cfg(windows)]
         let dark = cx.theme().is_dark();
         #[cfg(windows)]
         let sidebar = rgb(if dark { 0x25262a } else { 0xeff0f3 });
@@ -174,7 +183,7 @@ impl Render for MainWindow {
                 .flex_col()
                 .min_w_0()
                 .h_full()
-                .bg(rgb(if dark { 0x1d1e21 } else { 0xf7f8fa }))
+                .bg(panel_background(cx))
                 .when(view.entity_id() != self.libraries.view.entity_id(), |d| {
                     d.child(
                         div()
