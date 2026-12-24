@@ -1,0 +1,101 @@
+use super::*;
+
+#[derive(Debug)]
+pub struct Item {
+    pub library: i64,
+    pub path: PathBuf,
+    pub kind: String,
+    pub bytes: u64,
+    pub modified_ns: i64,
+    pub metadata: Metadata,
+    pub favorite: bool,
+    pub pinned: bool,
+}
+
+#[derive(Default)]
+pub struct Query<'a> {
+    pub directory: Option<&'a Path>,
+    pub recursive: bool,
+    pub keyword: &'a str,
+    pub kind: Option<&'a str>,
+    pub tag: Option<&'a str>,
+    pub favorites: bool,
+    pub offset: usize,
+    pub limit: Option<usize>,
+}
+
+const SELECT: &str = "SELECT library,path,kind,size,modified,meta,favorite,pinned FROM idx.items";
+
+fn item(row: &rusqlite::Row<'_>) -> Result<Item> {
+    Ok(Item {
+        library: row.get(0)?,
+        path: PathBuf::from(row.get::<_, String>(1)?),
+        kind: row.get(2)?,
+        bytes: row.get(3)?,
+        modified_ns: row.get(4)?,
+        metadata: serde_json::from_str(&row.get::<_, String>(5)?)?,
+        favorite: row.get(6)?,
+        pinned: row.get(7)?,
+    })
+}
+
+fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Item>> {
+    let mut prefix = String::new();
+    if let Some(dir) = q.directory {
+        relative(dir)?;
+        if !dir.as_os_str().is_empty() {
+            prefix = format!("{}{}", path_key(dir)?, std::path::MAIN_SEPARATOR);
+        }
+    }
+    let mut sql = format!(
+        "{SELECT} WHERE (?1 IS NULL OR library=?1)
+        AND (?2 IS NULL OR kind=?2) AND (NOT ?3 OR favorite)
+        AND (?4 IS NULL OR EXISTS(SELECT 1 FROM json_each(meta,'$.tags') WHERE value=?4))
+        AND instr(path,?5)=1 AND (?6 OR instr(substr(path,length(?5)+1),?7)=0)",
+    );
+    let mut keyword = q.keyword.to_lowercase();
+    if keyword.chars().count() >= 3 {
+        keyword = format!("\"{}\"", keyword.replace('"', "\"\""));
+        sql.push_str(" AND id IN (SELECT rowid FROM idx.search WHERE search MATCH ?8)");
+    } else {
+        sql.push_str(" AND (?8='' OR id IN (SELECT rowid FROM idx.search WHERE instr(path,?8)>0 OR instr(info,?8)>0 OR instr(body,?8)>0))");
+    }
+    sql.push_str(" ORDER BY pinned DESC,modified DESC,id DESC LIMIT ?9 OFFSET ?10");
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params![
+        library,
+        q.kind,
+        q.favorites,
+        q.tag,
+        prefix,
+        q.recursive || q.directory.is_none(),
+        std::path::MAIN_SEPARATOR_STR,
+        keyword,
+        q.limit.unwrap_or(100),
+        q.offset
+    ])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        items.push(item(row)?);
+    }
+    Ok(items)
+}
+
+impl Libraries {
+    pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {
+        query(&self.db, None, q)
+    }
+}
+
+impl Library<'_> {
+    pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {
+        query(self.db, Some(self.id), q)
+    }
+    pub fn get(&self, path: &Path) -> Result<Option<Item>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(&format!("{SELECT} WHERE library=? AND path=?"))?;
+        let mut rows = stmt.query(params![self.id, path_key(path)?])?;
+        rows.next()?.map(item).transpose()
+    }
+}

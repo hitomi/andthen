@@ -1,0 +1,333 @@
+use super::*;
+use metadata::{SUFFIX, existing, sidecar};
+use std::{collections::HashMap, io::Cursor, time::UNIX_EPOCH};
+use walkdir::WalkDir;
+
+pub(super) fn kind(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "md" | "markdown" => "note",
+        "txt" => "text",
+        _ => match mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .type_()
+            .as_str()
+        {
+            "image" => "image",
+            "audio" => "audio",
+            "video" => "video",
+            _ => "file",
+        },
+    }
+}
+
+fn modified(info: &fs::Metadata) -> Result<i64> {
+    let time = info.modified()?;
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Ok(nanos.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+}
+
+pub(super) fn ignored(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db")
+        || (name.starts_with("._") && !name.ends_with(SUFFIX))
+        || name.starts_with(".andthen-tmp-")
+}
+
+impl Library<'_> {
+    pub(super) fn refresh_file(
+        &self,
+        key: &str,
+        info: &fs::Metadata,
+        skip_unchanged: bool,
+    ) -> Result<bool> {
+        let side = existing(&sidecar(&self.root.join(key))?)?
+            .as_ref()
+            .map(modified)
+            .transpose()?;
+        if skip_unchanged
+            && self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM idx.items WHERE library=? AND path=?
+                     AND size=? AND modified=? AND sidecar_modified IS ?",
+                )?
+                .exists(params![self.id, key, info.len(), modified(info)?, side])?
+        {
+            return Ok(false);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        self.upsert(key, info, side, None)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn rescan(&self) -> Result<()> {
+        self.scan(Path::new(""), false)
+    }
+    pub fn rebuild_index(&self) -> Result<()> {
+        self.scan(Path::new(""), true)
+    }
+
+    pub(super) fn scan(&self, scope: &Path, rebuild: bool) -> Result<()> {
+        ensure!(self.root.is_dir(), "Library offline");
+        let mut files = HashMap::new();
+        let mut sides = HashMap::new();
+        // Enumerate once. Do not probe for a missing sidecar beside every file on a NAS.
+        for entry in WalkDir::new(self.root.join(scope)).follow_root_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path().strip_prefix(&self.root)?;
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if ignored(name) {
+                continue;
+            }
+            if name.ends_with(SUFFIX) {
+                sides.insert(path.to_owned(), modified(&entry.metadata()?)?);
+            } else if path.to_str().is_some() {
+                files.insert(path.to_owned(), entry.metadata()?);
+            }
+        }
+        // Only prune after a complete traversal. An interrupted scan is not a deletion.
+        let tx = self.db.unchecked_transaction()?;
+        if scope.as_os_str().is_empty()
+            && (rebuild
+                || tx
+                    .prepare("SELECT 1 FROM reindex_needed WHERE library=?")?
+                    .exists([self.id])?)
+        {
+            tx.execute("DELETE FROM reindex_needed WHERE library=?", [self.id])?;
+            tx.execute("DELETE FROM idx.items WHERE library=?", [self.id])?;
+        }
+        let prefix = if scope.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", path_key(scope)?, std::path::MAIN_SEPARATOR)
+        };
+        let mut old = tx
+            .prepare("SELECT path,size,modified,sidecar_modified FROM idx.items WHERE library=? AND instr(path,?)=1")?
+            .query_map(params![self.id,prefix], |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    (
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        for (path, info) in files {
+            let side = sides.get(&sidecar(&path)?).copied();
+            if old.remove(&path) != Some((info.len(), modified(&info)?, side)) {
+                self.upsert(text(&path)?, &info, side, None)?;
+            }
+        }
+        for path in old.keys() {
+            tx.execute(
+                "DELETE FROM idx.items WHERE library=? AND path=?",
+                params![self.id, path_key(path)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Once the file or personal data is saved, cache failure must not cause a second save.
+    pub(super) fn cache<T, E: std::fmt::Display>(&self, result: Result<T, E>) {
+        if let Err(error) = result {
+            eprintln!("Library {} index update failed: {error}", self.id);
+            let _ = self
+                .db
+                .execute("INSERT OR IGNORE INTO reindex_needed VALUES(?)", [self.id]);
+        }
+    }
+
+    pub(super) fn move_index(&self, old: &str, new: &str, info: &fs::Metadata) -> Result<()> {
+        let dir = info.is_dir();
+        if !dir && kind(Path::new(old)) != kind(Path::new(new)) {
+            self.remove_index(old)?;
+            self.refresh_file(new, info, false)?;
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let mut changed = false;
+        {
+            let mut paths = tx.prepare(
+                "UPDATE idx.items SET path=?1 || substr(path,length(?2)+1)
+                 WHERE library=?3 AND (path=?2 OR (?4 AND instr(path,?5)=1)) RETURNING id,path",
+            )?;
+            let mut rows = paths.query(params![
+                new,
+                old,
+                self.id,
+                dir,
+                format!("{old}{}", std::path::MAIN_SEPARATOR)
+            ])?;
+            let mut update = tx.prepare("UPDATE idx.search SET path=? WHERE rowid=?")?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let path: String = row.get(1)?;
+                update.execute(params![path.to_lowercase(), id])?;
+                changed = true;
+            }
+        }
+        tx.commit()?;
+        if !changed && !dir {
+            self.refresh_file(new, info, true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_index(&self, key: &str) -> Result<bool> {
+        let prefix = format!("{key}{}", std::path::MAIN_SEPARATOR);
+        Ok(self.db.execute(
+            "DELETE FROM idx.items WHERE library=? AND (path=? OR instr(path,?)=1)",
+            params![self.id, key, prefix],
+        )? > 0)
+    }
+
+    pub(super) fn index_meta(
+        &self,
+        key: &str,
+        info: &fs::Metadata,
+        side: Option<&fs::File>,
+        meta: Metadata,
+        json: String,
+    ) -> Result<()> {
+        let stamp = side.map(|f| modified(&f.metadata()?)).transpose()?;
+        let tx = self.db.unchecked_transaction()?;
+        let id: Option<i64> = tx.query_row(
+            "UPDATE idx.items SET meta=?,sidecar_modified=? WHERE library=? AND path=? RETURNING id",
+            params![json, stamp, self.id, key],
+            |r| r.get(0),
+        ).optional()?;
+        if let Some(id) = id {
+            tx.execute(
+                "UPDATE idx.search SET info=? WHERE rowid=?",
+                params![meta.searchable(), id],
+            )?;
+        } else {
+            self.upsert(key, info, stamp, Some((meta, json)))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn index_saved(
+        &self,
+        key: &str,
+        file: &fs::File,
+        side: Option<&fs::File>,
+        meta: Option<(Metadata, String)>,
+    ) -> Result<()> {
+        let stamp = side.map(|f| modified(&f.metadata()?)).transpose()?;
+        let tx = self.db.unchecked_transaction()?;
+        self.upsert(key, &file.metadata()?, stamp, meta)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert(
+        &self,
+        key: &str,
+        info: &fs::Metadata,
+        side: Option<i64>,
+        known: Option<(Metadata, String)>,
+    ) -> Result<()> {
+        let path = Path::new(key);
+        let file = self.root.join(path);
+        let (local, favorite, pinned): (Option<String>, bool, bool) = self
+            .personal()?
+            .prepare_cached("SELECT meta,favorite,pinned FROM personal WHERE path=?")?
+            .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .unwrap_or_default();
+        let (meta, json) = if let Some(pair) = known {
+            pair
+        } else {
+            let raw = if side.is_some() {
+                fs::read_to_string(sidecar(&file)?).ok()
+            } else {
+                local
+            };
+            raw.and_then(|json| serde_json::from_str(&json).ok().map(|meta| (meta, json)))
+                .unwrap_or_else(|| (Metadata::default(), "{}".into()))
+        };
+        let kind = kind(path);
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO idx.items(library,path,kind,size,modified,sidecar_modified,meta,favorite,pinned)
+            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(library,path) DO UPDATE SET
+            kind=excluded.kind,size=excluded.size,modified=excluded.modified,sidecar_modified=excluded.sidecar_modified,
+            meta=excluded.meta,favorite=excluded.favorite,pinned=excluded.pinned,
+            thumbnail=CASE WHEN modified=excluded.modified AND size=excluded.size THEN thumbnail END RETURNING id",
+        )?;
+        let id: i64 = insert.query_row(
+            params![
+                self.id,
+                key,
+                kind,
+                info.len(),
+                modified(info)?,
+                side,
+                json,
+                favorite,
+                pinned
+            ],
+            |r| r.get(0),
+        )?;
+        let body = if matches!(kind, "note" | "text") {
+            fs::read_to_string(file).unwrap_or_default().to_lowercase()
+        } else {
+            String::new()
+        };
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO idx.search(rowid,path,info,body) VALUES(?,?,?,?)",
+            )?
+            .execute(params![id, key.to_lowercase(), meta.searchable(), body])?;
+        Ok(())
+    }
+
+    /// Returns cached PNG bytes even when the source is offline.
+    pub fn thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let key = params![self.id, path_key(path)?];
+        let Some(cached) = self
+            .db
+            .query_row(
+                "SELECT thumbnail FROM idx.items WHERE library=? AND path=? AND kind='image'",
+                key,
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if cached.is_some() {
+            return Ok(cached);
+        }
+        let Some(img) = image::open(self.resolve(path)?).ok() else {
+            return Ok(None);
+        };
+        let mut bytes = Cursor::new(Vec::new());
+        img.thumbnail(320, 320)
+            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        let bytes = bytes.into_inner();
+        self.db.execute(
+            "UPDATE idx.items SET thumbnail=? WHERE library=? AND path=?",
+            params![bytes, self.id, path_key(path)?],
+        )?;
+        Ok(Some(bytes))
+    }
+}
