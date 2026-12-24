@@ -1,0 +1,14 @@
+global:
+  toggle-library: secondary-alt-l
+  capture: secondary-alt-a
+
+capture:
+  toggle-display: tab
+  live-window: space
+  move-left: left
+  move-right: right
+  move-up: up
+  move-down: down
+  confirm: enter
+  cancel: escape
+  refresh: f5

@@ -74,9 +74,10 @@ impl Hotkeys {
         cx: &mut App,
         name: &'static str,
         label: &'static str,
-        default: Option<&'static str>,
         callback: impl Fn(&mut App) + 'static,
     ) {
+        #[cfg(feature = "hot-reload")]
+        let callback = crate::hot_reload::callback(callback);
         let os = cx.platform_info().os;
         let path = dirs::config_dir()
             .expect("No config directory")
@@ -86,7 +87,7 @@ impl Hotkeys {
         let saved = fs::read_to_string(&path).ok();
         let stroke = saved
             .as_deref()
-            .or(default)
+            .or_else(|| crate::keymap::KEYMAP.global.get(name).map(String::as_str))
             .and_then(|s| Keystroke::parse_with_os(s, os).ok())
             .filter(|stroke| native_key(stroke).is_some());
         let keys = cx.global_mut::<Self>();

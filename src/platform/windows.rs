@@ -1,3 +1,4 @@
+pub mod capture;
 use async_channel::Sender;
 use rust_i18n::t;
 use std::{

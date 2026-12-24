@@ -1,7 +1,13 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(feature = "hot-reload")),
+    windows_subsystem = "windows"
+)]
 
+#[cfg(feature = "hot-reload")]
+mod hot_reload;
 mod hotkeys;
 mod i18n;
+mod keymap;
 mod platform;
 mod ui;
 
@@ -11,6 +17,15 @@ use platform::TrayMenu;
 rust_i18n::i18n!("locales", fallback = "en");
 
 fn main() {
+    #[cfg(all(target_os = "macos", feature = "hot-reload"))]
+    platform::init_hot_reload();
+
+    #[cfg(feature = "hot-reload")]
+    env_logger::Builder::new()
+        .filter_module("gpui::hot_reload", log::LevelFilter::Info)
+        .filter_module("andthen_next", log::LevelFilter::Info)
+        .init();
+
     let app = gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);

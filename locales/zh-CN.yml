@@ -18,7 +18,11 @@ settings:
   language: 语言
   system: 跟随系统
 
+capture:
+  confirm: 确认
+
 shortcuts:
+  capture: 截图
   title: 全局快捷键
   toggle_library: 显示或隐藏资料库
   record: 请按下快捷键…

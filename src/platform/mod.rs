@@ -7,10 +7,14 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 use macos as native;
+#[cfg(all(target_os = "macos", feature = "hot-reload"))]
+pub use macos::init_hot_reload;
 #[cfg(target_os = "macos")]
 pub use macos::install_app_menu;
 #[cfg(windows)]
 use windows as native;
+
+pub use native::capture;
 
 struct Item {
     label: &'static str,
@@ -25,6 +29,8 @@ pub struct TrayMenu {
 impl TrayMenu {
     // Register in display order. The first item is the Windows left-click action.
     pub fn register(&mut self, label: &'static str, run: impl Fn(&mut App) + 'static) {
+        #[cfg(feature = "hot-reload")]
+        let run = crate::hot_reload::callback(run);
         self.items.push(Item {
             label,
             run: Box::new(run),
@@ -48,4 +54,12 @@ impl TrayMenu {
         })
         .detach();
     }
+}
+
+// Native desktop coordinates: Quartz points on macOS, physical pixels on Windows.
+#[derive(Clone, Copy)]
+pub struct WindowTarget {
+    pub id: usize,
+    pub pid: u32,
+    pub bounds: gpui::Bounds<gpui::Pixels>,
 }

@@ -18,7 +18,11 @@ settings:
   language: Language
   system: Follow System
 
+capture:
+  confirm: Confirm
+
 shortcuts:
+  capture: Take screenshot
   title: Global shortcuts
   toggle_library: Show or hide Library
   record: Press a shortcut…

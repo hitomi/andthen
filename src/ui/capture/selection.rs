@@ -1,0 +1,169 @@
+use gpui::{ResizeEdge::*, prelude::*, *};
+
+type Rect = Bounds<Pixels>;
+type Pos = Point<Pixels>;
+
+fn handles(r: Rect) -> [(ResizeEdge, Pos); 8] {
+    let c = r.center();
+    [
+        (TopLeft, r.origin),
+        (TopRight, r.top_right()),
+        (BottomLeft, r.bottom_left()),
+        (BottomRight, r.bottom_right()),
+        (Left, point(r.left(), c.y)),
+        (Right, point(r.right(), c.y)),
+        (Top, point(c.x, r.top())),
+        (Bottom, point(c.x, r.bottom())),
+    ]
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Drag {
+    Draw(Pos),
+    Move(Rect, Pos),
+    Resize(Rect, Pos, ResizeEdge),
+}
+
+impl Drag {
+    pub fn begin(r: Rect, p: Pos, ui_scale: f32) -> Self {
+        let inside = r.contains(&p);
+        // Keep the centre of a small selection available for moving.
+        let mut radius = px(7.) * ui_scale;
+        if inside {
+            radius = radius.min(r.size.width.min(r.size.height) / 4.);
+        }
+        let nearest = handles(r)
+            .into_iter()
+            .map(|(edge, handle)| (edge, (handle - p).magnitude()))
+            .filter(|(_, d)| *d <= f64::from(radius))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((edge, _)) = nearest {
+            Self::Resize(r, p, edge)
+        } else if inside {
+            Self::Move(r, p)
+        } else {
+            Self::Draw(p)
+        }
+    }
+
+    pub fn cursor(self, dragging: bool) -> CursorStyle {
+        match self {
+            Self::Draw(_) => CursorStyle::Crosshair,
+            Self::Move(..) if dragging => CursorStyle::ClosedHand,
+            Self::Move(..) => CursorStyle::OpenHand,
+            Self::Resize(_, _, Left | Right) => CursorStyle::ResizeLeftRight,
+            Self::Resize(_, _, Top | Bottom) => CursorStyle::ResizeUpDown,
+            Self::Resize(_, _, TopLeft | BottomRight) => CursorStyle::ResizeUpLeftDownRight,
+            Self::Resize(_, _, TopRight | BottomLeft) => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+
+    pub fn update(self, context: &super::session::context::CaptureContext) -> Option<Rect> {
+        let p = context.pointer;
+        let (a, b) = match self {
+            Self::Draw(start) => (start, p),
+            Self::Move(r, start) => {
+                return Some(moved(
+                    r,
+                    context.snap(p) - context.snap(start),
+                    context.bounds(),
+                ));
+            }
+            Self::Resize(r, start, edge) => {
+                // Apply the delta to the original edge, preserving the grab offset.
+                let delta = p - start;
+                let mut a = r.origin;
+                let mut b = r.bottom_right();
+                match edge {
+                    TopLeft | Left | BottomLeft => a.x += delta.x,
+                    TopRight | Right | BottomRight => b.x += delta.x,
+                    _ => {}
+                }
+                match edge {
+                    TopLeft | Top | TopRight => a.y += delta.y,
+                    BottomLeft | Bottom | BottomRight => b.y += delta.y,
+                    _ => {}
+                }
+                (a, b)
+            }
+        };
+        let (a, b) = (context.snap(a), context.snap(b));
+        let rect = Rect::from_corners(a.min(&b), a.max(&b));
+        if a.x != b.x && a.y != b.y {
+            Some(rect)
+        } else if let Self::Resize(original, ..) = self {
+            Some(original)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn moved(r: Rect, delta: Pos, bounds: Rect) -> Rect {
+    let limit = bounds.bottom_right() - point(r.size.width, r.size.height);
+    Rect::new(
+        (r.origin + delta).clamp(&bounds.origin, &limit.max(&bounds.origin)),
+        r.size,
+    )
+}
+
+pub fn controls(
+    r: Rect,
+    dimensions: Option<String>,
+    size: Size<Pixels>,
+    dragging: bool,
+    toolbar: Option<Rect>,
+) -> Div {
+    let mut layer = div().absolute().size_full();
+    if !dragging {
+        let dot = px(7.).min(r.size.width.min(r.size.height) / 3.);
+        for (_, p) in handles(r) {
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(p.x - dot / 2.)
+                    .top(p.y - dot / 2.)
+                    .size(dot)
+                    .rounded_full()
+                    .bg(white())
+                    .shadow_sm(),
+            );
+        }
+    }
+    let Some(dimensions) = dimensions else {
+        return layer;
+    };
+    let width = px(dimensions.len() as f32 * 7. + 22.);
+    let left = r.left().min(size.width - width - px(6.)).max(px(0.));
+    let top = [
+        r.top() - px(34.),
+        r.bottom() + px(8.),
+        r.top() + px(8.),
+        r.bottom() - px(34.),
+    ]
+    .into_iter()
+    .find(|&y| {
+        y >= px(4.)
+            && y + px(30.) <= size.height
+            && toolbar.is_none_or(|bar| {
+                !bar.intersects(&Rect::new(point(left, y), gpui::size(width, px(26.))))
+            })
+    })
+    .unwrap_or(px(6.));
+    layer.child(
+        div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .bg(black().opacity(0.78))
+            .text_color(white())
+            .text_size(px(12.))
+            .child(dimensions),
+    )
+}

@@ -1,3 +1,4 @@
+mod capture;
 mod components;
 mod main_window;
 mod panels;
@@ -13,24 +14,30 @@ struct MainView(Entity<MainWindow>);
 impl Global for MainView {}
 
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
+    #[cfg(target_os = "macos")]
+    cx.on_window_closed(|cx, _| {
+        if !cx.windows().iter().any(is_main) {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        }
+    })
+    .detach();
     let view = cx.new(MainWindow::new);
     cx.set_global(MainView(view));
     tray.register("library.title", show);
-    Hotkeys::register(
-        cx,
-        "toggle-library",
-        "shortcuts.toggle_library",
-        Some("secondary-alt-l"),
-        |cx| {
-            if !hide_active(cx) {
-                show(cx);
-            }
-        },
-    );
+    capture::init(cx, tray);
+    Hotkeys::register(cx, "toggle-library", "shortcuts.toggle_library", |cx| {
+        if !hide_active(cx) {
+            show(cx);
+        }
+    });
+}
+
+fn is_main(handle: &AnyWindowHandle) -> bool {
+    handle.downcast::<Root>().is_some()
 }
 
 fn hide_active(cx: &mut App) -> bool {
-    let Some(handle) = cx.active_window() else {
+    let Some(handle) = cx.active_window().filter(is_main) else {
         return false;
     };
     handle
@@ -50,7 +57,7 @@ pub fn show(cx: &mut App) {
 }
 
 async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
-    if let Some(handle) = cx.update(|cx| cx.windows().first().copied()) {
+    if let Some(handle) = cx.update(|cx| cx.windows().into_iter().find(is_main)) {
         cx.update(|cx| {
             cx.activate(true);
             let _ = handle.update(cx, |_, window, _| window.activate_window());
