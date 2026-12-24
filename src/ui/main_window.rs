@@ -14,56 +14,90 @@ const COLLAPSED_WIDTH: f32 = if cfg!(target_os = "macos") {
 
 pub(super) struct MainWindow {
     panels: Vec<Panel>,
+    libraries: panels::LibraryViews,
     active: usize,
     collapsed: bool,
 }
 
+pub(super) fn sidebar_style(cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    div()
+        .bg(rgb(if dark { 0x25262a } else { 0xeff0f3 }))
+        .border_color(rgb(if dark { 0x35363a } else { 0xdfe1e5 }))
+}
+
+pub(super) fn sidebar_row(id: ElementId, active: bool, cx: &App) -> Stateful<Div> {
+    let dark = cx.theme().is_dark();
+    let hover = cx.theme().primary.opacity(if dark { 0.14 } else { 0.07 });
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(34.))
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .text_size(px(13.))
+        .text_color(rgb(if dark { 0xc7c9ce } else { 0x45474d }))
+        .when(!active, |d| d.hover(move |d| d.bg(hover)))
+        .when(active, |d| {
+            d.bg(rgb(if dark { 0xa9cffa } else { 0xd4e7ff }))
+                .text_color(black())
+        })
+}
+
+pub(super) fn sidebar_icon(icon: IconName, active: bool) -> Icon {
+    Icon::new(icon)
+        .size(px(17.))
+        .when(active, |icon| icon.text_color(rgb(0x0066cc)))
+}
+
 impl MainWindow {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        let (panels, libraries) = panels::register(cx);
+        cx.observe(&libraries.tree, |_, _, cx| cx.notify()).detach();
         Self {
-            panels: panels::register(cx),
+            panels,
+            libraries,
             active: 0,
             collapsed: false,
         }
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().is_dark();
         let motion = SpringAnimation::new(SpringConfig::new(900., 60., 1.)).to(!self.collapsed);
-        let hover = cx.theme().primary.opacity(if dark { 0.14 } else { 0.07 });
-        let selected = rgb(if dark { 0xa9cffa } else { 0xd4e7ff });
-        let row = |id: ElementId, label: SharedString| {
-            div()
-                .id(id)
+        let row = |id: ElementId, label: SharedString, active| {
+            sidebar_row(id, active, cx)
                 .aria_label(label.clone())
                 .mx(px(10.))
-                .flex()
-                .items_center()
-                .h(px(34.))
-                .flex_shrink_0()
-                .rounded(px(8.))
-                .overflow_hidden()
-                .text_size(px(13.))
-                .text_color(rgb(if dark { 0xc7c9ce } else { 0x45474d }))
                 .when(self.collapsed, |d| {
                     d.tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
                 })
         };
-
+        let navigation = if self.collapsed {
+            self.libraries.collapsed.clone()
+        } else {
+            self.libraries.expanded.clone()
+        };
+        let in_library = self.libraries.tree.read(cx).selected_index().is_some();
         let mut main = Vec::new();
         let mut footer = Vec::new();
         for (index, panel) in self.panels.iter().enumerate() {
             let title: SharedString = t!(panel.title).into_owned().into();
-            let button = row(("panel", index).into(), title.clone())
-                .when(index != self.active, |d| d.hover(move |d| d.bg(hover)))
-                .when(index == self.active, |d| d.bg(selected).text_color(black()))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let active = index == self.active && !in_library;
+            let button = row(("panel", index).into(), title.clone(), active).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.active = index;
+                    if in_library {
+                        this.libraries
+                            .tree
+                            .update(cx, |tree, cx| tree.set_selected_index(None, cx));
+                    }
                     cx.notify();
-                }));
+                },
+            ));
             let rows = if panel.footer { &mut footer } else { &mut main };
-            let icon = Icon::new(panel.icon.clone())
-                .when(index == self.active, |icon| icon.text_color(rgb(0x0066cc)));
+            let icon = sidebar_icon(panel.icon, active);
             rows.push((button, icon, title));
         }
 
@@ -72,12 +106,12 @@ impl MainWindow {
         } else {
             t!("sidebar.collapse")
         };
-        let toggle = row("sidebar-toggle".into(), label.into_owned().into())
-            .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(|this, _, _, cx| {
+        let toggle = row("sidebar-toggle".into(), label.into_owned().into(), false).on_click(
+            cx.listener(|this, _, _, cx| {
                 this.collapsed = !this.collapsed;
                 cx.notify();
-            }));
+            }),
+        );
 
         footer.push((
             toggle,
@@ -85,7 +119,7 @@ impl MainWindow {
             t!("sidebar.collapse").into_owned().into(),
         ));
 
-        div()
+        sidebar_style(cx)
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -93,9 +127,7 @@ impl MainWindow {
             .pt(px(if cfg!(windows) { 7.5 } else { 49. }))
             .pb(px(10.))
             .gap(px(3.))
-            .bg(rgb(if dark { 0x25262a } else { 0xeff0f3 }))
             .border_r_1()
-            .border_color(rgb(if dark { 0x35363a } else { 0xdfe1e5 }))
             .with_spring("sidebar", motion, move |sidebar, phase| {
                 let render_row = |(button, icon, title): (Stateful<Div>, Icon, SharedString)| {
                     button
@@ -116,9 +148,9 @@ impl MainWindow {
                         )
                 };
                 sidebar
-                    .w(phase.interpolate(px(COLLAPSED_WIDTH), px(198.)))
+                    .w(phase.interpolate(px(COLLAPSED_WIDTH), px(220.)))
                     .children(main.into_iter().map(render_row))
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(navigation))
                     .children(footer.into_iter().map(render_row))
             })
     }
@@ -127,6 +159,11 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = &self.panels[self.active];
+        let view = if self.libraries.tree.read(cx).selected_index().is_some() {
+            self.libraries.view.clone().into()
+        } else {
+            active.view.clone()
+        };
         let dark = cx.theme().is_dark();
         #[cfg(windows)]
         let sidebar = rgb(if dark { 0x25262a } else { 0xeff0f3 });
@@ -138,17 +175,19 @@ impl Render for MainWindow {
                 .min_w_0()
                 .h_full()
                 .bg(rgb(if dark { 0x1d1e21 } else { 0xf7f8fa }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(49.))
-                        .px(px(16.))
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!(active.title).into_owned()),
-                )
-                .child(div().flex_1().min_h_0().child(active.view.clone())),
+                .when(view.entity_id() != self.libraries.view.entity_id(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(49.))
+                            .px(px(16.))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!(active.title).into_owned()),
+                    )
+                })
+                .child(div().flex_1().min_h_0().child(view)),
         );
         #[cfg(windows)]
         let columns = div()

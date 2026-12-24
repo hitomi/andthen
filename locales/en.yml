@@ -12,9 +12,32 @@ sidebar:
 
 library:
   title: Library
+  all: "All assets"
+  create: "New library"
+  mount: "Add folder"
+  hint: "Choose a folder or create a library to start browsing."
+  empty: "No assets here"
+  details: "Details"
+  select: "Select an asset to see its details"
+  size: "Size"
+  modified: "Modified"
+  location: "Location"
+  source: "Library"
+  count: "%{count} items"
+  refresh: "Refresh"
+  zoom: "Thumbnail size"
+  unindexed: "Saved %{path}, but indexing failed. Refresh to retry."
+  import: "Import assets"
+  unavailable: "No writable library available"
+  add: "Add library"
+  offline: "Offline"
+  scanning: "Scanning…"
 
 settings:
   title: Settings
+  thumbnail_cache: "Thumbnail memory cache"
+  cache_usage: "Currently using %{size}"
+  visible_only: "Visible only"
   language: Language
   system: Follow System
 

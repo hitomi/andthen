@@ -12,9 +12,32 @@ sidebar:
 
 library:
   title: 资料库
+  all: "全部资源"
+  create: "新建资料库"
+  mount: "添加已有文件夹"
+  hint: "选择已有文件夹或新建资料库，开始浏览你的素材。"
+  empty: "这里还没有资源"
+  details: "详细信息"
+  select: "选择资源以查看详细信息"
+  size: "大小"
+  modified: "修改时间"
+  location: "位置"
+  source: "资料库"
+  count: "%{count} 项"
+  refresh: "刷新"
+  zoom: "缩略图大小"
+  unindexed: "已保存 %{path}，但索引失败。请刷新资料库。"
+  import: "导入资源"
+  unavailable: "没有可写的资料库"
+  add: "添加资料库"
+  offline: "离线"
+  scanning: "正在扫描…"
 
 settings:
   title: 设置
+  thumbnail_cache: "缩略图内存缓存"
+  cache_usage: "当前占用 %{size}"
+  visible_only: "仅保留可见图片"
   language: 语言
   system: 跟随系统
 

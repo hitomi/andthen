@@ -54,6 +54,16 @@ impl Library<'_> {
         Ok(())
     }
 
+    pub fn has_subdirectories(&self, path: &Path) -> Result<bool> {
+        for entry in fs::read_dir(self.resolve(path)?)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn directories(&self, path: &Path) -> Result<Vec<PathBuf>> {
         let mut dirs = Vec::new();
         for entry in fs::read_dir(self.resolve(path)?)? {

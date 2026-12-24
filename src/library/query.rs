@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Debug)]
 pub struct Item {
+    id: i64,
     pub library: i64,
     pub path: PathBuf,
     pub kind: String,
@@ -10,6 +11,13 @@ pub struct Item {
     pub metadata: Metadata,
     pub favorite: bool,
     pub pinned: bool,
+}
+
+impl Item {
+    /// Matches the descending order of the paged query, including timestamp ties.
+    pub fn sort_key(&self) -> std::cmp::Reverse<(bool, i64, i64)> {
+        std::cmp::Reverse((self.pinned, self.modified_ns, self.id))
+    }
 }
 
 #[derive(Default)]
@@ -24,7 +32,8 @@ pub struct Query<'a> {
     pub limit: Option<usize>,
 }
 
-const SELECT: &str = "SELECT library,path,kind,size,modified,meta,favorite,pinned FROM idx.items";
+const SELECT: &str =
+    "SELECT library,path,kind,size,modified,meta,favorite,pinned,id FROM idx.items";
 
 fn item(row: &rusqlite::Row<'_>) -> Result<Item> {
     Ok(Item {
@@ -36,6 +45,7 @@ fn item(row: &rusqlite::Row<'_>) -> Result<Item> {
         metadata: serde_json::from_str(&row.get::<_, String>(5)?)?,
         favorite: row.get(6)?,
         pinned: row.get(7)?,
+        id: row.get(8)?,
     })
 }
 
@@ -82,6 +92,15 @@ fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Ite
 }
 
 impl Libraries {
+    /// Read the cached preview without opening the original or generating a thumbnail.
+    pub fn cached_thumbnail(&self, item: &Item) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail IS NOT NULL")?
+            .query_row([item.id], |row| row.get(0))
+            .optional()?)
+    }
+
     pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {
         query(&self.db, None, q)
     }

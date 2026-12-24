@@ -135,6 +135,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "hashlink",
  "image",
  "jiff 0.2.46",
  "log",

@@ -10,6 +10,7 @@ hot-reload = ["gpui/hot-reload", "dep:subsecond", "dep:env_logger", "dep:log"]
 
 [dependencies]
 anyhow = "1"
+hashlink = "0.12"
 jiff = "0.2"
 mime_guess = "2"
 notify = "9"
