@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod video;
 use async_channel::Sender;
 use rust_i18n::t;
 use std::{

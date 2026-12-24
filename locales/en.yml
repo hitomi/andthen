@@ -55,3 +55,13 @@ shortcuts:
   assign: Set shortcut
   clear: Clear
   clear_failed: Could not clear shortcut
+
+video:
+  play: Play
+  pause: Pause
+  mute: Mute
+  unmute: Unmute
+  loop: Loop
+  seek: Playback position
+  loading: Opening video…
+  error: Could not play this video. Check the file or its format.

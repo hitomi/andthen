@@ -28,10 +28,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 raw-window-handle = "0.6"
 dirs = "6"
 global-hotkey = "0.11"
-gpui = "=0.3.0"
-gpui-component = "=1.0.0"
-gpui-kit-assets = { version = "=1.0.0", features = ["bundled"] }
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui = { package = "gpui-fast", version = "=0.1.24" }
+gpui-component = { version = "=1.0.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "=1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", default-features = false, features = ["font-kit", "runtime_shaders"] }
 rust-i18n = "4.2"
 sys-locale = "0.3"
 env_logger = { version = "0.11", default-features = false, optional = true }
@@ -41,15 +41,29 @@ rustix = { version = "1", features = ["fs"] }
 core-foundation = "0.10"
 block2 = "0.6"
 objc2-core-graphics = "0.3"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "AVAsset", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
+    "objc2-core-media", "objc2-core-foundation",
+] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMTime"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSObject", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
+] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",
-    "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView",
+    "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-quartz-core",
 ] }
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"
+windows = { version = "0.62.2", features = [
+    "Foundation", "Graphics_DirectX_Direct3D11", "Media_Core", "Media_Playback", "Storage_Streams",
+    "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition",
+    "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",

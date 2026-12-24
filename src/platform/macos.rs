@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod video;
 use async_channel::Sender;
 use gpui::{App, KeyBinding, Menu, MenuItem, actions};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};

@@ -55,3 +55,13 @@ shortcuts:
   assign: 设置快捷键
   clear: 清除
   clear_failed: 无法清除快捷键
+
+video:
+  play: 播放
+  pause: 暂停
+  mute: 静音
+  unmute: 取消静音
+  loop: 循环播放
+  seek: 播放进度
+  loading: 正在打开视频…
+  error: 无法播放视频，请检查文件或视频格式。
