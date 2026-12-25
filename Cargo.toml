@@ -9,6 +9,7 @@ publish = false
 hot-reload = ["gpui/hot-reload", "dep:subsecond", "dep:env_logger", "dep:log"]
 
 [dependencies]
+image-processing = { path = "crates/image-processing" }
 anyhow = "1"
 hashlink = "0.12"
 jiff = "0.2"
@@ -74,6 +75,8 @@ embed-resource = "3"
 
 # Keep image decoding and GPUI's pixel conversion fast in development.
 [profile.dev.package]
+image-processing = { opt-level = 3 }
+fast_image_resize = { opt-level = 3 }
 image = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
 zune-core = { opt-level = 3 }

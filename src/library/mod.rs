@@ -17,6 +17,8 @@ use std::{
 pub use metadata::Metadata;
 pub use query::{Item, Query};
 
+const THUMBNAIL_VERSION: i64 = 2;
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub enum Filing {
     #[default]
@@ -94,6 +96,12 @@ impl Libraries {
             tx.execute_batch("DROP TABLE idx.search; DROP INDEX IF EXISTS idx.recent;")?;
         }
         tx.execute_batch(include_str!("schema.sql"))?;
+        if tx.query_row("PRAGMA idx.user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+            tx.execute_batch(
+                "ALTER TABLE idx.items ADD COLUMN thumbnail_version INTEGER NOT NULL DEFAULT 0;
+                              PRAGMA idx.user_version=1;",
+            )?;
+        }
         if old_search {
             tx.execute(
                 "INSERT OR IGNORE INTO reindex_needed SELECT id FROM libraries",

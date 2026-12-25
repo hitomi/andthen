@@ -303,30 +303,32 @@ impl Library<'_> {
     /// Returns cached PNG bytes even when the source is offline.
     pub fn thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let key = params![self.id, path_key(path)?];
-        let Some(cached) = self
+        let Some((cached, version)) = self
             .db
             .query_row(
-                "SELECT thumbnail FROM idx.items WHERE library=? AND path=? AND kind='image'",
+                "SELECT thumbnail, thumbnail_version FROM idx.items WHERE library=? AND path=? AND kind='image'",
                 key,
-                |r| r.get::<_, Option<Vec<u8>>>(0),
+                |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()?
         else {
             return Ok(None);
         };
-        if cached.is_some() {
+        if version == THUMBNAIL_VERSION && cached.is_some() {
             return Ok(cached);
         }
-        let Some(img) = image::open(self.resolve(path)?).ok() else {
-            return Ok(None);
+        let Some(img) = self.resolve(path).ok().and_then(|p| image::open(p).ok()) else {
+            return Ok(cached);
         };
         let mut bytes = Cursor::new(Vec::new());
-        img.thumbnail(320, 320)
-            .write_to(&mut bytes, image::ImageFormat::Png)?;
+        let Some(preview) = image_processing::thumbnail(img, 320) else {
+            return Ok(cached);
+        };
+        preview.write_to(&mut bytes, image::ImageFormat::Png)?;
         let bytes = bytes.into_inner();
         self.db.execute(
-            "UPDATE idx.items SET thumbnail=? WHERE library=? AND path=?",
-            params![bytes, self.id, path_key(path)?],
+            "UPDATE idx.items SET thumbnail=?, thumbnail_version=? WHERE library=? AND path=?",
+            params![bytes, THUMBNAIL_VERSION, self.id, path_key(path)?],
         )?;
         Ok(Some(bytes))
     }

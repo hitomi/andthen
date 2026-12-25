@@ -96,8 +96,8 @@ impl Libraries {
     pub fn cached_thumbnail(&self, item: &Item) -> Result<Option<Vec<u8>>> {
         Ok(self
             .db
-            .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail IS NOT NULL")?
-            .query_row([item.id], |row| row.get(0))
+            .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail_version=? AND thumbnail IS NOT NULL")?
+            .query_row([item.id, THUMBNAIL_VERSION], |row| row.get(0))
             .optional()?)
     }
 
