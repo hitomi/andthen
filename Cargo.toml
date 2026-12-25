@@ -72,5 +72,14 @@ windows-sys = { version = "0.61", features = [
 [build-dependencies]
 embed-resource = "3"
 
+# Keep image decoding and GPUI's pixel conversion fast in development.
+[profile.dev.package]
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+zune-core = { opt-level = 3 }
+png = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+
 [profile.release]
 strip = true
