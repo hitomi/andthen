@@ -2,6 +2,8 @@ mod capture;
 mod components;
 mod main_window;
 mod panels;
+pub mod pin;
+pub mod viewer;
 
 use crate::{hotkeys::Hotkeys, platform::TrayMenu};
 use gpui::{prelude::*, *};
@@ -16,7 +18,7 @@ impl Global for MainView {}
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     #[cfg(target_os = "macos")]
     cx.on_window_closed(|cx, _| {
-        if !cx.windows().iter().any(is_main) {
+        if !cx.windows().iter().any(|w| shows::<MainWindow>(w, cx)) {
             cx.set_activation_policy(ActivationPolicy::Accessory);
         }
     })
@@ -32,12 +34,15 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     });
 }
 
-fn is_main(handle: &AnyWindowHandle) -> bool {
-    handle.downcast::<Root>().is_some()
+fn shows<V: 'static>(handle: &AnyWindowHandle, cx: &App) -> bool {
+    handle
+        .downcast::<Root>()
+        .and_then(|root| root.read(cx).ok())
+        .is_some_and(|root| root.view().entity_type() == std::any::TypeId::of::<V>())
 }
 
 fn hide_active(cx: &mut App) -> bool {
-    let Some(handle) = cx.active_window().filter(is_main) else {
+    let Some(handle) = cx.active_window().filter(|w| shows::<MainWindow>(w, cx)) else {
         return false;
     };
     handle
@@ -57,7 +62,11 @@ pub fn show(cx: &mut App) {
 }
 
 async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
-    if let Some(handle) = cx.update(|cx| cx.windows().into_iter().find(is_main)) {
+    if let Some(handle) = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .find(|w| shows::<MainWindow>(w, cx))
+    }) {
         cx.update(|cx| {
             cx.activate(true);
             let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -90,7 +99,12 @@ async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
                 Theme::sync_system_appearance(Some(window), cx);
             })
             .detach();
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| {
+            let main = view.clone();
+            cx.on_release(move |_, cx| main.update(cx, |main, cx| main.close_preview(cx)))
+                .detach();
+            Root::new(view, window, cx)
+        })
     })
     .await
     .expect("Could not open the AndThen window");

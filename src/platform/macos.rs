@@ -1,15 +1,64 @@
 pub mod capture;
+pub mod pin;
 pub mod video;
 use async_channel::Sender;
-use gpui::{App, KeyBinding, Menu, MenuItem, actions};
+use gpui::{App, DisplayId, KeyBinding, Menu, MenuItem, Window, actions};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::{
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSImage, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSView, NSWindow,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage};
+use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSRect, NSString, ns_string};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rust_i18n::t;
 
 actions!(andthen, [CloseWindow, Quit]);
+
+fn bitmap(image: &CGImage) -> Option<image::RgbaImage> {
+    let w = CGImage::width(Some(image));
+    let h = CGImage::height(Some(image));
+    let mut pixels = image::RgbaImage::new(w as u32, h as u32);
+    let space = CGColorSpace::new_device_rgb()?;
+    // GPUI uploads BGRA. The context borrows the buffer until drawing completes.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            w,
+            h,
+            8,
+            w * 4,
+            Some(&space),
+            0x2002,
+        )
+    }?;
+    let mut rect = NSRect::default();
+    rect.size.width = w as f64;
+    rect.size.height = h as f64;
+    CGContext::draw_image(Some(&context), rect, Some(image));
+    drop(context);
+    Some(pixels)
+}
+
+fn screen(id: DisplayId) -> Option<Retained<NSScreen>> {
+    NSScreen::screens(MainThreadMarker::new()?)
+        .iter()
+        .find(|screen| {
+            let info = screen.deviceDescription();
+            let number = info.objectForKey(ns_string!("NSScreenNumber")).unwrap();
+            let value: u32 = unsafe { msg_send![&*number, unsignedIntValue] };
+            u64::from(id) == u64::from(value)
+        })
+}
+
+fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // GPUI owns the NSView for the lifetime of the borrowed window handle.
+    unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()
+}
 
 pub fn install_app_menu(cx: &mut App) {
     cx.bind_keys([

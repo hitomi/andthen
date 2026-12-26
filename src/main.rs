@@ -13,6 +13,7 @@ mod ui;
 
 use gpui::{App, QuitMode};
 use platform::TrayMenu;
+pub use ui::{pin, viewer};
 
 rust_i18n::i18n!("locales", fallback = "en");
 

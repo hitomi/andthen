@@ -1,16 +1,14 @@
 mod target;
+use super::{bitmap, native_window, screen};
 use block2::RcBlock;
 use gpui::{DisplayId, Window};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
-    NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace,
+    NSRunningApplication, NSScreenSaverWindowLevel, NSWindowAnimationBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDisplayBounds, CGImage,
-};
-use objc2_foundation::{MainThreadMarker, NSArray, NSRect, ns_string};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use objc2_core_graphics::{CGDisplayBounds, CGImage};
+use objc2_foundation::{MainThreadMarker, NSArray};
 pub use target::{capture_window, desktop, targets};
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
@@ -37,7 +35,9 @@ pub fn live_cursor(window: &Window, live: bool, camera: bool) {
     use objc2_app_kit::{NSCursor, NSImage};
     use objc2_foundation::{NSData, NSPoint, NSSize};
 
-    let Some(panel) = native(window) else { return };
+    let Some(panel) = native_window(window) else {
+        return;
+    };
     // GPUI installs a standard cursor rect over the entire view.
     if !live {
         if !panel.areCursorRectsEnabled() {
@@ -83,17 +83,6 @@ pub fn request_access(cx: &gpui::App) -> bool {
     }
     cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
     false
-}
-
-fn screen(id: DisplayId) -> Option<Retained<NSScreen>> {
-    NSScreen::screens(MainThreadMarker::new()?)
-        .iter()
-        .find(|screen| {
-            let info = screen.deviceDescription();
-            let number = info.objectForKey(ns_string!("NSScreenNumber")).unwrap();
-            let value: u32 = unsafe { msg_send![&*number, unsignedIntValue] };
-            u64::from(id) == u64::from(value)
-        })
 }
 
 pub async fn freeze(
@@ -187,46 +176,12 @@ pub async fn freeze(
     Some(frames)
 }
 
-fn bitmap(image: &CGImage) -> Option<image::RgbaImage> {
-    let w = CGImage::width(Some(image));
-    let h = CGImage::height(Some(image));
-    let mut pixels = image::RgbaImage::new(w as u32, h as u32);
-    let space = CGColorSpace::new_device_rgb()?;
-    // GPUI uploads BGRA. The context borrows the buffer until drawing completes.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast(),
-            w,
-            h,
-            8,
-            w * 4,
-            Some(&space),
-            0x2002,
-        )
-    }?;
-    let mut rect = NSRect::default();
-    rect.size.width = w as f64;
-    rect.size.height = h as f64;
-    CGContext::draw_image(Some(&context), rect, Some(image));
-    drop(context);
-    Some(pixels)
-}
-
-fn native(window: &Window) -> Option<Retained<NSWindow>> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return None;
-    };
-    // GPUI owns the NSView for the lifetime of the borrowed window handle.
-    unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()
-}
-
 pub fn overlay(window: &Window) -> Option<u32> {
-    native(window)?.windowNumber().try_into().ok()
+    native_window(window)?.windowNumber().try_into().ok()
 }
 
 pub fn place(window: &Window, id: DisplayId) {
-    let (Some(panel), Some(screen)) = (native(window), screen(id)) else {
+    let (Some(panel), Some(screen)) = (native_window(window), screen(id)) else {
         return;
     };
     // GPUI 0.3 keeps Titled even without a titlebar. AppKit constrains titled

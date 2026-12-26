@@ -72,6 +72,12 @@ impl MainWindow {
         }
     }
 
+    pub(super) fn close_preview(&self, cx: &mut App) {
+        self.libraries
+            .view
+            .update(cx, |panel, cx| panel.close_preview(cx));
+    }
+
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let motion = SpringAnimation::new(SpringConfig::new(900., 60., 1.)).to(!self.collapsed);
         let row = |id: ElementId, label: SharedString, active| {
@@ -95,6 +101,7 @@ impl MainWindow {
             let active = index == self.active && !in_library;
             let button = row(("panel", index).into(), title.clone(), active).on_click(cx.listener(
                 move |this, _, _, cx| {
+                    this.close_preview(cx);
                     this.active = index;
                     if in_library {
                         this.libraries

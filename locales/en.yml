@@ -11,6 +11,10 @@ sidebar:
   collapse: Collapse sidebar
 
 library:
+  pin_image: Pin this image
+  pin_video: Pin this video
+  pin_note: Pin this note
+  back: Back to assets
   title: Library
   all: "All assets"
   create: "New library"
@@ -55,6 +59,20 @@ shortcuts:
   assign: Set shortcut
   clear: Clear
   clear_failed: Could not clear shortcut
+
+pin:
+  fold: Collapse pin
+  expand: Expand pin
+  reset_size: Reset size
+  shadow: Show shadow
+  rounded: Rounded corners
+  opacity: Opacity
+  wheel_opacity: Adjust opacity with scroll wheel
+  close: Close pin
+
+viewer:
+  unreadable: Could not open this file. Choose an image, a UTF-8 text or Markdown file, or a video.
+  copy_source: Copy original text
 
 video:
   play: Play

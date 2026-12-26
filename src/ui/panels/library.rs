@@ -2,6 +2,7 @@ mod grid;
 mod sidebar;
 
 use super::{LibraryViews, settings::ThumbnailLimit};
+use crate::ui::viewer::{Source, Viewer};
 use andthen_next::library::{Item, Libraries, Options, Query};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
@@ -41,7 +42,16 @@ fn open() -> Result<Libraries> {
     )
 }
 
+async fn asset_path(id: i64, path: PathBuf, cx: &AsyncApp) -> Result<PathBuf> {
+    cx.background_spawn(async move {
+        let db = open()?;
+        db.get(id)?.resolve(&path)
+    })
+    .await
+}
+
 const PAGE: usize = 200;
+const FOOTER_HEIGHT: Pixels = px(40.);
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct ThumbnailKey {
@@ -70,9 +80,12 @@ pub(in crate::ui) struct LibraryPanel {
     scope: Option<SharedString>,
     items: Vec<Item>,
     selected: Option<usize>,
+    viewer: Option<Viewer>,
+    loading: Option<Task<()>>,
+    focus: FocusHandle,
     details: bool,
     slider: Entity<SliderState>,
-    viewport: Size<Pixels>,
+    preload_count: usize,
     switching: bool,
     scroll: UniformListScrollHandle,
     thumbnails: LinkedHashMap<ThumbnailKey, Option<Arc<RenderImage>>>,
@@ -128,9 +141,12 @@ impl LibraryPanel {
             scope: None,
             items: vec![],
             selected: None,
+            viewer: None,
+            loading: None,
+            focus: cx.focus_handle(),
             details: false,
             slider,
-            viewport: size(px(860.), px(740.)),
+            preload_count: 0,
             switching: false,
             scroll: UniformListScrollHandle::new(),
             thumbnails: LinkedHashMap::new(),
@@ -208,7 +224,38 @@ impl LibraryPanel {
         .detach();
     }
 
+    pub(in crate::ui) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.viewer = None;
+        cx.notify();
+    }
+
+    fn open_preview(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let item = &self.items[ix];
+        let id = item.library;
+        let path = item.path.clone();
+        self.error = None;
+        window.focus(&self.focus, cx);
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let path = asset_path(id, path, cx).await?;
+                Source::File(path).load(true, cx).await
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.loading = None;
+                match result {
+                    Ok(viewer) => this.viewer = Some(viewer),
+                    Err(_) => this.error = Some(t!("viewer.unreadable").into_owned()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     fn browse(&mut self, cx: &mut Context<Self>) {
+        self.close_preview(cx);
         // Keep the current frame until the new page and its cached previews are ready.
         self.switching = true;
         self.loader = None;
@@ -224,7 +271,7 @@ impl LibraryPanel {
         }
         let offset = if self.switching { 0 } else { self.items.len() };
         let preload = if self.switching {
-            self.first_screen(cx)
+            self.preload_count
         } else {
             0
         };
@@ -296,18 +343,35 @@ impl LibraryPanel {
         }));
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let title = self
-            .tree
-            .read(cx)
-            .selected_item()
-            .map(|i| i.label.clone())
-            .unwrap_or_else(|| t!("library.all").into_owned().into());
+    fn toolbar(&self, preview: bool, cx: &Context<Self>) -> impl IntoElement {
+        let title: SharedString = if preview {
+            self.selected
+                .and_then(|ix| self.items.get(ix))
+                .map(grid::title)
+                .unwrap_or_default()
+                .into()
+        } else {
+            self.tree
+                .read(cx)
+                .selected_item()
+                .map(|i| i.label.clone())
+                .unwrap_or_else(|| t!("library.all").into_owned().into())
+        };
         h_flex()
             .h(px(49.))
             .flex_shrink_0()
             .px_4()
             .gap_2()
+            .when(preview, |d| {
+                d.child(
+                    Button::new("back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .tooltip(t!("library.back").into_owned())
+                        .on_click(cx.listener(|this, _, _, cx| this.close_preview(cx))),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -491,8 +555,9 @@ impl LibraryPanel {
             )
     }
 
-    fn browser(&self, cx: &Context<Self>) -> AnyElement {
-        if self.items.is_empty() {
+    fn browser(&mut self, mut viewport: Size<Pixels>, cx: &Context<Self>) -> AnyElement {
+        viewport.height = (viewport.height - FOOTER_HEIGHT).max(px(0.));
+        let Some(grid) = self.grid(viewport, cx) else {
             if self.scanning || self.page.is_some() || self.importing {
                 return div()
                     .size_full()
@@ -540,14 +605,14 @@ impl LibraryPanel {
                     )
                 })
                 .into_any_element();
-        }
+        };
         let count = format!("{}{}", self.items.len(), if self.more { "+" } else { "" });
         v_flex()
             .size_full()
-            .child(self.grid(cx))
+            .child(grid)
             .child(
                 h_flex()
-                    .h(px(40.))
+                    .h(FOOTER_HEIGHT)
                     .flex_shrink_0()
                     .px_4()
                     .border_t_1()
@@ -573,10 +638,21 @@ impl LibraryPanel {
 
 impl Render for LibraryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview = self.viewer.is_some() || self.loading.is_some();
         let body = v_flex()
             .size_full()
             .text_size(px(13.))
-            .child(self.toolbar(cx))
+            .when(preview, |d| {
+                d.track_focus(&self.focus).on_key_down(cx.listener(
+                    |this, e: &KeyDownEvent, _, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.close_preview(cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+            })
+            .child(self.toolbar(preview, cx))
             .when_some(self.error.clone(), |d, error| {
                 d.child(
                     h_flex()
@@ -596,7 +672,26 @@ impl Render for LibraryPanel {
                         ),
                 )
             })
-            .child(div().flex_1().min_h_0().child(self.browser(cx)));
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(match &self.viewer {
+                        Some(viewer) => viewer.embedded(cx),
+                        None if self.loading.is_some() => div()
+                            .size_full()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .child(Spinner::new())
+                            .into_any_element(),
+                        None => container_query(
+                            cx.processor(|this, size, _, cx| this.browser(size, cx)),
+                        )
+                        .into_any_element(),
+                    }),
+            );
         let split = window.use_keyed_state("details-size", cx, |_, _| ResizableState::default());
         let width = split.read(cx).sizes().get(1).copied().unwrap_or(px(280.));
         let content = v_flex()

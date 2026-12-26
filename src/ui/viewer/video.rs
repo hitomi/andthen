@@ -1,4 +1,8 @@
-use crate::platform::video::Player;
+use super::ViewerSize;
+use crate::{
+    keymap::{KEYMAP, pressed},
+    platform::video::Player,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Icon, Selectable, Sizable,
@@ -9,7 +13,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -28,25 +32,44 @@ enum Playback {
     Suspended,
 }
 
-pub(crate) struct Video {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoOptions {
+    pub muted: bool,
+    pub looping: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Presentation {
+    Library,
+    Pin,
+    Tile,
+}
+
+pub struct Video {
+    #[cfg(target_os = "macos")]
+    snapshot: Option<Task<()>>,
+    #[cfg(target_os = "macos")]
+    snapshot_attempts: u8,
+    #[cfg(target_os = "macos")]
+    still: Option<std::sync::Arc<RenderImage>>,
     size: Option<Size<Pixels>>,
     surface: Option<WindowCompositionSurface>,
     #[cfg(target_os = "macos")]
     refresh: Option<Task<()>>,
     player: Option<Player>,
     playback: Playback,
-    muted: bool,
-    looping: bool,
+    path: PathBuf,
+    options: VideoOptions,
+    focus: FocusHandle,
     slider: Entity<SliderState>,
     scrubbing: bool,
     seeking: Option<(f64, Instant)>,
 }
 
-pub(crate) struct VideoSize(pub Size<Pixels>);
-impl EventEmitter<VideoSize> for Video {}
+impl EventEmitter<ViewerSize> for Video {}
 
 impl Video {
-    pub fn new(path: &Path, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: &Path, options: VideoOptions, autoplay: bool, cx: &mut Context<Self>) -> Self {
         let slider = cx.new(|_| SliderState::new().max(1.).step(0.001));
         cx.subscribe(&slider, |video, _, event, cx| {
             match event {
@@ -62,14 +85,25 @@ impl Video {
         })
         .detach();
         Self {
+            #[cfg(target_os = "macos")]
+            snapshot: None,
+            #[cfg(target_os = "macos")]
+            snapshot_attempts: 0,
+            #[cfg(target_os = "macos")]
+            still: None,
             size: None,
             surface: None,
             #[cfg(target_os = "macos")]
             refresh: None,
-            player: Player::open(path).ok(),
-            playback: Playback::Playing,
-            muted: false,
-            looping: false,
+            player: Player::open(path, options.muted, autoplay).ok(),
+            playback: if autoplay {
+                Playback::Playing
+            } else {
+                Playback::Suspended
+            },
+            path: path.to_owned(),
+            options,
+            focus: cx.focus_handle(),
             slider,
             scrubbing: false,
             seeking: None,
@@ -81,6 +115,11 @@ impl Video {
             player.seek(seconds);
             self.seeking = Some((seconds, Instant::now()));
         }
+    }
+
+    // Playback and the native surface belong to one window.
+    pub(super) fn source(&self) -> (PathBuf, VideoOptions) {
+        (self.path.clone(), self.options)
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -105,7 +144,7 @@ impl Video {
         }
     }
 
-    pub fn set_folded(&mut self, folded: bool) {
+    pub fn set_suspended(&mut self, folded: bool) {
         match (folded, self.playback) {
             (true, Playback::Playing) => self.set_playback(Playback::Suspended),
             (false, Playback::Suspended) => self.set_playback(Playback::Playing),
@@ -129,18 +168,18 @@ impl Video {
         menu.menu(self.play_label(), Box::new(VideoAction::Play))
             .menu_with_check(
                 t!("video.mute").into_owned(),
-                self.muted,
+                self.options.muted,
                 Box::new(VideoAction::Mute),
             )
             .menu_with_check(
                 t!("video.loop").into_owned(),
-                self.looping,
+                self.options.looping,
                 Box::new(VideoAction::Loop),
             )
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        if self.playback == Playback::Suspended {
+        if self.playback == Playback::Suspended && self.size.is_some() {
             return Ok(());
         }
         let Some(player) = &mut self.player else {
@@ -152,7 +191,7 @@ impl Video {
         if let Some(size) = size {
             if self.size != Some(size) {
                 self.size = Some(size);
-                cx.emit(VideoSize(size));
+                cx.emit(ViewerSize(size));
             }
             if self.seeking.is_some_and(|(target, _)| {
                 (position - target).abs() < 0.1
@@ -175,7 +214,7 @@ impl Video {
             && position >= duration
         {
             anyhow::ensure!(self.size.is_some(), "Playback ended without a video frame");
-            if self.looping {
+            if self.options.looping {
                 player.seek(0.);
                 self.seeking = Some((0., Instant::now()));
                 player.set_playing(true);
@@ -237,31 +276,86 @@ impl Video {
         Ok(())
     }
 
-    pub fn view(
+    #[cfg(target_os = "macos")]
+    fn update_still(&mut self, folded: bool, cx: &mut Context<Self>) {
+        if !folded {
+            self.snapshot = None;
+            self.snapshot_attempts = 0;
+            if let Some(frame) = self.still.take() {
+                cx.drop_image(frame, None);
+            }
+        } else if self.size.is_some()
+            && self.still.is_none()
+            && self.snapshot.is_none()
+            && self.snapshot_attempts < 2
+            && let Some(frame) = self
+                .player
+                .as_ref()
+                .and_then(|player| player.snapshot(self.snapshot_attempts == 0))
+        {
+            self.snapshot_attempts += 1;
+            self.snapshot = Some(cx.spawn(async move |video, cx| {
+                let frame = frame.await;
+                video
+                    .update(cx, |video, cx| {
+                        video.snapshot = None;
+                        video.still = frame.map(|frame| {
+                            std::sync::Arc::new(RenderImage::new([image::Frame::new(frame)]))
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+            }));
+        }
+    }
+
+    pub(super) fn view(
         &mut self,
-        folded: bool,
+        presentation: Presentation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
+        let folded = presentation == Presentation::Tile;
+        #[cfg(target_os = "macos")]
+        self.update_still(folded, cx);
         if self.surface.is_none() && self.mount(window, cx).is_err() {
             self.player = None;
         }
-        let body = div()
-            .size_full()
-            .on_action(cx.listener(Self::action))
-            .on_key_down(cx.listener(|video, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "space" && !e.is_held && !e.keystroke.modifiers.modified() {
-                    video.toggle_play(cx);
-                    cx.stop_propagation();
-                }
-            }));
-        let controls = self.controls(folded, window, cx);
+        let body = div().size_full().when(!folded, |d| {
+            d.on_action(cx.listener(Self::action))
+                .on_key_down(cx.listener(|video, e: &KeyDownEvent, _, cx| {
+                    if pressed(e, &KEYMAP.video["toggle-play"], cx) {
+                        video.toggle_play(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+        });
+        let controls = self.controls(presentation, window, cx);
+        #[cfg(target_os = "macos")]
+        let still = self.still.clone();
+        #[cfg(target_os = "macos")]
+        if still.is_some()
+            && let Some(host) = self
+                .surface
+                .as_ref()
+                .and_then(|s| s.platform_surface().ok())
+        {
+            let _ = host.set_visible(false);
+        }
         let video = cx.entity();
+        let natural = self.size.filter(|_| !folded);
         move |radius, opacity| {
+            #[cfg(target_os = "macos")]
+            if let Some(frame) = still {
+                return body.child(super::image::paint_cover(frame, None, radius));
+            }
             // Place the video on the base plane during prepaint. Deferred controls paint above it.
             let surface = canvas(
                 move |bounds, window, cx| {
                     let scale = window.scale_factor();
+                    let bounds = natural.map_or(bounds, |size| {
+                        ObjectFit::Contain.get_bounds(bounds, size.to_device_pixels(1.))
+                    });
                     if video
                         .read(cx)
                         .layout(
@@ -287,19 +381,34 @@ impl Video {
         }
     }
 
-    fn controls(&mut self, folded: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn controls(
+        &mut self,
+        presentation: Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         // Keep a GPUI hitbox over the native view even when the controls fade out.
         let surface = div()
             .absolute()
             .inset_0()
             .group("video")
             .on_mouse_move(|_, _, _| {});
-        if folded {
-            return surface;
-        }
+        let surface = surface.when(presentation == Presentation::Library, |surface| {
+            surface.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|video, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 && !e.modifiers.control {
+                        video.toggle_play(cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+        });
         let loading = self.size.is_none();
         if self.player.is_some()
-            && (self.playback == Playback::Playing || self.seeking.is_some() || loading)
+            && (loading
+                || (presentation != Presentation::Tile
+                    && (self.playback == Playback::Playing || self.seeking.is_some())))
         {
             #[cfg(windows)]
             cx.on_next_frame(window, Self::refresh);
@@ -316,6 +425,9 @@ impl Video {
                     });
                 }));
             }
+        }
+        if presentation == Presentation::Tile {
+            return surface;
         }
         let Some(player) = self.player.as_ref().filter(|_| !loading) else {
             let message = if self.player.is_some() {
@@ -348,12 +460,12 @@ impl Video {
         } else {
             IconName::Play
         };
-        let volume = if self.muted {
+        let volume = if self.options.muted {
             IconName::VolumeX
         } else {
             IconName::Volume2
         };
-        let mute = if self.muted {
+        let mute = if self.options.muted {
             t!("video.unmute")
         } else {
             t!("video.mute")
@@ -409,7 +521,7 @@ impl Video {
                         t!("video.loop").into_owned(),
                         VideoAction::Loop,
                     )
-                    .selected(self.looping),
+                    .selected(self.options.looping),
                 )
             })
     }
@@ -418,12 +530,12 @@ impl Video {
         match action {
             VideoAction::Play => return self.toggle_play(cx),
             VideoAction::Mute => {
-                self.muted = !self.muted;
+                self.options.muted = !self.options.muted;
                 if let Some(player) = &self.player {
-                    player.set_muted(self.muted);
+                    player.set_muted(self.options.muted);
                 }
             }
-            VideoAction::Loop => self.looping = !self.looping,
+            VideoAction::Loop => self.options.looping = !self.options.looping,
         }
         cx.notify();
     }
@@ -431,7 +543,10 @@ impl Video {
 
 impl Render for Video {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.view(false, window, cx)(px(0.), 1.)
+        if self.surface.is_none() {
+            window.focus(&self.focus, cx);
+        }
+        self.view(Presentation::Library, window, cx)(px(0.), 1.).track_focus(&self.focus)
     }
 }
 

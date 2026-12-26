@@ -1,6 +1,9 @@
 pub mod capture;
+pub mod pin;
 pub mod video;
 use async_channel::Sender;
+use gpui::{DisplayId, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rust_i18n::t;
 use std::{
     io,
@@ -9,7 +12,8 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -18,6 +22,23 @@ use windows_sys::{
 
 const CALLBACK: u32 = WM_APP + 1;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
+
+fn monitor(id: DisplayId) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { GetMonitorInfoW(u64::from(id) as HMONITOR, &mut info) };
+    (ok != 0).then_some(info.rcMonitor)
+}
+
+pub fn native_window(window: &Window) -> Option<HWND> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    Some(handle.hwnd.get() as HWND)
+}
 
 struct Menu {
     sender: Sender<usize>,

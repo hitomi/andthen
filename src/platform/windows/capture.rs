@@ -1,34 +1,14 @@
 mod target;
+use super::monitor;
+pub use super::native_window as overlay;
 use gpui::{DisplayId, Window};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ptr::null_mut;
 pub use target::{capture_window, desktop, targets};
-use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
-    Graphics::Gdi::*,
-    UI::WindowsAndMessaging::*,
-};
+use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 pub fn show_cursor(visible: bool) {
     // ShowCursor adjusts the calling UI thread's cursor display count.
     unsafe { ShowCursor(visible.into()) };
-}
-
-fn monitor(id: DisplayId) -> Option<RECT> {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe { GetMonitorInfoW(u64::from(id) as HMONITOR, &mut info) };
-    (ok != 0).then_some(info.rcMonitor)
-}
-
-pub fn overlay(window: &Window) -> Option<HWND> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return None;
-    };
-    Some(handle.hwnd.get() as HWND)
 }
 
 // Keep the overlay on the UI thread and restore it even if F5 is cancelled.

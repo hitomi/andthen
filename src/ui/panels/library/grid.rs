@@ -1,13 +1,23 @@
 use super::*;
-use gpui_component::{description_list::DescriptionList, scroll::ScrollableElement};
+use crate::ui::pin;
+use gpui_component::{
+    description_list::DescriptionList, native_menu::NativeMenu, scroll::ScrollableElement,
+};
 use std::ops::Range;
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = library, no_json)]
+struct PinAsset {
+    library: i64,
+    path: PathBuf,
+}
 
 const GAP: Pixels = px(12.);
 const INSET: Pixels = px(10.);
 const RADIUS: Pixels = px(13.);
 const CAPTION: Pixels = px(34.);
 
-fn title(item: &Item) -> String {
+pub(super) fn title(item: &Item) -> String {
     if item.metadata.title.is_empty() {
         item.path
             .file_name()
@@ -26,21 +36,37 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
 }
 
 impl LibraryPanel {
-    fn dimensions(&self, cx: &App) -> (usize, Pixels, Pixels) {
-        let width = (self.viewport.width - INSET * 2.).max(px(24.));
+    fn pin_asset(&mut self, asset: &PinAsset, _: &mut Window, cx: &mut Context<Self>) {
+        let PinAsset { library, path } = asset.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let path = asset_path(library, path, cx).await?;
+                cx.update(|cx| pin::open(path, Default::default(), cx))
+                    .await
+            }
+            .await;
+            if result.is_err() {
+                this.update(cx, |this, cx| {
+                    this.error = Some(t!("viewer.unreadable").into_owned());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn grid(&mut self, viewport: Size<Pixels>, cx: &Context<Self>) -> Option<Div> {
+        let width = (viewport.width - INSET * 2.).max(px(24.));
         let target = px(self.slider.read(cx).value().start());
         let columns = (((width + GAP) / (target + GAP)).round() as usize).max(1);
         let cell = (width + GAP) / columns as f32 - GAP;
-        (columns, cell, cell + CAPTION + px(2.) + GAP)
-    }
-
-    pub(super) fn first_screen(&self, cx: &App) -> usize {
-        let (columns, _, row_height) = self.dimensions(cx);
-        columns * (self.viewport.height / row_height).ceil() as usize
-    }
-
-    pub(super) fn grid(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (columns, cell, row_height) = self.dimensions(cx);
+        let row_height = cell + CAPTION + px(2.) + GAP;
+        // Measure while scanning too, before the first page requests cached thumbnails.
+        self.preload_count = columns * (viewport.height / row_height).ceil() as usize;
+        if self.items.is_empty() {
+            return None;
+        }
         let rows = self.items.len().div_ceil(columns);
         let list = uniform_list(
             "assets",
@@ -51,7 +77,7 @@ impl LibraryPanel {
                     this.next_page(cx);
                 }
                 // uniform_list measures row zero separately. Don't evict the prepared page for that pass.
-                if range != (0..1) || rows == 1 || this.viewport.height <= row_height {
+                if range != (0..1) || rows == 1 || viewport.height <= row_height {
                     this.load_visible(range.start * columns..end, cx);
                 }
                 range
@@ -70,24 +96,26 @@ impl LibraryPanel {
         )
         .track_scroll(&self.scroll)
         .size_full();
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .child(list)
-            .vertical_scrollbar(&self.scroll)
-            .on_children_prepainted(cx.processor(|this, bounds: Vec<Bounds<Pixels>>, _, cx| {
-                if let Some(b) = bounds.first()
-                    && b.size != this.viewport
-                {
-                    this.viewport = b.size;
-                    cx.notify();
-                }
-            }))
+        Some(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(Self::pin_asset))
+                .child(list)
+                .vertical_scrollbar(&self.scroll),
+        )
     }
 
     fn card(&self, ix: usize, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(ix);
+        let pin_label = match self.items[ix].kind.as_str() {
+            "image" => Some("library.pin_image"),
+            "video" => Some("library.pin_video"),
+            "note" => Some("library.pin_note"),
+            _ => None,
+        };
         let theme = cx.theme();
         let dark = theme.is_dark();
         let tint = theme.primary;
@@ -153,8 +181,31 @@ impl LibraryPanel {
                         d.hover(move |s| s.border_color(tint.opacity(0.35)))
                     }),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .when_some(pin_label, |card, label| {
+                let menu = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if this.switching {
+                        return;
+                    }
+                    let item = &this.items[ix];
+                    let action = PinAsset {
+                        library: item.library,
+                        path: item.path.clone(),
+                    };
+                    this.selected = Some(ix);
+                    window.focus(&this.focus, cx);
+                    NativeMenu::new()
+                        .menu(t!(label).into_owned(), Box::new(action))
+                        .show(e.position, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+                card.on_mouse_down(MouseButton::Right, menu)
+            })
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.selected = Some(ix);
+                if e.click_count() == 2 && !this.switching {
+                    this.open_preview(ix, window, cx);
+                }
                 cx.notify()
             }))
     }

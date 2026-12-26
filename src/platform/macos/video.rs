@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
+use block2::RcBlock;
 use gpui::{Pixels, Size, WindowCompositionSurface, px, size};
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
-use objc2_av_foundation::{AVPlayer, AVPlayerItemStatus, AVPlayerLayer};
+use objc2_av_foundation::{AVAssetImageGenerator, AVPlayer, AVPlayerItemStatus, AVPlayerLayer};
+use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{MainThreadMarker, NSURL};
+use objc2_foundation::{MainThreadMarker, NSError, NSSize, NSURL};
 use objc2_quartz_core::CATransaction;
 
 use std::path::Path;
@@ -15,14 +17,17 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, muted: bool, autoplay: bool) -> Result<Self> {
         let mtm = MainThreadMarker::new().context("AVPlayer requires the main thread")?;
         let url = NSURL::from_file_path(path).context("Invalid video path")?;
         unsafe {
             let player = AVPlayer::playerWithURL(&url, mtm);
             let layer = AVPlayerLayer::playerLayerWithPlayer(Some(&player));
             layer.setMasksToBounds(true);
-            player.play();
+            player.setMuted(muted);
+            if autoplay {
+                player.play();
+            }
             Ok(Self { player, layer })
         }
     }
@@ -68,6 +73,42 @@ impl Player {
         self.layer.setOpacity(opacity);
         CATransaction::commit();
         Ok(())
+    }
+
+    pub fn snapshot(
+        &self,
+        exact: bool,
+    ) -> Option<impl Future<Output = Option<image::RgbaImage>> + use<>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let done = RcBlock::new(move |image: *mut CGImage, _: CMTime, _: *mut NSError| {
+            // The callback owns the image only for the duration of this call.
+            let frame = unsafe { image.as_ref() }.and_then(super::bitmap);
+            let _ = tx.try_send(frame);
+        });
+        let generator = unsafe {
+            let item = self.player.currentItem()?;
+            let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&item.asset());
+            generator.setAppliesPreferredTrackTransform(true);
+            generator.setMaximumSize(NSSize::new(512., 512.));
+            // Retry with AVFoundation's default tolerance if there is no exact sample.
+            if exact {
+                generator.setRequestedTimeToleranceBefore(kCMTimeZero);
+                generator.setRequestedTimeToleranceAfter(kCMTimeZero);
+            }
+            let duration = self.duration();
+            let mut position = self.position();
+            if duration > 0. && position >= duration {
+                position = (duration - 0.001).max(0.);
+            }
+            let time = CMTime::with_seconds(position, 60000);
+            generator.generateCGImageAsynchronouslyForTime_completionHandler(time, &done);
+            generator
+        };
+        Some(async move {
+            let frame = rx.recv().await.ok().flatten();
+            drop(generator);
+            frame
+        })
     }
 
     pub fn position(&self) -> f64 {

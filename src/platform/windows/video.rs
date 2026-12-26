@@ -51,7 +51,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, muted: bool, autoplay: bool) -> Result<Self> {
         let media = MediaPlayer::new()?;
         let player = Self {
             session: media.PlaybackSession()?,
@@ -64,13 +64,23 @@ impl Player {
             let _ = commands.SetIsEnabled(false);
         }
         media.SetIsVideoFrameServerEnabled(true)?;
-        media.SetAutoPlay(true)?;
+        media.SetIsMuted(muted)?;
+        media.SetAutoPlay(autoplay)?;
 
         let events = player.events.clone();
-        media.MediaOpened(&TypedEventHandler::new(move |_, _| {
-            events.opened.store(true, Relaxed);
-            Ok(())
-        }))?;
+        media.MediaOpened(&TypedEventHandler::new(
+            move |sender: Ref<MediaPlayer>, _| {
+                events.opened.store(true, Relaxed);
+                let media = sender.ok()?;
+                // Request the first frame without starting audio or advancing playback.
+                if !media.AutoPlay()? {
+                    media
+                        .PlaybackSession()?
+                        .SetPosition(TimeSpan { Duration: 0 })?;
+                }
+                Ok(())
+            },
+        ))?;
         let events = player.events.clone();
         media.VideoFrameAvailable(&TypedEventHandler::new(move |_, _| {
             events.ready.store(true, Relaxed);
@@ -313,12 +323,18 @@ impl FrameSurface {
         if self.last.get() == state || bounds.width.0 <= 0 || bounds.height.0 <= 0 {
             return Ok(());
         }
-        let sx = bounds.width.0 as f32 / self.width as f32;
-        let sy = bounds.height.0 as f32 / self.height as f32;
+        // The viewer already fits expanded videos. Crop the texture symmetrically
+        // when the host changes aspect ratio during folding.
+        let (w, h) = (bounds.width.0 as f32, bounds.height.0 as f32);
+        let scale = (w / self.width as f32).max(h / self.height as f32);
+        let left = (self.width as f32 - w / scale) * 0.5;
+        let top = (self.height as f32 - h / scale) * 0.5;
         unsafe {
             self.chain.SetMatrixTransform(&DXGI_MATRIX_3X2_F {
-                _11: sx,
-                _22: sy,
+                _11: scale,
+                _22: scale,
+                _31: -left * scale,
+                _32: -top * scale,
                 ..Default::default()
             })?;
             self.brush.SetOpacity(opacity);
@@ -327,12 +343,13 @@ impl FrameSurface {
             self.context.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        right: self.width as f32,
-                        bottom: self.height as f32,
-                        ..Default::default()
+                        left,
+                        top,
+                        right: self.width as f32 - left,
+                        bottom: self.height as f32 - top,
                     },
-                    radiusX: radius / sx,
-                    radiusY: radius / sy,
+                    radiusX: radius / scale,
+                    radiusY: radius / scale,
                 },
                 &self.brush,
             );

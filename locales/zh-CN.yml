@@ -11,6 +11,10 @@ sidebar:
   collapse: 收起侧栏
 
 library:
+  pin_image: 贴窗这张图
+  pin_video: 贴窗这个视频
+  pin_note: 贴窗这篇笔记
+  back: 返回资源网格
   title: 资料库
   all: "全部资源"
   create: "新建资料库"
@@ -55,6 +59,20 @@ shortcuts:
   assign: 设置快捷键
   clear: 清除
   clear_failed: 无法清除快捷键
+
+pin:
+  fold: 收起贴窗
+  expand: 展开贴窗
+  reset_size: 恢复初始大小
+  shadow: 显示阴影
+  rounded: 圆角模式
+  opacity: 不透明度
+  wheel_opacity: 滚轮调整不透明度
+  close: 关闭贴窗
+
+viewer:
+  unreadable: 无法打开这个文件。请选择图片、UTF-8 文本、Markdown 或视频文件。
+  copy_source: 复制原文
 
 video:
   play: 播放

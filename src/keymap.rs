@@ -7,6 +7,8 @@ pub static KEYMAP: LazyLock<Keymap> = LazyLock::new(|| {
 #[derive(serde::Deserialize)]
 pub struct Keymap {
     pub global: HashMap<String, String>,
+    pub pin: HashMap<String, String>,
+    pub video: HashMap<String, String>,
     pub capture: HashMap<CaptureShortcut, String>,
 }
 
@@ -22,4 +24,13 @@ pub enum CaptureShortcut {
     Confirm,
     Cancel,
     Refresh,
+}
+
+pub fn pressed(event: &gpui::KeyDownEvent, binding: &str, cx: &gpui::App) -> bool {
+    !event.is_held
+        && gpui::Keystroke::parse_with_os(binding, cx.platform_info().os).is_ok_and(|key| {
+            event
+                .keystroke
+                .should_match(&gpui::KeybindingKeystroke::from_keystroke(key))
+        })
 }

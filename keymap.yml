@@ -12,3 +12,10 @@ capture:
   confirm: enter
   cancel: escape
   refresh: f5
+
+pin:
+  close: escape
+  toggle-fold: enter
+
+video:
+  toggle-play: space

@@ -11,6 +11,7 @@ hot-reload = ["gpui/hot-reload", "dep:subsecond", "dep:env_logger", "dep:log"]
 [dependencies]
 image-processing = { path = "crates/image-processing" }
 anyhow = "1"
+uuid = "1"
 hashlink = "0.12"
 jiff = "0.2"
 mime_guess = "2"
@@ -43,7 +44,7 @@ core-foundation = "0.10"
 block2 = "0.6"
 objc2-core-graphics = "0.3"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
-    "AVAsset", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
+    "AVAsset", "AVAssetImageGenerator", "block2", "objc2-core-graphics", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
     "objc2-core-media", "objc2-core-foundation",
 ] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMTime"] }
@@ -67,7 +68,7 @@ windows = { version = "0.62.2", features = [
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]
