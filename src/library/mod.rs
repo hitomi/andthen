@@ -19,7 +19,7 @@ pub use query::{Item, Query};
 
 const THUMBNAIL_VERSION: i64 = 3;
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Filing {
     #[default]
     None,
@@ -75,7 +75,17 @@ fn relative(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn local_dir() -> Result<PathBuf> {
+    Ok(dirs::data_local_dir()
+        .context("Missing local data folder")?
+        .join("AndThen Next"))
+}
+
 impl Libraries {
+    pub fn open_local() -> Result<Self> {
+        Self::open(&local_dir()?)
+    }
+
     /// Pass an app-local directory outside all mounted roots.
     pub fn open(local: &Path) -> Result<Self> {
         fs::create_dir_all(local)?;
@@ -96,6 +106,19 @@ impl Libraries {
             tx.execute_batch("DROP TABLE idx.search; DROP INDEX IF EXISTS idx.recent;")?;
         }
         tx.execute_batch(include_str!("schema.sql"))?;
+        let legacy = local.join("screenshot-library");
+        let mut migrated = false;
+        if tx.query_row("PRAGMA main.user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+            if let Ok(value) = fs::read_to_string(&legacy)
+                && let Ok(id) = value.trim().parse::<i64>()
+            {
+                migrated = tx.execute(
+                    "INSERT OR IGNORE INTO screenshot_library SELECT 1,id FROM libraries WHERE id=? AND mounted=1",
+                    [id],
+                )? == 1;
+            }
+            tx.execute_batch("PRAGMA main.user_version=1")?;
+        }
         if tx.query_row("PRAGMA idx.user_version", [], |row| row.get::<_, i64>(0))? == 0 {
             tx.execute_batch(
                 "ALTER TABLE idx.items ADD COLUMN thumbnail_version INTEGER NOT NULL DEFAULT 0;
@@ -109,6 +132,9 @@ impl Libraries {
             )?;
         }
         tx.commit()?;
+        if migrated {
+            let _ = fs::remove_file(legacy);
+        }
         Ok(Self { db, local })
     }
 
@@ -141,6 +167,22 @@ impl Libraries {
             .prepare_cached("SELECT id,root,options FROM libraries WHERE mounted=1 AND id=?")?;
         let mut rows = stmt.query([id])?;
         self.library(rows.next()?.context("Library not mounted")?)
+    }
+
+    pub fn screenshot_library(&self) -> Result<Option<Library<'_>>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,root,options FROM libraries JOIN screenshot_library ON library=id WHERE mounted=1"
+        )?;
+        let mut rows = stmt.query([])?;
+        rows.next()?.map(|row| self.library(row)).transpose()
+    }
+
+    pub fn set_screenshot_library(&self, id: i64) -> Result<()> {
+        ensure!(self.db.execute(
+            "INSERT OR REPLACE INTO screenshot_library SELECT 1,id FROM libraries WHERE mounted=1 AND id=?",
+            [id],
+        )? == 1, "Library not mounted");
+        Ok(())
     }
 
     pub fn create(&self, root: &Path, options: Options) -> Result<Library<'_>> {
@@ -196,6 +238,7 @@ impl Libraries {
     pub fn unmount(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM idx.items WHERE library=?", [id])?;
+        tx.execute("DELETE FROM screenshot_library WHERE library=?", [id])?;
         tx.execute("UPDATE libraries SET mounted=0 WHERE id=?", [id])?;
         tx.commit()?;
         Ok(())

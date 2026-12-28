@@ -4,6 +4,10 @@ CREATE TABLE IF NOT EXISTS libraries (
     options TEXT NOT NULL,
     mounted INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS screenshot_library (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    library INTEGER NOT NULL REFERENCES libraries(id)
+);
 CREATE TABLE IF NOT EXISTS reindex_needed (library INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS idx.items (
     id INTEGER PRIMARY KEY,

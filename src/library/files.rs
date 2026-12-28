@@ -47,6 +47,32 @@ fn rename_new(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+impl Options {
+    pub fn filing_folder(&self, name: &Path) -> PathBuf {
+        let mut base = self.inbox.clone();
+        if matches!(self.filing, Filing::Type | Filing::TypeYearMonth) {
+            base.push(match index::kind(name) {
+                "image" => "Images",
+                "video" => "Videos",
+                "audio" => "Audio",
+                "note" => "Notes",
+                "text" => "Texts",
+                _ => "Files",
+            });
+        }
+        let pattern = match self.filing {
+            Filing::Year => "%Y",
+            Filing::YearMonth | Filing::TypeYearMonth => "%Y/%m",
+            Filing::YearMonthDay => "%Y/%m/%d",
+            _ => "",
+        };
+        if !pattern.is_empty() {
+            base.push(jiff::Zoned::now().strftime(pattern).to_string());
+        }
+        base
+    }
+}
+
 impl Library<'_> {
     fn writable(&self) -> Result<()> {
         ensure!(!self.options.read_only, "Library is read-only");
@@ -95,31 +121,9 @@ impl Library<'_> {
 
     fn destination(&self, name: &Path, dir: Option<&Path>) -> Result<PathBuf> {
         filename(name)?;
-        let mut folder = if let Some(dir) = dir {
-            dir.to_owned()
-        } else {
-            let mut base = self.options.inbox.clone();
-            if matches!(self.options.filing, Filing::Type | Filing::TypeYearMonth) {
-                base.push(match index::kind(name) {
-                    "image" => "Images",
-                    "video" => "Videos",
-                    "audio" => "Audio",
-                    "note" => "Notes",
-                    "text" => "Texts",
-                    _ => "Files",
-                });
-            }
-            let pattern = match self.options.filing {
-                Filing::Year => "%Y",
-                Filing::YearMonth | Filing::TypeYearMonth => "%Y/%m",
-                Filing::YearMonthDay => "%Y/%m/%d",
-                _ => "",
-            };
-            if !pattern.is_empty() {
-                base.push(jiff::Zoned::now().strftime(pattern).to_string());
-            }
-            base
-        };
+        let mut folder = dir
+            .map(Path::to_owned)
+            .unwrap_or_else(|| self.options.filing_folder(name));
         self.create_directory(&folder)?;
         folder.push(name);
         let mut dest = folder.clone();
