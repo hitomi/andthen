@@ -103,13 +103,15 @@ fn query(pool: &Pool<Database>, library: Option<i64>, q: &Query<'_>) -> Result<V
 }
 
 impl Libraries {
-    /// Read the cached preview without opening the original or generating a thumbnail.
-    pub fn cached_thumbnail(&self, item: &Item) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .pool.get()?
-            .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail_version=? AND thumbnail IS NOT NULL")?
+    /// Preloading is optional. Leave cache misses to the visible grid.
+    pub fn cached_thumbnail(&self, item: &Item) -> Option<Vec<u8>> {
+        self.pool
+            .try_get()?
+            .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail_version=?")
+            .ok()?
             .query_row([item.id, THUMBNAIL_VERSION], |row| row.get(0))
-            .optional()?)
+            .ok()
+            .flatten()
     }
 
     pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {

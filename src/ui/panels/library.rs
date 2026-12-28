@@ -475,7 +475,7 @@ impl LibraryPanel {
                     for item in items.iter().take(preload).filter(|i| i.kind == "image") {
                         let key = ThumbnailKey::from(item);
                         if !cached.contains(&key)
-                            && let Some(bytes) = libraries.cached_thumbnail(item)?
+                            && let Some(bytes) = libraries.cached_thumbnail(item)
                             && let Some(image) = grid::decode(bytes, &renderer)
                         {
                             previews.push((key, Some(image)));

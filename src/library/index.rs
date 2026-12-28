@@ -182,7 +182,7 @@ impl Library {
     pub(super) fn cache<T>(&self, result: Result<T>) {
         if let Err(error) = result {
             eprintln!("Library {} index update failed: {error}", self.id);
-            if let Ok(db) = self.db() {
+            if let Some(db) = self.libraries.pool.try_get() {
                 let _ = db.execute("INSERT OR IGNORE INTO reindex_needed VALUES(?)", [self.id]);
             }
         }
@@ -359,12 +359,12 @@ impl Library {
 
     /// Returns cached PNG bytes even when the source is offline.
     pub fn thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        let key = params![self.id, path_key(path)?];
+        let key = path_key(path)?;
         let Some((cached, version)) = self
             .db()?
             .query_row(
                 "SELECT thumbnail, thumbnail_version FROM idx.items WHERE library=? AND path=? AND kind='image'",
-                key,
+                params![self.id, key],
                 |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, i64>(1)?)),
             )
             .optional()?
@@ -387,10 +387,12 @@ impl Library {
         };
         preview.write_to(&mut bytes, image::ImageFormat::Png)?;
         let bytes = bytes.into_inner();
-        self.db()?.execute(
-            "UPDATE idx.items SET thumbnail=?, thumbnail_version=? WHERE library=? AND path=?",
-            params![bytes, THUMBNAIL_VERSION, self.id, path_key(path)?],
-        )?;
+        if let Some(db) = self.libraries.pool.try_get() {
+            let _ = db.execute(
+                "UPDATE idx.items SET thumbnail=?, thumbnail_version=? WHERE library=? AND path=?",
+                params![bytes, THUMBNAIL_VERSION, self.id, key],
+            );
+        }
         Ok(Some(bytes))
     }
 }
