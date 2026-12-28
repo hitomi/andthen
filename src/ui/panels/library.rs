@@ -280,7 +280,11 @@ impl LibraryPanel {
         if !self.more || self.page.is_some() || self.importing {
             return;
         }
-        let offset = if self.switching { 0 } else { self.items.len() };
+        let after = if self.switching {
+            None
+        } else {
+            self.items.last().map(Item::sort_key)
+        };
         let preload = if self.switching {
             self.preload_count
         } else {
@@ -300,7 +304,7 @@ impl LibraryPanel {
                 .background_spawn(async move {
                     let db = open()?;
                     let query = Query {
-                        offset,
+                        after,
                         limit: Some(limit),
                         recursive: true,
                         ..Default::default()

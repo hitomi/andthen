@@ -1,4 +1,5 @@
 use super::*;
+use std::cmp::Reverse;
 
 #[derive(Debug)]
 pub struct Item {
@@ -15,8 +16,8 @@ pub struct Item {
 
 impl Item {
     /// Matches the descending order of the paged query, including timestamp ties.
-    pub fn sort_key(&self) -> std::cmp::Reverse<(bool, i64, i64)> {
-        std::cmp::Reverse((self.pinned, self.modified_ns, self.id))
+    pub fn sort_key(&self) -> Reverse<(bool, i64, i64)> {
+        Reverse((self.pinned, self.modified_ns, self.id))
     }
 }
 
@@ -28,7 +29,8 @@ pub struct Query<'a> {
     pub kind: Option<&'a str>,
     pub tag: Option<&'a str>,
     pub favorites: bool,
-    pub offset: usize,
+    /// Pass the last visible item’s sort key to continue after concurrent inserts.
+    pub after: Option<Reverse<(bool, i64, i64)>>,
     pub limit: Option<usize>,
 }
 
@@ -70,7 +72,11 @@ fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Ite
     } else {
         sql.push_str(" AND (?8='' OR id IN (SELECT rowid FROM idx.search WHERE instr(path,?8)>0 OR instr(info,?8)>0 OR instr(body,?8)>0))");
     }
-    sql.push_str(" ORDER BY pinned DESC,modified DESC,id DESC LIMIT ?9 OFFSET ?10");
+    let after = q.after.map(|key| key.0);
+    sql.push_str(
+        " AND (?10 IS NULL OR (pinned,modified,id) < (?10,?11,?12))
+        ORDER BY pinned DESC,modified DESC,id DESC LIMIT ?9",
+    );
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params![
         library,
@@ -82,7 +88,9 @@ fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Ite
         std::path::MAIN_SEPARATOR_STR,
         keyword,
         q.limit.unwrap_or(100),
-        q.offset
+        after.map(|key| key.0),
+        after.map(|key| key.1),
+        after.map(|key| key.2)
     ])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
