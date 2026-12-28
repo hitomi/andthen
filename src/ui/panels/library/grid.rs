@@ -1,9 +1,19 @@
 use super::*;
-use crate::ui::{editor, pin};
+use crate::{
+    clipboard,
+    ui::{editor, pin},
+};
 use gpui_component::{
     description_list::DescriptionList, native_menu::NativeMenu, scroll::ScrollableElement,
 };
 use std::ops::Range;
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = library, no_json)]
+pub(super) struct CopyAsset {
+    library: i64,
+    path: PathBuf,
+}
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = library, no_json)]
@@ -82,16 +92,21 @@ impl LibraryPanel {
         }
     }
 
+    pub(super) fn copy_asset(&mut self, asset: &CopyAsset, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.asset_path(asset.library, asset.path.clone(), cx);
+        clipboard::copy_asset(path, cx);
+    }
+
     pub(super) fn edit_image(
         &mut self,
         asset: &EditImage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let EditImage { library, path } = asset.clone();
+        let path = self.asset_path(asset.library, asset.path.clone(), cx);
         let owner = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let Ok(path) = asset_path(library, path, cx).await else {
+            let Ok(path) = path.await else {
                 let _ = this.update(cx, |this, cx| {
                     this.error = Some(t!("editor.invalid").into_owned());
                     cx.notify();
@@ -106,10 +121,10 @@ impl LibraryPanel {
     }
 
     pub(super) fn pin_asset(&mut self, asset: &PinAsset, _: &mut Window, cx: &mut Context<Self>) {
-        let PinAsset { library, path } = asset.clone();
+        let path = self.asset_path(asset.library, asset.path.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = async {
-                let path = asset_path(library, path, cx).await?;
+                let path = path.await?;
                 cx.update(|cx| pin::open(path, cx.global::<Preferences>().pin, cx))
                     .await
             }
@@ -178,7 +193,6 @@ impl LibraryPanel {
 
     fn card(&self, ix: usize, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(ix);
-        let pin_label = pin_label(&self.items[ix]);
         let style = theme::asset_card(selected, cx);
         let inner_radius = cx.theme().radius_tokens().xl;
         let radius = inner_radius + CARD_PADDING;
@@ -218,34 +232,47 @@ impl LibraryPanel {
                     .border_color(style.border)
                     .when(!selected, |d| d.hover(move |s| s.border_color(style.hover))),
             )
-            .when_some(pin_label, |card, label| {
-                let menu = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if this.switching {
                         return;
                     }
                     let item = &this.items[ix];
-                    let action = PinAsset {
-                        library: item.library,
-                        path: item.path.clone(),
-                    };
+                    let library = item.library;
+                    let path = &item.path;
                     this.selected = Some(ix);
                     window.focus(&this.focus, cx);
-                    let mut menu = NativeMenu::new().menu(t!(label).into_owned(), Box::new(action));
+                    let mut menu = NativeMenu::new().menu(
+                        t!("global.copy").into_owned(),
+                        Box::new(CopyAsset {
+                            library,
+                            path: path.clone(),
+                        }),
+                    );
+                    if let Some(label) = pin_label(item) {
+                        menu = menu.menu(
+                            t!(label).into_owned(),
+                            Box::new(PinAsset {
+                                library,
+                                path: path.clone(),
+                            }),
+                        );
+                    }
                     if editable(item) {
                         menu = menu.menu(
                             t!("library.edit_image").into_owned(),
                             Box::new(EditImage {
-                                library: item.library,
-                                path: item.path.clone(),
+                                library,
+                                path: path.clone(),
                             }),
                         );
                     }
                     menu.show(e.position, window, cx);
                     cx.stop_propagation();
                     cx.notify();
-                });
-                card.on_mouse_down(MouseButton::Right, menu)
-            })
+                }),
+            )
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.selected = Some(ix);
                 window.focus(&this.focus, cx);

@@ -47,14 +47,6 @@ pub(in crate::ui) fn register(cx: &mut App) -> LibraryViews {
     }
 }
 
-async fn asset_path(id: i64, path: PathBuf, cx: &AsyncApp) -> Result<PathBuf> {
-    cx.background_spawn(async move {
-        let db = Libraries::open_local()?;
-        db.get(id)?.resolve(&path)
-    })
-    .await
-}
-
 const PAGE: usize = 200;
 const ZOOM_WIDTH: Pixels = px(120.);
 const FOOTER_HEIGHT: Pixels = px(40.);
@@ -335,15 +327,22 @@ impl LibraryPanel {
         cx.notify();
     }
 
+    fn asset_path(&self, id: i64, path: PathBuf, cx: &App) -> Task<Result<PathBuf>> {
+        let Some(root) = self.roots.get(&id) else {
+            return Task::ready(Err(anyhow::anyhow!("Library not mounted")));
+        };
+        let root = root.path.clone();
+        cx.background_spawn(async move { andthen_next::library::resolve(&root, &path) })
+    }
+
     fn open_preview(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let item = &self.items[ix];
-        let id = item.library;
-        let path = item.path.clone();
+        let path = self.asset_path(item.library, item.path.clone(), cx);
         self.error = None;
         window.focus(&self.focus, cx);
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = async {
-                let path = asset_path(id, path, cx).await?;
+                let path = path.await?;
                 Source::File(path).load(true, cx).await
             }
             .await;
@@ -933,6 +932,7 @@ impl Render for LibraryPanel {
             .bg(theme::library_background(cx))
             .type_style(theme::LABEL)
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::copy_asset))
             .on_action(cx.listener(Self::pin_asset))
             .on_action(cx.listener(Self::edit_image))
             .child(self.toolbar(preview, actions_inset, cx))

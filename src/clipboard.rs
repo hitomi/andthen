@@ -2,7 +2,7 @@ use crate::platform;
 use anyhow::Result;
 use gpui::{App, AppContext, Global, Image, ImageFormat, Task};
 use image::RgbaImage;
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 pub enum Content {
     Text(String),
@@ -50,6 +50,12 @@ pub fn write(content: impl Into<Content>, cx: &mut App) {
     begin_write(cx).send(content.into(), cx);
 }
 
+pub(crate) fn copy_asset(path: Task<Result<PathBuf>>, cx: &mut App) {
+    let id = begin_write(cx);
+    let read = cx.background_spawn(async move { read_asset(path.await?) });
+    id.after(read, cx);
+}
+
 impl WriteId {
     fn after(self, task: Task<Result<Content>>, cx: &mut App) {
         cx.spawn(async move |cx| {
@@ -92,6 +98,23 @@ impl WriteId {
 
 fn png(pixels: RgbaImage) -> Result<Content> {
     Ok(Image::from_bytes(ImageFormat::Png, image_processing::encode_png(&pixels)?).into())
+}
+
+fn read_asset(path: PathBuf) -> Result<Content> {
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    if matches!(mime.essence_str(), "text/plain" | "text/markdown") {
+        return Ok(fs::read_to_string(path)?.into());
+    }
+    let Some(format) = ImageFormat::from_mime_type(mime.essence_str()) else {
+        return Ok(Content::File(path));
+    };
+    if needs_png(format) {
+        let converted = image_processing::open(&path)
+            .ok()
+            .and_then(|image| png(image.into_rgba8()).ok());
+        return Ok(converted.unwrap_or(Content::File(path)));
+    }
+    Ok(Image::from_bytes(format, fs::read(path)?).into())
 }
 
 // GPUI otherwise decodes and re-encodes raster images on the Windows UI thread.

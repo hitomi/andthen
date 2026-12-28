@@ -276,21 +276,30 @@ impl Library<'_> {
     }
 
     pub fn resolve(&self, path: &Path) -> Result<PathBuf> {
-        self.inspect(path).map(|(file, _)| file)
+        resolve(&self.root, path)
     }
 
     fn inspect(&self, path: &Path) -> Result<(PathBuf, fs::Metadata)> {
-        relative(path)?;
-        let mut full = self.root.clone();
-        let mut components = path.components().peekable();
-        while let Some(part) = components.next() {
-            full.push(part);
-            let info = fs::symlink_metadata(&full)?;
-            ensure!(!info.is_symlink(), "Library links are not followed");
-            if components.peek().is_none() {
-                return Ok((full, info));
-            }
-        }
-        Ok((full, self.root.metadata()?))
+        inspect(&self.root, path)
     }
+}
+
+/// Resolve a known library-relative path without opening the index.
+pub fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
+    inspect(root, path).map(|(file, _)| file)
+}
+
+fn inspect(root: &Path, path: &Path) -> Result<(PathBuf, fs::Metadata)> {
+    relative(path)?;
+    let mut full = root.to_owned();
+    let mut components = path.components().peekable();
+    while let Some(part) = components.next() {
+        full.push(part);
+        let info = fs::symlink_metadata(&full)?;
+        ensure!(!info.is_symlink(), "Library links are not followed");
+        if components.peek().is_none() {
+            return Ok((full, info));
+        }
+    }
+    Ok((full, root.metadata()?))
 }
