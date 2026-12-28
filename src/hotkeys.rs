@@ -1,30 +1,23 @@
+use crate::keymap::Keymap;
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{HotKey, Modifiers},
 };
-use gpui::{App, AsKeystroke, Global, KeyBinding, Keystroke, OperatingSystem};
-use std::{fs, rc::Rc};
+use gpui::{App, AsKeystroke, BorrowAppContext, Global, KeyBinding, Keystroke};
+use std::rc::Rc;
 
 gpui::actions!(andthen, [Quit]);
 
-pub struct Binding {
-    pub label: &'static str,
+struct Binding {
+    id: &'static str,
     callback: Rc<dyn Fn(&mut App)>,
-    pub stroke: Option<Keystroke>,
-    path: std::path::PathBuf,
     active: Option<HotKey>,
-}
-
-impl Binding {
-    pub fn failed(&self) -> bool {
-        self.stroke.is_some() && self.active.is_none()
-    }
 }
 
 pub struct Hotkeys {
     manager: Option<GlobalHotKeyManager>,
-    quit: HotKey,
-    pub bindings: Vec<Binding>,
+    reserved: [HotKey; 2],
+    bindings: Vec<Binding>,
 }
 
 impl Global for Hotkeys {}
@@ -46,22 +39,19 @@ fn native_key(stroke: &Keystroke) -> Option<HotKey> {
 impl Hotkeys {
     pub fn install(cx: &mut App) {
         // Quit belongs to the app, even when a capture or text input has focus.
-        let binding = KeyBinding::load(
-            &crate::keymap::KEYMAP.app["quit"],
-            Box::new(Quit),
-            None,
-            false,
-            None,
-            cx,
-        )
-        .expect("Invalid quit shortcut");
+        let binding = KeyBinding::load(Keymap::quit(), Box::new(Quit), None, false, None, cx)
+            .expect("Invalid quit shortcut");
         let quit =
             native_key(binding.keystrokes()[0].as_keystroke()).expect("Invalid quit shortcut");
+        let close = Keystroke::parse_with_os(Keymap::close(), cx.platform_info().os)
+            .ok()
+            .and_then(|stroke| native_key(&stroke))
+            .expect("Invalid close shortcut");
         cx.bind_keys([binding]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_global(Self {
             manager: None,
-            quit,
+            reserved: [quit, close],
             bindings: Vec::new(),
         });
 
@@ -90,88 +80,72 @@ impl Hotkeys {
         .detach();
     }
 
-    pub fn register(
-        cx: &mut App,
-        name: &'static str,
-        label: &'static str,
-        callback: impl Fn(&mut App) + 'static,
-    ) {
+    pub fn register(cx: &mut App, name: &'static str, callback: impl Fn(&mut App) + 'static) {
         #[cfg(feature = "hot-reload")]
         let callback = crate::hot_reload::callback(callback);
-        let os = cx.platform_info().os;
-        let path = dirs::config_dir()
-            .expect("No config directory")
-            .join("AndThen Next")
-            .join(name);
-        // A missing file uses the default. An empty file explicitly disables it.
-        let saved = fs::read_to_string(&path).ok();
-        let keys = cx.global_mut::<Self>();
-        let stroke = saved
-            .as_deref()
-            .or_else(|| crate::keymap::KEYMAP.global.get(name).map(String::as_str))
-            .and_then(|s| Keystroke::parse_with_os(s, os).ok())
-            .filter(|stroke| native_key(stroke).is_some_and(|key| key != keys.quit));
-        keys.bindings.push(Binding {
-            label,
+        cx.global_mut::<Self>().bindings.push(Binding {
+            id: name,
             callback: Rc::new(callback),
-            stroke,
-            path,
             active: None,
         });
-        keys.retry();
+        Self::sync(cx);
     }
 
-    pub fn retry(&mut self) {
-        if !self.bindings.iter().any(Binding::failed) {
-            return;
+    pub fn allowed(stroke: &Keystroke, global: bool, cx: &App) -> bool {
+        match native_key(stroke) {
+            Some(key) => !cx.global::<Self>().reserved.contains(&key),
+            None => !global,
         }
-        if self.manager.is_none() {
-            self.manager = GlobalHotKeyManager::new().ok();
-        }
+    }
+
+    pub fn failed(&self, id: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.id == id && b.active.is_none())
+    }
+
+    // Let the recorder receive even a combination the OS would normally intercept.
+    pub fn pause(&mut self) {
         let Some(manager) = &self.manager else { return };
-        for binding in self.bindings.iter_mut().filter(|b| b.failed()) {
-            if let Some(key) = binding.stroke.as_ref().and_then(native_key)
-                && manager.register(key).is_ok()
+        for binding in &mut self.bindings {
+            if let Some(key) = binding.active
+                && manager.unregister(key).is_ok()
             {
-                binding.active = Some(key);
+                binding.active = None;
             }
         }
     }
 
-    pub fn change(&mut self, index: usize, stroke: Option<Keystroke>, os: OperatingSystem) -> bool {
-        if let Some(stroke) = &stroke {
-            let Some(key) = native_key(stroke) else {
-                return false;
+    pub fn sync(cx: &mut App) {
+        cx.update_global::<Self, _>(|hotkeys, cx| {
+            let wanted = |b: &Binding| {
+                Keymap::keys("global", b.id, cx)
+                    .first()
+                    .and_then(|k| native_key(k.inner()))
             };
-            if key == self.quit
-                || self
-                    .bindings
-                    .iter()
-                    .enumerate()
-                    .any(|(i, b)| i != index && b.stroke.as_ref().and_then(native_key) == Some(key))
-            {
-                return false;
+            if hotkeys.manager.is_none() {
+                hotkeys.manager = GlobalHotKeyManager::new().ok();
             }
-        }
-        let binding = &mut self.bindings[index];
-        if let (Some(manager), Some(old)) = (&self.manager, binding.active) {
-            if manager.unregister(old).is_err() {
-                return false;
+            let Some(manager) = &hotkeys.manager else {
+                return;
+            };
+            // Release all displaced registrations before reassigning a key.
+            for binding in &mut hotkeys.bindings {
+                if let Some(old) = binding.active
+                    && wanted(binding) != Some(old)
+                {
+                    let _ = manager.unregister(old);
+                    binding.active = None;
+                }
             }
-            binding.active = None;
-        }
-        let saved = stroke.as_ref().map(|s| s.unparse(os)).unwrap_or_default();
-        if let Err(error) = fs::create_dir_all(binding.path.parent().unwrap())
-            .and_then(|_| fs::write(&binding.path, saved))
-        {
-            eprintln!("Could not save shortcut: {error}");
-            self.retry();
-            return false;
-        }
-        binding.stroke = stroke;
-        if binding.stroke.is_some() {
-            self.retry();
-        }
-        true
+            for binding in &mut hotkeys.bindings {
+                if binding.active.is_none()
+                    && let Some(key) = wanted(binding)
+                    && manager.register(key).is_ok()
+                {
+                    binding.active = Some(key);
+                }
+            }
+        });
     }
 }

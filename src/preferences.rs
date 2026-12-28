@@ -81,6 +81,7 @@ impl Preferences {
         });
         prefs.language.apply(cx);
         cx.set_global(prefs);
+        cx.set_global(load("state.yml", Layout::default));
     }
 
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
@@ -88,5 +89,35 @@ impl Preferences {
         change(prefs);
         save("preferences.yml", prefs);
         cx.refresh_windows();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub sidebar_collapsed: bool,
+    pub details: bool,
+    pub details_width: f32,
+    pub thumbnail_size: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            sidebar_collapsed: false,
+            details: false,
+            details_width: 280.,
+            thumbnail_size: 180.,
+        }
+    }
+}
+
+impl Global for Layout {}
+
+impl Layout {
+    pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
+        let layout = cx.global_mut::<Self>();
+        change(layout);
+        save("state.yml", layout);
     }
 }

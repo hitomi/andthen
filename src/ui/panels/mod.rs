@@ -1,12 +1,15 @@
-mod library;
+pub(super) mod library;
 mod settings;
 
-use gpui::{AnyView, App, Entity};
+pub(super) use library::LibraryPanel;
+
+use super::main_window::MainWindow;
+use gpui::{AnyView, Context, Entity};
 use gpui_component::tree::TreeState;
 use gpui_kit_assets::IconName;
 
 pub(super) struct LibraryViews {
-    pub view: Entity<library::LibraryPanel>,
+    pub view: Entity<LibraryPanel>,
     pub expanded: AnyView,
     pub collapsed: AnyView,
     pub tree: Entity<TreeState>,
@@ -16,19 +19,17 @@ pub(super) struct Panel {
     pub title: &'static str,
     pub icon: IconName,
     pub view: AnyView,
-    pub footer: bool,
+    pub standalone: bool,
 }
 
-pub(super) fn register(cx: &mut App) -> (Vec<Panel>, LibraryViews) {
-    let libraries = library::register(cx);
-    let all = Panel {
-        title: "library.all",
-        icon: IconName::LayoutGrid,
-        view: libraries.view.clone().into(),
-        footer: false,
-    };
-    (
-        vec![all, settings::register(libraries.view.clone(), cx)],
-        libraries,
-    )
+pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindow>) -> Vec<Panel> {
+    vec![
+        Panel {
+            title: "library.all",
+            icon: IconName::LayoutGrid,
+            view: library.clone().into(),
+            standalone: false,
+        },
+        settings::register(library, cx),
+    ]
 }

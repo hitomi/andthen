@@ -1,6 +1,8 @@
 language_name: English
 
 global:
+  cancel: Cancel
+  dismiss: Dismiss
   quit: Quit AndThen Next
 
 window:
@@ -39,12 +41,29 @@ library:
   scanning: "Scanning…"
 
 settings:
+  interface: Interface
+  saving: Saving screenshots
+  index: Index and cache
+  normal: Normal
+  fine: Fine
   title: Settings
-  thumbnail_cache: "Thumbnail memory cache"
-  cache_usage: "Currently using %{size}"
+  general: General
+  back: Back to Library
+  libraries: Screenshots & Library
+  screenshot_hint: Saved locally if the library is unavailable
+  local_screenshots: Local folder
+  thumbnail_cache: Thumbnail cache
+  cache_usage: "Using %{size} of memory"
   visible_only: "Visible only"
   language: Language
   system: Follow System
+
+  shortcuts: Shortcuts
+  video: Video playback
+  video_hint: Applies to new videos in the library and pins
+  autoplay: Play automatically
+  scan: Scan libraries at launch
+  scan_hint: When off, use Refresh to update the index
 
 capture:
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.
@@ -52,15 +71,44 @@ capture:
 
 shortcuts:
   capture: Take screenshot
-  title: Global shortcuts
+  all: All actions
+  groups:
+    global: Global
+    library: Library
+    capture: Screenshot
+    editor: Image editor
+    pin: Pins
+    video: Video
+  pin: Pin selected asset
+  refresh: Refresh frozen screen
+  toggle_display: Switch window / display selection
+  live_window: Capture a window (hold)
+  move_left: Move left
+  move_right: Move right
+  move_up: Move up
+  move_down: Move down
+  confirm: Confirm
+  cancel: Cancel
+  pan: Pan canvas (hold)
+  finish_text: Finish text editing
+  toggle_fold: Collapse or expand
+  toggle_play: Play or pause
+  search: Search actions or shortcuts
+  empty: No matching shortcuts
+  reset: Restore default
+  reset_group: Reset group
+  add: Add another shortcut
+  conflict: Replace the shortcuts assigned to these actions?
+  replace: Replace
+  cancel_record: Cancel recording
   toggle_library: Show or hide Library
+  hint: Click a shortcut to change it or press Esc to cancel
   record: Press a shortcut…
-  invalid: Use Ctrl, Alt or the system key with another key.
+  invalid: Use Ctrl, Alt or the system key with another key
   failed: Registration failed
   retry: Retry
   assign: Set shortcut
   clear: Clear
-  clear_failed: Could not clear shortcut
 
 pin:
   fold: Collapse pin
@@ -87,6 +135,9 @@ video:
   error: Could not play this video. Check the file or its format.
 
 editor:
+  finish_hint: Press %{key} to finish
+  polygon_hint: Double-click to finish
+  crop_hint: Drag the corners and double-click to apply
   properties: Properties
   open: Open image in editor…
   title: Image editor
@@ -104,16 +155,16 @@ editor:
   rectangle: Rectangle
   ellipse: Ellipse
   triangle: Triangle
-  polygon: Polygon · Double-click or press Enter to finish
+  polygon: Polygon
   arrow: Arrow
   line: Line
-  text: Text · Press Cmd/Ctrl + Enter to finish
+  text: Text
   number: Number
   checkmark: Checkmark stamp
   lens: Magnifier
   measure: Measure
   watermark: Add image watermark
-  crop: Crop · Drag the corners, double-click or press Enter to apply
+  crop: Crop
   frame: Canvas settings
   undo: Undo
   redo: Redo

@@ -1,6 +1,8 @@
 language_name: 简体中文
 
 global:
+  cancel: 取消
+  dismiss: 关闭
   quit: 退出 AndThen Next
 
 window:
@@ -39,12 +41,29 @@ library:
   scanning: "正在扫描…"
 
 settings:
+  interface: 界面
+  saving: 截图保存
+  index: 索引与缓存
+  normal: 常规
+  fine: 精细
   title: 设置
-  thumbnail_cache: "缩略图内存缓存"
-  cache_usage: "当前占用 %{size}"
+  general: 通用
+  back: 返回资料库
+  libraries: 截图与资料库
+  screenshot_hint: 资料库不可用时，截图会暂存到本机
+  local_screenshots: 本地暂存
+  thumbnail_cache: 缩略图缓存
+  cache_usage: "当前占用 %{size} 内存"
   visible_only: "仅保留可见图片"
   language: 语言
   system: 跟随系统
+
+  shortcuts: 快捷键
+  video: 视频播放
+  video_hint: 适用于资料库和贴窗中的新视频
+  autoplay: 自动播放
+  scan: 启动时扫描资料库
+  scan_hint: 关闭后可手动刷新，更新资料库索引
 
 capture:
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
@@ -52,15 +71,44 @@ capture:
 
 shortcuts:
   capture: 截图
-  title: 全局快捷键
+  all: 全部操作
+  groups:
+    global: 全局
+    library: 资料库
+    capture: 截图
+    editor: 图片编辑器
+    pin: 贴窗
+    video: 视频
+  pin: 贴窗选中的资源
+  refresh: 刷新冻结画面
+  toggle_display: 切换窗口吸附与显示器选择
+  live_window: 单独截取窗口（按住）
+  move_left: 向左移动
+  move_right: 向右移动
+  move_up: 向上移动
+  move_down: 向下移动
+  confirm: 确认
+  cancel: 取消
+  pan: 平移画布（按住）
+  finish_text: 结束文字编辑
+  toggle_fold: 收起或展开贴窗
+  toggle_play: 播放或暂停
+  search: 搜索操作或快捷键
+  empty: 没有匹配的快捷键
+  reset: 恢复默认
+  reset_group: 重置此组
+  add: 添加备用快捷键
+  conflict: 替换以下操作已使用的快捷键？
+  replace: 替换
+  cancel_record: 取消录入
   toggle_library: 显示或隐藏资料库
+  hint: 点击快捷键即可修改，按 Esc 取消录入
   record: 请按下快捷键…
   invalid: 请使用 Ctrl、Alt 或系统键搭配其他按键
   failed: 注册失败
   retry: 重试注册
   assign: 设置快捷键
   clear: 清除
-  clear_failed: 无法清除快捷键
 
 pin:
   fold: 收起贴窗
@@ -87,6 +135,9 @@ video:
   error: 无法播放视频，请检查文件或视频格式。
 
 editor:
+  finish_hint: 按 %{key} 完成
+  polygon_hint: 双击完成
+  crop_hint: 拖动四角调整，双击应用
   properties: 属性
   open: 在编辑器中打开图片…
   title: 图片编辑器
@@ -104,16 +155,16 @@ editor:
   rectangle: 矩形
   ellipse: 椭圆
   triangle: 三角形
-  polygon: 多边形 · 双击或按回车完成
+  polygon: 多边形
   arrow: 箭头
   line: 直线
-  text: 文字 · 按 Cmd/Ctrl + 回车完成
+  text: 文字
   number: 序号
   checkmark: 对勾印章
   lens: 局部放大镜
   measure: 尺寸标注
   watermark: 添加图片水印
-  crop: 裁剪 · 拖动四角调整，双击或按回车应用
+  crop: 裁剪
   frame: 画布设置
   undo: 撤销
   redo: 重做

@@ -1,38 +1,162 @@
-use std::{collections::HashMap, sync::LazyLock};
+use crate::{hotkeys::Hotkeys, preferences};
+use gpui::{App, Global, KeybindingKeystroke as Key, Keystroke};
+use std::{collections::BTreeMap, sync::LazyLock};
 
-pub static KEYMAP: LazyLock<Keymap> = LazyLock::new(|| {
+type File = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+static DEFAULTS: LazyLock<File> = LazyLock::new(|| {
     serde_saphyr::from_str(include_str!("../keymap.yml")).expect("Invalid keymap.yml")
 });
 
-#[derive(serde::Deserialize)]
-pub struct Keymap {
-    pub app: HashMap<String, String>,
-    pub global: HashMap<String, String>,
-    pub pin: HashMap<String, String>,
-    pub editor: HashMap<String, Vec<String>>,
-    pub video: HashMap<String, String>,
-    pub capture: HashMap<CaptureShortcut, String>,
+pub struct Shortcut {
+    pub scope: &'static str,
+    pub id: &'static str,
+    pub keys: Vec<Key>,
+    pub defaults: Vec<Key>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CaptureShortcut {
-    ToggleDisplay,
-    LiveWindow,
-    MoveLeft,
-    MoveRight,
-    MoveUp,
-    MoveDown,
-    Confirm,
-    Cancel,
-    Refresh,
+impl Shortcut {
+    // Embedded editors and video players receive keys before their host.
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.scope == other.scope || self.scope == "global" || other.scope == "global" {
+            return true;
+        }
+        match (self.scope, other.scope) {
+            ("video", "library" | "pin") | ("library" | "pin", "video") => true,
+            ("capture", "editor") => !matches!(other.id, "pan" | "crop") && self.id != other.id,
+            ("editor", "capture") => other.overlaps(self),
+            _ => false,
+        }
+    }
 }
 
-pub fn pressed(event: &gpui::KeyDownEvent, binding: &str, cx: &gpui::App) -> bool {
-    !event.is_held
-        && gpui::Keystroke::parse_with_os(binding, cx.platform_info().os).is_ok_and(|key| {
-            event
-                .keystroke
-                .should_match(&gpui::KeybindingKeystroke::from_keystroke(key))
-        })
+pub struct Keymap(pub Vec<Shortcut>);
+impl Global for Keymap {}
+
+impl Keymap {
+    pub fn init(presets: impl Iterator<Item = &'static str>, cx: &mut App) {
+        let saved: File = preferences::load("keymap.yml", || {
+            let mut saved = File::new();
+            for id in DEFAULTS["global"].keys() {
+                if let Some(key) = preferences::legacy(id) {
+                    let keys = (!key.is_empty()).then_some(key).into_iter().collect();
+                    saved
+                        .entry("global".into())
+                        .or_default()
+                        .insert(id.clone(), keys);
+                }
+            }
+            saved
+        });
+        let os = cx.platform_info().os;
+        let parse = |keys: &[String]| {
+            keys.iter()
+                .map(|s| Keystroke::parse_with_os(s, os).map(Key::from_keystroke))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let mut shortcuts = vec![];
+        let mut presets = presets;
+        for scope in ["global", "capture", "editor", "pin", "video"] {
+            let defaults = &DEFAULTS[scope];
+            let mut ids = defaults.keys().map(String::as_str).collect::<Vec<_>>();
+            if scope == "editor" {
+                for id in presets.by_ref() {
+                    if !defaults.contains_key(id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            for id in ids {
+                let defaults = defaults
+                    .get(id)
+                    .map(|v| parse(v).expect("Invalid shortcut"))
+                    .unwrap_or_default();
+                let keys = saved
+                    .get(scope)
+                    .and_then(|map| map.get(id))
+                    .and_then(|keys| parse(keys).ok())
+                    .filter(|keys| keys.iter().all(|key| Self::allowed(scope, key, cx)))
+                    .filter(|keys| scope != "global" || keys.len() <= 1)
+                    .unwrap_or_else(|| defaults.clone());
+                shortcuts.push(Shortcut {
+                    scope,
+                    id,
+                    keys,
+                    defaults,
+                });
+            }
+        }
+        cx.set_global(Self(shortcuts));
+    }
+
+    pub fn quit() -> &'static str {
+        &DEFAULTS["app"]["quit"][0]
+    }
+
+    pub fn close() -> &'static str {
+        let id = if cfg!(windows) {
+            "close-windows"
+        } else {
+            "close-macos"
+        };
+        &DEFAULTS["app"][id][0]
+    }
+
+    pub fn allowed(scope: &str, key: &Key, cx: &App) -> bool {
+        !key.inner().is_modifier_key() && Hotkeys::allowed(key.inner(), scope == "global", cx)
+    }
+
+    pub fn action(scope: &str, key: &Keystroke, cx: &App) -> Option<&'static str> {
+        cx.global::<Self>()
+            .0
+            .iter()
+            .find(|s| s.scope == scope && s.keys.iter().any(|k| key.should_match(k)))
+            .map(|s| s.id)
+    }
+
+    pub fn keys<'a>(scope: &str, id: &str, cx: &'a App) -> &'a [Key] {
+        cx.global::<Self>()
+            .0
+            .iter()
+            .find(|s| s.scope == scope && s.id == id)
+            .map_or(&[], |s| s.keys.as_slice())
+    }
+
+    pub fn conflicts(&self, changes: &[(usize, Vec<Key>)]) -> Vec<(usize, Vec<Key>)> {
+        let mut conflicts = vec![];
+        for (i, shortcut) in self.0.iter().enumerate() {
+            if changes.iter().any(|(index, _)| *index == i) {
+                continue;
+            }
+            let mut remaining = shortcut.keys.clone();
+            remaining.retain(|key| {
+                !changes
+                    .iter()
+                    .any(|(index, keys)| shortcut.overlaps(&self.0[*index]) && keys.contains(key))
+            });
+            if remaining != shortcut.keys {
+                conflicts.push((i, remaining));
+            }
+        }
+        conflicts
+    }
+
+    pub fn apply(changes: Vec<(usize, Vec<Key>)>, cx: &mut App) {
+        let os = cx.platform_info().os;
+        let map = cx.global_mut::<Self>();
+        for (index, keys) in changes {
+            map.0[index].keys = keys;
+        }
+        let mut saved = File::new();
+        for s in &map.0 {
+            if s.keys != s.defaults {
+                saved
+                    .entry(s.scope.into())
+                    .or_default()
+                    .insert(s.id.into(), s.keys.iter().map(|k| k.unparse(os)).collect());
+            }
+        }
+        preferences::save("keymap.yml", &saved);
+        Hotkeys::sync(cx);
+        cx.refresh_windows();
+    }
 }

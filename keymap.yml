@@ -1,27 +1,35 @@
 app:
-  quit: secondary-q
+  quit: [secondary-q]
+  close-macos: [cmd-w]
+  close-windows: [alt-f4]
 
 global:
-  toggle-library: secondary-alt-l
-  capture: secondary-alt-a
+  toggle-library: [secondary-alt-l]
+  capture: [secondary-alt-a]
 
 capture:
-  toggle-display: tab
-  live-window: space
-  move-left: left
-  move-right: right
-  move-up: up
-  move-down: down
-  confirm: enter
-  cancel: escape
-  refresh: f5
+  toggle-display: [tab]
+  live-window: [space]
+  move-left: [left]
+  move-right: [right]
+  move-up: [up]
+  move-down: [down]
+  confirm: [enter]
+  cancel: [escape]
+  refresh: [f5]
 
 pin:
-  close: escape
-  toggle-fold: enter
+  close: [escape]
+  toggle-fold: [enter]
+  reset-size: []
+  shadow: []
+  rounded: []
+  wheel-opacity: []
 
 video:
-  toggle-play: space
+  toggle-play: [space]
+  mute: []
+  loop: []
 
 editor:
   select: [v]

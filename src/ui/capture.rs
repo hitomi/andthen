@@ -25,9 +25,8 @@ static CAMERA: LazyLock<Arc<Image>> = LazyLock::new(|| {
 });
 
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
-    shortcuts::init(cx);
     tray.register("shortcuts.capture", CaptureSession::start);
-    Hotkeys::register(cx, "capture", "shortcuts.capture", CaptureSession::start);
+    Hotkeys::register(cx, "capture", CaptureSession::start);
 }
 
 struct Viewport {
@@ -147,9 +146,13 @@ impl Render for Viewport {
                         down(e, window, cx);
                     }
                 });
+            let typing = editor.read(cx).editing_text();
             let canvas = canvas
-                // Refresh belongs to the capture even when text input owns the keyboard.
-                .capture_key_down(|event, _, cx| {
+                // Function keys still refresh while typing, printable keys belong to the draft.
+                .capture_key_down(move |event, _, cx| {
+                    if typing && event.keystroke.key_char.is_some() {
+                        return;
+                    }
                     if let Some(key @ shortcuts::Shortcut::Refresh) =
                         shortcuts::pressed(&event.keystroke, cx)
                     {
@@ -217,8 +220,11 @@ impl Render for Viewport {
             .track_focus(&self.focus)
             .cursor(cursor)
             .capture_key_up(|e, _, cx| {
-                if let Some(action) = shortcuts::released(&e.keystroke, cx) {
-                    CaptureSession::dispatch(Event::Release(action), cx);
+                if crate::keymap::Keymap::keys("capture", "live-window", cx)
+                    .iter()
+                    .any(|k| k.key() == e.keystroke.key)
+                {
+                    CaptureSession::dispatch(Event::ReleaseLive, cx);
                 }
             })
             .on_key_down(|event, window, cx| {

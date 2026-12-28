@@ -55,7 +55,7 @@ pub(super) enum Event {
     Up(Pos),
     Action(Shortcut),
     Repeat(Shortcut),
-    Release(Shortcut),
+    ReleaseLive,
 }
 
 impl CaptureSession {

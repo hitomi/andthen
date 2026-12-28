@@ -1,8 +1,7 @@
-mod dropdown;
-mod shortcuts;
-
-pub(super) use dropdown::dropdown;
-pub(super) use shortcuts::ShortcutEditor;
+pub(super) mod dropdown;
+pub(super) mod form;
+pub(super) mod keycap;
+pub(super) mod sidebar;
 
 use gpui::{App, ClickEvent, ElementId, IntoElement, Rems, Styled, Window, rems};
 use gpui_component::{
@@ -21,6 +20,15 @@ fn icon(id: impl Into<ElementId>, symbol: IconName, hint: String) -> Button {
         .icon(symbol)
         .accessibility_label(hint.clone())
         .tooltip(hint)
+}
+
+pub(super) fn icon_button(
+    id: impl Into<ElementId>,
+    symbol: IconName,
+    hint: String,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + Selectable + Disableable {
+    icon(id, symbol, hint).on_click(click)
 }
 
 pub(super) fn toolbar_icon(
@@ -48,12 +56,10 @@ pub(super) fn compact_icon(
         .on_click(click)
 }
 
-pub(super) fn shortcut_hint(mut title: String, binding: Option<&String>, cx: &gpui::App) -> String {
-    if let Some(binding) = binding
-        && let Ok(key) = gpui::Keystroke::parse_with_os(binding, cx.platform_info().os)
-    {
+pub(super) fn shortcut_hint(mut title: String, scope: &str, id: &str, cx: &App) -> String {
+    if let Some(key) = crate::keymap::Keymap::keys(scope, id, cx).first() {
         title.push_str("   ");
-        title.push_str(&gpui_component::kbd::Kbd::format(&key));
+        title.push_str(&gpui_component::kbd::Kbd::format(key.inner()));
     }
     title
 }

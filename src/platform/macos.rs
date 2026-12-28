@@ -84,7 +84,11 @@ fn native_view(window: &Window) -> Option<&NSView> {
 }
 
 pub fn install_app_menu(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+    cx.bind_keys([KeyBinding::new(
+        crate::keymap::Keymap::close(),
+        CloseWindow,
+        None,
+    )]);
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {

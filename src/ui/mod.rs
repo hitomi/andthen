@@ -30,12 +30,14 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
         }
     })
     .detach();
-    let view = cx.new(MainWindow::new);
+    crate::keymap::Keymap::init(editor::preset_ids(), cx);
+    let libraries = panels::library::register(cx);
+    let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
     tray.register("library.title", show);
     capture::init(cx, tray);
-    editor::init(tray, cx);
-    Hotkeys::register(cx, "toggle-library", "shortcuts.toggle_library", |cx| {
+    editor::init(tray);
+    Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {
             show(cx);
         }

@@ -3,7 +3,10 @@ mod sidebar;
 
 use super::LibraryViews;
 use crate::preferences::Preferences;
-use crate::ui::viewer::{Source, Viewer};
+use crate::ui::{
+    theme::{self, Typography},
+    viewer::{Source, Viewer},
+};
 use andthen_next::library::{Item, Libraries, Options, Query};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
@@ -24,7 +27,7 @@ use hashlink::LinkedHashMap;
 use rust_i18n::t;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
-pub(super) fn register(cx: &mut App) -> LibraryViews {
+pub(in crate::ui) fn register(cx: &mut App) -> LibraryViews {
     let view = cx.new(LibraryPanel::new);
     LibraryViews {
         expanded: cx.new(|_| sidebar::Sidebar(view.clone())).into(),
@@ -384,7 +387,7 @@ impl LibraryPanel {
                 div()
                     .flex_1()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_style(theme::EMPHASIS)
                     .child(title),
             )
             .when(self.scanning, |d| {
@@ -716,7 +719,7 @@ impl Render for LibraryPanel {
                         div()
                             .flex_1()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .type_style(theme::EMPHASIS)
                             .child(t!("library.details").into_owned()),
                     ),
             )

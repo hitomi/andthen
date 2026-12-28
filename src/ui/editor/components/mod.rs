@@ -60,11 +60,7 @@ pub(super) fn confirm_button(
         .when_else(busy, |b| b.icon(Spinner::new()), |b| b.icon(Icon::Check))
         .accessibility_label(title.clone())
         .tooltip(crate::ui::components::shortcut_hint(
-            title,
-            crate::keymap::KEYMAP
-                .capture
-                .get(&crate::keymap::CaptureShortcut::Confirm),
-            cx,
+            title, "capture", "confirm", cx,
         ))
         .tooltip_placement(Placement::Top)
         .on_click(move |_, w, cx| confirm(w, cx))
@@ -142,14 +138,24 @@ pub(super) const REDO: ActionButton = (
 pub(super) const HISTORY: &[ActionButton] = &[UNDO, REDO];
 
 pub(super) fn hint(id: &str, action: &str, cx: &App) -> String {
-    crate::ui::components::shortcut_hint(
-        label(id),
-        crate::keymap::KEYMAP
-            .editor
-            .get(action)
-            .and_then(|keys| keys.first()),
-        cx,
-    )
+    let mut title = crate::ui::components::shortcut_hint(label(id), "editor", action, cx);
+    let finish = match id {
+        "polygon" => {
+            title.push_str(&format!(" · {}", t!("editor.polygon_hint")));
+            "confirm"
+        }
+        "crop" => {
+            title.push_str(&format!(" · {}", t!("editor.crop_hint")));
+            "confirm"
+        }
+        "text" => "finish-text",
+        _ => return title,
+    };
+    if let Some(key) = crate::keymap::Keymap::keys("editor", finish, cx).first() {
+        let key = gpui_component::kbd::Kbd::format(key.inner());
+        title.push_str(&format!(" · {}", t!("editor.finish_hint", key = key)));
+    }
+    title
 }
 
 pub(super) fn tool_button(

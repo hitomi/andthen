@@ -27,7 +27,7 @@ impl Live {
                 return None;
             }
             Event::Up(_) => self.pressed?,
-            Event::Release(Shortcut::LiveWindow) => {
+            Event::ReleaseLive => {
                 return Some(Refreshing::begin(context, None, true, cx));
             }
             _ => return None,
@@ -83,7 +83,7 @@ impl Live {
                     if matches!(&cx.global::<CaptureSession>().state, State::Live(live) if live.capture.is_none()) {
                         #[cfg(feature = "hot-reload")]
                         log::info!("Live capture used the key release fallback");
-                        CaptureSession::dispatch(Event::Release(Shortcut::LiveWindow), cx);
+                        CaptureSession::dispatch(Event::ReleaseLive, cx);
                     }
                 });
             })),

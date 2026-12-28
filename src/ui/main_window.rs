@@ -1,22 +1,20 @@
-use super::panels::{self, Panel};
+use super::{
+    components::sidebar,
+    panels::{self, Panel},
+};
+use crate::preferences::Layout;
 
+#[cfg(windows)]
+use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Icon, tooltip::Tooltip};
+use gpui_component::{ActiveTheme, Icon};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
-
-const COLLAPSED_WIDTH: f32 = if cfg!(target_os = "macos") {
-    // The three native buttons span 62 pt, including the gaps.
-    62. + 2. * super::TRAFFIC_LIGHT_INSET
-} else {
-    68.
-};
 
 pub(super) struct MainWindow {
     panels: Vec<Panel>,
     libraries: panels::LibraryViews,
     active: usize,
-    collapsed: bool,
 }
 
 pub(super) fn panel_background(cx: &App) -> Rgba {
@@ -62,15 +60,19 @@ pub(super) fn sidebar_icon(icon: IconName, active: bool) -> Icon {
 }
 
 impl MainWindow {
-    pub(super) fn new(cx: &mut Context<Self>) -> Self {
-        let (panels, libraries) = panels::register(cx);
+    pub(super) fn new(libraries: panels::LibraryViews, cx: &mut Context<Self>) -> Self {
+        let panels = panels::register(libraries.view.clone(), cx);
         cx.observe(&libraries.tree, |_, _, cx| cx.notify()).detach();
         Self {
             panels,
             libraries,
             active: 0,
-            collapsed: false,
         }
+    }
+
+    pub(super) fn back_to_library(&mut self, cx: &mut Context<Self>) {
+        self.active = 0;
+        cx.notify();
     }
 
     pub(super) fn close_preview(&self, cx: &mut App) {
@@ -80,16 +82,8 @@ impl MainWindow {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let motion = SpringAnimation::new(SpringConfig::new(900., 60., 1.)).to(!self.collapsed);
-        let row = |id: ElementId, label: SharedString, active| {
-            sidebar_row(id, active, cx)
-                .aria_label(label.clone())
-                .mx(px(10.))
-                .when(self.collapsed, |d| {
-                    d.tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                })
-        };
-        let navigation = if self.collapsed {
+        let collapsed = cx.global::<Layout>().sidebar_collapsed;
+        let navigation = if collapsed {
             self.libraries.collapsed.clone()
         } else {
             self.libraries.expanded.clone()
@@ -100,123 +94,73 @@ impl MainWindow {
         for (index, panel) in self.panels.iter().enumerate() {
             let title: SharedString = t!(panel.title).into_owned().into();
             let active = index == self.active && !in_library;
-            let button = row(("panel", index).into(), title.clone(), active).on_click(cx.listener(
-                move |this, _, _, cx| {
+            let standalone = panel.standalone;
+            let button = sidebar::panel(
+                ("panel", index).into(),
+                panel.icon,
+                title,
+                active,
+                collapsed,
+                cx,
+                cx.listener(move |this, _, _, cx| {
                     this.close_preview(cx);
                     this.active = index;
-                    if in_library {
+                    if in_library && !standalone {
                         this.libraries
                             .tree
                             .update(cx, |tree, cx| tree.set_selected_index(None, cx));
                     }
                     cx.notify();
-                },
-            ));
-            let rows = if panel.footer { &mut footer } else { &mut main };
-            let icon = sidebar_icon(panel.icon, active);
-            rows.push((button, icon, title));
+                }),
+            );
+            let rows = if standalone { &mut footer } else { &mut main };
+            rows.push(button);
         }
 
-        let label = if self.collapsed {
+        let label = if collapsed {
             t!("sidebar.expand")
         } else {
             t!("sidebar.collapse")
         };
-        let toggle = row("sidebar-toggle".into(), label.into_owned().into(), false).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.collapsed = !this.collapsed;
+        footer.push(sidebar::panel(
+            "sidebar-toggle".into(),
+            IconName::PanelLeft,
+            label.into_owned().into(),
+            false,
+            collapsed,
+            cx,
+            cx.listener(|_, _, _, cx| {
+                Layout::update(cx, |s| s.sidebar_collapsed = !s.sidebar_collapsed);
                 cx.notify();
             }),
-        );
-
-        footer.push((
-            toggle,
-            Icon::new(IconName::PanelLeft),
-            t!("sidebar.collapse").into_owned().into(),
         ));
-
-        sidebar_style(cx)
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .h_full()
-            .pt(px(if cfg!(windows) { 7.5 } else { 49. }))
-            .pb(px(10.))
-            .gap(px(3.))
-            .border_r_1()
-            .with_spring("sidebar", motion, move |sidebar, phase| {
-                let render_row = |(button, icon, title): (Stateful<Div>, Icon, SharedString)| {
-                    button
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .w(phase.interpolate(px(COLLAPSED_WIDTH - 20.), px(36.)))
-                                .justify_center()
-                                .child(icon.size(px(17.))),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .opacity(phase.interpolate_between_clamped(0.55..=1., 0., 1.))
-                                .child(title),
-                        )
-                };
-                sidebar
-                    .w(phase.interpolate(px(COLLAPSED_WIDTH), px(220.)))
-                    .children(main.into_iter().map(render_row))
-                    .child(div().flex_1().min_h_0().overflow_hidden().child(navigation))
-                    .children(footer.into_iter().map(render_row))
-            })
+        sidebar::navigation(main, navigation, footer, collapsed, cx)
     }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = &self.panels[self.active];
-        let view = if self.libraries.tree.read(cx).selected_index().is_some() {
+        let view = if !active.standalone && self.libraries.tree.read(cx).selected_index().is_some()
+        {
             self.libraries.view.clone().into()
         } else {
             active.view.clone()
         };
-        #[cfg(windows)]
-        let dark = cx.theme().is_dark();
-        #[cfg(windows)]
-        let sidebar = rgb(if dark { 0x25262a } else { 0xeff0f3 });
-        let columns = div().flex().size_full().child(self.sidebar(cx)).child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .h_full()
-                .when(view.entity_id() != self.libraries.view.entity_id(), |d| {
-                    d.bg(panel_background(cx)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(49.))
-                            .px(px(16.))
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!(active.title).into_owned()),
-                    )
-                })
-                .child(div().flex_1().min_h_0().child(view)),
-        );
+        let columns = div()
+            .flex()
+            .size_full()
+            .when(!active.standalone, |d| d.child(self.sidebar(cx)))
+            .child(div().flex_1().min_w_0().h_full().child(view));
         #[cfg(windows)]
         let columns = div()
             .flex()
             .flex_col()
             .size_full()
             .child(
-                gpui_component::TitleBar::new().bg(sidebar).child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("AndThen Next"),
-                ),
+                gpui_component::TitleBar::new()
+                    .bg(cx.theme().sidebar)
+                    .child(div().type_style(theme::EMPHASIS).child("AndThen Next")),
             )
             .child(columns.flex_1().min_h_0());
         columns

@@ -1,13 +1,15 @@
 use super::ViewerSize;
-use crate::ui::theme::{self, Typography, overlay};
 use crate::{
-    keymap::{KEYMAP, pressed},
+    keymap::Keymap,
     platform::video::Player,
+    ui::{
+        components::icon_button,
+        theme::{self, Typography, overlay},
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Icon, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Selectable,
     native_menu::NativeMenu,
     slider::{Slider, SliderEvent, SliderState},
 };
@@ -338,10 +340,16 @@ impl Video {
         }
         let body = div().size_full().when(!folded, |d| {
             d.on_action(cx.listener(Self::action))
-                .on_key_down(cx.listener(|video, e: &KeyDownEvent, _, cx| {
-                    if pressed(e, &KEYMAP.video["toggle-play"], cx) {
-                        video.toggle_play(cx);
-                        cx.stop_propagation();
+                .on_key_down(cx.listener(|video, e: &KeyDownEvent, window, cx| {
+                    let action = match Keymap::action("video", &e.keystroke, cx) {
+                        Some("toggle-play") => VideoAction::Play,
+                        Some("mute") => VideoAction::Mute,
+                        Some("loop") => VideoAction::Loop,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    if !e.is_held {
+                        video.action(&action, window, cx);
                     }
                 }))
         });
@@ -503,7 +511,13 @@ impl Video {
                 |bar| bar.opacity(0.).group_hover("video", |bar| bar.opacity(1.)),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(control("play", play, self.play_label(), VideoAction::Play))
+            .child(control(
+                "toggle-play",
+                play,
+                self.play_label(),
+                VideoAction::Play,
+                cx,
+            ))
             .when(width > px(210.), |bar| {
                 bar.child(
                     div().flex_1().min_w_0().child(
@@ -527,6 +541,7 @@ impl Video {
                     volume,
                     mute.into_owned(),
                     VideoAction::Mute,
+                    cx,
                 ))
             })
             .when(width > px(130.), |bar| {
@@ -536,6 +551,7 @@ impl Video {
                         IconName::Repeat,
                         t!("video.loop").into_owned(),
                         VideoAction::Loop,
+                        cx,
                     )
                     .selected(self.options.looping),
                 )
@@ -571,12 +587,17 @@ fn clock(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn control(id: &'static str, icon: IconName, label: String, action: VideoAction) -> Button {
-    Button::new(id)
-        .small()
-        .ghost()
-        .icon(Icon::new(icon).size(px(15.)))
-        .accessibility_label(label.clone())
-        .tooltip(label)
-        .on_click(move |_, window, cx| window.dispatch_action(Box::new(action), cx))
+fn control(
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    action: VideoAction,
+    cx: &App,
+) -> impl IntoElement + Selectable + use<> {
+    icon_button(
+        id,
+        icon,
+        crate::ui::components::shortcut_hint(label, "video", id, cx),
+        move |_, window, cx| window.dispatch_action(Box::new(action), cx),
+    )
 }

@@ -1,33 +1,30 @@
-use super::*;
-pub(super) use crate::keymap::CaptureShortcut as Shortcut;
+use crate::keymap::Keymap;
+use gpui::{App, Keystroke};
 
-struct Shortcuts(Vec<(Shortcut, KeybindingKeystroke)>);
-impl Global for Shortcuts {}
-
-pub(super) fn init(cx: &mut App) {
-    let os = cx.platform_info().os;
-    cx.set_global(Shortcuts(
-        crate::keymap::KEYMAP
-            .capture
-            .iter()
-            .map(|(&action, key)| {
-                let stroke = Keystroke::parse_with_os(key, os).expect("Invalid capture shortcut");
-                (action, KeybindingKeystroke::from_keystroke(stroke))
-            })
-            .collect(),
-    ));
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shortcut {
+    ToggleDisplay,
+    LiveWindow,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
+    Confirm,
+    Cancel,
+    Refresh,
 }
 
 pub(super) fn pressed(key: &Keystroke, cx: &App) -> Option<Shortcut> {
-    cx.global::<Shortcuts>()
-        .0
-        .iter()
-        .find_map(|(action, binding)| key.should_match(binding).then_some(*action))
-}
-
-pub(super) fn released(key: &Keystroke, cx: &App) -> Option<Shortcut> {
-    cx.global::<Shortcuts>()
-        .0
-        .iter()
-        .find_map(|(action, binding)| (binding.key() == key.key).then_some(*action))
+    Some(match Keymap::action("capture", key, cx)? {
+        "toggle-display" => Shortcut::ToggleDisplay,
+        "live-window" => Shortcut::LiveWindow,
+        "move-left" => Shortcut::MoveLeft,
+        "move-right" => Shortcut::MoveRight,
+        "move-up" => Shortcut::MoveUp,
+        "move-down" => Shortcut::MoveDown,
+        "confirm" => Shortcut::Confirm,
+        "cancel" => Shortcut::Cancel,
+        "refresh" => Shortcut::Refresh,
+        _ => return None,
+    })
 }

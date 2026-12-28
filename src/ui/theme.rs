@@ -1,7 +1,8 @@
 pub(super) mod overlay;
+pub(super) mod settings;
 
 use gpui::*;
-use gpui_component::Theme;
+use gpui_component::{ActiveTheme, Theme};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -38,17 +39,26 @@ impl<T: Styled> Typography for T {}
 pub(super) const DESCRIPTION: TextRole = text(11., 14., FontWeight::NORMAL);
 pub(super) const CAPTION: TextRole = text(12., 16., FontWeight::NORMAL);
 pub(super) const MUTED: TextRole = text(12., 16., FontWeight::MEDIUM);
+pub(super) const LABEL: TextRole = text(13., 17., FontWeight::NORMAL);
+pub(super) const KEYCAP: TextRole = text(13., 16., FontWeight::MEDIUM);
+pub(super) const EMPHASIS: TextRole = text(13., 17., FontWeight::SEMIBOLD);
 pub(super) const BODY: TextRole = text(14., 17., FontWeight::NORMAL);
+pub(super) const SECTION_TITLE: TextRole = text(14., 18., FontWeight::SEMIBOLD);
 pub(super) const READING: TextRole = text(15., 22., FontWeight::NORMAL);
+pub(super) const PAGE_TITLE: TextRole = text(22., 28., FontWeight::BOLD);
 
 pub(super) const ICON: Pixels = px(16.);
 pub(super) const CONTROL_COMPACT: Pixels = px(28.);
 pub(super) const CONTROL_HEIGHT: Pixels = px(30.);
+pub(super) const CONTROL_WIDTH: Pixels = px(176.);
+pub(super) const DISABLED_OPACITY: f32 = 0.65;
 
 pub(super) const PIN_GRIP_SIZE: Pixels = px(22.);
 pub(super) const PIN_RADIUS: Pixels = px(12.);
 pub(super) const FOLDED_PIN_RADIUS: Pixels = px(10.);
 pub(super) const PIN_SPRING: SpringConfig = SpringConfig::new(1225., 70., 1.);
+pub(super) const LIBRARY_HEADER_HEIGHT: Pixels = px(49.);
+pub(super) const SIDEBAR_SPRING: SpringConfig = SpringConfig::new(900., 60., 1.);
 
 pub(super) fn init(cx: &mut App) {
     // Kit reloads the selected config when the system appearance changes.
@@ -71,4 +81,10 @@ pub(super) fn init(cx: &mut App) {
         }
     });
     Theme::sync_system_appearance(None, cx);
+}
+
+pub(super) fn sidebar_hover(cx: &App) -> Hsla {
+    cx.theme()
+        .primary
+        .opacity(if cx.theme().is_dark() { 0.14 } else { 0.07 })
 }

@@ -9,12 +9,7 @@ use super::{
     zoom::Zoom,
 };
 use crate::ui::theme::{self, Typography, overlay};
-use crate::{
-    keymap::{KEYMAP, pressed},
-    platform::pin as native,
-    preferences::Preferences,
-    ui::shows,
-};
+use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences, ui::shows};
 use gpui::{prelude::*, *};
 use gpui_component::{ActiveTheme, GlobalState, Icon, Root};
 use gpui_kit_assets::IconName;
@@ -448,14 +443,21 @@ impl Render for Pin {
                 pin.zoom_by(ticks, fine_adjustment(e.modifiers), e.position, window, cx);
             }))
             .on_key_down(cx.listener(|pin, e: &KeyDownEvent, window, cx| {
-                if pressed(e, &KEYMAP.pin["close"], cx) {
-                    window.remove_window();
-                } else if pressed(e, &KEYMAP.pin["toggle-fold"], cx) {
-                    pin.toggle(window, cx);
-                } else {
-                    return;
-                }
+                let action: Box<dyn Action> = match Keymap::action("pin", &e.keystroke, cx) {
+                    Some("close") => Box::new(ClosePin),
+                    Some("toggle-fold") => Box::new(ToggleFold),
+                    Some("shadow") => Box::new(ToggleShadow),
+                    Some("rounded") => Box::new(ToggleRounded),
+                    Some("wheel-opacity") => Box::new(ToggleWheel),
+                    Some("reset-size") if !pin.folded && !pin.viewer.free_resize() => {
+                        Box::new(ResetSize)
+                    }
+                    _ => return,
+                };
                 cx.stop_propagation();
+                if !e.is_held {
+                    window.dispatch_action(action, cx);
+                }
             }))
             .on_action(cx.listener(|pin, _: &ToggleFold, window, cx| pin.toggle(window, cx)))
             .on_action(cx.listener(|pin, _: &ResetSize, window, cx| {

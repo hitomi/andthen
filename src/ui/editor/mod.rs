@@ -10,7 +10,7 @@ mod window;
 
 use document::{Content, Fill, Object, Page, Style};
 use gestures::Interaction;
-use gpui::{App, AppContext, Context, Entity, KeybindingKeystroke, Keystroke, Task, Window};
+use gpui::{App, AppContext, Context, Entity, Keystroke, Task, Window};
 use gpui_component::history::History;
 use image::RgbaImage;
 pub(super) use preset::Preset;
@@ -31,27 +31,18 @@ pub(super) use window::EditorWindow;
 pub(super) use window::pick_path;
 pub(super) use window::{load_image, open};
 
-pub(super) fn init(tray: &mut crate::platform::TrayMenu, cx: &mut App) {
-    let os = cx.platform_info().os;
-    let mut keys = Vec::new();
-    for (action, bindings) in &crate::keymap::KEYMAP.editor {
-        for key in bindings {
-            let stroke = Keystroke::parse_with_os(key, os).expect("Invalid editor shortcut");
-            keys.push((action.as_str(), KeybindingKeystroke::from_keystroke(stroke)));
-        }
-    }
-    cx.set_global(Shortcuts(keys));
-    window::init(tray);
+pub(super) use window::init;
+
+pub(super) fn preset_ids() -> impl Iterator<Item = &'static str> {
+    preset::all().map(|preset| preset.id)
 }
 
-struct Shortcuts(Vec<(&'static str, KeybindingKeystroke)>);
-impl gpui::Global for Shortcuts {}
+pub(super) fn preset_icon(id: &str) -> Option<gpui_kit_assets::IconName> {
+    preset::all().find(|p| p.id == id).map(|p| p.icon)
+}
 
 pub(super) fn shortcut(key: &Keystroke, cx: &App) -> Option<&'static str> {
-    cx.global::<Shortcuts>()
-        .0
-        .iter()
-        .find_map(|(action, binding)| key.should_match(binding).then_some(*action))
+    crate::keymap::Keymap::action("editor", key, cx)
 }
 
 #[derive(Clone, PartialEq)]
@@ -106,6 +97,10 @@ impl Editor {
             editing: None,
             last_scroll: None,
         })
+    }
+
+    pub fn editing_text(&self) -> bool {
+        matches!(self.interaction, Interaction::Text { .. })
     }
 
     pub fn can_move_selection(&self) -> bool {
