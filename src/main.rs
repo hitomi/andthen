@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+pub mod clipboard;
 #[cfg(feature = "hot-reload")]
 mod hot_reload;
 mod hotkeys;

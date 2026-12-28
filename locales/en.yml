@@ -1,6 +1,8 @@
 language_name: English
 
 global:
+  copy: Copy
+  copy_failed: Could not copy this item
   cancel: Cancel
   dismiss: Dismiss
   quit: Quit AndThen Next

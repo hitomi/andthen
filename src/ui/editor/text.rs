@@ -273,9 +273,7 @@ impl TextInput {
             }
             "c" | "x" if primary => {
                 if !self.selection().is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        self.value()[self.selection()].to_owned(),
-                    ));
+                    crate::clipboard::write(&self.value()[self.selection()], cx);
                     if key == "x" {
                         self.replace_text_in_range(None, "", window, cx);
                     }

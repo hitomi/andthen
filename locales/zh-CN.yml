@@ -1,6 +1,8 @@
 language_name: 简体中文
 
 global:
+  copy: 复制
+  copy_failed: 无法复制此资源
   cancel: 取消
   dismiss: 关闭
   quit: 退出 AndThen Next

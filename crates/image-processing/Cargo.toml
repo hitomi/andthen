@@ -6,4 +6,4 @@ publish = false
 
 [dependencies]
 fast_image_resize = "6.2"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }

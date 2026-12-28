@@ -5,6 +5,12 @@ use fast_image_resize::{
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
 use std::path::Path;
 
+pub fn encode_png(pixels: &RgbaImage) -> image::ImageResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pixels.write_with_encoder(image::codecs::png::PngEncoder::new(&mut bytes))?;
+    Ok(bytes)
+}
+
 pub fn check_rgba(width: u32, height: u32) -> image::ImageResult<()> {
     image::Limits::default().reserve_buffer(width, height, image::ColorType::Rgba8)
 }

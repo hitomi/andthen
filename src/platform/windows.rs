@@ -23,6 +23,28 @@ use windows_sys::{
 const CALLBACK: u32 = WM_APP + 1;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
+pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use windows::{
+        Win32::{
+            System::{
+                Com::IDataObject,
+                Ole::{OleFlushClipboard, OleSetClipboard},
+            },
+            UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
+        },
+        core::HSTRING,
+    };
+
+    // GPUI initializes OLE on the UI thread. Flush so the file survives app exit.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        OleSetClipboard(&data)?;
+        OleFlushClipboard()?;
+    }
+    Ok(())
+}
+
 pub fn show_warning(message: &str) {
     let text: Vec<_> = message.encode_utf16().chain([0]).collect();
     // Keep the tray responsive while the ownerless message box is open.

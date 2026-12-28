@@ -16,6 +16,21 @@ use rust_i18n::t;
 
 actions!(andthen, [CloseWindow]);
 
+pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSURL};
+
+    let url = NSURL::from_file_path(path).ok_or_else(|| anyhow::anyhow!("Invalid file URL"))?;
+    let files = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_retained_slice(&[
+        ProtocolObject::from_retained(url),
+    ]);
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    anyhow::ensure!(board.writeObjects(&files), "Pasteboard write failed");
+    Ok(())
+}
+
 pub fn show_warning(message: &str) {
     use objc2_core_foundation::{
         CFString, CFUserNotification, kCFUserNotificationCautionAlertLevel,

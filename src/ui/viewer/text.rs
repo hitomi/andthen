@@ -38,7 +38,7 @@ impl TextViewer {
         let source = self.source.clone();
         let card = div()
             .on_action(move |_: &CopyText, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
+                crate::clipboard::write(source.as_ref(), cx);
             })
             .size_full()
             .flex()
