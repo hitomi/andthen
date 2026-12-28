@@ -1,9 +1,10 @@
 use super::sidebar::section;
 use crate::ui::editor::{
     Backdrop, Editor,
-    components::{button, label, number::NumberField, properties::palette, row},
+    components::{label, number::NumberField, properties::palette, row, toggle_button},
     tools::properties::Unit,
 };
+use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Selectable, Sizable,
@@ -23,7 +24,7 @@ pub(super) fn canvas_settings(editor: &Entity<Editor>, cx: &App) -> Div {
                 .justify_between()
                 .child(
                     div()
-                        .font_weight(FontWeight::MEDIUM)
+                        .type_style(theme::MUTED)
                         .child(t!("editor.frame").into_owned()),
                 )
                 .child(
@@ -48,18 +49,18 @@ pub(super) fn canvas_settings(editor: &Entity<Editor>, cx: &App) -> Div {
         .when(frame.enabled, |d| {
             let caption = |id| {
                 div()
-                    .text_size(px(11.))
+                    .type_style(theme::DESCRIPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(label(id))
             };
             d.children(frame_fields(editor, frame))
-                .child(gradient(editor, frame).w_full().label(label("gradient")))
+                .child(gradient(editor, frame))
                 .children(frame_colors(editor, frame, cx).map(|(id, colors)| {
                     div()
                         .flex()
                         .flex_col()
                         .child(caption(id))
-                        .child(colors.gap(px(8.)))
+                        .child(colors.gap_2())
                 }))
                 .child(caption("ratio"))
                 .child(
@@ -68,7 +69,7 @@ pub(super) fn canvas_settings(editor: &Entity<Editor>, cx: &App) -> Div {
                         .h_auto()
                         .flex_wrap()
                         .gap_1()
-                        .children(ratios(editor, frame).map(|btn| btn.w(px(78.)))),
+                        .children(ratios(editor, frame)),
                 )
         })
 }
@@ -94,15 +95,19 @@ fn frame_fields(editor: &Entity<Editor>, frame: Backdrop) -> [NumberField; 3] {
     ]
 }
 
-fn gradient(editor: &Entity<Editor>, frame: Backdrop) -> Button {
+fn gradient(editor: &Entity<Editor>, frame: Backdrop) -> impl IntoElement + use<> {
     let editor = editor.clone();
     let next = Backdrop {
         gradient: !frame.gradient,
         ..frame
     };
-    button("gradient", Icon::Blend)
-        .selected(frame.gradient)
-        .on_click(move |_, _, cx| editor.update(cx, |e, cx| e.update_backdrop(next, None, cx)))
+    toggle_button(
+        "gradient",
+        Icon::Blend,
+        frame.gradient,
+        Some(label("gradient")),
+        move |cx| editor.update(cx, |e, cx| e.update_backdrop(next, None, cx)),
+    )
 }
 
 fn frame_colors(
@@ -146,6 +151,8 @@ fn ratios(editor: &Entity<Editor>, frame: Backdrop) -> impl Iterator<Item = Butt
         let editor = editor.clone();
         let name = ratio.map_or_else(|| label("auto"), |(x, y)| format!("{x}:{y}"));
         Button::new(("ratio", index))
+            .flex_1()
+            .flex_basis(relative(0.3))
             .small()
             .compact()
             .ghost()

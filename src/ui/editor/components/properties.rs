@@ -1,11 +1,15 @@
-use super::{button, label, number::NumberField, row};
+use super::{color, label, number::NumberField, row, toggle_button};
 use crate::ui::editor::{Editor, Fill, Style, tools::properties::Number};
+use crate::ui::theme::overlay;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Placement, Selectable,
+    ActiveTheme, Placement,
     button::{Button, ButtonVariants},
 };
 use gpui_kit_assets::IconName as Icon;
+
+const SWATCH_DOT: Pixels = px(12.);
+
 pub(in crate::ui::editor) fn palette(
     key: &'static str,
     selected: [u8; 4],
@@ -14,13 +18,13 @@ pub(in crate::ui::editor) fn palette(
 ) -> Div {
     row()
         .gap_0()
-        .children(super::color::PRESETS.into_iter().map(|hex| {
+        .children(color::PRESETS.into_iter().map(|hex| {
             let color = ((hex << 8) | u32::from(selected[3])).to_be_bytes();
             let set = set.clone();
             let title = format!("{} #{hex:06X}", label(key));
             Button::new((key, hex))
                 .ghost()
-                .size(px(18.))
+                .size(color::SWATCH_SIZE)
                 .p_0()
                 .rounded_full()
                 .border_1()
@@ -34,29 +38,27 @@ pub(in crate::ui::editor) fn palette(
                 .tooltip_placement(Placement::Bottom)
                 .child(
                     div()
-                        .size(px(12.))
+                        .size(SWATCH_DOT)
                         .rounded_full()
                         .bg(rgb(hex))
                         .border_1()
-                        .border_color(black().opacity(0.15)),
+                        .border_color(overlay::SWATCH_BORDER),
                 )
                 .on_click(move |_, _, cx| set(color, cx))
         }))
 }
 
-pub(in crate::ui::editor) fn stroke(editor: &Entity<Editor>, s: Style) -> Button {
+pub(in crate::ui::editor) fn stroke(editor: &Entity<Editor>, s: Style) -> impl IntoElement + use<> {
     let editor = editor.clone();
-    button("stroke", Icon::PencilLine)
-        .selected(s.stroke)
-        .on_click(move |_, _, cx| {
-            editor.update(cx, |e, cx| e.update_style(s.toggle_stroke(), None, cx))
-        })
+    toggle_button("stroke", Icon::PencilLine, s.stroke, None, move |cx| {
+        editor.update(cx, |e, cx| e.update_style(s.toggle_stroke(), None, cx))
+    })
 }
 
 pub(in crate::ui::editor) fn fills(
     editor: &Entity<Editor>,
     s: Style,
-) -> impl Iterator<Item = Button> + '_ {
+) -> impl Iterator<Item = impl IntoElement> + '_ {
     [
         ("solid", Icon::Square, Fill::Solid),
         ("mosaic", Icon::Grid3x3, Fill::Mosaic),
@@ -66,11 +68,9 @@ pub(in crate::ui::editor) fn fills(
     .into_iter()
     .map(move |(id, icon, fill)| {
         let editor = editor.clone();
-        button(id, icon)
-            .selected(s.fill == fill)
-            .on_click(move |_, _, cx| {
-                editor.update(cx, |e, cx| e.update_style(s.toggle_fill(fill), None, cx))
-            })
+        toggle_button(id, icon, s.fill == fill, None, move |cx| {
+            editor.update(cx, |e, cx| e.update_style(s.toggle_fill(fill), None, cx))
+        })
     })
 }
 
@@ -79,11 +79,12 @@ pub(in crate::ui::editor) fn toggle(
     id: &'static str,
     icon: Icon,
     access: fn(&mut Style) -> &mut bool,
+    title: Option<String>,
     cx: &App,
-) -> Button {
+) -> impl IntoElement + use<> {
     let active = *access(&mut editor.read(cx).style());
     let editor = editor.clone();
-    button(id, icon).selected(active).on_click(move |_, _, cx| {
+    toggle_button(id, icon, active, title, move |cx| {
         editor.update(cx, |e, cx| {
             let mut style = e.style();
             let value = access(&mut style);

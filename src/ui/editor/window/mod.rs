@@ -2,6 +2,10 @@ mod canvas;
 mod sidebar;
 use super::{Editor, Interaction, components, surface};
 use crate::platform::TrayMenu;
+use crate::ui::{
+    components::toolbar_icon,
+    theme::{self, Typography, overlay},
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Placement, Selectable, Sizable,
@@ -261,9 +265,11 @@ impl Render for EditorWindow {
         let zoom = self.zoom.unwrap_or(fit);
         let body = div().size_full().bg(cx.theme().muted).overflow_hidden();
         if self.previewing {
+            let inset = cx.theme().spacing_tokens().lg;
+            let footer = px(sidebar::FOOTER);
             let area = Bounds::from_corners(
-                point(px(18.), px(18.)),
-                point(size.width - px(18.), size.height - px(90.)),
+                point(inset, inset),
+                point(size.width - inset, size.height - inset - footer * 2.),
             );
             let (w, h) = (output.width, output.height);
             return body
@@ -280,13 +286,13 @@ impl Render for EditorWindow {
                 .child(
                     div()
                         .absolute()
-                        .bottom(px(36.))
+                        .bottom(footer)
                         .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .gap_3()
-                        .text_sm()
+                        .type_style(theme::BODY)
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("{} · {w} × {h}", t!("editor.preview")))
                         .child(
@@ -304,11 +310,7 @@ impl Render for EditorWindow {
             window.focus(&self.focus, cx);
         }
         let editor = self.editor.clone();
-        let workspace = if cx.theme().is_dark() {
-            rgb(0x242527)
-        } else {
-            rgb(0xd5d6d8)
-        };
+        let workspace = overlay::workspace(cx);
         let body = body.bg(workspace);
         let target_editor = editor.clone();
         let owner = cx.weak_entity();
@@ -344,8 +346,12 @@ impl Render for EditorWindow {
             .w(target.size.width)
             .h(target.size.height)
             .shadow_lg()
-            .bg(white())
-            .child(div().size_full().bg(checkerboard(rgb(0xdedede), 10.)));
+            .bg(overlay::FOREGROUND)
+            .child(
+                div()
+                    .size_full()
+                    .bg(checkerboard(rgb(overlay::CHECKER), 10.)),
+            );
         let content = div().absolute().child(paper).child(surface(
             &editor,
             target,
@@ -398,20 +404,18 @@ impl Render for EditorWindow {
             cx.notify();
         };
         let zoom_button = |id, icon, factor| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(icon)
-                .tooltip_placement(Placement::Top)
-                .tooltip(
-                    t!(if factor > 1. {
-                        "editor.zoom_in"
-                    } else {
-                        "editor.zoom_out"
-                    })
-                    .into_owned(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| zoom_to(this, zoom * factor, cx)))
+            toolbar_icon(
+                id,
+                icon,
+                t!(if factor > 1. {
+                    "editor.zoom_in"
+                } else {
+                    "editor.zoom_out"
+                })
+                .into_owned(),
+                Placement::Top,
+                cx.listener(move |this, _, _, cx| zoom_to(this, zoom * factor, cx)),
+            )
         };
         let header = div()
             .absolute()
@@ -449,17 +453,17 @@ impl Render for EditorWindow {
             ))
             .child(div().flex_1())
             .child(
-                Button::new("inspector")
-                    .ghost()
-                    .small()
-                    .icon(IconName::PanelRight)
-                    .selected(self.inspector)
-                    .tooltip(t!("editor.properties").into_owned())
-                    .tooltip_placement(Placement::Bottom)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                toolbar_icon(
+                    "inspector",
+                    IconName::PanelRight,
+                    t!("editor.properties").into_owned(),
+                    Placement::Bottom,
+                    cx.listener(|this, _, _, cx| {
                         this.inspector = !this.inspector;
                         cx.notify();
-                    })),
+                    }),
+                )
+                .selected(self.inspector),
             )
             .child(
                 Button::new("preview")
@@ -490,7 +494,7 @@ impl Render for EditorWindow {
             .when(stage.size.width > px(320.), |bar| {
                 bar.child(
                     div()
-                        .text_size(px(11.))
+                        .type_style(theme::DESCRIPTION)
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("{} × {} px", output.width, output.height)),
                 )
@@ -507,18 +511,16 @@ impl Render for EditorWindow {
                     .on_click(cx.listener(move |this, _, _, cx| zoom_to(this, 1., cx))),
             )
             .child(zoom_button("zoom-in", IconName::ZoomIn, 1.25))
-            .child(
-                Button::new("fit")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Maximize)
-                    .tooltip_placement(Placement::Top)
-                    .tooltip(t!("editor.fit").into_owned())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom = None;
-                        cx.notify();
-                    })),
-            );
+            .child(toolbar_icon(
+                "fit",
+                IconName::Maximize,
+                t!("editor.fit").into_owned(),
+                Placement::Top,
+                cx.listener(|this, _, _, cx| {
+                    this.zoom = None;
+                    cx.notify();
+                }),
+            ));
         let viewport = self
             .viewport(content, stage, limit, cx)
             .on_pinch(cx.listener(move |this, event: &PinchEvent, _, cx| {

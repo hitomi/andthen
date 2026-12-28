@@ -35,11 +35,14 @@ pub(super) trait Typography: Styled + Sized {
 
 impl<T: Styled> Typography for T {}
 
+pub(super) const DESCRIPTION: TextRole = text(11., 14., FontWeight::NORMAL);
 pub(super) const CAPTION: TextRole = text(12., 16., FontWeight::NORMAL);
+pub(super) const MUTED: TextRole = text(12., 16., FontWeight::MEDIUM);
 pub(super) const BODY: TextRole = text(14., 17., FontWeight::NORMAL);
 pub(super) const READING: TextRole = text(15., 22., FontWeight::NORMAL);
 
 pub(super) const ICON: Pixels = px(16.);
+pub(super) const CONTROL_COMPACT: Pixels = px(28.);
 pub(super) const CONTROL_HEIGHT: Pixels = px(30.);
 
 pub(super) const PIN_GRIP_SIZE: Pixels = px(22.);

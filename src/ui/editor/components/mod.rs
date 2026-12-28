@@ -2,15 +2,24 @@ pub(super) mod color;
 pub(super) mod number;
 pub(super) mod properties;
 use super::{Editor, Interaction, Preset, tools};
+use crate::ui::theme;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Placement, Selectable, Sizable,
+    Disableable, Placement, Selectable, Sizable,
     button::{Button, ButtonVariants},
+    separator::Separator,
+    spinner::Spinner,
 };
 use gpui_kit_assets::IconName as Icon;
 use rust_i18n::t;
 
-pub(super) const ROW: f32 = 30.;
+const TOOL_ICON: Pixels = px(22.);
+const RAIL_BUTTON: Size<Pixels> = size(px(36.), px(34.));
+pub(super) const TOOL_GAP: Pixels = px(2.);
+const DIVIDER_WIDTH: f32 = 1.;
+const DIVIDER_HEIGHT: Pixels = px(18.);
+const DIVIDER_MARGIN: f32 = 4.;
+pub(super) const DIVIDER_SPACE: Pixels = px(DIVIDER_WIDTH + 2. * DIVIDER_MARGIN);
 
 pub(super) fn label(id: &str) -> String {
     let key = format!("editor.{id}");
@@ -21,31 +30,67 @@ pub(super) fn row() -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(2.))
-        .h(px(ROW))
+        .gap(TOOL_GAP)
+        .h(theme::CONTROL_HEIGHT)
         .flex_shrink_0()
 }
 
-pub(super) fn divider(cx: &App) -> Div {
-    div()
-        .w(px(1.))
-        .h(px(17.))
-        .mx(px(4.))
-        .flex_shrink_0()
-        .bg(cx.theme().border)
+pub(super) fn divider() -> Separator {
+    Separator::vertical()
+        .w(px(DIVIDER_WIDTH))
+        .h(DIVIDER_HEIGHT)
+        .mx(px(DIVIDER_MARGIN))
 }
 
-pub(super) fn button(id: &'static str, icon: Icon) -> Button {
-    let title = label(id);
+fn toolbar_button(id: &'static str) -> Button {
     Button::new(id)
+        .with_size(TOOL_ICON)
+        .size(theme::CONTROL_COMPACT)
+}
+
+pub(super) fn confirm_button(
+    busy: bool,
+    confirm: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement + 'static {
+    let title = t!("capture.confirm").into_owned();
+    toolbar_button("confirm")
+        .primary()
+        .rounded_full()
+        .when_else(busy, |b| b.icon(Spinner::new()), |b| b.icon(Icon::Check))
+        .accessibility_label(title.clone())
+        .tooltip(crate::ui::components::shortcut_hint(
+            title,
+            crate::keymap::KEYMAP
+                .capture
+                .get(&crate::keymap::CaptureShortcut::Confirm),
+            cx,
+        ))
+        .tooltip_placement(Placement::Top)
+        .on_click(move |_, w, cx| confirm(w, cx))
+}
+
+fn button(id: &'static str, icon: Icon) -> Button {
+    let title = label(id);
+    toolbar_button(id)
         .ghost()
-        .with_size(px(22.))
-        .size(px(28.))
-        .rounded(px(7.))
         .icon(icon)
         .accessibility_label(title.clone())
         .tooltip(title)
         .tooltip_placement(Placement::Bottom)
+}
+
+pub(super) fn toggle_button(
+    id: &'static str,
+    icon: Icon,
+    active: bool,
+    title: Option<String>,
+    click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    button(id, icon)
+        .selected(active)
+        .when_some(title, |button, text| button.w_full().label(text))
+        .on_click(move |_, _, cx| click(cx))
 }
 
 pub(super) type ActionButton = (
@@ -111,13 +156,19 @@ pub(super) fn tool_button(
     tool: &'static Preset,
     editor: Option<&Entity<Editor>>,
     placement: Placement,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
-) -> Button {
+) -> impl IntoElement {
     button(tool.id, tool.icon)
+        .when(placement == Placement::Right, |b| {
+            b.w(RAIL_BUTTON.width).h(RAIL_BUTTON.height)
+        })
+        .flex_shrink_0()
         .when_some(tool.tint, |b, c| b.text_color(rgb(c)))
         .tooltip(hint(tool.id, tool.id, cx))
         .tooltip_placement(placement)
         .selected(editor.is_some_and(|e| e.read(cx).preset.id == tool.id))
+        .on_click(move |_, w, cx| on_click(w, cx))
 }
 
 pub(super) fn actions(
@@ -130,7 +181,7 @@ pub(super) fn actions(
     let e = entity.read(cx);
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
-            strip = strip.child(divider(cx));
+            strip = strip.child(divider());
         }
         for &(id, icon, enabled, run) in *group {
             let target = entity.clone();

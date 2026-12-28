@@ -7,14 +7,16 @@ use crate::ui::editor::{
     tools::properties::{Color, Property},
     window::pick,
 };
+use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Placement, scroll::ScrollableElement};
+use gpui_component::{ActiveTheme, Placement, scroll::ScrollableElement, separator::Separator};
 use rust_i18n::t;
 
 pub(super) const HEADER: f32 = 48.;
 pub(super) const FOOTER: f32 = 36.;
 pub(super) const RAIL: f32 = 56.;
 pub(super) const INSPECTOR: f32 = 280.;
+const DIVIDER_WIDTH: Pixels = px(26.);
 
 fn panel(cx: &App) -> Div {
     div()
@@ -48,19 +50,21 @@ pub(super) fn rail(editor: &Entity<Editor>, focus: &FocusHandle, cx: &App) -> im
                     .flex_shrink_0()
                     .gap_1()
                     .when(index > 0, |d| {
-                        d.child(div().w(px(26.)).h(px(1.)).my_2().bg(cx.theme().border))
+                        d.child(Separator::horizontal().w(DIVIDER_WIDTH).my_2())
                     })
                     .children(group.iter().map(|tool| {
                         let target = editor.clone();
                         let focus = focus.clone();
-                        components::tool_button(tool, Some(editor), Placement::Right, cx)
-                            .w(px(36.))
-                            .h(px(34.))
-                            .flex_shrink_0()
-                            .on_click(move |_, window, cx| {
+                        components::tool_button(
+                            tool,
+                            Some(editor),
+                            Placement::Right,
+                            move |window, cx| {
                                 window.focus(&focus, cx);
                                 tool.activate(&target, pick, cx);
-                            })
+                            },
+                            cx,
+                        )
                     }))
             }))
             .overflow_y_scrollbar()
@@ -86,7 +90,7 @@ fn properties(editor: &Entity<Editor>, cx: &App) -> Div {
     if !matches!(fields.first(), Some(Property::Shape)) {
         panel = panel.child(
             div()
-                .font_weight(FontWeight::MEDIUM)
+                .type_style(theme::MUTED)
                 .child(t!("editor.properties").into_owned()),
         );
     }
@@ -96,32 +100,30 @@ fn properties(editor: &Entity<Editor>, cx: &App) -> Div {
                 .child(
                     row()
                         .w_full()
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(label("fill")),
-                        )
+                        .child(div().flex_1().type_style(theme::MUTED).child(label("fill")))
                         .children(properties::fills(editor, s)),
                 )
                 .when(s.fill == Fill::Solid, |d| d.child(color(Color::Fill)))
-                .child(div().h(px(1.)).my_1().bg(cx.theme().border))
+                .child(Separator::horizontal().my_1())
                 .child(
                     row()
                         .w_full()
                         .justify_between()
-                        .font_weight(FontWeight::MEDIUM)
+                        .type_style(theme::MUTED)
                         .child(label("stroke"))
                         .child(properties::stroke(editor, s)),
                 )
                 .when(s.stroke, |d| d.child(color(Color::Stroke))),
             Property::Color => panel.child(color(Color::Stroke)),
             Property::Number(n) => panel.child(properties::number(editor, n, cx)),
-            Property::Toggle(id, icon, access) => panel.child(
-                properties::toggle(editor, id, icon, access, cx)
-                    .w_full()
-                    .label(label(id)),
-            ),
+            Property::Toggle(id, icon, access) => panel.child(properties::toggle(
+                editor,
+                id,
+                icon,
+                access,
+                Some(label(id)),
+                cx,
+            )),
         };
     }
     panel
@@ -132,7 +134,7 @@ pub(super) fn inspector(editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
     panel(cx).right_0().w(px(INSPECTOR)).border_l_1().child(
         column()
             .py_0()
-            .text_size(px(12.))
+            .type_style(theme::CAPTION)
             .text_color(cx.theme().foreground)
             .when(has_options, |d| d.child(properties(editor, cx)))
             .when(
