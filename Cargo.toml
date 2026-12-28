@@ -32,17 +32,17 @@ unicode-segmentation = "1"
 raw-window-handle = "0.6"
 dirs = "6"
 global-hotkey = "0.11"
-gpui = { package = "gpui-fast", version = "=0.1.24" }
-gpui-component = { version = "=1.0.0", default-features = false, features = ["gpui-fast"] }
-gpui-kit-assets = { version = "=1.0.0", default-features = false, features = ["gpui-fast", "bundled"] }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", default-features = false, features = ["font-kit", "runtime_shaders"] }
+gpui = { package = "gpui-fast", version = "=0.1.25" }
+gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.25", default-features = false, features = ["font-kit", "runtime_shaders"] }
 rust-i18n = "4.2"
 sys-locale = "0.3"
 env_logger = { version = "0.11", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 skia-safe = { version = "=0.159.0", features = ["metal"] }
-gpui_apple = { package = "gpui-fast-apple", version = "=0.1.24" }
+gpui_apple = { package = "gpui-fast-apple", version = "=0.1.25" }
 rustix = { version = "1", features = ["fs"] }
 core-foundation = "0.10"
 block2 = "0.6"
