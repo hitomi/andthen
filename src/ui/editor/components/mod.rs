@@ -8,7 +8,6 @@ use gpui_component::{
     Disableable, Placement, Selectable, Sizable,
     button::{Button, ButtonVariants},
     separator::Separator,
-    spinner::Spinner,
 };
 use gpui_kit_assets::IconName as Icon;
 use rust_i18n::t;
@@ -42,28 +41,10 @@ pub(super) fn divider() -> Separator {
         .mx(px(DIVIDER_MARGIN))
 }
 
-fn toolbar_button(id: &'static str) -> Button {
+pub(in crate::ui) fn toolbar_button(id: &'static str) -> Button {
     Button::new(id)
         .with_size(TOOL_ICON)
         .size(theme::CONTROL_COMPACT)
-}
-
-pub(super) fn confirm_button(
-    busy: bool,
-    confirm: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
-) -> impl IntoElement + 'static {
-    let title = t!("capture.confirm").into_owned();
-    toolbar_button("confirm")
-        .primary()
-        .rounded_full()
-        .when_else(busy, |b| b.icon(Spinner::new()), |b| b.icon(Icon::Check))
-        .accessibility_label(title.clone())
-        .tooltip(crate::ui::components::shortcut_hint(
-            title, "capture", "confirm", cx,
-        ))
-        .tooltip_placement(Placement::Top)
-        .on_click(move |_, w, cx| confirm(w, cx))
 }
 
 fn button(id: &'static str, icon: Icon) -> Button {

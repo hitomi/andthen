@@ -18,8 +18,19 @@ impl Selected {
         context
             .at(self.toolbar_anchor)
             .filter(|screen| screen.bounds.intersects(&self.rect))
+            .or_else(|| context.screen_for(self.rect))
             .map(|screen| screen.id)
-            .or_else(|| context.label_screen(self.rect))
+    }
+
+    pub fn pin_output(&self, context: &CaptureContext) -> Output {
+        let target = context.screen_for(self.rect).and_then(|screen| {
+            let origin = (self.rect.origin - screen.bounds.origin) / screen.ui_scale;
+            Some((
+                screen.uuid?,
+                Rect::new(origin, self.rect.size / screen.ui_scale),
+            ))
+        });
+        Output::Pin(target)
     }
 
     pub(super) fn resize(mut self, rect: Rect, context: &CaptureContext, cx: &App) -> State {
@@ -103,19 +114,23 @@ impl Selected {
             Event::Down(p, clicks) => {
                 let drag = Drag::begin(self.rect, p, context.ui_scale_at(p));
                 if clicks == 2 && matches!(drag, Drag::Move(..)) {
-                    return self.handle(Event::Action(Shortcut::Confirm), context, cx);
+                    return self.handle(
+                        Event::Action(Shortcut::Submit(Output::Confirm)),
+                        context,
+                        cx,
+                    );
                 }
                 return Some(Dragging::begin(drag, Some(self.clone()), None, context));
             }
             Event::Action(Shortcut::Refresh) => {
                 return Some(Refreshing::begin(context, Some(self.clone()), false, cx));
             }
-            Event::Action(Shortcut::Confirm) => {
+            Event::Action(Shortcut::Submit(output)) => {
                 if let Some(editor) = self.active_editor() {
                     let image = editor.update(cx, |e, cx| e.render_image(cx));
-                    let _ = context.result.try_send(image);
+                    let _ = context.result.try_send((output, image));
                 } else {
-                    context.confirm(self.rect, cx);
+                    context.submit(self.rect, output, cx);
                 }
             }
             Event::Action(key) | Event::Repeat(key) => {

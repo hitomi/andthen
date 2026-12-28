@@ -6,10 +6,9 @@ mod overlay;
 mod refreshing;
 mod selected;
 
-use super::{Viewport, image, selection::Drag, shortcuts::Shortcut};
+use super::{Output, Submission, Viewport, image, selection::Drag, shortcuts::Shortcut};
 use crate::platform::{WindowTarget, capture};
 use crate::ui::editor::{Editor, Preset};
-use ::image::RgbaImage;
 use context::{CaptureContext, Screen};
 use dragging::Dragging;
 use gpui::{prelude::*, *};
@@ -23,7 +22,7 @@ type Pos = Point<Pixels>;
 #[derive(Clone, Copy)]
 enum Pending {
     Tool(&'static Preset, AnyWindowHandle),
-    Confirm,
+    Submit(Output),
 }
 
 enum State {
@@ -59,7 +58,7 @@ pub(super) enum Event {
 }
 
 impl CaptureSession {
-    pub(super) fn start(cx: &mut App, complete: impl FnOnce(RgbaImage, &mut App) + 'static) {
+    pub(super) fn start(cx: &mut App, complete: impl FnOnce(Submission, &mut App) + 'static) {
         if cx.has_global::<Self>() {
             return;
         }
@@ -71,15 +70,15 @@ impl CaptureSession {
             context: CaptureContext::new(result),
         });
         cx.spawn(async move |cx| {
-            let image = overlay::select(receiver, cx).await;
+            let submission = overlay::select(receiver, cx).await;
             cx.update(|cx| {
                 cx.set_cursor_hide_mode(cursor_mode);
                 let session = cx.remove_global::<Self>();
                 for screen in session.context.screens {
                     cx.drop_image(screen.frame, None);
                 }
-                if let Some(image) = image {
-                    complete(image, cx);
+                if let Some(submission) = submission {
+                    complete(submission, cx);
                 }
             });
         })
@@ -123,11 +122,11 @@ impl CaptureSession {
                 State::Refreshing(refresh) => (refresh.selection.as_mut(), &mut refresh.pending),
             };
             match event {
-                Event::Action(Shortcut::Confirm) => {
+                Event::Action(Shortcut::Submit(output)) => {
                     if let Some(editor) = selection?.active_editor() {
                         editor.update(cx, |e, cx| e.pause_input(cx));
                     }
-                    *pending = Some(Pending::Confirm);
+                    *pending = Some(Pending::Submit(output));
                 }
                 Event::Back(_) => {
                     return Some(selection.map_or(State::Hover, |s| State::Selected(s.clone())));
@@ -148,7 +147,7 @@ impl CaptureSession {
             State::Refreshing(refresh) => &refresh.pending,
             _ => return false,
         };
-        matches!(pending, Some(Pending::Confirm))
+        matches!(pending, Some(Pending::Submit(_)))
     }
 
     pub(super) fn resizing(&self) -> Option<&Selected> {
@@ -197,7 +196,9 @@ impl CaptureSession {
         Self::transition(selection.map_or(State::Hover, State::Selected), cx);
         match pending {
             Some(Pending::Tool(tool, owner)) => Self::edit(tool, owner, cx),
-            Some(Pending::Confirm) => Self::dispatch(Event::Action(Shortcut::Confirm), cx),
+            Some(Pending::Submit(output)) => {
+                Self::dispatch(Event::Action(Shortcut::Submit(output)), cx)
+            }
             None => {}
         }
     }

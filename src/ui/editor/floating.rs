@@ -9,8 +9,11 @@ use crate::ui::{
     components::compact_icon,
     theme::{self, Typography},
 };
+pub(in crate::ui) use components::toolbar_button;
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Disableable, Placement, scroll::ScrollableElement};
+use gpui_component::{
+    ActiveTheme, Disableable, Placement, button::Button, scroll::ScrollableElement,
+};
 use gpui_kit_assets::IconName as Icon;
 
 const GROUPS: &[&[components::ActionButton]] = &[
@@ -30,10 +33,11 @@ const FRAME: Pixels = px(2. * (PADDING + BORDER));
 pub(in crate::ui) fn size(
     editor: Option<&Entity<Editor>>,
     available: Pixels,
+    button_count: usize,
     cx: &App,
 ) -> Size<Pixels> {
     let has_options = editor.is_some_and(|e| !e.read(cx).properties().is_empty());
-    // The checkmark stays fixed to the right of the scrollable strip.
+    // The capture actions stay fixed to the right of the scrollable strip.
     let stride = theme::CONTROL_COMPACT + TOOL_GAP;
     let tools = stride * preset::capture().count() as f32;
     let actions = if editor.is_some() {
@@ -49,7 +53,7 @@ pub(in crate::ui) fn size(
         height += theme::CONTROL_HEIGHT + GAP;
     }
     gpui::size(
-        available.min(tools + actions + FRAME + GAP + theme::CONTROL_COMPACT),
+        available.min(tools + actions + FRAME + GAP + stride * button_count as f32 - TOOL_GAP),
         height,
     )
 }
@@ -57,9 +61,8 @@ pub(in crate::ui) fn size(
 pub(in crate::ui) fn bar(
     editor: Option<&Entity<Editor>>,
     extent: Size<Pixels>,
-    busy: bool,
+    buttons: impl IntoIterator<Item = Button>,
     choose: fn(&'static Preset, AnyWindowHandle, &mut App),
-    confirm: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
     let strip = row().children(preset::capture().map(|tool| {
@@ -74,7 +77,6 @@ pub(in crate::ui) fn bar(
     let strip = strip.when_some(editor, |strip, entity| {
         actions(strip.child(divider()), GROUPS, entity, Placement::Top, cx)
     });
-    let check = components::confirm_button(busy, confirm, cx);
     let mut panel = div()
         .w(extent.width)
         .h(extent.height)
@@ -101,7 +103,7 @@ pub(in crate::ui) fn bar(
             row()
                 .gap(GAP)
                 .child(strip.flex_1().min_w_0().overflow_x_scrollbar())
-                .child(check),
+                .child(row().children(buttons)),
         );
     if let Some(entity) = editor {
         let e = entity.read(cx);

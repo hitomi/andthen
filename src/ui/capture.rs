@@ -24,10 +24,19 @@ static CAMERA: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Output {
+    Confirm,
+    SaveAs,
+    Pin(Option<(uuid::Uuid, Bounds<Pixels>)>),
+}
+
+pub(super) type Submission = (Output, Task<Option<::image::RgbaImage>>);
+
 pub(super) fn init(
     cx: &mut App,
     tray: &mut TrayMenu,
-    complete: impl Fn(::image::RgbaImage, &mut App) + Clone + 'static,
+    complete: impl Fn(Submission, &mut App) + Clone + 'static,
 ) {
     let start = move |cx: &mut App| CaptureSession::start(cx, complete.clone());
     tray.register("shortcuts.capture", start.clone());
@@ -216,7 +225,7 @@ impl Render for Viewport {
             window,
         );
         let label = rect
-            .filter(|r| !live && context.label_screen(*r) == Some(screen.id))
+            .filter(|r| !live && context.screen_for(*r).is_some_and(|s| s.id == screen.id))
             .map(|r| {
                 let (w, h) = image::dimensions(r, image::density(&context.screens, r));
                 format!("{w} × {h}")

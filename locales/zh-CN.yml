@@ -65,7 +65,13 @@ library:
 
 settings:
   interface: 界面
-  saving: 截图保存
+  on_save_as: 截图另存为时
+  copy_on_save_as: 同时复制到剪贴板
+  archive_on_save_as: 同时保存到截图资料库
+  on_pin: 将截图贴到屏幕时
+  copy_on_pin: 同时复制到剪贴板
+  archive_on_pin: 同时保存到截图资料库
+  screenshots: 截图
   index: 索引与缓存
   normal: 常规
   fine: 精细
@@ -104,6 +110,11 @@ settings:
   steps_hint: 按住 %{key} 进行精细调整（步长更改也会应用到已打开的贴窗）
 
 capture:
+  save_as: 另存为 PNG…
+  pin: 贴图
+  encode_failed: "截图编码为 PNG 失败。%{error}"
+  save_as_failed: "无法将截图保存到所选位置。%{error}"
+  pin_failed: "贴图失败。%{error}"
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
   confirm: 确认
 

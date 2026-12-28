@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(in crate::ui::capture) struct Screen {
     pub id: DisplayId,
+    pub uuid: Option<uuid::Uuid>,
     pub bounds: Rect,
     // Desktop units per logical UI point, independent of capture resolution.
     pub ui_scale: f32,
@@ -39,11 +40,11 @@ pub(in crate::ui::capture) struct CaptureContext {
     pub pointer: Pos,
     pub frozen: Vec<WindowTarget>,
     pub display_mode: bool,
-    pub result: async_channel::Sender<Task<Option<RgbaImage>>>,
+    pub result: async_channel::Sender<Submission>,
 }
 
 impl CaptureContext {
-    pub(super) fn new(result: async_channel::Sender<Task<Option<RgbaImage>>>) -> Self {
+    pub(super) fn new(result: async_channel::Sender<Submission>) -> Self {
         Self {
             screens: vec![],
             windows: vec![],
@@ -76,7 +77,7 @@ impl CaptureContext {
         self.at(p).map_or(1., |screen| screen.ui_scale)
     }
 
-    pub fn label_screen(&self, rect: Rect) -> Option<DisplayId> {
+    pub fn screen_for(&self, rect: Rect) -> Option<&Screen> {
         let area = |s: &Screen| {
             let size = s.bounds.intersect(&rect).size;
             f32::from(size.width) * f32::from(size.height)
@@ -85,7 +86,6 @@ impl CaptureContext {
             .iter()
             .filter(|s| s.bounds.intersects(&rect))
             .max_by(|a, b| area(a).total_cmp(&area(b)))
-            .map(|s| s.id)
     }
 
     pub fn snap(&self, p: Pos) -> Pos {
@@ -99,9 +99,14 @@ impl CaptureContext {
         self.result.close();
     }
 
-    pub fn confirm(&self, rect: Rect, cx: &App) {
-        let screens = self.screens.clone();
+    pub fn submit(&self, rect: Rect, output: Output, cx: &App) {
+        let screens: Vec<_> = self
+            .screens
+            .iter()
+            .filter(|screen| screen.bounds.intersects(&rect))
+            .cloned()
+            .collect();
         let image = cx.background_spawn(async move { image::compose(&screens, rect) });
-        let _ = self.result.try_send(image);
+        let _ = self.result.try_send((output, image));
     }
 }

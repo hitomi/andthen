@@ -45,10 +45,31 @@ pub fn save(name: &str, value: &impl Serialize) {
 pub struct Preferences {
     pub language: Language,
     pub library: Library,
+    pub screenshots: Screenshots,
     pub pin: pin::Options,
     pub video: VideoOptions,
     pub zoom_step: pin::Steps,
     pub opacity_step: pin::Steps,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screenshots {
+    pub copy_on_save_as: bool,
+    pub archive_on_save_as: bool,
+    pub copy_on_pin: bool,
+    pub archive_on_pin: bool,
+}
+
+impl Default for Screenshots {
+    fn default() -> Self {
+        Self {
+            copy_on_save_as: true,
+            archive_on_save_as: true,
+            copy_on_pin: true,
+            archive_on_pin: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

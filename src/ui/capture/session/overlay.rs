@@ -38,9 +38,9 @@ pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<sk
 }
 
 pub(super) async fn select(
-    receiver: async_channel::Receiver<Task<Option<RgbaImage>>>,
+    receiver: async_channel::Receiver<Submission>,
     cx: &mut AsyncApp,
-) -> Option<RgbaImage> {
+) -> Option<Submission> {
     #[cfg(target_os = "macos")]
     if !cx.update(|cx| capture::request_access(cx)) {
         return None;
@@ -82,6 +82,7 @@ pub(super) async fn select(
                         context.pointer =
                             context.screens[index].desktop_point(p, window.viewport_size());
                     }
+                    let result = context.result.clone();
                     let mut last_preview = None;
                     cx.observe_global::<CaptureSession>(move |_, cx| {
                         let Some(session) = cx.try_global::<CaptureSession>() else {
@@ -104,12 +105,10 @@ pub(super) async fn select(
                         cx.notify();
                     })
                     .detach();
-                    cx.on_release(|_view: &mut Viewport, cx| {
+                    cx.on_release(move |_view: &mut Viewport, _| {
                         #[cfg(windows)]
                         _view.show_camera(false);
-                        if let Some(session) = cx.try_global::<CaptureSession>() {
-                            session.context.cancel();
-                        }
+                        result.close();
                     })
                     .detach();
                     Viewport {
@@ -133,7 +132,7 @@ pub(super) async fn select(
     }
     #[cfg(target_os = "macos")]
     let mut previous = None;
-    let image = if windows.len() == displays.len() && !windows.is_empty() {
+    let submission = if windows.len() == displays.len() && !windows.is_empty() {
         cx.update(|cx| {
             cx.global_mut::<CaptureSession>().context.windows = windows.clone();
         });
@@ -156,9 +155,5 @@ pub(super) async fn select(
     if let Some(app) = previous {
         capture::restore_focus(app);
     }
-    let result = image?.await;
-    if result.is_none() {
-        crate::platform::show_warning(&rust_i18n::t!("editor.render_failed"));
-    }
-    result
+    submission
 }

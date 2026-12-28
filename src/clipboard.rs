@@ -2,7 +2,7 @@ use crate::platform;
 use anyhow::Result;
 use gpui::{App, AppContext, Global, Image, ImageFormat, Task};
 use image::RgbaImage;
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
 pub enum Content {
     Text(String),
@@ -57,6 +57,13 @@ pub(crate) fn copy_asset(path: Task<Result<PathBuf>>, cx: &mut App) {
 }
 
 impl WriteId {
+    pub(crate) fn write_png(self, bytes: Arc<Vec<u8>>, cx: &mut App) {
+        let image = cx.background_spawn(async move {
+            Ok(Image::from_bytes(ImageFormat::Png, Arc::unwrap_or_clone(bytes)).into())
+        });
+        self.after(image, cx);
+    }
+
     fn after(self, task: Task<Result<Content>>, cx: &mut App) {
         cx.spawn(async move |cx| {
             let result = task.await;

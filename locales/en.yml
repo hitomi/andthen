@@ -65,7 +65,13 @@ library:
 
 settings:
   interface: Interface
-  saving: Saving screenshots
+  on_save_as: When using Save As
+  copy_on_save_as: Copy to clipboard
+  archive_on_save_as: Save to screenshot library
+  on_pin: When pinning a screenshot
+  copy_on_pin: Copy to clipboard
+  archive_on_pin: Save to screenshot library
+  screenshots: Screenshots
   index: Index and cache
   normal: Normal
   fine: Fine
@@ -104,6 +110,11 @@ settings:
   steps_hint: Hold %{key} for fine adjustments (step changes also apply to open pins)
 
 capture:
+  save_as: Save as PNG…
+  pin: Pin screenshot
+  encode_failed: "Could not encode screenshot as PNG. %{error}"
+  save_as_failed: "Could not save screenshot to the selected location. %{error}"
+  pin_failed: "Could not pin screenshot. %{error}"
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.
   confirm: Confirm
 

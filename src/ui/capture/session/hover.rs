@@ -28,8 +28,8 @@ pub(super) fn handle(event: Event, context: &mut CaptureContext, cx: &mut App) -
             context.display_mode = !context.display_mode;
         }
         Event::Action(Shortcut::LiveWindow) => return Some(State::Live(Live::new(cx))),
-        Event::Action(Shortcut::Confirm) if context.display_mode => {
-            context.confirm(context.hover()?, cx)
+        Event::Action(Shortcut::Submit(output)) if context.display_mode => {
+            context.submit(context.hover()?, output, cx)
         }
         Event::Action(Shortcut::Refresh) => {
             return Some(Refreshing::begin(context, None, false, cx));

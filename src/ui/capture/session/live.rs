@@ -41,7 +41,10 @@ impl Live {
                 .spawn(capture::capture_window(target))
                 .await;
             if let Some(image) = image {
-                if result.try_send(Task::ready(Some(image))).is_ok() {
+                if result
+                    .try_send((Output::Confirm, Task::ready(Some(image))))
+                    .is_ok()
+                {
                     #[cfg(feature = "hot-reload")]
                     log::info!("Live window snapshot submitted");
                 }

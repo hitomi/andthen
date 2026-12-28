@@ -250,7 +250,9 @@ impl Settings {
     }
 
     fn library(&self, cx: &App) -> SettingsPage {
-        let prefs = &cx.global::<Preferences>().library;
+        let preferences = cx.global::<Preferences>();
+        let prefs = &preferences.library;
+        let screenshots = preferences.screenshots;
         let bytes = self.library.read(cx).thumbnail_bytes();
         let usage = match bytes {
             0..1024 => format!("{bytes} B"),
@@ -288,13 +290,57 @@ impl Settings {
         SettingsPage::new([
             section(
                 "screenshots",
-                t!("settings.saving").into_owned(),
+                t!("settings.screenshots").into_owned(),
                 [setting(
                     t!("library.screenshots").into_owned(),
                     Some(t!("settings.screenshot_hint").into_owned()),
                     LibraryPanel::screenshot_selector(&self.library, cx),
                     cx,
                 )],
+                cx,
+            ),
+            section(
+                "save-as",
+                t!("settings.on_save_as").into_owned(),
+                [
+                    toggle(
+                        "settings.copy_on_save_as",
+                        None,
+                        screenshots.copy_on_save_as,
+                        |v, _, cx| Preferences::update(cx, |p| p.screenshots.copy_on_save_as = *v),
+                        cx,
+                    ),
+                    toggle(
+                        "settings.archive_on_save_as",
+                        None,
+                        screenshots.archive_on_save_as,
+                        |v, _, cx| {
+                            Preferences::update(cx, |p| p.screenshots.archive_on_save_as = *v)
+                        },
+                        cx,
+                    ),
+                ],
+                cx,
+            ),
+            section(
+                "pin-screenshot",
+                t!("settings.on_pin").into_owned(),
+                [
+                    toggle(
+                        "settings.copy_on_pin",
+                        None,
+                        screenshots.copy_on_pin,
+                        |v, _, cx| Preferences::update(cx, |p| p.screenshots.copy_on_pin = *v),
+                        cx,
+                    ),
+                    toggle(
+                        "settings.archive_on_pin",
+                        None,
+                        screenshots.archive_on_pin,
+                        |v, _, cx| Preferences::update(cx, |p| p.screenshots.archive_on_pin = *v),
+                        cx,
+                    ),
+                ],
                 cx,
             ),
             section(

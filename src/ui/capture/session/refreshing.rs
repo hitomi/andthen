@@ -107,6 +107,7 @@ pub(super) async fn freeze(
         let display = displays.iter().find(|d| d.id() == id)?;
         screens.push(Screen {
             id,
+            uuid: display.uuid().ok(),
             bounds,
             ui_scale: bounds.size.width / display.bounds().size.width,
             frame: Arc::new(RenderImage::new([::image::Frame::new(frame)])),

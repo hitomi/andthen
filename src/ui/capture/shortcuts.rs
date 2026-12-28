@@ -1,3 +1,4 @@
+use super::Output;
 use crate::keymap::Keymap;
 use gpui::{App, Keystroke};
 
@@ -9,7 +10,7 @@ pub(super) enum Shortcut {
     MoveRight,
     MoveUp,
     MoveDown,
-    Confirm,
+    Submit(Output),
     Cancel,
     Refresh,
 }
@@ -22,7 +23,7 @@ pub(super) fn pressed(key: &Keystroke, cx: &App) -> Option<Shortcut> {
         "move-right" => Shortcut::MoveRight,
         "move-up" => Shortcut::MoveUp,
         "move-down" => Shortcut::MoveDown,
-        "confirm" => Shortcut::Confirm,
+        "confirm" => Shortcut::Submit(Output::Confirm),
         "cancel" => Shortcut::Cancel,
         "refresh" => Shortcut::Refresh,
         _ => return None,

@@ -1,9 +1,8 @@
 use andthen_next::library::{Item, Libraries, local_dir};
 use anyhow::{Context, Result};
-use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -37,29 +36,13 @@ fn stage(name: &str, png: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn save(image: RgbaImage) -> Result<Saved> {
-    let name = jiff::Zoned::now()
-        .strftime("Screenshot %Y-%m-%d %H-%M-%S-%3f")
-        .to_string();
-    let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(
-        &image,
-        image.width(),
-        image.height(),
-        image::ExtendedColorType::Rgba8,
-    )?;
-    drop(image);
-
+pub fn save(name: &str, png: &[u8]) -> Result<Saved> {
     // No database or mounted directory is needed to secure the local copy.
-    let path = match stage(&name, &png) {
+    let path = match stage(name, png) {
         Ok(path) => path,
-        Err(err) => return archive(&name, png.as_slice()).context(err),
+        Err(err) => return archive(name, png).context(err),
     };
-    drop(png);
-    let Ok(file) = fs::File::open(&path) else {
-        return Ok(Saved::Local(path));
-    };
-    match archive(&name, file) {
+    match archive(name, png) {
         Ok(saved) => {
             let _ = fs::remove_file(path);
             Ok(saved)
@@ -68,13 +51,33 @@ pub fn save(image: RgbaImage) -> Result<Saved> {
     }
 }
 
-fn archive(name: &str, png: impl Read) -> Result<Saved> {
-    let db = Libraries::open_local()?;
-    let library = db.screenshot_library()?.context("No screenshot library")?;
+fn archive(name: &str, png: &[u8]) -> Result<Saved> {
+    let libraries = Libraries::open_local()?;
+    let library = libraries
+        .screenshot_library()?
+        .context("No screenshot library")?;
     let path = library.save(Path::new(&format!("{name}.png")), png, None)?;
     // An index failure doesn't undo a successful file write.
     Ok(match library.get(&path) {
         Ok(Some(item)) => Saved::Indexed(Box::new(item)),
         _ => Saved::Unindexed(library.root().join(path)),
     })
+}
+
+pub fn save_as(mut path: PathBuf, png: &[u8]) -> Result<()> {
+    let explicit_png = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+    if !explicit_png {
+        path.add_extension("png");
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("No parent folder")?)?;
+    file.write_all(png)?;
+    if explicit_png {
+        file.persist(path)?;
+    } else {
+        // The dialog did not confirm replacing the name with the added extension.
+        file.persist_noclobber(path)?;
+    }
+    Ok(())
 }
