@@ -328,23 +328,21 @@ impl LibraryPanel {
         }
         let renderer = cx.svg_renderer();
         self.loader = Some(cx.spawn(async move |this, cx| {
-            let mut db = cx.background_spawn(async { Libraries::open_local() }).await;
             while let Ok(Some(key)) = this.update(cx, |this, _| {
                 std::iter::from_fn(|| this.pending.pop())
                     .find(|key| !this.thumbnails.contains_key(key))
             }) {
                 let renderer = renderer.clone();
-                let (conn, key, image) = cx
+                let (key, image) = cx
                     .background_spawn(async move {
-                        let image = db
-                            .as_ref()
+                        let image = Libraries::local()
+                            .and_then(|libraries| libraries.get(key.library)?.thumbnail(&key.path))
                             .ok()
-                            .and_then(|db| db.get(key.library).ok()?.thumbnail(&key.path).ok()?)
+                            .flatten()
                             .and_then(|bytes| decode(bytes, &renderer));
-                        (db, key, image)
+                        (key, image)
                     })
                     .await;
-                db = conn;
                 this.update(cx, |this, cx| {
                     this.thumbnails.insert(key, image);
                     cx.notify()

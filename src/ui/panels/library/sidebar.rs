@@ -72,8 +72,8 @@ impl LibraryPanel {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let db = Libraries::open_local()?;
-                    let library = db.get(id)?;
+                    let libraries = Libraries::local()?;
+                    let library = libraries.get(id)?;
                     let dirs = library.directories(&path)?;
                     Ok::<_, anyhow::Error>(
                         dirs.into_iter()
@@ -176,13 +176,13 @@ impl LibraryPanel {
                 };
                 let Some(path) = path else { return Ok(None) };
                 cx.background_spawn(async move {
-                    let db = Libraries::open_local()?;
+                    let libraries = Libraries::local()?;
                     let library = match action {
-                        Add::Create => db.create(&path, Options::default())?,
-                        Add::Mount => db.mount(&path, Options::default())?,
+                        Add::Create => libraries.create(&path, Options::default())?,
+                        Add::Mount => libraries.mount(&path, Options::default())?,
                     };
                     if screenshots {
-                        db.set_screenshot_library(library.id())?;
+                        libraries.set_screenshot_library(library.id())?;
                     }
                     Ok(Some((
                         library.id(),

@@ -52,7 +52,7 @@ pub fn save(name: &str, png: &[u8]) -> Result<Saved> {
 }
 
 fn archive(name: &str, png: &[u8]) -> Result<Saved> {
-    let libraries = Libraries::open_local()?;
+    let libraries = Libraries::local()?;
     let library = libraries
         .screenshot_library()?
         .context("No screenshot library")?;

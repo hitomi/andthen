@@ -7,9 +7,7 @@ impl LibraryPanel {
     fn set_screenshots(id: i64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { Libraries::open_local()?.set_screenshot_library(id) },
-                )
+                .background_spawn(async move { Libraries::local()?.set_screenshot_library(id) })
                 .await;
             match result {
                 Ok(()) => {
@@ -77,7 +75,7 @@ impl LibraryPanel {
         cx.spawn(async move |this, cx| {
             let saved = options.clone();
             let result = cx
-                .background_spawn(async move { Libraries::open_local()?.configure(id, saved) })
+                .background_spawn(async move { Libraries::local()?.configure(id, saved) })
                 .await;
             match result {
                 Ok(()) => {

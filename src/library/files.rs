@@ -73,7 +73,7 @@ impl Options {
     }
 }
 
-impl Library<'_> {
+impl Library {
     fn writable(&self) -> Result<()> {
         ensure!(!self.options.read_only, "Library is read-only");
         ensure!(self.root.is_dir(), "Library offline");
@@ -159,10 +159,14 @@ impl Library<'_> {
         let mut tmp = temporary(&full)?;
         io::copy(&mut data, &mut tmp)?;
         // A newly created file must not inherit a previous occupant's private data.
-        let tx = self.personal()?.unchecked_transaction()?;
-        tx.execute("DELETE FROM personal WHERE path=?", [&key])?;
-        let file = tmp.persist_noclobber(&full)?;
-        tx.commit()?;
+        let file = {
+            let mut db = self.personal()?;
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM personal WHERE path=?", [&key])?;
+            let file = tmp.persist_noclobber(&full)?;
+            tx.commit()?;
+            file
+        };
 
         if let Some((meta, location)) = meta {
             let json = serde_json::to_string(&meta)?;
@@ -212,7 +216,7 @@ impl Library<'_> {
     pub fn copy(
         &self,
         path: &Path,
-        to: &Library<'_>,
+        to: &Library,
         dir: &Path,
     ) -> Result<(PathBuf, Option<anyhow::Error>)> {
         let (file, info) = self.inspect(path)?;
@@ -256,11 +260,11 @@ impl Library<'_> {
         );
         let dir = info.is_dir();
         let paired = !dir && existing(&old)?.is_some();
-        let db = self.personal()?;
-        let tx = db.unchecked_transaction()?;
         let key = path_key(path)?;
         let new_key = path_key(dest)?;
         let prefix = format!("{}{}", key, std::path::MAIN_SEPARATOR);
+        let mut db = self.personal()?;
+        let tx = db.transaction()?;
         tx.execute(
             "DELETE FROM personal WHERE path=? OR (? AND instr(path,?)=1)",
             params![
@@ -280,6 +284,7 @@ impl Library<'_> {
             return Err(e);
         }
         tx.commit()?;
+        drop(db);
         self.cache(self.move_index(&key, &new_key, &info));
         Ok(dest.to_owned())
     }

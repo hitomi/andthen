@@ -2,13 +2,12 @@ use super::*;
 use metadata::SUFFIX;
 use notify::Watcher;
 
-impl Library<'_> {
-    /// notify owns the callback thread, so it gets its own SQLite connection.
+impl Library {
     pub fn watch(
         &self,
         changed: impl Fn(Result<()>) + Send + 'static,
     ) -> Result<notify::RecommendedWatcher> {
-        let libraries = Libraries::open(self.local)?;
+        let libraries = self.libraries.clone();
         let id = self.id;
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {

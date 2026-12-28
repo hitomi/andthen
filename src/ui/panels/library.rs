@@ -205,9 +205,9 @@ impl LibraryPanel {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async {
-                    let db = Libraries::open_local()?;
-                    let screenshots = db.screenshot_library()?.map(|lib| lib.id());
-                    let roots = db
+                    let libraries = Libraries::local()?;
+                    let screenshots = libraries.screenshot_library()?.map(|lib| lib.id());
+                    let roots = libraries
                         .list()?
                         .into_iter()
                         .map(|lib| (lib.id(), lib.root().to_owned(), lib.options().clone()))
@@ -325,8 +325,8 @@ impl LibraryPanel {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let db = Libraries::open_local()?;
-                    let library = db.get(id)?;
+                    let libraries = Libraries::local()?;
+                    let library = libraries.get(id)?;
                     if !library.online() {
                         return Ok(None);
                     }
@@ -457,7 +457,7 @@ impl LibraryPanel {
         self.page = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let db = Libraries::open_local()?;
+                    let libraries = Libraries::local()?;
                     let query = Query {
                         after,
                         limit: Some(limit),
@@ -465,17 +465,17 @@ impl LibraryPanel {
                         ..Default::default()
                     };
                     let items = match scope {
-                        Some((id, path)) => db.get(id)?.query(&Query {
+                        Some((id, path)) => libraries.get(id)?.query(&Query {
                             directory: Some(&path),
                             ..query
                         }),
-                        None => db.query(&query),
+                        None => libraries.query(&query),
                     }?;
                     let mut previews = Vec::new();
                     for item in items.iter().take(preload).filter(|i| i.kind == "image") {
                         let key = ThumbnailKey::from(item);
                         if !cached.contains(&key)
-                            && let Some(bytes) = db.cached_thumbnail(item)?
+                            && let Some(bytes) = libraries.cached_thumbnail(item)?
                             && let Some(image) = grid::decode(bytes, &renderer)
                         {
                             previews.push((key, Some(image)));
@@ -671,8 +671,8 @@ impl LibraryPanel {
                     return Ok((Vec::new(), Vec::new()));
                 };
                 cx.background_spawn(async move {
-                    let db = Libraries::open_local()?;
-                    let library = db.get(id)?;
+                    let libraries = Libraries::local()?;
+                    let library = libraries.get(id)?;
                     let mut added = Vec::new();
                     let mut failures = Vec::new();
                     for path in paths {

@@ -55,7 +55,9 @@ struct Entry {
     pinned: bool,
 }
 
-impl Library<'_> {
+const BATCH_SIZE: usize = 128;
+
+impl Library {
     pub(super) fn refresh_file(
         &self,
         key: &str,
@@ -68,7 +70,7 @@ impl Library<'_> {
             .transpose()?;
         if skip_unchanged
             && self
-                .db
+                .db()?
                 .prepare_cached(
                     "SELECT 1 FROM idx.items WHERE library=? AND path=?
                      AND size=? AND modified=? AND sidecar_modified IS ?",
@@ -77,7 +79,7 @@ impl Library<'_> {
         {
             return Ok(false);
         }
-        self.write_entries(&[self.entry(key, info, side, None)?])?;
+        self.write_entries(&[self.entry(key, info, side, None)?], false)?;
         Ok(true)
     }
 
@@ -95,7 +97,7 @@ impl Library<'_> {
         let rebuild = scope.as_os_str().is_empty()
             && (rebuild
                 || self
-                    .db
+                    .db()?
                     .prepare("SELECT 1 FROM reindex_needed WHERE library=?")?
                     .exists([self.id])?);
         let prefix = if scope.as_os_str().is_empty() {
@@ -103,7 +105,7 @@ impl Library<'_> {
         } else {
             format!("{}{}", path_key(scope)?, std::path::MAIN_SEPARATOR)
         };
-        let mut old = self.db
+        let mut old = self.db()?
             .prepare("SELECT path,size,modified,sidecar_modified FROM idx.items WHERE library=? AND instr(path,?)=1")?
             .query_map(params![self.id,prefix], |r| {
                 Ok((
@@ -146,42 +148,43 @@ impl Library<'_> {
             }
             changed = true;
             entries.push(self.entry(text(&path)?, &info, side, None)?);
-            if entries.len() == 128 {
-                self.write_entries(&entries)?;
+            if entries.len() == BATCH_SIZE {
+                self.write_entries(&entries, rebuild)?;
                 entries.clear();
             }
         }
         if !entries.is_empty() {
-            self.write_entries(&entries)?;
+            self.write_entries(&entries, rebuild)?;
         }
-        if old.is_empty() && !rebuild {
-            return Ok(changed);
+        changed |= !old.is_empty();
+        let mut missing = old.into_iter().peekable();
+        while missing.peek().is_some() {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            {
+                let mut delete = tx.prepare_cached(
+                    "DELETE FROM idx.items WHERE library=? AND path=? AND size=? AND modified=?",
+                )?;
+                for (path, (size, modified, _)) in missing.by_ref().take(BATCH_SIZE) {
+                    delete.execute(params![self.id, text(&path)?, size, modified])?;
+                }
+            }
+            tx.commit()?;
         }
-        let tx = self.db.unchecked_transaction()?;
         if rebuild {
-            tx.execute("DELETE FROM reindex_needed WHERE library=?", [self.id])?;
-            tx.execute(
-                "UPDATE idx.items SET thumbnail=NULL WHERE library=? AND thumbnail IS NOT NULL",
-                [self.id],
-            )?;
+            self.db()?
+                .execute("DELETE FROM reindex_needed WHERE library=?", [self.id])?;
         }
-        for (path, (size, modified, _)) in old {
-            tx.execute(
-                "DELETE FROM idx.items WHERE library=? AND path=? AND size=? AND modified=?",
-                params![self.id, path_key(&path)?, size, modified],
-            )?;
-        }
-        tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     // Once the file or personal data is saved, cache failure must not cause a second save.
-    pub(super) fn cache<T, E: std::fmt::Display>(&self, result: Result<T, E>) {
+    pub(super) fn cache<T>(&self, result: Result<T>) {
         if let Err(error) = result {
             eprintln!("Library {} index update failed: {error}", self.id);
-            let _ = self
-                .db
-                .execute("INSERT OR IGNORE INTO reindex_needed VALUES(?)", [self.id]);
+            if let Ok(db) = self.db() {
+                let _ = db.execute("INSERT OR IGNORE INTO reindex_needed VALUES(?)", [self.id]);
+            }
         }
     }
 
@@ -192,7 +195,8 @@ impl Library<'_> {
             self.refresh_file(new, info, false)?;
             return Ok(());
         }
-        let tx = self.db.unchecked_transaction()?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
         let mut changed = false;
         {
             let mut paths = tx.prepare(
@@ -215,6 +219,7 @@ impl Library<'_> {
             }
         }
         tx.commit()?;
+        drop(db);
         if !changed && !dir {
             self.refresh_file(new, info, true)?;
         }
@@ -223,10 +228,20 @@ impl Library<'_> {
 
     pub(super) fn remove_index(&self, key: &str) -> Result<bool> {
         let prefix = format!("{key}{}", std::path::MAIN_SEPARATOR);
-        Ok(self.db.execute(
-            "DELETE FROM idx.items WHERE library=? AND (path=? OR instr(path,?)=1)",
-            params![self.id, key, prefix],
-        )? > 0)
+        let mut changed = false;
+        loop {
+            let removed = self.db()?.execute(
+                "DELETE FROM idx.items WHERE id IN (
+                    SELECT id FROM idx.items WHERE library=?1 AND path>=?2
+                    AND (path=?2 OR instr(path,?3)=1) LIMIT ?4
+                )",
+                params![self.id, key, prefix, BATCH_SIZE],
+            )?;
+            changed |= removed > 0;
+            if removed < BATCH_SIZE {
+                return Ok(changed);
+            }
+        }
     }
 
     pub(super) fn index_meta(
@@ -238,7 +253,8 @@ impl Library<'_> {
         json: String,
     ) -> Result<()> {
         let stamp = side.map(|f| modified(&f.metadata()?)).transpose()?;
-        let tx = self.db.unchecked_transaction()?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
         let id: Option<i64> = tx.query_row(
             "UPDATE idx.items SET meta=?,sidecar_modified=? WHERE library=? AND path=? RETURNING id",
             params![json, stamp, self.id, key],
@@ -253,7 +269,8 @@ impl Library<'_> {
             return Ok(());
         }
         drop(tx);
-        self.write_entries(&[self.entry(key, info, stamp, Some((meta, json)))?])
+        drop(db);
+        self.write_entries(&[self.entry(key, info, stamp, Some((meta, json)))?], false)
     }
 
     pub(super) fn index_saved(
@@ -264,7 +281,7 @@ impl Library<'_> {
         meta: Option<(Metadata, String)>,
     ) -> Result<()> {
         let stamp = side.map(|f| modified(&f.metadata()?)).transpose()?;
-        self.write_entries(&[self.entry(key, &file.metadata()?, stamp, meta)?])
+        self.write_entries(&[self.entry(key, &file.metadata()?, stamp, meta)?], false)
     }
 
     fn entry(
@@ -313,23 +330,24 @@ impl Library<'_> {
         })
     }
 
-    fn write_entries(&self, entries: &[Entry]) -> Result<()> {
-        let mut insert = self.db.prepare_cached(
+    fn write_entries(&self, entries: &[Entry], rebuild: bool) -> Result<()> {
+        let db = self.db()?;
+        let mut insert = db.prepare_cached(
             "INSERT INTO idx.items(library,path,kind,size,modified,sidecar_modified,meta,favorite,pinned)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(library,path) DO UPDATE SET
             kind=excluded.kind,size=excluded.size,modified=excluded.modified,sidecar_modified=excluded.sidecar_modified,
             meta=excluded.meta,favorite=excluded.favorite,pinned=excluded.pinned,
-            thumbnail=CASE WHEN modified=excluded.modified AND size=excluded.size THEN thumbnail END RETURNING id",
+            thumbnail=CASE WHEN NOT ?10 AND modified=excluded.modified AND size=excluded.size THEN thumbnail END RETURNING id",
         )?;
-        let mut search = self.db.prepare_cached(
+        let mut search = db.prepare_cached(
             "INSERT OR REPLACE INTO idx.search(rowid,path,info,body) VALUES(?,?,?,?)",
         )?;
-        let tx = self.db.unchecked_transaction()?;
+        let tx = db.unchecked_transaction()?;
         for e in entries {
             let id: i64 = insert.query_row(
                 params![
                     self.id, e.key, e.kind, e.size, e.modified, e.side, e.json, e.favorite,
-                    e.pinned
+                    e.pinned, rebuild
                 ],
                 |r| r.get(0),
             )?;
@@ -343,7 +361,7 @@ impl Library<'_> {
     pub fn thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let key = params![self.id, path_key(path)?];
         let Some((cached, version)) = self
-            .db
+            .db()?
             .query_row(
                 "SELECT thumbnail, thumbnail_version FROM idx.items WHERE library=? AND path=? AND kind='image'",
                 key,
@@ -369,7 +387,7 @@ impl Library<'_> {
         };
         preview.write_to(&mut bytes, image::ImageFormat::Png)?;
         let bytes = bytes.into_inner();
-        self.db.execute(
+        self.db()?.execute(
             "UPDATE idx.items SET thumbnail=?, thumbnail_version=? WHERE library=? AND path=?",
             params![bytes, THUMBNAIL_VERSION, self.id, path_key(path)?],
         )?;

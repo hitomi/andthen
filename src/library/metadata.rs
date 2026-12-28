@@ -78,7 +78,7 @@ impl Metadata {
     }
 }
 
-impl Library<'_> {
+impl Library {
     pub(super) fn read_meta(&self, key: &str, side: &Path) -> Result<(Option<Metadata>, Location)> {
         if let Some(info) = existing(side)? {
             return Ok((
@@ -175,10 +175,12 @@ impl Library<'_> {
             ON CONFLICT(path) DO UPDATE SET favorite=excluded.favorite,pinned=excluded.pinned",
             params![key, favorite, pinned],
         )?;
-        self.cache(self.db.execute(
-            "UPDATE idx.items SET favorite=?,pinned=? WHERE library=? AND path=?",
-            params![favorite, pinned, self.id, key],
-        ));
+        self.cache(self.db().and_then(|db| {
+            Ok(db.execute(
+                "UPDATE idx.items SET favorite=?,pinned=? WHERE library=? AND path=?",
+                params![favorite, pinned, self.id, key],
+            )?)
+        }));
         Ok(())
     }
 }

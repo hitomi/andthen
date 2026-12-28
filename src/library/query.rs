@@ -51,7 +51,7 @@ fn item(row: &rusqlite::Row<'_>) -> Result<Item> {
     })
 }
 
-fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Item>> {
+fn query(pool: &Pool<Database>, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Item>> {
     let mut prefix = String::new();
     if let Some(dir) = q.directory {
         relative(dir)?;
@@ -77,7 +77,8 @@ fn query(db: &Connection, library: Option<i64>, q: &Query<'_>) -> Result<Vec<Ite
         " AND (?10 IS NULL OR (pinned,modified,id) < (?10,?11,?12))
         ORDER BY pinned DESC,modified DESC,id DESC LIMIT ?9",
     );
-    let mut stmt = db.prepare(&sql)?;
+    let db = pool.get()?;
+    let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![
         library,
         q.kind,
@@ -103,25 +104,24 @@ impl Libraries {
     /// Read the cached preview without opening the original or generating a thumbnail.
     pub fn cached_thumbnail(&self, item: &Item) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .db
+            .pool.get()?
             .prepare_cached("SELECT thumbnail FROM idx.items WHERE id=? AND thumbnail_version=? AND thumbnail IS NOT NULL")?
             .query_row([item.id, THUMBNAIL_VERSION], |row| row.get(0))
             .optional()?)
     }
 
     pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {
-        query(&self.db, None, q)
+        query(&self.pool, None, q)
     }
 }
 
-impl Library<'_> {
+impl Library {
     pub fn query(&self, q: &Query<'_>) -> Result<Vec<Item>> {
-        query(self.db, Some(self.id), q)
+        query(&self.libraries.pool, Some(self.id), q)
     }
     pub fn get(&self, path: &Path) -> Result<Option<Item>> {
-        let mut stmt = self
-            .db
-            .prepare_cached(&format!("{SELECT} WHERE library=? AND path=?"))?;
+        let db = self.db()?;
+        let mut stmt = db.prepare_cached(&format!("{SELECT} WHERE library=? AND path=?"))?;
         let mut rows = stmt.query(params![self.id, path_key(path)?])?;
         rows.next()?.map(item).transpose()
     }
