@@ -4,6 +4,7 @@ mod editor;
 mod main_window;
 mod panels;
 pub mod pin;
+mod theme;
 pub mod viewer;
 
 use crate::{hotkeys::Hotkeys, platform::TrayMenu};
@@ -17,6 +18,7 @@ struct MainView(Entity<MainWindow>);
 impl Global for MainView {}
 
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
+    theme::init(cx);
     #[cfg(target_os = "macos")]
     cx.on_window_closed(|cx, _| {
         if !cx

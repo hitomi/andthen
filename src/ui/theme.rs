@@ -1,0 +1,66 @@
+pub(super) mod overlay;
+
+use gpui::*;
+use gpui_component::Theme;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+pub(super) struct TextRole {
+    size: Pixels,
+    line_height: Pixels,
+    weight: FontWeight,
+}
+
+impl TextRole {
+    pub(super) fn metrics(self) -> (Pixels, Pixels) {
+        (self.size, self.line_height)
+    }
+}
+
+const fn text(size: f32, line_height: f32, weight: FontWeight) -> TextRole {
+    TextRole {
+        size: px(size),
+        line_height: px(line_height),
+        weight,
+    }
+}
+
+pub(super) trait Typography: Styled + Sized {
+    fn type_style(self, role: TextRole) -> Self {
+        self.text_size(role.size)
+            .line_height(role.line_height)
+            .font_weight(role.weight)
+    }
+}
+
+impl<T: Styled> Typography for T {}
+
+pub(super) const CAPTION: TextRole = text(12., 16., FontWeight::NORMAL);
+pub(super) const READING: TextRole = text(15., 22., FontWeight::NORMAL);
+
+pub(super) const CONTROL_HEIGHT: Pixels = px(30.);
+
+pub(super) const PIN_GRIP_SIZE: Pixels = px(22.);
+
+pub(super) fn init(cx: &mut App) {
+    // Kit reloads the selected config when the system appearance changes.
+    Theme::update(cx, |theme| {
+        for (config, dark) in [
+            (&mut theme.light_theme, false),
+            (&mut theme.dark_theme, true),
+        ] {
+            let colors = &mut Rc::make_mut(config).colors;
+            let pair = |day: &'static str, night: &'static str| {
+                Some(SharedString::from(if dark { night } else { day }))
+            };
+            colors.group_box = pair("#f7f7f7", "#2c2c2e");
+            colors.sidebar = pair("#eff0f3", "#25262a");
+            colors.sidebar_border = pair("#dfe1e5", "#35363a");
+            colors.sidebar_foreground = pair("#45474d", "#c7c9ce");
+            colors.sidebar_accent = pair("#d4e7ff", "#a9cffa");
+            colors.sidebar_accent_foreground = Some("#000000".into());
+            colors.sidebar_primary = Some("#0066cc".into());
+        }
+    });
+    Theme::sync_system_appearance(None, cx);
+}

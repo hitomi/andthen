@@ -1,10 +1,14 @@
 use crate::ui::editor::{Editor, tools::properties::Unit};
+use crate::ui::theme;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Sizable,
     input::{InputEvent, InputState, NumberInput},
 };
 use std::rc::Rc;
+
+const FIELD_WIDTH: Pixels = px(166.);
+const SUFFIX_WIDTH: Pixels = px(64.);
 
 #[derive(Default)]
 struct Scrub {
@@ -110,24 +114,26 @@ impl RenderOnce for NumberField {
             .flex()
             .w_full()
             .items_center()
-            .h(px(30.))
+            .h(theme::CONTROL_HEIGHT)
             .flex_shrink_0()
             .child(label)
             .child(
                 div()
-                    .w(px(166.))
+                    .w(FIELD_WIDTH)
                     .flex()
                     .items_center()
                     .justify_between()
                     .when_some(prefix, |d, p| d.child(p))
                     .child(
-                        div().w(px(if narrow { 64. } else { 166. })).child(
-                            NumberInput::new(&input)
-                                .small()
-                                .stepper(false)
-                                .accessibility_label(title)
-                                .when_some(unit.suffix(), |n, suffix| n.suffix(suffix)),
-                        ),
+                        div()
+                            .w(if narrow { SUFFIX_WIDTH } else { FIELD_WIDTH })
+                            .child(
+                                NumberInput::new(&input)
+                                    .small()
+                                    .stepper(false)
+                                    .accessibility_label(title)
+                                    .when_some(unit.suffix(), |n, suffix| n.suffix(suffix)),
+                            ),
                     ),
             )
     }

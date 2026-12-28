@@ -1,3 +1,4 @@
+use crate::ui::theme::{self, Typography, overlay};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Icon,
@@ -33,6 +34,7 @@ impl TextViewer {
 
     pub fn view(&self, folded: bool, floating: bool, cx: &App) -> Div {
         let theme = cx.theme();
+        let space = theme.spacing_tokens();
         let source = self.source.clone();
         let card = div()
             .on_action(move |_: &CopyText, _, cx| {
@@ -47,7 +49,7 @@ impl TextViewer {
         if folded {
             return card.items_center().justify_center().child(
                 Icon::new(IconName::FileText)
-                    .size(px(22.))
+                    .size(space.xl)
                     .text_color(theme.primary),
             );
         }
@@ -62,10 +64,10 @@ impl TextViewer {
                     .justify_center()
                     .child(
                         div()
-                            .w(px(34.))
-                            .h(px(4.))
+                            .w(space.xxl)
+                            .h(space.xs)
                             .rounded_full()
-                            .bg(theme.muted_foreground.opacity(0.42)),
+                            .bg(overlay::text_grip(cx)),
                     ),
             )
         })
@@ -75,15 +77,15 @@ impl TextViewer {
                 .min_h_0()
                 .overflow_hidden()
                 .cursor_text()
-                .px(px(16.))
-                .when(floating, |d| d.pb(px(22.)))
-                .when(!floating, |d| d.py(px(16.)))
+                .px(space.lg)
+                .when(floating, |d| d.pb(theme::PIN_GRIP_SIZE))
+                .when(!floating, |d| d.py(space.lg))
                 .child(
                     TextView::new(&self.document)
                         .selectable(true)
                         .scrollable(true)
                         .size_full()
-                        .text_size(px(15.)),
+                        .type_style(theme::READING),
                 ),
         )
     }

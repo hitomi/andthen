@@ -4,6 +4,7 @@ use super::{
     text,
     tools::{Gesture, corners},
 };
+use crate::ui::theme::overlay;
 use gpui::{prelude::*, *};
 use skia_safe::Point as Pos;
 
@@ -216,21 +217,22 @@ pub(in crate::ui) fn surface(
             .w(r.size.width)
             .h(r.size.height)
             .border_1()
-            .border_color(rgb(0x1687ff))
+            .border_color(rgb(overlay::SELECTION))
     };
     let handle = |(v, _)| {
+        let side = px(8.);
         let p = view.local(v);
         div()
             .absolute()
-            .left(p.x - px(4.))
-            .top(p.y - px(4.))
-            .size(px(8.))
+            .left(p.x - side / 2.)
+            .top(p.y - side / 2.)
+            .size(side)
             .occlude()
             .on_mouse_down(MouseButton::Left, down.clone())
             .rounded_full()
-            .bg(white())
+            .bg(overlay::FOREGROUND)
             .border_1()
-            .border_color(rgb(0x1687ff))
+            .border_color(rgb(overlay::SELECTION))
     };
     match &state.interaction {
         Interaction::Text { input, .. } => {
@@ -245,7 +247,7 @@ pub(in crate::ui) fn surface(
         }
         Interaction::Crop(crop) => {
             let r = view.rect(crop.rect);
-            let shade = black().opacity(0.46);
+            let shade = overlay::CROP_SHADE;
             canvas
                 .child(
                     gpui::canvas(
@@ -264,7 +266,7 @@ pub(in crate::ui) fn surface(
                     .absolute()
                     .size_full(),
                 )
-                .child(outline(r).border_color(white()))
+                .child(outline(r).border_color(overlay::FOREGROUND))
                 .children(corners(crop.rect).into_iter().map(handle))
         }
         Interaction::Idle | Interaction::Transform { .. }

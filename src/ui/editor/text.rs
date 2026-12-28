@@ -1,6 +1,7 @@
 //! The canvas owns the glyphs, including during IME composition. GPUI only
 //! paints the editing affordances, projected from the same image-pixel layout.
 use super::render::paragraph::{Layout, layout};
+use crate::ui::theme::overlay;
 use gpui::{prelude::*, *};
 use gpui_component::history::History;
 use skia_safe::{
@@ -483,7 +484,10 @@ pub(super) fn overlay(
                         rect.origin.y = rect.bottom() - px(1.);
                         rect.size.height = px(1.);
                     }
-                    window.paint_quad(fill(rect, rgba(if mark { 0x1687ffff } else { 0x1687ff55 })));
+                    window.paint_quad(fill(
+                        rect,
+                        rgb(overlay::SELECTION).opacity(if mark { 1. } else { 1. / 3. }),
+                    ));
                 }
             }
             let r = text.caret(text.draft.caret);
@@ -491,8 +495,8 @@ pub(super) fn overlay(
                 position(r.left, r.top),
                 size(px(1.5), px(r.height() * scale)),
             );
-            window.paint_quad(fill(caret.dilate(px(1.)), rgba(0xffffffaa)));
-            window.paint_quad(fill(caret, rgb(0x0867d6)));
+            window.paint_quad(fill(caret.dilate(px(1.)), overlay::CARET_HALO));
+            window.paint_quad(fill(caret, rgb(overlay::CARET)));
             input.update(cx, |text, _| {
                 text.views
                     .insert(window.window_handle().window_id(), (origin, scale));

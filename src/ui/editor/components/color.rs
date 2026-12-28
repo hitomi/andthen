@@ -10,6 +10,9 @@ use gpui_component::{
 };
 use std::{cell::Cell, rc::Rc};
 
+const HEX_WIDTH: Pixels = px(74.);
+pub(super) const SWATCH_SIZE: Pixels = px(18.);
+
 pub(in crate::ui::editor) const PRESETS: [u32; 9] = [
     0xff3830, 0xff9500, 0xffcc00, 0x34c759, 0x0096ff, 0x845ef7, 0xff60b2, 0xffffff, 0x19191d,
 ];
@@ -111,7 +114,7 @@ impl RenderOnce for Swatch {
         ColorPicker::new(&state)
             .accessibility_label(super::label(id))
             .anchor(Anchor::TopRight)
-            .with_size(px(18.))
+            .with_size(SWATCH_SIZE)
             .featured_colors(PRESETS.map(|hex| rgb(hex).into()).to_vec())
     }
 }
@@ -181,7 +184,7 @@ impl RenderOnce for ColorField {
                     .child(picker)
                     .child(
                         div()
-                            .w(px(74.))
+                            .w(HEX_WIDTH)
                             .child(Input::new(&hex).small().cleanable(false)),
                     )
                     .into_any_element(),

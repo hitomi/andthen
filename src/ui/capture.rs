@@ -5,8 +5,13 @@ mod session;
 mod shortcuts;
 mod toolbar;
 
-use crate::{hotkeys::Hotkeys, platform::TrayMenu, ui::editor};
+use crate::{
+    hotkeys::Hotkeys,
+    platform::TrayMenu,
+    ui::{editor, theme::overlay},
+};
 use gpui::{prelude::*, *};
+use gpui_component::ActiveTheme;
 use session::{CaptureSession, Event};
 #[cfg(windows)]
 use std::sync::{Arc, LazyLock};
@@ -160,7 +165,7 @@ impl Render for Viewport {
                         .size_full()
                         .object_fit(ObjectFit::Fill),
                 )
-                .child(div().absolute().size_full().bg(black().opacity(0.38)))
+                .child(div().absolute().size_full().bg(overlay::CAPTURE_SHADE))
                 .child(surface);
             #[cfg(target_os = "macos")]
             let canvas = canvas.capture_any_mouse_down(|_, window, _| {
@@ -170,8 +175,8 @@ impl Render for Viewport {
                 .then(|| toolbar::bounds(area, size, Some(editor), cx));
             let mut canvas = canvas;
             if !session.busy() {
-                canvas = canvas.child(selection::controls(area, None, size, false, toolbar));
-                let radius = px(7.).min(area.size.width.min(area.size.height) / 4.);
+                canvas = canvas.child(selection::controls(area, None, size, false, toolbar, cx));
+                let radius = selection::HANDLE.min(area.size.width.min(area.size.height) / 4.);
                 for (edge, p) in selection::handles(area) {
                     let drag = selection::Drag::Resize(area, p, edge);
                     canvas = canvas.child(
@@ -223,36 +228,39 @@ impl Render for Viewport {
             .on_mouse_down(MouseButton::Left, down);
         // Keep the desktop visible until every new frame is ready.
         if transparent_refresh {
-            return canvas.bg(rgba(0x00000001));
+            return canvas.bg(overlay::CAPTURE_SURFACE);
         }
         if live {
-            let blue = rgb(0x5f9fff);
-            return canvas.bg(rgba(0x00000001)).when_some(preview, |d, r| {
-                let d = d.child(
-                    div()
-                        .absolute()
-                        .left(r.left())
-                        .top(r.top())
-                        .w(r.size.width)
-                        .h(r.size.height)
-                        .rounded(px(11.))
-                        .bg(blue.opacity(0.18))
-                        .border_2()
-                        .border_color(blue),
-                );
-                #[cfg(windows)]
-                let d = d.when_some(camera, |d, pos| {
-                    let pointer = screen.local(pos, size);
-                    d.child(
-                        img(CAMERA.clone())
+            let highlight = rgb(overlay::LIVE_WINDOW);
+            return canvas
+                .bg(overlay::CAPTURE_SURFACE)
+                .when_some(preview, |d, r| {
+                    let d = d.child(
+                        div()
                             .absolute()
-                            .left(pointer.x - px(24.))
-                            .top(pointer.y - px(25.))
-                            .size(px(48.)),
-                    )
+                            .left(r.left())
+                            .top(r.top())
+                            .w(r.size.width)
+                            .h(r.size.height)
+                            .rounded(cx.theme().radius_tokens().xl)
+                            .bg(highlight.opacity(overlay::LIVE_TINT))
+                            .border_2()
+                            .border_color(highlight),
+                    );
+                    #[cfg(windows)]
+                    let d = d.when_some(camera, |d, pos| {
+                        let pointer = screen.local(pos, size);
+                        let side = px(48.);
+                        d.child(
+                            img(CAMERA.clone())
+                                .absolute()
+                                .left(pointer.x - side / 2.)
+                                .top(pointer.y - side / 2. - px(1.))
+                                .size(side),
+                        )
+                    });
+                    d
                 });
-                d
-            });
         }
         canvas = canvas.child(
             img(frame)
@@ -281,7 +289,7 @@ impl Render for Viewport {
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let shade = black().opacity(0.38);
+                    let shade = overlay::CAPTURE_SHADE;
                     let Some(r) = preview else {
                         window.paint_quad(fill(bounds, shade));
                         return;
@@ -298,7 +306,7 @@ impl Render for Viewport {
                     ] {
                         window.paint_quad(fill(Bounds::from_corners(from, to), shade));
                     }
-                    window.paint_quad(outline(r, white(), BorderStyle::Solid));
+                    window.paint_quad(outline(r, overlay::FOREGROUND, BorderStyle::Solid));
                 },
             )
             .absolute()
@@ -314,6 +322,7 @@ impl Render for Viewport {
                 size,
                 selected.is_none() || session.busy(),
                 toolbar,
+                cx,
             ));
             if let Some(frame) = toolbar {
                 canvas = canvas.child(toolbar::render(frame, None, cx));

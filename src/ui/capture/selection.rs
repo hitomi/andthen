@@ -1,7 +1,11 @@
+use crate::ui::theme::{self, Typography, overlay};
 use gpui::{ResizeEdge::*, prelude::*, *};
+use gpui_component::ActiveTheme;
 
 type Rect = Bounds<Pixels>;
 type Pos = Point<Pixels>;
+
+pub(super) const HANDLE: Pixels = px(7.);
 
 pub(super) fn handles(r: Rect) -> [(ResizeEdge, Pos); 8] {
     let c = r.center();
@@ -28,7 +32,7 @@ impl Drag {
     pub fn begin(r: Rect, p: Pos, ui_scale: f32) -> Self {
         let inside = r.contains(&p);
         // Keep the centre of a small selection available for moving.
-        let mut radius = px(7.) * ui_scale;
+        let mut radius = HANDLE * ui_scale;
         if inside {
             radius = radius.min(r.size.width.min(r.size.height) / 4.);
         }
@@ -113,10 +117,11 @@ pub fn controls(
     size: Size<Pixels>,
     hide_handles: bool,
     toolbar: Option<Rect>,
+    cx: &App,
 ) -> Div {
     let mut layer = div().absolute().size_full();
     if !hide_handles {
-        let dot = px(7.).min(r.size.width.min(r.size.height) / 3.);
+        let dot = HANDLE.min(r.size.width.min(r.size.height) / 3.);
         for (_, p) in handles(r) {
             layer = layer.child(
                 div()
@@ -125,7 +130,7 @@ pub fn controls(
                     .top(p.y - dot / 2.)
                     .size(dot)
                     .rounded_full()
-                    .bg(white())
+                    .bg(overlay::FOREGROUND)
                     .shadow_sm(),
             );
         }
@@ -133,37 +138,42 @@ pub fn controls(
     let Some(dimensions) = dimensions else {
         return layer;
     };
-    let width = px(dimensions.len() as f32 * 7. + 22.);
-    let left = r.left().min(size.width - width - px(6.)).max(px(0.));
+    let space = cx.theme().spacing_tokens();
+    let gap = space.sm;
+    let inset = space.xs + space.xxs;
+    let (font_size, line_height) = theme::CAPTION.metrics();
+    let height = line_height + gap + space.xxs;
+    let width = font_size * (dimensions.len() as f32 * 0.58) + space.lg + inset;
+    let left = r.left().min(size.width - width - inset).max(px(0.));
     let top = [
-        r.top() - px(34.),
-        r.bottom() + px(8.),
-        r.top() + px(8.),
-        r.bottom() - px(34.),
+        r.top() - height - gap,
+        r.bottom() + gap,
+        r.top() + gap,
+        r.bottom() - height - gap,
     ]
     .into_iter()
     .find(|&y| {
-        y >= px(4.)
-            && y + px(30.) <= size.height
+        y >= space.xs
+            && y + height + space.xs <= size.height
             && toolbar.is_none_or(|bar| {
-                !bar.intersects(&Rect::new(point(left, y), gpui::size(width, px(26.))))
+                !bar.intersects(&Rect::new(point(left, y), gpui::size(width, height)))
             })
     })
-    .unwrap_or(px(6.));
+    .unwrap_or(inset);
     layer.child(
         div()
             .absolute()
             .left(left)
             .top(top)
             .w(width)
-            .h(px(26.))
+            .h(height)
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
-            .bg(black().opacity(0.78))
-            .text_color(white())
-            .text_size(px(12.))
+            .rounded(cx.theme().radius_tokens().lg)
+            .bg(overlay::CAPTURE_LABEL)
+            .text_color(overlay::FOREGROUND)
+            .type_style(theme::CAPTION)
             .child(dimensions),
     )
 }
