@@ -41,6 +41,20 @@ pub(super) fn ignored(name: &str) -> bool {
         || name.starts_with(".andthen-tmp-")
 }
 
+// Read and prepare searchable content before taking the SQLite write lock.
+struct Entry {
+    key: String,
+    kind: &'static str,
+    size: u64,
+    modified: i64,
+    side: Option<i64>,
+    json: String,
+    searchable: String,
+    body: String,
+    favorite: bool,
+    pinned: bool,
+}
+
 impl Library<'_> {
     pub(super) fn refresh_file(
         &self,
@@ -63,21 +77,45 @@ impl Library<'_> {
         {
             return Ok(false);
         }
-        let tx = self.db.unchecked_transaction()?;
-        self.upsert(key, info, side, None)?;
-        tx.commit()?;
+        self.write_entries(&[self.entry(key, info, side, None)?])?;
         Ok(true)
     }
 
-    pub fn rescan(&self) -> Result<()> {
+    pub fn rescan(&self) -> Result<bool> {
         self.scan(Path::new(""), false)
     }
     pub fn rebuild_index(&self) -> Result<()> {
-        self.scan(Path::new(""), true)
+        self.scan(Path::new(""), true).map(|_| ())
     }
 
-    pub(super) fn scan(&self, scope: &Path, rebuild: bool) -> Result<()> {
+    pub(super) fn scan(&self, scope: &Path, rebuild: bool) -> Result<bool> {
         ensure!(self.root.is_dir(), "Library offline");
+        // Only rows present before the walk are candidates for removal. Do not
+        // hold a database transaction while traversing a network directory.
+        let rebuild = scope.as_os_str().is_empty()
+            && (rebuild
+                || self
+                    .db
+                    .prepare("SELECT 1 FROM reindex_needed WHERE library=?")?
+                    .exists([self.id])?);
+        let prefix = if scope.as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("{}{}", path_key(scope)?, std::path::MAIN_SEPARATOR)
+        };
+        let mut old = self.db
+            .prepare("SELECT path,size,modified,sidecar_modified FROM idx.items WHERE library=? AND instr(path,?)=1")?
+            .query_map(params![self.id,prefix], |r| {
+                Ok((
+                    PathBuf::from(r.get::<_, String>(0)?),
+                    (
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         let mut files = HashMap::new();
         let mut sides = HashMap::new();
         // Enumerate once. Do not probe for a missing sidecar beside every file on a NAS.
@@ -99,49 +137,42 @@ impl Library<'_> {
                 files.insert(path.to_owned(), entry.metadata()?);
             }
         }
-        // Only prune after a complete traversal. An interrupted scan is not a deletion.
-        let tx = self.db.unchecked_transaction()?;
-        if scope.as_os_str().is_empty()
-            && (rebuild
-                || tx
-                    .prepare("SELECT 1 FROM reindex_needed WHERE library=?")?
-                    .exists([self.id])?)
-        {
-            tx.execute("DELETE FROM reindex_needed WHERE library=?", [self.id])?;
-            tx.execute("DELETE FROM idx.items WHERE library=?", [self.id])?;
-        }
-        let prefix = if scope.as_os_str().is_empty() {
-            String::new()
-        } else {
-            format!("{}{}", path_key(scope)?, std::path::MAIN_SEPARATOR)
-        };
-        let mut old = tx
-            .prepare("SELECT path,size,modified,sidecar_modified FROM idx.items WHERE library=? AND instr(path,?)=1")?
-            .query_map(params![self.id,prefix], |r| {
-                Ok((
-                    PathBuf::from(r.get::<_, String>(0)?),
-                    (
-                        r.get::<_, u64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                    ),
-                ))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut entries = Vec::new();
+        let mut changed = rebuild;
         for (path, info) in files {
             let side = sides.get(&sidecar(&path)?).copied();
-            if old.remove(&path) != Some((info.len(), modified(&info)?, side)) {
-                self.upsert(text(&path)?, &info, side, None)?;
+            if old.remove(&path) == Some((info.len(), modified(&info)?, side)) && !rebuild {
+                continue;
+            }
+            changed = true;
+            entries.push(self.entry(text(&path)?, &info, side, None)?);
+            if entries.len() == 128 {
+                self.write_entries(&entries)?;
+                entries.clear();
             }
         }
-        for path in old.keys() {
+        if !entries.is_empty() {
+            self.write_entries(&entries)?;
+        }
+        if old.is_empty() && !rebuild {
+            return Ok(changed);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        if rebuild {
+            tx.execute("DELETE FROM reindex_needed WHERE library=?", [self.id])?;
             tx.execute(
-                "DELETE FROM idx.items WHERE library=? AND path=?",
-                params![self.id, path_key(path)?],
+                "UPDATE idx.items SET thumbnail=NULL WHERE library=? AND thumbnail IS NOT NULL",
+                [self.id],
+            )?;
+        }
+        for (path, (size, modified, _)) in old {
+            tx.execute(
+                "DELETE FROM idx.items WHERE library=? AND path=? AND size=? AND modified=?",
+                params![self.id, path_key(&path)?, size, modified],
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     // Once the file or personal data is saved, cache failure must not cause a second save.
@@ -218,11 +249,11 @@ impl Library<'_> {
                 "UPDATE idx.search SET info=? WHERE rowid=?",
                 params![meta.searchable(), id],
             )?;
-        } else {
-            self.upsert(key, info, stamp, Some((meta, json)))?;
+            tx.commit()?;
+            return Ok(());
         }
-        tx.commit()?;
-        Ok(())
+        drop(tx);
+        self.write_entries(&[self.entry(key, info, stamp, Some((meta, json)))?])
     }
 
     pub(super) fn index_saved(
@@ -233,19 +264,16 @@ impl Library<'_> {
         meta: Option<(Metadata, String)>,
     ) -> Result<()> {
         let stamp = side.map(|f| modified(&f.metadata()?)).transpose()?;
-        let tx = self.db.unchecked_transaction()?;
-        self.upsert(key, &file.metadata()?, stamp, meta)?;
-        tx.commit()?;
-        Ok(())
+        self.write_entries(&[self.entry(key, &file.metadata()?, stamp, meta)?])
     }
 
-    fn upsert(
+    fn entry(
         &self,
         key: &str,
         info: &fs::Metadata,
         side: Option<i64>,
         known: Option<(Metadata, String)>,
-    ) -> Result<()> {
+    ) -> Result<Entry> {
         let path = Path::new(key);
         let file = self.root.join(path);
         let (local, favorite, pinned): (Option<String>, bool, bool) = self
@@ -266,6 +294,26 @@ impl Library<'_> {
                 .unwrap_or_else(|| (Metadata::default(), "{}".into()))
         };
         let kind = kind(path);
+        let body = if matches!(kind, "note" | "text") {
+            fs::read_to_string(file).unwrap_or_default().to_lowercase()
+        } else {
+            String::new()
+        };
+        Ok(Entry {
+            key: key.to_owned(),
+            kind,
+            size: info.len(),
+            modified: modified(info)?,
+            side,
+            json,
+            searchable: meta.searchable(),
+            body,
+            favorite,
+            pinned,
+        })
+    }
+
+    fn write_entries(&self, entries: &[Entry]) -> Result<()> {
         let mut insert = self.db.prepare_cached(
             "INSERT INTO idx.items(library,path,kind,size,modified,sidecar_modified,meta,favorite,pinned)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(library,path) DO UPDATE SET
@@ -273,30 +321,21 @@ impl Library<'_> {
             meta=excluded.meta,favorite=excluded.favorite,pinned=excluded.pinned,
             thumbnail=CASE WHEN modified=excluded.modified AND size=excluded.size THEN thumbnail END RETURNING id",
         )?;
-        let id: i64 = insert.query_row(
-            params![
-                self.id,
-                key,
-                kind,
-                info.len(),
-                modified(info)?,
-                side,
-                json,
-                favorite,
-                pinned
-            ],
-            |r| r.get(0),
+        let mut search = self.db.prepare_cached(
+            "INSERT OR REPLACE INTO idx.search(rowid,path,info,body) VALUES(?,?,?,?)",
         )?;
-        let body = if matches!(kind, "note" | "text") {
-            fs::read_to_string(file).unwrap_or_default().to_lowercase()
-        } else {
-            String::new()
-        };
-        self.db
-            .prepare_cached(
-                "INSERT OR REPLACE INTO idx.search(rowid,path,info,body) VALUES(?,?,?,?)",
-            )?
-            .execute(params![id, key.to_lowercase(), meta.searchable(), body])?;
+        let tx = self.db.unchecked_transaction()?;
+        for e in entries {
+            let id: i64 = insert.query_row(
+                params![
+                    self.id, e.key, e.kind, e.size, e.modified, e.side, e.json, e.favorite,
+                    e.pinned
+                ],
+                |r| r.get(0),
+            )?;
+            search.execute(params![id, e.key.to_lowercase(), e.searchable, e.body])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

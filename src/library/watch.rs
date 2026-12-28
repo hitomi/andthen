@@ -16,7 +16,9 @@ impl Library<'_> {
                     return;
                 };
                 match event {
-                    Ok(e) if e.need_rescan() || e.paths.is_empty() => changed(library.rescan()),
+                    Ok(e) if e.need_rescan() || e.paths.is_empty() => {
+                        changed(library.rescan().map(|_| ()))
+                    }
                     Ok(e) if !e.kind.is_access() => {
                         for path in e.paths {
                             match library.refresh_path(&path) {
@@ -55,7 +57,9 @@ impl Library<'_> {
         };
         let key = path_key(&path)?;
         match self.inspect(&path) {
-            Ok((_, info)) if info.is_dir() => self.scan(&path, false)?,
+            Ok((_, info)) if info.is_dir() => {
+                self.scan(&path, false)?;
+            }
             Ok((_, info)) if info.is_file() => return self.refresh_file(&key, &info, true),
             Ok(_) => return Ok(false),
             Err(e)
