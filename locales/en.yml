@@ -64,6 +64,21 @@ settings:
   autoplay: Play automatically
   scan: Scan libraries at launch
   scan_hint: When off, use Refresh to update the index
+  pin: Pins
+  new_pin: New pin appearance
+  folded: Start collapsed
+  wheel: Scroll wheel
+  wheel_hint: Hold %{key} to switch temporarily
+  interaction: Interaction
+  size: Size and opening
+  initial_zoom: Initial zoom
+  limit: Maximum edge at 100%
+  folded_size: Collapsed size
+  zoom_step: Zoom step
+  zoom_fine: Fine zoom step
+  opacity_step: Opacity step
+  opacity_fine: Fine opacity step
+  steps_hint: Hold %{key} for fine adjustments (step changes also apply to open pins)
 
 capture:
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.

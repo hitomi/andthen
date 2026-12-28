@@ -38,6 +38,10 @@ pub(in crate::ui) fn playback_gradient() -> Background {
     )
 }
 
+pub(in crate::ui) fn segmented_background(cx: &App) -> Hsla {
+    cx.theme().foreground.opacity(0.08)
+}
+
 pub(in crate::ui) fn shortcut_highlight(cx: &App) -> Hsla {
     cx.theme().blue.opacity(0.09)
 }

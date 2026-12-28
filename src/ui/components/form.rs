@@ -1,4 +1,7 @@
+mod number;
 pub(in crate::ui) mod shortcuts;
+
+pub(in crate::ui) use number::number;
 
 use super::dropdown::Dropdown;
 use crate::ui::theme::{self, Typography, settings};
@@ -11,7 +14,9 @@ use gpui_component::{
     progress::Progress,
     scroll::ScrollableElement,
     separator::Separator,
+    slider::{Slider, SliderState},
     switch::Switch,
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -23,6 +28,7 @@ const ROW_HEIGHT: Pixels = px(46.);
 const PREVIEW_HEIGHT: Pixels = px(180.);
 const LABEL_WIDTH: Pixels = px(160.);
 const NUMBER_WIDTH: Pixels = px(128.);
+const PAIRED_WIDTH: Pixels = px(108.);
 const NOTE_GAP: Pixels = px(1.);
 
 pub(in crate::ui) struct SettingsPage {
@@ -319,4 +325,53 @@ pub(in crate::ui) fn toggle(
         .checked(checked)
         .on_change(on_change);
     setting(title, description, Control(div().child(switch)), cx)
+}
+
+pub(in crate::ui) fn number_pair(fields: [(&str, Control); 2], cx: &App) -> Control {
+    Control(h_flex().gap_2().children(fields.map(|(label, input)| {
+        h_flex()
+            .gap_1()
+            .child(hint(t!(label).into_owned(), cx))
+            .child(input.0.w(PAIRED_WIDTH))
+    })))
+}
+
+pub(in crate::ui) fn segmented(
+    id: &'static str,
+    labels: impl IntoIterator<Item = String>,
+    selected: usize,
+    on_click: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Control {
+    let tabs = TabBar::new(id)
+        .segmented()
+        .small()
+        .w(theme::CONTROL_WIDTH)
+        .bg(settings::segmented_background(cx))
+        .last_empty_space(div())
+        .children(
+            labels
+                .into_iter()
+                .map(|label| Tab::new().label(label).flex_1()),
+        )
+        .selected_index(selected)
+        .on_click(on_click);
+    Control(div().child(tabs))
+}
+
+pub(in crate::ui) fn slider(
+    title: String,
+    slider: &Entity<SliderState>,
+    value: Control,
+    cx: &App,
+) -> SettingRow {
+    let control = Slider::new(slider)
+        .bg(cx.theme().blue)
+        .accessibility_label(title.clone());
+    SettingRow(
+        row(cx)
+            .child(title)
+            .child(div().flex_1().min_w_0().child(control))
+            .child(value.0),
+    )
 }

@@ -1,3 +1,4 @@
+mod pin;
 mod shortcuts;
 
 use super::{MainWindow, Panel, library::LibraryPanel};
@@ -40,6 +41,11 @@ const PAGES: &[Page] = &[
         title: "settings.libraries",
         icon: IconName::Database,
         content: |settings, _, _, cx| settings.library(cx),
+    },
+    Page {
+        title: "settings.pin",
+        icon: IconName::Copy,
+        content: |_, width, window, cx| pin::page(width, window, cx),
     },
     Page {
         title: "settings.shortcuts",

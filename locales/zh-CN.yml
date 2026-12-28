@@ -64,6 +64,21 @@ settings:
   autoplay: 自动播放
   scan: 启动时扫描资料库
   scan_hint: 关闭后可手动刷新，更新资料库索引
+  pin: 贴窗
+  new_pin: 新贴窗外观
+  folded: 打开时收起
+  wheel: 滚轮操作
+  wheel_hint: 按住 %{key} 临时切换操作
+  interaction: 交互
+  size: 尺寸与打开方式
+  initial_zoom: 初始缩放
+  limit: 100% 缩放时的最长边
+  folded_size: 收起时的尺寸
+  zoom_step: 缩放步长
+  zoom_fine: 精细缩放步长
+  opacity_step: 不透明度步长
+  opacity_fine: 精细调整不透明度步长
+  steps_hint: 按住 %{key} 进行精细调整（步长更改也会应用到已打开的贴窗）
 
 capture:
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
