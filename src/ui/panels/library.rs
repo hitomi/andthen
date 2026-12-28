@@ -102,6 +102,7 @@ impl LibraryRoot {
 
 pub(in crate::ui) struct LibraryPanel {
     roots: BTreeMap<i64, LibraryRoot>,
+    libraries_loaded: bool,
     screenshots: Option<i64>,
     pending_folder: Option<PathBuf>,
     tree: Entity<TreeState>,
@@ -176,6 +177,7 @@ impl LibraryPanel {
         .detach();
         let mut panel = Self {
             roots: BTreeMap::new(),
+            libraries_loaded: false,
             screenshots: None,
             pending_folder: None,
             tree,
@@ -188,7 +190,7 @@ impl LibraryPanel {
             focus: cx.focus_handle(),
             slider,
             preload_count: 0,
-            switching: true,
+            switching: false,
             scroll: UniformListScrollHandle::new(),
             thumbnails: LinkedHashMap::new(),
             pending: vec![],
@@ -197,11 +199,12 @@ impl LibraryPanel {
             more: false,
             error: None,
         };
-        panel.load_libraries(cx);
+        panel.load_libraries(cx.global::<Preferences>().library.scan_on_startup, cx);
         panel
     }
 
-    fn load_libraries(&mut self, cx: &mut Context<Self>) {
+    fn load_libraries(&mut self, rescan: bool, cx: &mut Context<Self>) {
+        self.switching = true;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async {
@@ -218,6 +221,7 @@ impl LibraryPanel {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((roots, screenshots)) => {
+                        this.libraries_loaded = true;
                         this.screenshots = screenshots;
                         for (id, path, options) in roots {
                             this.roots
@@ -226,7 +230,7 @@ impl LibraryPanel {
                         }
                         this.sync_tree(cx);
                         this.reload(cx);
-                        this.scan_all(cx.global::<Preferences>().library.scan_on_startup, cx);
+                        this.scan_all(rescan, cx);
                     }
                     Err(err) => {
                         this.switching = false;
@@ -755,8 +759,12 @@ impl LibraryPanel {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         Self::check_pending(cx.weak_entity(), cx);
-        self.reload(cx);
-        self.scan_all(true, cx);
+        if self.libraries_loaded {
+            self.reload(cx);
+            self.scan_all(true, cx);
+        } else if !self.switching {
+            self.load_libraries(true, cx);
+        }
     }
 
     fn toggle_details(&mut self, cx: &mut Context<Self>) {
