@@ -1,0 +1,93 @@
+id: ui-color
+language: Rust
+severity: error
+message: Use cx.theme() or a semantic color in src/ui/theme.rs
+ignores: [src/ui/theme.rs, src/ui/theme/**]
+rule:
+  any:
+    # A hex integer alone may be pixel data or a bit mask.
+    - kind: integer_literal
+      regex: '^0x([a-fA-F0-9]_?){6}(([a-fA-F0-9]_?){2})?(u32)?$'
+      inside:
+        field: value
+        any: [{kind: const_item}, {kind: let_declaration}, {kind: static_item}]
+        has:
+          kind: identifier
+          regex: '(?i)(^|_)(colou?r|rgba?|background|foreground|bg|fg|accent|tint|fill|stroke|border)$'
+    - kind: call_expression
+      all:
+        - has:
+            field: function
+            regex: '^(gpui::)?(rgb|rgba|hsl|hsla|opaque_grey|black|white)$'
+        - has:
+            field: arguments
+            any:
+              # Judge the returned branches, not indices or numeric conditions.
+              - has:
+                  stopBy: end
+                  kind: integer_literal
+                  inside:
+                    any: [{kind: block}, {kind: match_arm}]
+              - not:
+                  has:
+                    not:
+                      any:
+                        - regex: '^[(),]$'
+                        - kind: integer_literal
+                        - kind: float_literal
+                        - kind: line_comment
+                        - kind: block_comment
+---
+id: ui-opacity
+language: Rust
+severity: error
+message: Give the color or opacity a role. Visibility and computed opacity are allowed
+ignores: [src/ui/theme.rs, src/ui/theme/**]
+rule:
+  pattern: $VIEW.opacity($VALUE)
+constraints:
+  VALUE:
+    kind: float_literal
+    not: {regex: '^[01](\.0*)?(f32)?$'}
+---
+id: ui-typography
+language: Rust
+severity: error
+message: Use .type_style(theme::BODY) or another complete text role
+ignores: [src/ui/theme.rs, src/ui/theme/**]
+rule:
+  any:
+    - pattern: $VIEW.$METHOD($VALUE)
+    - pattern: $VIEW.$PRESET()
+constraints:
+  METHOD:
+    regex: '^(text_size|font_weight|line_height)$'
+  PRESET:
+    regex: '^text_(xs|sm|base|lg|[2-9]?xl)$'
+---
+id: ui-dimensions
+language: Rust
+severity: error
+message: Use Kit spacing or radius, a shared size, or a named component dimension
+ignores: [src/ui/theme.rs, src/ui/theme/**]
+rule:
+  pattern: $VIEW.$METHOD($UNIT($N))
+constraints:
+  METHOD:
+    regex: '^((min_|max_)?(w|h|size)|with_size|rounded(_[a-z]+)?|gap(_[xy])?|[mp][xytrbl]?|border(_[xytrbl])?|top|right|bottom|left|flex_basis|blur_radius|spread_radius)$'
+  UNIT:
+    regex: '^(gpui::)?(px|rems)$'
+  N:
+    any:
+      - kind: integer_literal
+      - kind: float_literal
+      - kind: unary_expression
+        has: {kind: float_literal}
+---
+id: ui-appearance
+language: Rust
+severity: error
+message: Resolve light and dark variants in src/ui/theme.rs
+ignores: [src/ui/theme.rs, src/ui/theme/**]
+rule:
+  pattern: $THEME.is_dark()

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Check AndThen UI conventions with the standalone ast-grep CLI."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+# The pre-commit hook pipes the index version of this script from the repo root.
+ROOT = Path.cwd() if __file__ == "<stdin>" else Path(__file__).resolve().parents[1]
+RULES = "rules/ui.yml"
+
+
+def scan(directory):
+    binary = shutil.which("ast-grep", path=str(ROOT / ".build/bin")) or shutil.which("ast-grep")
+    if not binary:
+        return 127, "Install ast-grep with cargo install ast-grep --locked --version 0.51.4\n"
+    result = subprocess.run(
+        [binary, "scan", "--rule", RULES, "--report-style", "short", "src/ui"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+    )
+    return result.returncode, result.stdout
+
+
+def staged():
+    # Export only staged changes, including partially staged files. Rule edits
+    # must be checked against every tracked view, using the same index.
+    paths = subprocess.check_output([
+        "git", "diff", "--cached", "--no-renames", "--diff-filter=AMT",
+        "--name-only", "-z", "--", "src/ui", RULES, "scripts/check-ui",
+    ]).split(b"\0")
+    if RULES.encode() in paths or b"scripts/check-ui" in paths:
+        paths = subprocess.check_output(["git", "ls-files", "-z", "--", "src/ui"]).split(b"\0")
+    files = [path for path in paths if path.endswith(b".rs")]
+    if not files:
+        return 0, ""
+    with tempfile.TemporaryDirectory() as directory:
+        checkout = subprocess.run(
+            ["git", "checkout-index", f"--prefix={Path(directory).as_posix()}/", "-z", "--stdin"],
+            input=b"\0".join([*files, RULES.encode(), b""]),
+        )
+        if checkout.returncode:
+            return 1, f"Cannot read staged UI files. Make sure {RULES} is staged too.\n"
+        return scan(directory)
+
+
+def codex(event, status, output):
+    # Compare counts per file and rule. Moving existing code must not restart a turn.
+    turn = event.get("turn_id", "")
+    if not re.fullmatch(r"[\w-]+", turn):
+        return {"systemMessage": output[:1500]} if output else {}
+    baseline = ROOT / ".build" / "ui-check" / turn
+    issues = []
+    for line in output.splitlines():
+        if match := re.match(r"^(.+):\d+:\d+: error\[([^]]+)\]", line):
+            issues.append((":".join(match.groups()), line))
+    if event.get("hook_event_name") == "UserPromptSubmit":
+        if not baseline.exists() and (status == 0 or issues):
+            baseline.parent.mkdir(parents=True, exist_ok=True)
+            baseline.write_text(json.dumps(Counter(key for key, _ in issues)))
+        return {}
+    if not baseline.is_file() or event.get("stop_hook_active"):
+        return {"systemMessage": output[:1500]} if output else {}
+    previous = Counter(json.loads(baseline.read_text()))
+    baseline.unlink()
+    added = []
+    for key, line in issues:
+        previous[key] -= 1
+        if previous[key] < 0:
+            added.append(line)
+    if added:
+        return {"decision": "block", "reason": "Fix only UI violations introduced by your edits. "
+                "Leave unrelated edits alone.\n" + "\n".join(added)[:1500]}
+    return {"systemMessage": output[:1500]} if status and not issues else {}
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true", help="check the Git index")
+    mode.add_argument("--codex", action="store_true", help="compare UI diagnostics at turn start and stop")
+    args = parser.parse_args()
+    status, output = staged() if args.staged else scan(ROOT)
+    if args.codex:
+        print(json.dumps(codex(json.load(sys.stdin), status, output)))
+    else:
+        print(output, end="")
+        raise SystemExit(status)

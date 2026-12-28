@@ -1,0 +1,17 @@
+name: UI conventions
+
+on:
+  push:
+    paths: ['src/ui/**', 'rules/ui.yml', 'scripts/check-ui', '.github/workflows/ui.yml']
+  pull_request:
+    paths: ['src/ui/**', 'rules/ui.yml', 'scripts/check-ui', '.github/workflows/ui.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  check-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm exec --yes --package=@ast-grep/cli@0.51.4 -- python3 scripts/check-ui

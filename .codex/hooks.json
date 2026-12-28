@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/check-ui\" --codex",
+            "commandWindows": "py -3 \"$(git rev-parse --show-toplevel)/scripts/check-ui\" --codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/check-ui\" --codex",
+            "commandWindows": "py -3 \"$(git rev-parse --show-toplevel)/scripts/check-ui\" --codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

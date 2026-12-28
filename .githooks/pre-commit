@@ -31,4 +31,10 @@ scan '私钥' '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY( BLOCK)?-----'
 scan '服务密钥或令牌' '(^|[^a-z0-9_])((sk-|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AIza|hf_)[A-Za-z0-9_-]{16,}|(AKIA|ASIA)[A-Z0-9]{16}|Bearer[[:space:]]+[a-z0-9._~+/-]{16,})'
 scan '硬编码凭据' "(api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|secret[_-]?key)['\"]?[[:space:]]*[:=][[:space:]]*['\"][^'\"[:space:]]{8,}['\"]"
 scan '硬编码凭据（环境变量）' '^[[:space:]]*(export[[:space:]]+)?([a-z0-9]+_)*(api_?key|access_?token|auth_?token|client_?secret|password|secret_?key)[[:space:]]*=[[:space:]]*[a-z0-9._~+/-]{8,}[[:space:]]*(#.*)?$'
+
+if ! git diff --cached --quiet -- src/ui rules/ui.yml scripts/check-ui; then
+    python=(python3)
+    if [[ "$OSTYPE" == msys* ]]; then python=(py -3); fi
+    git show :scripts/check-ui | "${python[@]}" - --staged || blocked=1
+fi
 exit "$blocked"
