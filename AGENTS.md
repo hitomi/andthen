@@ -8,7 +8,7 @@
 
 - 功能模块自己注册行为。能直接传回调，就不绕到 `main.rs` 用命令枚举分发。见[注册处](src/ui/mod.rs)、[快捷键](src/hotkeys.rs)和[托盘](src/platform/mod.rs)。
 - 页面组合组件，业务提供数据和回调，组件负责通用交互。见[面板注册](src/ui/panels/mod.rs)、[设置页](src/ui/panels/settings.rs)和[下拉菜单](src/ui/components/dropdown.rs)。
-- 同一状态只维护一份，能推导的值直接计算。见[侧栏宽度与动画](src/ui/main_window.rs)。多屏截图由一个[会话](src/ui/capture/session.rs)用桌面坐标维护选区，各[窗口](src/ui/capture.rs)负责接收事件、转换坐标和渲染。
+- 同一状态只维护一份，能推导的值直接计算。见[侧栏宽度与动画](src/ui/components/sidebar.rs)。多屏截图由一个[会话](src/ui/capture/session.rs)用桌面坐标维护选区，各[窗口](src/ui/capture.rs)负责接收事件、转换坐标和渲染。
 - 处理逻辑直接接收所需数据。截图和独立窗口共用同一套[图片编辑器](src/ui/editor/mod.rs)，编辑器只接收图像，无需知道来源。
 - 同类功能只写差异。新增椭圆只需定义[形状路径](src/ui/editor/tools/geometry.rs)并注册[预设](src/ui/editor/tools/preset.rs)。快速马赛克直接复用矩形，只改默认样式。
 - 一次操作中需要一起撤销的变化放进同一份快照。[编号工具](src/ui/editor/tools/number.rs)放置编号时同时递增计数，由[编辑器](src/ui/editor/mod.rs)统一管理撤销和重做。
@@ -22,6 +22,13 @@
 - 动画优先用 GPUI Kit 的过渡效果或 GPUI 的 with_animation。需要中途反向时用带稳定 ID 的 with_spring，让框架管理时间、速度、刷新和减少动态效果。联动属性共用一个动画进度。当前侧栏需要自定义收起宽度，Kit 的图标模式固定为 48 pt。
 - 多语言沿用 GPUI Kit 使用的 rust-i18n，英文为默认和回退语言。每种语言一个 locales/<语言>.yml，按功能嵌套命名空间，共用文案放 global。通过 t! 取值，不在 Rust 中并排传入中英文或假定只有两种语言。
 - 开发时使用 GPUI 的 hot-reload 和匹配版本的 dx。用 scripts/dev.sh 调整渲染，结构或依赖变化时重新编译。不要自己实现文件监听或刷新循环。
+
+## 界面样式与检查
+
+- 优先使用 GPUI Kit 的 `cx.theme()`、间距与圆角。文字用 `.type_style(theme::BODY)` 等完整角色。跨组件样式见 [theme](src/ui/theme.rs)，图片上方的固定色见 [overlay](src/ui/theme/overlay.rs)。组件私有尺寸与布局计算留在组件内，计算与渲染共用尺寸。绘图数据和采样颜色留在业务模块。
+- 设置页由 [SettingsPage](src/ui/components/form.rs) 统一排版，说明交给条目渲染。复用[键帽](src/ui/components/keycap.rs)、[侧栏](src/ui/components/sidebar.rs)和[图标按钮](src/ui/components/mod.rs)。固定样式由组件接口约束。其他业务可直接使用 Kit 控件，无需登记文件白名单。
+- 修改 UI 后运行 `scripts/check-ui`，需要 Python 3 和 ast-grep CLI，可用 `cargo install ast-grep --locked --version 0.51.4` 安装。新克隆用 `git config core.hooksPath .githooks` 启用暂存区检查。Git 和 [CI](.github/workflows/ui.yml) 独立执行[相同规则](rules/ui.yml)。
+- [Codex 钩子](.codex/hooks.json) 需要在受信任项目中通过 `/hooks` 审阅并信任 UserPromptSubmit 和 Stop。钩子按轮次比较同文件同规则的违规数，新增违规最多触发一次纠正。
 
 ## 目录与交付
 
