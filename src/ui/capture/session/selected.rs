@@ -1,4 +1,5 @@
 use super::*;
+use crate::preferences::Preferences;
 
 #[derive(Clone)]
 pub(in crate::ui::capture) struct Selected {
@@ -114,11 +115,12 @@ impl Selected {
             Event::Down(p, clicks) => {
                 let drag = Drag::begin(self.rect, p, context.ui_scale_at(p));
                 if clicks == 2 && matches!(drag, Drag::Move(..)) {
-                    return self.handle(
-                        Event::Action(Shortcut::Submit(Output::Confirm)),
-                        context,
-                        cx,
-                    );
+                    let output = if cx.global::<Preferences>().screenshots.pin_on_double_click {
+                        self.pin_output(context)
+                    } else {
+                        Output::Confirm
+                    };
+                    return self.handle(Event::Action(Shortcut::Submit(output)), context, cx);
                 }
                 return Some(Dragging::begin(drag, Some(self.clone()), None, context));
             }

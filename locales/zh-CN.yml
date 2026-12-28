@@ -72,6 +72,8 @@ settings:
   copy_on_pin: 同时复制到剪贴板
   archive_on_pin: 同时保存到截图资料库
   screenshots: 截图
+  double_click: 双击选区
+  pin_action: 贴图
   index: 索引与缓存
   normal: 常规
   fine: 精细

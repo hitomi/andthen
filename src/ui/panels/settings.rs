@@ -253,6 +253,18 @@ impl Settings {
         let preferences = cx.global::<Preferences>();
         let prefs = &preferences.library;
         let screenshots = preferences.screenshots;
+        let double_click = form::segmented(
+            "screenshot-double-click",
+            [
+                t!("global.copy").into_owned(),
+                t!("settings.pin_action").into_owned(),
+            ],
+            usize::from(screenshots.pin_on_double_click),
+            |index, _, cx| {
+                Preferences::update(cx, |p| p.screenshots.pin_on_double_click = *index == 1)
+            },
+            cx,
+        );
         let bytes = self.library.read(cx).thumbnail_bytes();
         let usage = match bytes {
             0..1024 => format!("{bytes} B"),
@@ -291,12 +303,20 @@ impl Settings {
             section(
                 "screenshots",
                 t!("settings.screenshots").into_owned(),
-                [setting(
-                    t!("library.screenshots").into_owned(),
-                    Some(t!("settings.screenshot_hint").into_owned()),
-                    LibraryPanel::screenshot_selector(&self.library, cx),
-                    cx,
-                )],
+                [
+                    setting(
+                        t!("library.screenshots").into_owned(),
+                        Some(t!("settings.screenshot_hint").into_owned()),
+                        LibraryPanel::screenshot_selector(&self.library, cx),
+                        cx,
+                    ),
+                    setting(
+                        t!("settings.double_click").into_owned(),
+                        None,
+                        double_click,
+                        cx,
+                    ),
+                ],
                 cx,
             ),
             section(

@@ -55,6 +55,7 @@ pub struct Preferences {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Screenshots {
+    pub pin_on_double_click: bool,
     pub copy_on_save_as: bool,
     pub archive_on_save_as: bool,
     pub copy_on_pin: bool,
@@ -64,6 +65,7 @@ pub struct Screenshots {
 impl Default for Screenshots {
     fn default() -> Self {
         Self {
+            pin_on_double_click: false,
             copy_on_save_as: true,
             archive_on_save_as: true,
             copy_on_pin: true,

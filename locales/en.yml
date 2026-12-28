@@ -72,6 +72,8 @@ settings:
   copy_on_pin: Copy to clipboard
   archive_on_pin: Save to screenshot library
   screenshots: Screenshots
+  double_click: Double-click selection
+  pin_action: Pin
   index: Index and cache
   normal: Normal
   fine: Fine
