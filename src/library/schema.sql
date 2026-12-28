@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS idx.items (
     UNIQUE(library,path)
 );
 CREATE INDEX IF NOT EXISTS idx.recent ON items(pinned DESC, modified DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx.library_recent ON items(library, pinned DESC, modified DESC, id DESC);
 CREATE VIRTUAL TABLE IF NOT EXISTS idx.search USING fts5(path,info,body, tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS idx.remove_search AFTER DELETE ON items
 BEGIN DELETE FROM search WHERE rowid=old.id; END;

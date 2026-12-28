@@ -60,11 +60,13 @@ fn query(pool: &Pool<Database>, library: Option<i64>, q: &Query<'_>) -> Result<V
         }
     }
     let mut sql = format!(
-        "{SELECT} WHERE (?1 IS NULL OR library=?1)
-        AND (?2 IS NULL OR kind=?2) AND (NOT ?3 OR favorite)
+        "{SELECT} WHERE (?2 IS NULL OR kind=?2) AND (NOT ?3 OR favorite)
         AND (?4 IS NULL OR EXISTS(SELECT 1 FROM json_each(meta,'$.tags') WHERE value=?4))
         AND instr(path,?5)=1 AND (?6 OR instr(substr(path,length(?5)+1),?7)=0)",
     );
+    if library.is_some() {
+        sql.push_str(" AND library=?1");
+    }
     let mut keyword = q.keyword.to_lowercase();
     if keyword.chars().count() >= 3 {
         keyword = format!("\"{}\"", keyword.replace('"', "\"\""));
