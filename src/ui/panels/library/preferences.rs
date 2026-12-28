@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::menu::PopupMenu;
 
 const MENU_MAX_HEIGHT: Pixels = px(320.);
 
@@ -61,5 +62,37 @@ impl LibraryPanel {
                 Self::add_menu(view.downgrade(), Purpose::Screenshots, menu)
             },
         )
+    }
+
+    pub(super) fn library_menu(view: &Entity<Self>, id: i64, menu: PopupMenu) -> PopupMenu {
+        let view = view.clone();
+        menu.item(
+            PopupMenuItem::new(t!("library.settings").into_owned())
+                .icon(IconName::Settings)
+                .on_click(move |_, _, cx| view.update(cx, |panel, cx| panel.open_settings(id, cx))),
+        )
+    }
+
+    pub(super) fn save_options(id: i64, options: Options, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = options.clone();
+            let result = cx
+                .background_spawn(async move { Libraries::open_local()?.configure(id, saved) })
+                .await;
+            match result {
+                Ok(()) => {
+                    let _ = this.update(cx, |panel, cx| {
+                        if let Some(root) = panel.roots.get_mut(&id) {
+                            root.options = options;
+                            root.update_label();
+                        }
+                        panel.sync_tree(cx);
+                        cx.refresh_windows();
+                    });
+                }
+                Err(err) => crate::platform::show_warning(&err.to_string()),
+            }
+        })
+        .detach();
     }
 }

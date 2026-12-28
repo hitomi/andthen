@@ -15,6 +15,23 @@ sidebar:
 library:
   screenshots: Screenshot library
   screenshot_hint: Choose or create a library for screenshots. You can change it in Settings. Until then, screenshots are saved locally.
+  settings: Library settings
+  storage: Storage
+  filing: Save new assets
+  name: Library name
+  root: Library root
+  inbox: Default folder (relative to library)
+  filing_root: No subfolders
+  filing_type: By type
+  filing_year: Year
+  filing_month: Year / Month
+  filing_date: Year / Month / Day
+  filing_type_month: Type / Year / Month
+  example: Example · %{path}
+  read_only: Read-only library
+  local_meta: Keep new metadata on this device
+  local_meta_hint: Existing sidecar files still take priority
+  save: Save
   edit_image: Open in editor
   pin_image: Pin this image
   pin_video: Pin this video

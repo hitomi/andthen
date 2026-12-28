@@ -1,5 +1,6 @@
 mod grid;
 mod preferences;
+mod settings;
 mod sidebar;
 
 use super::LibraryViews;
@@ -114,6 +115,7 @@ pub(in crate::ui) struct LibraryPanel {
     scope: Option<SharedString>,
     items: Vec<Item>,
     selected: Option<usize>,
+    editing: Option<settings::LibraryPage>,
     viewer: Option<Viewer>,
     loading: Option<Task<()>>,
     focus: FocusHandle,
@@ -186,6 +188,7 @@ impl LibraryPanel {
             scope: None,
             items: vec![],
             selected: None,
+            editing: None,
             viewer: None,
             loading: None,
             focus: cx.focus_handle(),
@@ -309,6 +312,7 @@ impl LibraryPanel {
     }
 
     pub(in crate::ui) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
         self.loading = None;
         self.viewer = None;
         cx.notify();
@@ -691,6 +695,9 @@ impl LibraryPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.editing.is_some() {
+            return;
+        }
         let Some(action) = crate::keymap::Keymap::action("library", &e.keystroke, cx) else {
             return;
         };
@@ -746,6 +753,22 @@ impl LibraryPanel {
         let mut actions = Vec::new();
         if self.roots.is_empty() {
             return actions;
+        }
+        let library = self
+            .scope
+            .as_deref()
+            .map(|key| sidebar::location(key).0)
+            .or_else(|| self.selected.map(|ix| self.items[ix].library));
+        if let Some(id) = library {
+            actions.push(
+                icon_button(
+                    "library-settings",
+                    IconName::Settings,
+                    t!("library.settings").into_owned(),
+                    cx.listener(move |this, _, _, cx| this.open_settings(id, cx)),
+                )
+                .into_any_element(),
+            );
         }
         actions.push(
             icon_button(
@@ -858,6 +881,9 @@ impl LibraryPanel {
 
 impl Render for LibraryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = &self.editing {
+            return page.render(window, cx);
+        }
         let actions = self.actions(cx);
         let space = cx.theme().spacing_tokens();
         let actions_inset =

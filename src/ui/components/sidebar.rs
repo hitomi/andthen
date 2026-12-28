@@ -179,6 +179,7 @@ pub(in crate::ui) fn directory(
     symbol: IconName,
     active: bool,
     cx: &App,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> ListItem {
     let arrow = if entry.is_expanded() {
         IconName::ChevronDown
@@ -199,7 +200,8 @@ pub(in crate::ui) fn directory(
         .child(label)
         .when(entry.is_folder(), |d| {
             d.child(Icon::new(arrow).size(theme::ICON_SM))
-        });
+        })
+        .when(active, |d| d.on_click(click));
     ListItem::new(index)
         .p_0()
         .mb(GAP)

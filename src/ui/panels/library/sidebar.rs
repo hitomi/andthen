@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::components::sidebar as nav;
 use gpui_component::{
-    menu::{PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tree::tree,
 };
 
@@ -247,6 +247,8 @@ impl Render for Sidebar {
         let panel = self.0.read(cx);
         let tree_state = panel.tree.clone();
         let screenshots = panel.screenshots;
+        let view = self.0.clone();
+        let library = self.0.clone();
         v_flex()
             .size_full()
             .gap(nav::GAP)
@@ -267,7 +269,14 @@ impl Render for Sidebar {
                         } else {
                             IconName::Folder
                         };
-                        nav::directory(ix, entry, icon, active, cx)
+                        let library = library.clone();
+                        nav::directory(ix, entry, icon, active, cx, move |_, _, cx| {
+                            library.update(cx, |panel, cx| panel.leave_settings(cx));
+                        })
+                    })
+                    .context_menu(move |_, entry, menu, _, _| {
+                        let id = location(&entry.item().id).0;
+                        LibraryPanel::library_menu(&view, id, menu)
                     })
                     .size_full(),
                 ),
@@ -290,6 +299,7 @@ impl Render for Icons {
             .children(panel.roots.iter().map(|(&id, library)| {
                 let root = &library.node;
                 let active = selected == Some(id);
+                let view = self.0.clone();
                 let icon = if panel.screenshots == Some(id) {
                     IconName::Camera
                 } else {
@@ -298,18 +308,23 @@ impl Render for Icons {
                 let label = root.label.clone();
                 let key = root.id.clone();
                 let tree = panel.tree.clone();
-                div().flex_none().child(nav::collapsed(
-                    ("library", id as usize).into(),
-                    icon,
-                    label,
-                    active,
-                    cx,
-                    move |_, _, cx| {
-                        tree.update(cx, |tree, cx| {
-                            tree.set_selected_index(tree.index_of(&key), cx)
-                        })
-                    },
-                ))
+                let library = self.0.clone();
+                div()
+                    .flex_none()
+                    .child(nav::collapsed(
+                        ("library", id as usize).into(),
+                        icon,
+                        label,
+                        active,
+                        cx,
+                        move |_, _, cx| {
+                            library.update(cx, |panel, cx| panel.leave_settings(cx));
+                            tree.update(cx, |tree, cx| {
+                                tree.set_selected_index(tree.index_of(&key), cx)
+                            })
+                        },
+                    ))
+                    .context_menu(move |menu, _, _| LibraryPanel::library_menu(&view, id, menu))
             }))
     }
 }

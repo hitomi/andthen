@@ -327,6 +327,24 @@ pub(in crate::ui) fn toggle(
     setting(title, description, Control(div().child(switch)), cx)
 }
 
+pub(in crate::ui) fn field(
+    title: String,
+    input: &Entity<InputState>,
+    note: String,
+    cx: &App,
+) -> SettingRow {
+    let control = Input::new(input)
+        .small()
+        .h(theme::CONTROL_HEIGHT)
+        .aria_label(title.clone());
+    setting(
+        title,
+        Some(note),
+        Control(div().w(theme::CONTROL_WIDTH).child(control)),
+        cx,
+    )
+}
+
 pub(in crate::ui) fn number_pair(fields: [(&str, Control); 2], cx: &App) -> Control {
     Control(h_flex().gap_2().children(fields.map(|(label, input)| {
         h_flex()

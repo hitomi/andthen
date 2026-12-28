@@ -15,6 +15,23 @@ sidebar:
 library:
   screenshots: 截图资料库
   screenshot_hint: 选择或新建一个资料库来保存截图，之后可在全局设置中更改。暂未设置时，截图会保存在本机。
+  settings: 资料库设置
+  storage: 存储
+  filing: 新资源的保存方式
+  name: 资料库名称
+  root: 资料库根目录
+  inbox: 默认文件夹（相对资料库根目录）
+  filing_root: 不分文件夹
+  filing_type: 按类型
+  filing_year: 年
+  filing_month: 年 / 月
+  filing_date: 年 / 月 / 日
+  filing_type_month: 类型 / 年 / 月
+  example: 示例 · %{path}
+  read_only: 只读资料库
+  local_meta: 仅在本机保存新建的元数据
+  local_meta_hint: 已有旁车文件仍优先使用，只读时无法修改
+  save: 保存
   edit_image: 在编辑器中打开
   pin_image: 贴窗这张图
   pin_video: 贴窗这个视频
