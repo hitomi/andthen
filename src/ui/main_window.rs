@@ -7,7 +7,8 @@ use crate::preferences::Layout;
 #[cfg(windows)]
 use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Icon};
+#[cfg(windows)]
+use gpui_component::ActiveTheme;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
@@ -15,48 +16,6 @@ pub(super) struct MainWindow {
     panels: Vec<Panel>,
     libraries: panels::LibraryViews,
     active: usize,
-}
-
-pub(super) fn panel_background(cx: &App) -> Rgba {
-    rgb(if cx.theme().is_dark() {
-        0x1d1e21
-    } else {
-        0xf7f8fa
-    })
-}
-
-pub(super) fn sidebar_style(cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    let opacity = if cfg!(target_os = "macos") { 0.7 } else { 1. };
-    div()
-        .bg(rgb(if dark { 0x25262a } else { 0xeff0f3 }).opacity(opacity))
-        .border_color(rgb(if dark { 0x35363a } else { 0xdfe1e5 }))
-}
-
-pub(super) fn sidebar_row(id: ElementId, active: bool, cx: &App) -> Stateful<Div> {
-    let dark = cx.theme().is_dark();
-    let hover = cx.theme().primary.opacity(if dark { 0.14 } else { 0.07 });
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(34.))
-        .flex_shrink_0()
-        .rounded(px(8.))
-        .overflow_hidden()
-        .text_size(px(13.))
-        .text_color(rgb(if dark { 0xc7c9ce } else { 0x45474d }))
-        .when(!active, |d| d.hover(move |d| d.bg(hover)))
-        .when(active, |d| {
-            d.bg(rgb(if dark { 0xa9cffa } else { 0xd4e7ff }))
-                .text_color(black())
-        })
-}
-
-pub(super) fn sidebar_icon(icon: IconName, active: bool) -> Icon {
-    Icon::new(icon)
-        .size(px(17.))
-        .when(active, |icon| icon.text_color(rgb(0x0066cc)))
 }
 
 impl MainWindow {
@@ -150,6 +109,12 @@ impl Render for MainWindow {
         let columns = div()
             .flex()
             .size_full()
+            .when(view.entity_id() == self.libraries.view.entity_id(), |d| {
+                let library = self.libraries.view.clone();
+                d.on_key_down(move |e, window, cx| {
+                    library.update(cx, |panel, cx| panel.key_down(e, window, cx))
+                })
+            })
             .when(!active.standalone, |d| d.child(self.sidebar(cx)))
             .child(div().flex_1().min_w_0().h_full().child(view));
         #[cfg(windows)]

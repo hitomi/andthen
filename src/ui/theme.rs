@@ -47,6 +47,7 @@ pub(super) const SECTION_TITLE: TextRole = text(14., 18., FontWeight::SEMIBOLD);
 pub(super) const READING: TextRole = text(15., 22., FontWeight::NORMAL);
 pub(super) const PAGE_TITLE: TextRole = text(22., 28., FontWeight::BOLD);
 
+pub(super) const ICON_SM: Pixels = px(12.);
 pub(super) const ICON: Pixels = px(16.);
 pub(super) const CONTROL_COMPACT: Pixels = px(28.);
 pub(super) const CONTROL_HEIGHT: Pixels = px(30.);
@@ -87,4 +88,55 @@ pub(super) fn sidebar_hover(cx: &App) -> Hsla {
     cx.theme()
         .primary
         .opacity(if cx.theme().is_dark() { 0.14 } else { 0.07 })
+}
+
+pub(super) fn library_background(cx: &App) -> Rgba {
+    rgb(if cx.theme().is_dark() {
+        0x1d1e21
+    } else {
+        0xf7f8fa
+    })
+}
+
+pub(super) struct AssetCard {
+    pub background: Rgba,
+    pub border: Hsla,
+    pub hover: Hsla,
+    pub caption: Hsla,
+    pub shadows: Vec<BoxShadow>,
+}
+
+pub(super) fn asset_card(selected: bool, cx: &App) -> AssetCard {
+    let theme = cx.theme();
+    let (background, edge, scale) = if theme.is_dark() {
+        (rgb(0x303135), white().opacity(0.09), 2.2)
+    } else {
+        (rgb(0xffffff), black().opacity(0.06), 1.)
+    };
+    let tint = theme.primary;
+    let (offset, blur, alpha) = if selected {
+        (5., 18., 0.105)
+    } else {
+        (2., 8., 0.055)
+    };
+    let mut shadows = vec![
+        BoxShadow::new(px(0.), px(1.), black().opacity(0.052 * scale)).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(offset), black().opacity(alpha * scale))
+            .blur_radius(px(blur))
+            .spread_radius(px(-1.)),
+    ];
+    if selected {
+        shadows.push(BoxShadow::new(px(0.), px(0.), tint).spread_radius(px(1.)));
+    }
+    AssetCard {
+        background,
+        border: if selected { tint } else { edge },
+        hover: tint.opacity(0.35),
+        caption: if selected {
+            tint.opacity(0.10)
+        } else {
+            theme.foreground.opacity(0.022)
+        },
+        shadows,
+    }
 }

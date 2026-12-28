@@ -3,7 +3,9 @@ use crate::ui::{
     theme::{self, Typography},
 };
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, Icon, h_flex, tooltip::Tooltip};
+use gpui_component::{
+    ActiveTheme, Icon, h_flex, list::ListItem, tooltip::Tooltip, tree::TreeEntry,
+};
 use gpui_kit_assets::IconName;
 
 const WIDTH: Pixels = px(220.);
@@ -25,6 +27,10 @@ fn surface(cx: &App) -> Div {
         .bg(cx.theme().sidebar.opacity(opacity))
         .border_color(cx.theme().sidebar_border)
         .h_full()
+}
+
+pub(in crate::ui) fn inspector(cx: &App) -> impl IntoElement + ParentElement + use<> {
+    surface(cx).w_full().border_l_1().overflow_hidden()
 }
 
 fn left(cx: &App) -> Div {
@@ -165,4 +171,54 @@ pub(in crate::ui) fn navigation(
             .child(div().flex_1().min_h_0().overflow_hidden().child(libraries))
             .children(footer.into_iter().map(render))
     })
+}
+
+pub(in crate::ui) fn directory(
+    index: usize,
+    entry: &TreeEntry,
+    symbol: IconName,
+    active: bool,
+    cx: &App,
+) -> ListItem {
+    let arrow = if entry.is_expanded() {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let label = content(
+        icon(symbol, active, cx),
+        entry.item().label.clone(),
+        ICON_COLUMN,
+        1.,
+    )
+    .flex_1()
+    .min_w_0();
+    let button = row(("directory", index).into(), active, cx)
+        .pl(cx.theme().spacing_tokens().md * entry.depth() as f32)
+        .pr_2()
+        .child(label)
+        .when(entry.is_folder(), |d| {
+            d.child(Icon::new(arrow).size(theme::ICON_SM))
+        });
+    ListItem::new(index)
+        .p_0()
+        .mb(GAP)
+        .rounded(cx.theme().radius_tokens().lg)
+        .child(button)
+}
+
+pub(in crate::ui) fn collapsed(
+    id: ElementId,
+    symbol: IconName,
+    title: SharedString,
+    active: bool,
+    cx: &App,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + 'static {
+    row(id, active, cx)
+        .aria_label(title.clone())
+        .justify_center()
+        .child(icon(symbol, active, cx))
+        .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
+        .on_click(click)
 }

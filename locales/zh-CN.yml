@@ -13,6 +13,8 @@ sidebar:
   collapse: 收起侧栏
 
 library:
+  screenshots: 截图资料库
+  screenshot_hint: 选择或新建一个资料库来保存截图，之后可在全局设置中更改。暂未设置时，截图会保存在本机。
   edit_image: 在编辑器中打开
   pin_image: 贴窗这张图
   pin_video: 贴窗这个视频
@@ -22,7 +24,6 @@ library:
   all: "全部资源"
   create: "新建资料库"
   mount: "添加已有文件夹"
-  hint: "选择已有文件夹或新建资料库，开始浏览你的素材。"
   empty: "这里还没有资源"
   details: "详细信息"
   select: "选择资源以查看详细信息"

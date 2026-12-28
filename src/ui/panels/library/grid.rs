@@ -7,22 +7,22 @@ use std::ops::Range;
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = library, no_json)]
-struct PinAsset {
+pub(super) struct PinAsset {
     library: i64,
     path: PathBuf,
 }
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = library, no_json)]
-struct EditImage {
+pub(super) struct EditImage {
     library: i64,
     path: PathBuf,
 }
 
-const GAP: Pixels = px(12.);
+const CARD_PADDING: Pixels = px(1.);
+const PLACEHOLDER: Pixels = px(36.);
 const INSET: Pixels = px(10.);
-const RADIUS: Pixels = px(13.);
-const CAPTION: Pixels = px(34.);
+const CAPTION_HEIGHT: Pixels = px(34.);
 
 pub(super) fn title(item: &Item) -> String {
     if item.metadata.title.is_empty() {
@@ -42,8 +42,52 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
         .ok()
 }
 
+fn pin_label(item: &Item) -> Option<&'static str> {
+    match item.kind.as_str() {
+        "image" => Some("library.pin_image"),
+        "video" => Some("library.pin_video"),
+        "note" => Some("library.pin_note"),
+        _ => None,
+    }
+}
+
+fn editable(item: &Item) -> bool {
+    item.kind == "image"
+        && image::ImageFormat::from_path(&item.path).is_ok_and(|f| f.reading_enabled())
+}
+
 impl LibraryPanel {
-    fn edit_image(&mut self, asset: &EditImage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn selected_action(
+        &mut self,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.switching {
+            return;
+        }
+        let Some(item) = self.selected.and_then(|i| self.items.get(i)) else {
+            return;
+        };
+        let library = item.library;
+        let path = item.path.clone();
+        match action {
+            "pin" if pin_label(item).is_some() => {
+                self.pin_asset(&PinAsset { library, path }, window, cx)
+            }
+            "edit-image" if editable(item) => {
+                self.edit_image(&EditImage { library, path }, window, cx)
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn edit_image(
+        &mut self,
+        asset: &EditImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let EditImage { library, path } = asset.clone();
         let owner = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -61,7 +105,7 @@ impl LibraryPanel {
         .detach();
     }
 
-    fn pin_asset(&mut self, asset: &PinAsset, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pin_asset(&mut self, asset: &PinAsset, _: &mut Window, cx: &mut Context<Self>) {
         let PinAsset { library, path } = asset.clone();
         cx.spawn(async move |this, cx| {
             let result = async {
@@ -82,11 +126,12 @@ impl LibraryPanel {
     }
 
     pub(super) fn grid(&mut self, viewport: Size<Pixels>, cx: &Context<Self>) -> Option<Div> {
-        let width = (viewport.width - INSET * 2.).max(px(24.));
+        let gap = cx.theme().spacing_tokens().md;
+        let width = (viewport.width - INSET * 2.).max(gap * 2.);
         let target = px(self.slider.read(cx).value().start());
-        let columns = (((width + GAP) / (target + GAP)).round() as usize).max(1);
-        let cell = (width + GAP) / columns as f32 - GAP;
-        let row_height = cell + CAPTION + px(2.) + GAP;
+        let columns = (((width + gap) / (target + gap)).round() as usize).max(1);
+        let cell = (width + gap) / columns as f32 - gap;
+        let row_height = cell + CAPTION_HEIGHT + CARD_PADDING * 2. + gap;
         // Measure while scanning too, before the first page requests cached thumbnails.
         self.preload_count = columns * (viewport.height / row_height).ceil() as usize;
         if self.items.is_empty() {
@@ -113,7 +158,7 @@ impl LibraryPanel {
                             .w_full()
                             .h(row_height)
                             .px(INSET)
-                            .gap(GAP)
+                            .gap(gap)
                             .children((start..start + count).map(|ix| this.card(ix, cell, cx)))
                     })
                     .collect::<Vec<_>>()
@@ -126,9 +171,6 @@ impl LibraryPanel {
                 .flex_1()
                 .w_full()
                 .min_h_0()
-                .track_focus(&self.focus)
-                .on_action(cx.listener(Self::pin_asset))
-                .on_action(cx.listener(Self::edit_image))
                 .child(list)
                 .vertical_scrollbar(&self.scroll),
         )
@@ -136,57 +178,28 @@ impl LibraryPanel {
 
     fn card(&self, ix: usize, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(ix);
-        let pin_label = match self.items[ix].kind.as_str() {
-            "image" => Some("library.pin_image"),
-            "video" => Some("library.pin_video"),
-            "note" => Some("library.pin_note"),
-            _ => None,
-        };
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        let tint = theme.primary;
-        let edge = if dark {
-            white().opacity(0.09)
-        } else {
-            black().opacity(0.06)
-        };
-        let scale = if dark { 2.2 } else { 1. };
-        let (offset, blur, alpha) = if selected {
-            (5., 18., 0.105)
-        } else {
-            (2., 8., 0.055)
-        };
-        let mut shadows = vec![
-            BoxShadow::new(px(0.), px(1.), black().opacity(0.052 * scale)).blur_radius(px(2.)),
-            BoxShadow::new(px(0.), px(offset), black().opacity(alpha * scale))
-                .blur_radius(px(blur))
-                .spread_radius(px(-1.)),
-        ];
-        if selected {
-            shadows.push(BoxShadow::new(px(0.), px(0.), tint).spread_radius(px(1.)));
-        }
+        let pin_label = pin_label(&self.items[ix]);
+        let style = theme::asset_card(selected, cx);
+        let inner_radius = cx.theme().radius_tokens().xl;
+        let radius = inner_radius + CARD_PADDING;
         v_flex()
             .id(("asset", ix))
             .w(width)
             .flex_shrink_0()
-            .rounded(RADIUS)
+            .rounded(radius)
             .overflow_hidden()
             .relative()
-            .p(px(1.))
-            .bg(rgb(if dark { 0x303135 } else { 0xffffff }))
-            .shadow(shadows)
-            .child(self.preview(ix, width, RADIUS - px(1.), cx))
+            .p(CARD_PADDING)
+            .bg(style.background)
+            .shadow(style.shadows)
+            .child(self.preview(ix, width, inner_radius, cx))
             .child(
                 h_flex()
-                    .h(CAPTION)
-                    .rounded_b(RADIUS - px(1.))
-                    .px(px(12.))
-                    .text_size(px(12.))
-                    .bg(if selected {
-                        tint.opacity(0.10)
-                    } else {
-                        theme.foreground.opacity(0.022)
-                    })
+                    .h(CAPTION_HEIGHT)
+                    .rounded_b(inner_radius)
+                    .px(cx.theme().spacing_tokens().md)
+                    .type_style(theme::CAPTION)
+                    .bg(style.caption)
                     .child(
                         div()
                             .flex_1()
@@ -200,12 +213,10 @@ impl LibraryPanel {
                     .id(("asset-border", ix))
                     .absolute()
                     .inset_0()
-                    .rounded(RADIUS)
+                    .rounded(radius)
                     .border_1()
-                    .border_color(if selected { tint } else { edge })
-                    .when(!selected, |d| {
-                        d.hover(move |s| s.border_color(tint.opacity(0.35)))
-                    }),
+                    .border_color(style.border)
+                    .when(!selected, |d| d.hover(move |s| s.border_color(style.hover))),
             )
             .when_some(pin_label, |card, label| {
                 let menu = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
@@ -220,10 +231,7 @@ impl LibraryPanel {
                     this.selected = Some(ix);
                     window.focus(&this.focus, cx);
                     let mut menu = NativeMenu::new().menu(t!(label).into_owned(), Box::new(action));
-                    if item.kind == "image"
-                        && image::ImageFormat::from_path(&item.path)
-                            .is_ok_and(|f| f.reading_enabled())
-                    {
+                    if editable(item) {
                         menu = menu.menu(
                             t!("library.edit_image").into_owned(),
                             Box::new(EditImage {
@@ -240,6 +248,7 @@ impl LibraryPanel {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.selected = Some(ix);
+                window.focus(&this.focus, cx);
                 if e.click_count() == 2 && !this.switching {
                     this.open_preview(ix, window, cx);
                 }
@@ -271,7 +280,7 @@ impl LibraryPanel {
         }
         let detail = self
             .selected
-            .filter(|ix| self.details && !range.contains(ix));
+            .filter(|ix| cx.global::<Layout>().details && !range.contains(ix));
         self.pending.clear();
         let mut visible = 0;
         for ix in range.chain(detail).rev() {
@@ -292,7 +301,7 @@ impl LibraryPanel {
         }
         let renderer = cx.svg_renderer();
         self.loader = Some(cx.spawn(async move |this, cx| {
-            let mut db = cx.background_spawn(async { open() }).await;
+            let mut db = cx.background_spawn(async { Libraries::open_local() }).await;
             while let Ok(Some(key)) = this.update(cx, |this, _| {
                 std::iter::from_fn(|| this.pending.pop())
                     .find(|key| !this.thumbnails.contains_key(key))
@@ -337,7 +346,7 @@ impl LibraryPanel {
                     _ => IconName::File,
                 };
                 Icon::new(icon)
-                    .size(px(36.))
+                    .size(PLACEHOLDER)
                     .text_color(cx.theme().muted_foreground)
                     .into_any_element()
             }
@@ -358,7 +367,7 @@ impl LibraryPanel {
                         .inset(-top_radius)
                         .rounded_t(top_radius * 2.)
                         .border(top_radius)
-                        .border_color(crate::ui::main_window::panel_background(cx)),
+                        .border_color(theme::library_background(cx)),
                 )
             })
     }
@@ -375,9 +384,8 @@ impl LibraryPanel {
             let item = &self.items[ix];
             let source = self
                 .roots
-                .iter()
-                .find(|r| sidebar::location(&r.id).0 == item.library)
-                .map(|r| r.label.clone())
+                .get(&item.library)
+                .map(|r| r.node.label.clone())
                 .unwrap_or_default();
             let size = if item.bytes < 1024 {
                 format!("{} B", item.bytes)
@@ -395,7 +403,7 @@ impl LibraryPanel {
                 .unwrap_or_default();
             panel = panel
                 .child(self.preview(ix, px(200.), px(0.), cx))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title(item)))
+                .child(div().type_style(theme::EMPHASIS).child(title(item)))
                 .child(
                     DescriptionList::vertical()
                         .columns(1)

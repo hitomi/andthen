@@ -3,10 +3,11 @@ pub(super) mod form;
 pub(super) mod keycap;
 pub(super) mod sidebar;
 
-use gpui::{App, ClickEvent, ElementId, IntoElement, Rems, Styled, Window, rems};
+use gpui::{App, ClickEvent, Context, ElementId, IntoElement, Rems, Styled, Window, rems};
 use gpui_component::{
     Disableable, Placement, Selectable, Sizable,
     button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenu},
 };
 use gpui_kit_assets::IconName;
 
@@ -54,6 +55,24 @@ pub(super) fn compact_icon(
         .size_5()
         .tooltip_placement(Placement::Bottom)
         .on_click(click)
+}
+
+pub(super) fn inactive_icon(
+    id: impl Into<ElementId>,
+    symbol: IconName,
+    hint: String,
+    loading: bool,
+) -> impl IntoElement {
+    icon(id, symbol, hint).disabled(!loading).loading(loading)
+}
+
+pub(super) fn icon_menu(
+    id: impl Into<ElementId>,
+    symbol: IconName,
+    hint: String,
+    menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> impl IntoElement {
+    icon(id, symbol, hint).dropdown_menu(menu)
 }
 
 pub(super) fn shortcut_hint(mut title: String, scope: &str, id: &str, cx: &App) -> String {

@@ -55,7 +55,7 @@ impl Keymap {
         };
         let mut shortcuts = vec![];
         let mut presets = presets;
-        for scope in ["global", "capture", "editor", "pin", "video"] {
+        for scope in ["global", "library", "capture", "editor", "pin", "video"] {
             let defaults = &DEFAULTS[scope];
             let mut ids = defaults.keys().map(String::as_str).collect::<Vec<_>>();
             if scope == "editor" {

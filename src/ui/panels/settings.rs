@@ -285,12 +285,34 @@ impl Settings {
         } else {
             cache
         };
-        SettingsPage::new([section(
-            "library",
-            t!("settings.index").into_owned(),
-            [cache],
-            cx,
-        )])
+        SettingsPage::new([
+            section(
+                "screenshots",
+                t!("settings.saving").into_owned(),
+                [setting(
+                    t!("library.screenshots").into_owned(),
+                    Some(t!("settings.screenshot_hint").into_owned()),
+                    LibraryPanel::screenshot_selector(&self.library, cx),
+                    cx,
+                )],
+                cx,
+            ),
+            section(
+                "library",
+                t!("settings.index").into_owned(),
+                [
+                    cache,
+                    toggle(
+                        "settings.scan",
+                        Some(t!("settings.scan_hint").into_owned()),
+                        prefs.scan_on_startup,
+                        |v, _, cx| Preferences::update(cx, |p| p.library.scan_on_startup = *v),
+                        cx,
+                    ),
+                ],
+                cx,
+            ),
+        ])
     }
 }
 

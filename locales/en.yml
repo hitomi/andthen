@@ -13,6 +13,8 @@ sidebar:
   collapse: Collapse sidebar
 
 library:
+  screenshots: Screenshot library
+  screenshot_hint: Choose or create a library for screenshots. You can change it in Settings. Until then, screenshots are saved locally.
   edit_image: Open in editor
   pin_image: Pin this image
   pin_video: Pin this video
@@ -22,7 +24,6 @@ library:
   all: "All assets"
   create: "New library"
   mount: "Add folder"
-  hint: "Choose a folder or create a library to start browsing."
   empty: "No assets here"
   details: "Details"
   select: "Select an asset to see its details"
