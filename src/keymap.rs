@@ -6,6 +6,7 @@ pub static KEYMAP: LazyLock<Keymap> = LazyLock::new(|| {
 
 #[derive(serde::Deserialize)]
 pub struct Keymap {
+    pub app: HashMap<String, String>,
     pub global: HashMap<String, String>,
     pub pin: HashMap<String, String>,
     pub editor: HashMap<String, Vec<String>>,

@@ -35,10 +35,10 @@ fn main() {
     app.run(move |cx: &mut App| {
         i18n::Language::init(cx);
         gpui_component::init(cx);
+        hotkeys::Hotkeys::install(cx);
         #[cfg(target_os = "macos")]
         platform::install_app_menu(cx);
 
-        hotkeys::Hotkeys::install(cx);
         let mut tray = TrayMenu::default();
         ui::init(cx, &mut tray);
         tray.register("global.quit", |cx| cx.quit());

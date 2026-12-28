@@ -1,3 +1,6 @@
+app:
+  quit: secondary-q
+
 global:
   toggle-library: secondary-alt-l
   capture: secondary-alt-a

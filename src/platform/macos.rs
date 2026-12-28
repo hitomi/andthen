@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod pin;
 pub mod video;
+use crate::hotkeys::Quit;
 use async_channel::Sender;
 use gpui::{App, DisplayId, KeyBinding, Menu, MenuItem, Window, actions};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
@@ -13,7 +14,7 @@ use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSRect, NSS
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rust_i18n::t;
 
-actions!(andthen, [CloseWindow, Quit]);
+actions!(andthen, [CloseWindow]);
 
 pub fn show_warning(message: &str) {
     use objc2_core_foundation::{
@@ -83,10 +84,7 @@ fn native_view(window: &Window) -> Option<&NSView> {
 }
 
 pub fn install_app_menu(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
+    cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {
@@ -94,7 +92,6 @@ pub fn install_app_menu(cx: &mut App) {
             });
         }
     });
-    cx.on_action(|_: &Quit, cx| cx.quit());
     update_menu(cx);
 }
 

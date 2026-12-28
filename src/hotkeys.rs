@@ -2,8 +2,10 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{HotKey, Modifiers},
 };
-use gpui::{App, Global, Keystroke, OperatingSystem};
+use gpui::{App, AsKeystroke, Global, KeyBinding, Keystroke, OperatingSystem};
 use std::{fs, rc::Rc};
+
+gpui::actions!(andthen, [Quit]);
 
 pub struct Binding {
     pub label: &'static str,
@@ -19,9 +21,9 @@ impl Binding {
     }
 }
 
-#[derive(Default)]
 pub struct Hotkeys {
     manager: Option<GlobalHotKeyManager>,
+    quit: HotKey,
     pub bindings: Vec<Binding>,
 }
 
@@ -43,7 +45,25 @@ fn native_key(stroke: &Keystroke) -> Option<HotKey> {
 
 impl Hotkeys {
     pub fn install(cx: &mut App) {
-        cx.set_global(Self::default());
+        // Quit belongs to the app, even when a capture or text input has focus.
+        let binding = KeyBinding::load(
+            &crate::keymap::KEYMAP.app["quit"],
+            Box::new(Quit),
+            None,
+            false,
+            None,
+            cx,
+        )
+        .expect("Invalid quit shortcut");
+        let quit =
+            native_key(binding.keystrokes()[0].as_keystroke()).expect("Invalid quit shortcut");
+        cx.bind_keys([binding]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_global(Self {
+            manager: None,
+            quit,
+            bindings: Vec::new(),
+        });
 
         // Native callbacks must not borrow GPUI while it dispatches system events.
         let (sender, events) = async_channel::unbounded();
@@ -85,12 +105,12 @@ impl Hotkeys {
             .join(name);
         // A missing file uses the default. An empty file explicitly disables it.
         let saved = fs::read_to_string(&path).ok();
+        let keys = cx.global_mut::<Self>();
         let stroke = saved
             .as_deref()
             .or_else(|| crate::keymap::KEYMAP.global.get(name).map(String::as_str))
             .and_then(|s| Keystroke::parse_with_os(s, os).ok())
-            .filter(|stroke| native_key(stroke).is_some());
-        let keys = cx.global_mut::<Self>();
+            .filter(|stroke| native_key(stroke).is_some_and(|key| key != keys.quit));
         keys.bindings.push(Binding {
             label,
             callback: Rc::new(callback),
@@ -123,11 +143,12 @@ impl Hotkeys {
             let Some(key) = native_key(stroke) else {
                 return false;
             };
-            if self
-                .bindings
-                .iter()
-                .enumerate()
-                .any(|(i, b)| i != index && b.stroke.as_ref().and_then(native_key) == Some(key))
+            if key == self.quit
+                || self
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| i != index && b.stroke.as_ref().and_then(native_key) == Some(key))
             {
                 return false;
             }
