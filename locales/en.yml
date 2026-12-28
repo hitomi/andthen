@@ -15,6 +15,9 @@ sidebar:
 library:
   screenshots: Screenshot library
   screenshot_hint: Choose or create a library for screenshots. You can change it in Settings. Until then, screenshots are saved locally.
+  pending: View pending screenshots
+  staged: Screenshot saved locally. Click to reveal it.
+  screenshot_failed: "Could not save screenshot. %{error}"
   settings: Library settings
   storage: Storage
   filing: Save new assets

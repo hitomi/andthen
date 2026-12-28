@@ -111,6 +111,7 @@ impl LibraryRoot {
 pub(in crate::ui) struct LibraryPanel {
     roots: BTreeMap<i64, LibraryRoot>,
     screenshots: Option<i64>,
+    pending_folder: Option<PathBuf>,
     tree: Entity<TreeState>,
     scope: Option<SharedString>,
     items: Vec<Item>,
@@ -184,6 +185,7 @@ impl LibraryPanel {
         let mut panel = Self {
             roots: BTreeMap::new(),
             screenshots: None,
+            pending_folder: None,
             tree,
             scope: None,
             items: vec![],
@@ -240,6 +242,21 @@ impl LibraryPanel {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::ui) fn check_pending(this: WeakEntity<Self>, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            let folder = cx
+                .background_spawn(async { crate::screenshot::pending_folder() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_folder != folder {
+                    this.pending_folder = folder;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -496,6 +513,16 @@ impl LibraryPanel {
                     .type_style(theme::EMPHASIS)
                     .child(title),
             )
+            .when_some(self.pending_folder.clone(), |d, path| {
+                d.child(
+                    Button::new("pending-screenshots")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Folder)
+                        .label(t!("library.pending").into_owned())
+                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                )
+            })
             .when(scanning, |d| {
                 d.child(Spinner::new().small())
                     .child(t!("library.scanning").into_owned())
@@ -680,6 +707,7 @@ impl LibraryPanel {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        Self::check_pending(cx.weak_entity(), cx);
         self.reload(cx);
         self.scan_all(true, cx);
     }
@@ -881,6 +909,17 @@ impl LibraryPanel {
 
 impl Render for LibraryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = cx.weak_entity();
+        let focus = self.focus.clone();
+        window.use_keyed_state("pending-screenshots", cx, move |window, cx| {
+            window.focus(&focus, cx);
+            Self::check_pending(panel.clone(), cx);
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if window.is_window_active() {
+                    Self::check_pending(panel.clone(), cx);
+                }
+            })
+        });
         if let Some(page) = &self.editing {
             return page.render(window, cx);
         }

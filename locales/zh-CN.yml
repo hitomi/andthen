@@ -15,6 +15,9 @@ sidebar:
 library:
   screenshots: 截图资料库
   screenshot_hint: 选择或新建一个资料库来保存截图，之后可在全局设置中更改。暂未设置时，截图会保存在本机。
+  pending: 查看暂存截图
+  staged: 截图已暂存到本机，点击查看文件。
+  screenshot_failed: "截图保存失败。%{error}"
   settings: 资料库设置
   storage: 存储
   filing: 新资源的保存方式

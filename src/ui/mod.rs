@@ -32,16 +32,59 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     .detach();
     crate::keymap::Keymap::init(editor::preset_ids(), cx);
     let libraries = panels::library::register(cx);
+    let panel = libraries.view.downgrade();
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
     tray.register("library.title", show);
-    capture::init(cx, tray);
+    capture::init(cx, tray, move |image, cx| {
+        save_screenshot(image, panel.clone(), cx)
+    });
     editor::init(tray);
     Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {
             show(cx);
         }
     });
+}
+
+fn save_screenshot(image: image::RgbaImage, panel: WeakEntity<panels::LibraryPanel>, cx: &mut App) {
+    use crate::screenshot::{self, Saved};
+    use gpui_component::{WindowExt, notification::Notification};
+    use rust_i18n::t;
+
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_spawn(async move { screenshot::save(image) })
+            .await;
+        cx.update(|cx| {
+            panels::LibraryPanel::check_pending(panel.clone(), cx);
+            let notice = match result {
+                Ok(Saved::Indexed(item)) => {
+                    let _ = panel.update(cx, |panel, cx| panel.insert_items([*item], cx));
+                    return;
+                }
+                Ok(Saved::Local(path)) => Notification::info(t!("library.staged").into_owned())
+                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                Ok(Saved::Unindexed(path)) => Notification::warning(
+                    t!("library.unindexed", path = path.display()).into_owned(),
+                ),
+                Err(err) => {
+                    return crate::platform::show_warning(&t!(
+                        "library.screenshot_failed",
+                        error = err.to_string()
+                    ));
+                }
+            };
+            if let Some(window) = cx
+                .windows()
+                .into_iter()
+                .find(|w| shows::<MainWindow>(w, cx))
+            {
+                let _ = window.update(cx, |_, window, cx| window.push_notification(notice, cx));
+            }
+        });
+    })
+    .detach();
 }
 
 fn shows<V: 'static>(handle: &AnyWindowHandle, cx: &App) -> bool {

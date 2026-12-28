@@ -10,6 +10,7 @@ mod i18n;
 mod keymap;
 mod platform;
 mod preferences;
+mod screenshot;
 mod ui;
 
 use gpui::{App, QuitMode};

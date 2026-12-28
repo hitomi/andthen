@@ -59,7 +59,7 @@ pub(super) enum Event {
 }
 
 impl CaptureSession {
-    pub(super) fn start(cx: &mut App) {
+    pub(super) fn start(cx: &mut App, complete: impl FnOnce(RgbaImage, &mut App) + 'static) {
         if cx.has_global::<Self>() {
             return;
         }
@@ -71,12 +71,15 @@ impl CaptureSession {
             context: CaptureContext::new(result),
         });
         cx.spawn(async move |cx| {
-            let _image = overlay::select(receiver, cx).await;
+            let image = overlay::select(receiver, cx).await;
             cx.update(|cx| {
                 cx.set_cursor_hide_mode(cursor_mode);
                 let session = cx.remove_global::<Self>();
                 for screen in session.context.screens {
                     cx.drop_image(screen.frame, None);
+                }
+                if let Some(image) = image {
+                    complete(image, cx);
                 }
             });
         })

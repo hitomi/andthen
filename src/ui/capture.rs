@@ -24,9 +24,14 @@ static CAMERA: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-pub fn init(cx: &mut App, tray: &mut TrayMenu) {
-    tray.register("shortcuts.capture", CaptureSession::start);
-    Hotkeys::register(cx, "capture", CaptureSession::start);
+pub(super) fn init(
+    cx: &mut App,
+    tray: &mut TrayMenu,
+    complete: impl Fn(::image::RgbaImage, &mut App) + Clone + 'static,
+) {
+    let start = move |cx: &mut App| CaptureSession::start(cx, complete.clone());
+    tray.register("shortcuts.capture", start.clone());
+    Hotkeys::register(cx, "capture", start);
 }
 
 struct Viewport {
