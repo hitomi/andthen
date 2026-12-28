@@ -66,7 +66,7 @@ impl LibraryPanel {
         cx.spawn(async move |this, cx| {
             let result = async {
                 let path = asset_path(library, path, cx).await?;
-                cx.update(|cx| pin::open(path, Default::default(), cx))
+                cx.update(|cx| pin::open(path, cx.global::<Preferences>().pin, cx))
                     .await
             }
             .await;
@@ -249,7 +249,13 @@ impl LibraryPanel {
 
     // Visible entries are at the back. Never evict them while they are being drawn.
     pub(super) fn trim(&mut self, visible: usize, cx: &mut Context<Self>) {
-        let limit = cx.global::<ThumbnailLimit>().0 * 1024 * 1024;
+        let limit = cx
+            .global::<Preferences>()
+            .library
+            .thumbnail_cache_mib
+            .min(512)
+            * 1024
+            * 1024;
         let mut bytes = self.thumbnail_bytes();
         while bytes > limit && self.thumbnails.len() > visible {
             if let Some((_, Some(image))) = self.thumbnails.pop_front() {

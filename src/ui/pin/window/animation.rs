@@ -19,9 +19,10 @@ impl Pin {
         } else {
             self.zoom.fit(area.size)
         };
-        let envelope = size(expanded.width.max(TILE), expanded.height.max(TILE));
+        let side = self.tile;
+        let envelope = size(expanded.width.max(side), expanded.height.max(side));
         let (frame, target) = if self.folded {
-            let tile = fit(area, current.origin + self.tile_offset, size(TILE, TILE));
+            let tile = fit(area, current.origin + self.tile_offset, size(side, side));
             self.tile_offset = tile.origin - current.origin;
             (Bounds::new(current.origin, envelope), tile.size)
         } else {
@@ -51,25 +52,30 @@ impl Pin {
         } else {
             self.settle_size.unwrap_or(viewport)
         };
-        let content = if folded { size(TILE, TILE) } else { expanded };
+        let side = self.tile;
+        let content = if folded { size(side, side) } else { expanded };
         let body = self.viewer.frame(folded, content, &self.focus, window, cx);
         let opacity = self.opacity as f32 / 100.;
         let rounded = self.rounded;
-        let motion = SpringAnimation::new(SpringConfig::new(1225., 70., 1.)).to(self.folded);
+        let motion = SpringAnimation::new(theme::PIN_SPRING).to(self.folded);
         let pin = cx.weak_entity();
         let tile = self
             .tile_offset
-            .min(&point(viewport.width - TILE, viewport.height - TILE))
+            .min(&point(viewport.width - side, viewport.height - side))
             .max(&Point::default());
         let settling = self.settle_size.is_some();
         let end = if folded { 1. } else { 0. };
 
         div().with_spring("fold", motion, move |card, phase| {
             let t = phase.0;
-            let width = phase.interpolate(expanded.width, TILE);
-            let height = phase.interpolate(expanded.height, TILE);
+            let width = phase.interpolate(expanded.width, side);
+            let height = phase.interpolate(expanded.height, side);
             let radius = if rounded {
-                phase.interpolate_between_clamped(0.0..=0.8, RADIUS, px(10.))
+                phase.interpolate_between_clamped(
+                    0.0..=0.8,
+                    theme::PIN_RADIUS,
+                    theme::FOLDED_PIN_RADIUS,
+                )
             } else {
                 px(0.)
             };

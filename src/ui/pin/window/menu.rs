@@ -23,11 +23,7 @@ impl Pin {
             );
         if !self.folded {
             let mut opacity = NativeMenu::new();
-            let step = DEFAULTS.opacity.step(false);
-            for percent in (MIN_OPACITY..=100)
-                .rev()
-                .filter(|&p| p == 100 || p % step == 0)
-            {
+            for percent in (MIN_OPACITY..=100).rev().step_by(10) {
                 opacity = opacity.menu_with_check(
                     format!("{percent}%"),
                     self.opacity == percent,

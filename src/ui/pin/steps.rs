@@ -1,23 +1,19 @@
 use gpui::{Modifiers, TouchPhase};
-use serde::Deserialize;
-use std::{num::NonZeroU8, sync::LazyLock};
 
-pub(super) static DEFAULTS: LazyLock<Defaults> = LazyLock::new(|| {
-    serde_saphyr::from_str(include_str!("defaults.yml")).expect("Invalid pin defaults")
-});
-
-#[derive(Deserialize)]
-pub(super) struct Defaults {
-    pub shadow: bool,
-    pub rounded: bool,
-    pub zoom: Steps,
-    pub opacity: Steps,
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Steps {
+    pub normal: i32,
+    pub fine: i32,
 }
 
-#[derive(Deserialize)]
-pub(super) struct Steps {
-    normal: NonZeroU8,
-    fine: NonZeroU8,
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            normal: 10,
+            fine: 1,
+        }
+    }
 }
 
 pub(super) fn fine_adjustment(modifiers: Modifiers) -> bool {
@@ -30,7 +26,7 @@ pub(super) fn fine_adjustment(modifiers: Modifiers) -> bool {
 
 impl Steps {
     pub fn step(&self, fine: bool) -> i32 {
-        i32::from(if fine { self.fine } else { self.normal }.get())
+        (if fine { self.fine } else { self.normal }).clamp(1, 100)
     }
 
     // Returning to coarse steps from 113% lands at 120% up or 110% down.

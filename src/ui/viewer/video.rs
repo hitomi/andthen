@@ -1,4 +1,5 @@
 use super::ViewerSize;
+use crate::ui::theme::{self, Typography, overlay};
 use crate::{
     keymap::{KEYMAP, pressed},
     platform::video::Player,
@@ -32,10 +33,22 @@ enum Playback {
     Suspended,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct VideoOptions {
+    pub autoplay: bool,
     pub muted: bool,
     pub looping: bool,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            autoplay: true,
+            muted: false,
+            looping: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,7 +82,7 @@ pub struct Video {
 impl EventEmitter<ViewerSize> for Video {}
 
 impl Video {
-    pub fn new(path: &Path, options: VideoOptions, autoplay: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: &Path, options: VideoOptions, visible: bool, cx: &mut Context<Self>) -> Self {
         let slider = cx.new(|_| SliderState::new().max(1.).step(0.001));
         cx.subscribe(&slider, |video, _, event, cx| {
             match event {
@@ -95,8 +108,10 @@ impl Video {
             surface: None,
             #[cfg(target_os = "macos")]
             refresh: None,
-            player: Player::open(path, options.muted, autoplay).ok(),
-            playback: if autoplay {
+            player: Player::open(path, options.muted, visible && options.autoplay).ok(),
+            playback: if !options.autoplay {
+                Playback::Paused
+            } else if visible {
                 Playback::Playing
             } else {
                 Playback::Suspended
@@ -441,7 +456,7 @@ impl Video {
                 .justify_center()
                 .bg(cx.theme().background)
                 .text_color(cx.theme().muted_foreground)
-                .text_sm()
+                .type_style(theme::BODY)
                 .child(message.into_owned());
         };
         let position = player.position();
@@ -470,18 +485,19 @@ impl Video {
         } else {
             t!("video.mute")
         };
+        let space = cx.theme().spacing_tokens();
         div()
             .absolute()
-            .bottom(px(8.))
-            .left(px(8.))
-            .right(px(22.))
+            .bottom(space.sm)
+            .left(space.sm)
+            .right(theme::PIN_GRIP_SIZE)
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(4.))
-            .p(px(4.))
-            .rounded(px(8.))
-            .bg(cx.theme().background.opacity(0.95))
+            .gap(space.xs)
+            .p(space.xs)
+            .rounded(cx.theme().radius_tokens().lg)
+            .bg(overlay::video_bar(cx))
             .when(
                 self.playback == Playback::Playing && !self.scrubbing,
                 |bar| bar.opacity(0.).group_hover("video", |bar| bar.opacity(1.)),
@@ -500,7 +516,7 @@ impl Video {
             .when(width > px(350.), |bar| {
                 bar.child(
                     div()
-                        .text_xs()
+                        .type_style(theme::CAPTION)
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("{} / {}", clock(position), clock(duration))),
                 )

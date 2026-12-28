@@ -5,7 +5,7 @@ mod zoom;
 use super::viewer::Viewer;
 pub use super::viewer::{Source, VideoOptions};
 use gpui::*;
-use steps::DEFAULTS;
+pub use steps::Steps;
 use uuid::Uuid;
 pub use window::Handle;
 
@@ -18,18 +18,23 @@ pub struct Position {
     pub origin: Point<Pixels>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Options {
+    #[serde(skip)]
     pub position: Option<Position>,
     /// Percent, from 10 to 100.
     pub opacity: i32,
     /// Percent of the initial content size.
     pub zoom: i32,
+    #[serde(skip)]
     pub visible: bool,
     pub folded: bool,
     pub shadow: bool,
     pub rounded: bool,
     pub wheel_opacity: bool,
+    pub max_initial_size: i32,
+    pub folded_size: i32,
 }
 
 impl Default for Options {
@@ -40,9 +45,11 @@ impl Default for Options {
             zoom: 100,
             visible: true,
             folded: false,
-            shadow: DEFAULTS.shadow,
-            rounded: DEFAULTS.rounded,
+            shadow: true,
+            rounded: true,
             wheel_opacity: false,
+            max_initial_size: 520,
+            folded_size: 48,
         }
     }
 }

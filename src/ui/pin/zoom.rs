@@ -1,21 +1,29 @@
-use super::DEFAULTS;
 use gpui::*;
 
 pub(super) struct Zoom {
     base: Size<Pixels>,
     zoom: i32,
+    limit: Pixels,
 }
 
 impl Zoom {
-    pub fn new(mut base: Size<Pixels>, percent: i32) -> Self {
-        base *= (px(520.) / base.width.max(base.height)).min(1.);
-        let mut value = Self::free(base);
+    pub fn new(base: Size<Pixels>, percent: i32, limit: Pixels) -> Self {
+        let mut value = Self {
+            base,
+            zoom: 100,
+            limit,
+        };
+        value.resize(base);
         value.zoom = percent.max(value.minimum());
         value
     }
 
     pub fn free(base: Size<Pixels>) -> Self {
-        Self { base, zoom: 100 }
+        Self {
+            base,
+            zoom: 100,
+            limit: base.width.max(base.height),
+        }
     }
 
     pub fn percent(&self) -> i32 {
@@ -23,7 +31,8 @@ impl Zoom {
     }
 
     pub fn resize(&mut self, base: Size<Pixels>) {
-        self.base = Self::new(base, 100).base;
+        self.base = base;
+        self.base *= (self.limit / base.width.max(base.height)).min(1.);
     }
 
     pub fn size(&self) -> Size<Pixels> {
@@ -49,10 +58,6 @@ impl Zoom {
         // Project the pointer onto the image diagonal to preserve the aspect ratio.
         let scale = (corner.x.as_f32() * w + corner.y.as_f32() * h) / (w * w + h * h);
         (100. * scale / step as f32).round() as i32 * step
-    }
-
-    pub(super) fn stepped(&self, ticks: i32, fine: bool) -> i32 {
-        DEFAULTS.zoom.advance(self.zoom, ticks, fine)
     }
 
     fn minimum(&self) -> i32 {

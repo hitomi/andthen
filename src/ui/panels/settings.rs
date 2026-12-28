@@ -1,6 +1,7 @@
 use super::{Panel, library::LibraryPanel};
 use crate::{
     i18n::Language,
+    preferences::Preferences,
     ui::components::{ShortcutEditor, dropdown},
 };
 use gpui::{prelude::*, *};
@@ -9,39 +10,6 @@ use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
 const LIMITS: [usize; 7] = [0, 16, 32, 64, 128, 256, 512];
-
-pub(super) struct ThumbnailLimit(pub usize);
-impl Global for ThumbnailLimit {}
-
-fn cache_preference() -> Option<std::path::PathBuf> {
-    Some(
-        dirs::config_dir()?
-            .join("AndThen Next")
-            .join("thumbnail-cache-mib"),
-    )
-}
-
-impl ThumbnailLimit {
-    pub(super) fn init(cx: &mut App) {
-        let mib = cache_preference()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|v| LIMITS.contains(v))
-            .unwrap_or(64);
-        cx.set_global(Self(mib));
-    }
-
-    fn select(mib: usize, cx: &mut App) {
-        if let Some(path) = cache_preference()
-            && let Err(err) = std::fs::create_dir_all(path.parent().unwrap())
-                .and_then(|_| std::fs::write(path, mib.to_string()))
-        {
-            eprintln!("Could not save thumbnail cache preference: {err}");
-        }
-        cx.set_global(Self(mib));
-        cx.refresh_windows();
-    }
-}
 
 pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut App) -> Panel {
     Panel {
@@ -75,7 +43,7 @@ impl Render for Settings {
         };
         let selector = dropdown(
             "language",
-            cx.global::<Language>().clone(),
+            cx.global::<Preferences>().language.clone(),
             Language::options(),
             Language::name,
             Language::select,
@@ -123,7 +91,7 @@ impl Render for Settings {
                     )
                     .child(dropdown(
                         "thumbnail-cache",
-                        cx.global::<ThumbnailLimit>().0,
+                        cx.global::<Preferences>().library.thumbnail_cache_mib,
                         LIMITS,
                         |mib| {
                             if *mib == 0 {
@@ -132,7 +100,7 @@ impl Render for Settings {
                                 format!("{mib} MiB")
                             }
                         },
-                        ThumbnailLimit::select,
+                        |mib, cx| Preferences::update(cx, |p| p.library.thumbnail_cache_mib = mib),
                     )),
             )
             .child(

@@ -1,7 +1,8 @@
 mod grid;
 mod sidebar;
 
-use super::{LibraryViews, settings::ThumbnailLimit};
+use super::LibraryViews;
+use crate::preferences::Preferences;
 use crate::ui::viewer::{Source, Viewer};
 use andthen_next::library::{Item, Libraries, Options, Query};
 use anyhow::{Context as _, Result};
@@ -24,7 +25,6 @@ use rust_i18n::t;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 pub(super) fn register(cx: &mut App) -> LibraryViews {
-    ThumbnailLimit::init(cx);
     let view = cx.new(LibraryPanel::new);
     LibraryViews {
         expanded: cx.new(|_| sidebar::Sidebar(view.clone())).into(),
@@ -108,8 +108,16 @@ impl LibraryPanel {
     }
 
     fn new(cx: &mut Context<Self>) -> Self {
-        cx.observe_global::<ThumbnailLimit>(|this, cx| this.trim(0, cx))
-            .detach();
+        let mut limit = cx.global::<Preferences>().library.thumbnail_cache_mib;
+        cx.observe_global::<Preferences>(move |this, cx| {
+            let next = cx.global::<Preferences>().library.thumbnail_cache_mib;
+            if limit != next {
+                limit = next;
+                this.trim(0, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let tree = cx.new(|cx| TreeState::new(cx));
         cx.subscribe(&tree, |this, _, event, cx| {
             if let TreeEvent::Expanded(id) = event {

@@ -4,22 +4,22 @@ mod menu;
 pub use handle::Handle;
 
 use super::{
-    DEFAULTS, Options, Position, ResetSize, Viewer,
+    Options, Position, ResetSize, Viewer,
     steps::{Gesture, fine_adjustment},
     zoom::Zoom,
 };
+use crate::ui::theme::{self, Typography, overlay};
 use crate::{
     keymap::{KEYMAP, pressed},
     platform::pin as native,
+    preferences::Preferences,
     ui::shows,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{GlobalState, Icon, Root};
+use gpui_component::{ActiveTheme, GlobalState, Icon, Root};
 use gpui_kit_assets::IconName;
 use std::time::Duration;
 
-const TILE: Pixels = px(48.);
-const RADIUS: Pixels = px(12.);
 const MIN_OPACITY: i32 = 10;
 
 actions!(
@@ -38,7 +38,7 @@ actions!(
 struct Opacity(i32);
 
 fn grip_size(viewport: Size<Pixels>) -> Pixels {
-    px(22.).min(viewport.width.min(viewport.height) / 3.)
+    theme::PIN_GRIP_SIZE.min(viewport.width.min(viewport.height) / 3.)
 }
 
 fn fit(area: Bounds<Pixels>, origin: Point<Pixels>, mut size: Size<Pixels>) -> Bounds<Pixels> {
@@ -54,10 +54,11 @@ fn placement(
     position: Option<Position>,
     zoom: &mut Zoom,
     folded: bool,
+    tile: Pixels,
     cx: &App,
 ) -> anyhow::Result<(std::rc::Rc<dyn PlatformDisplay>, Bounds<Pixels>)> {
     let mut size = if folded {
-        size(TILE, TILE)
+        size(tile, tile)
     } else {
         zoom.size()
     };
@@ -108,9 +109,14 @@ pub(super) async fn open(
     settings: Options,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<Handle> {
-    let mut zoom = Zoom::new(cx.update(|cx| viewer.initial_size(cx)), settings.zoom);
+    let tile = px(settings.folded_size.clamp(32, 160) as f32);
+    let mut zoom = Zoom::new(
+        cx.update(|cx| viewer.initial_size(cx)),
+        settings.zoom,
+        px(settings.max_initial_size.clamp(160, 4096) as f32),
+    );
     let (display, bounds) =
-        cx.update(|cx| placement(settings.position, &mut zoom, settings.folded, cx))?;
+        cx.update(|cx| placement(settings.position, &mut zoom, settings.folded, tile, cx))?;
     let options = WindowOptions {
         show: settings.visible,
         focus: settings.visible,
@@ -133,6 +139,7 @@ pub(super) async fn open(
                 viewer.watch_size(window, cx, Pin::dimensions);
                 Pin {
                     zoom,
+                    tile,
                     hidden: !settings.visible,
                     anchored: settings.position.is_some(),
                     viewer,
@@ -166,6 +173,7 @@ enum Drag {
 struct Pin {
     viewer: Viewer,
     zoom: Zoom,
+    tile: Pixels,
     hidden: bool,
     anchored: bool,
     focus: FocusHandle,
@@ -206,7 +214,10 @@ impl Pin {
         cx: &mut Context<Self>,
     ) {
         if !self.folded && ticks != 0 && !self.viewer.free_resize() {
-            let percent = self.zoom.stepped(ticks, fine);
+            let percent =
+                cx.global::<Preferences>()
+                    .zoom_step
+                    .advance(self.zoom.percent(), ticks, fine);
             self.zoom_to(percent, anchor, window, cx);
         }
     }
@@ -297,7 +308,10 @@ impl Pin {
             Some(Drag::Resize(offset)) => {
                 let corner = e.position + offset;
                 if !self.viewer.free_resize() {
-                    let step = DEFAULTS.zoom.step(fine_adjustment(e.modifiers));
+                    let step = cx
+                        .global::<Preferences>()
+                        .zoom_step
+                        .step(fine_adjustment(e.modifiers));
                     let percent = self.zoom.drag_percent(corner, step);
                     self.zoom_to(percent, Point::default(), window, cx);
                 } else {
@@ -362,8 +376,9 @@ impl Pin {
             return;
         }
         if opacity {
-            self.opacity = DEFAULTS
-                .opacity
+            self.opacity = cx
+                .global::<Preferences>()
+                .opacity_step
                 .advance(self.opacity, ticks, fine)
                 .clamp(MIN_OPACITY, 100);
             self.show_percent(self.opacity, cx);
@@ -426,9 +441,10 @@ impl Render for Pin {
             })
             .child(input.absolute())
             .on_pinch(cx.listener(|pin, e: &PinchEvent, window, cx| {
-                let ticks = pin
-                    .gesture
-                    .ticks(e.delta * 100. / DEFAULTS.zoom.step(false) as f32, e.phase);
+                let ticks = pin.gesture.ticks(
+                    e.delta * 100. / cx.global::<Preferences>().zoom_step.step(false) as f32,
+                    e.phase,
+                );
                 pin.zoom_by(ticks, fine_adjustment(e.modifiers), e.position, window, cx);
             }))
             .on_key_down(cx.listener(|pin, e: &KeyDownEvent, window, cx| {
@@ -476,13 +492,13 @@ impl Render for Pin {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_tl(px(6.))
-                        .when(self.rounded, |d| d.rounded_br(RADIUS))
-                        .bg(black().opacity(0.58))
-                        .text_color(white())
+                        .rounded_tl(cx.theme().radius_tokens().md)
+                        .when(self.rounded, |d| d.rounded_br(theme::PIN_RADIUS))
+                        .bg(overlay::PIN_GRIP)
+                        .text_color(overlay::FOREGROUND)
                         .opacity(0.)
                         .hover(|s| s.opacity(1.))
-                        .child(Icon::new(IconName::MoveDiagonal2).size(px(14.).min(grip))),
+                        .child(Icon::new(IconName::MoveDiagonal2).size(theme::ICON.min(grip))),
                 ))
             })
             .when_some(self.feedback.as_ref(), |d, (value, _)| {
@@ -496,11 +512,11 @@ impl Render for Pin {
                         .child(
                             div()
                                 .rounded_full()
-                                .px(px(9.))
-                                .py(px(4.))
-                                .bg(black().opacity(0.72))
-                                .text_color(white())
-                                .text_size(px(12.))
+                                .px_2()
+                                .py_1()
+                                .bg(overlay::PIN_FEEDBACK)
+                                .text_color(overlay::FOREGROUND)
+                                .type_style(theme::CAPTION)
                                 .child(value.clone()),
                         ),
                 ))

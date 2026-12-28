@@ -1,0 +1,92 @@
+use crate::{i18n::Language, pin, viewer::VideoOptions};
+use gpui::{App, Global};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{fs, io::Write, path::PathBuf};
+
+fn folder() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("AndThen Next"))
+}
+
+pub fn legacy(name: &str) -> Option<String> {
+    fs::read_to_string(folder()?.join(name)).ok()
+}
+
+pub fn load<T: DeserializeOwned + Default>(name: &str, migrate: impl FnOnce() -> T) -> T {
+    let Some(dir) = folder() else {
+        return T::default();
+    };
+    match fs::read_to_string(dir.join(name)) {
+        Ok(yaml) => match serde_saphyr::from_str(&yaml) {
+            Ok(value) => return value,
+            Err(err) => eprintln!("Could not parse {name}: {err}"),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return migrate(),
+        Err(err) => eprintln!("Could not read {name}: {err}"),
+    }
+    T::default()
+}
+
+pub fn save(name: &str, value: &impl Serialize) {
+    let write = || -> anyhow::Result<()> {
+        let dir = folder().ok_or_else(|| anyhow::anyhow!("No configuration directory"))?;
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(serde_saphyr::to_string(value)?.as_bytes())?;
+        file.persist(dir.join(name))?;
+        Ok(())
+    };
+    if let Err(err) = write() {
+        eprintln!("Could not save {name}: {err}");
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub language: Language,
+    pub library: Library,
+    pub pin: pin::Options,
+    pub video: VideoOptions,
+    pub zoom_step: pin::Steps,
+    pub opacity_step: pin::Steps,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub thumbnail_cache_mib: usize,
+    pub scan_on_startup: bool,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            thumbnail_cache_mib: 64,
+            scan_on_startup: true,
+        }
+    }
+}
+
+impl Global for Preferences {}
+
+impl Preferences {
+    pub fn init(cx: &mut App) {
+        let mut prefs: Self = load("preferences.yml", || {
+            let mut prefs = Self::default();
+            prefs.language.0 = legacy("language");
+            if let Some(mib) = legacy("thumbnail-cache-mib").and_then(|v| v.trim().parse().ok()) {
+                prefs.library.thumbnail_cache_mib = mib;
+            }
+            prefs
+        });
+        prefs.language.apply(cx);
+        cx.set_global(prefs);
+    }
+
+    pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
+        let prefs = cx.global_mut::<Self>();
+        change(prefs);
+        save("preferences.yml", prefs);
+        cx.refresh_windows();
+    }
+}

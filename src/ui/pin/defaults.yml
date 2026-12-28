@@ -1,6 +1,0 @@
-shadow: true
-rounded: true
-
-# Percentage points per step. Hold Command on macOS or Shift on Windows for fine steps.
-zoom: { normal: 10, fine: 1 }
-opacity: { normal: 10, fine: 1 }

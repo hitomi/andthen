@@ -103,7 +103,7 @@ pub(in crate::ui) async fn open(image: Image, cx: &mut AsyncApp) {
             let view = cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                cx.observe_global_in::<crate::i18n::Language>(window, |_, window, _| {
+                cx.observe_global_in::<crate::i18n::LocaleChanged>(window, |_, window, _| {
                     window.set_window_title(&t!("editor.title"));
                 })
                 .detach();

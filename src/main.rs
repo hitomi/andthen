@@ -9,6 +9,7 @@ mod hotkeys;
 mod i18n;
 mod keymap;
 mod platform;
+mod preferences;
 mod ui;
 
 use gpui::{App, QuitMode};
@@ -33,7 +34,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     app.on_reopen(ui::show);
     app.run(move |cx: &mut App| {
-        i18n::Language::init(cx);
+        preferences::Preferences::init(cx);
         gpui_component::init(cx);
         hotkeys::Hotkeys::install(cx);
         #[cfg(target_os = "macos")]

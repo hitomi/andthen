@@ -167,7 +167,7 @@ pub fn install(sender: Sender<usize>, labels: Vec<&'static str>) -> std::io::Res
 impl Tray {
     pub fn observe_language(&self, cx: &mut App) {
         let entries = self.entries.clone();
-        cx.observe_global::<crate::i18n::Language>(move |cx| {
+        cx.observe_global::<crate::i18n::LocaleChanged>(move |cx| {
             update_menu(cx);
             for &(label, ref entry) in &entries {
                 entry.setTitle(&NSString::from_str(&t!(label)));

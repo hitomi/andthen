@@ -71,9 +71,9 @@ impl From<Viewer> for Source {
     }
 }
 impl Source {
-    pub async fn load(self, autoplay: bool, cx: &mut AsyncApp) -> anyhow::Result<Viewer> {
+    pub async fn load(self, visible: bool, cx: &mut AsyncApp) -> anyhow::Result<Viewer> {
         let video = |path: PathBuf, playback, cx: &mut AsyncApp| {
-            Viewer::Video(cx.new(|cx| Video::new(&path, playback, autoplay, cx)))
+            Viewer::Video(cx.new(|cx| Video::new(&path, playback, visible, cx)))
         };
         Ok(match self {
             Source::Viewer(Viewer::Video(existing)) => {
@@ -102,7 +102,9 @@ impl Source {
             Source::File(path) => {
                 let mime = mime_guess::from_path(&path).first_or_octet_stream();
                 if mime.type_().as_str() == "video" {
-                    video(path, VideoOptions::default(), cx)
+                    let options =
+                        cx.update(|cx| cx.global::<crate::preferences::Preferences>().video);
+                    video(path, options, cx)
                 } else if let Some(format) = ImageFormat::from_mime_type(mime.essence_str()) {
                     let renderer = cx.update(|cx| cx.svg_renderer());
                     let image = cx

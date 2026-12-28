@@ -36,11 +36,16 @@ pub(super) trait Typography: Styled + Sized {
 impl<T: Styled> Typography for T {}
 
 pub(super) const CAPTION: TextRole = text(12., 16., FontWeight::NORMAL);
+pub(super) const BODY: TextRole = text(14., 17., FontWeight::NORMAL);
 pub(super) const READING: TextRole = text(15., 22., FontWeight::NORMAL);
 
+pub(super) const ICON: Pixels = px(16.);
 pub(super) const CONTROL_HEIGHT: Pixels = px(30.);
 
 pub(super) const PIN_GRIP_SIZE: Pixels = px(22.);
+pub(super) const PIN_RADIUS: Pixels = px(12.);
+pub(super) const FOLDED_PIN_RADIUS: Pixels = px(10.);
+pub(super) const PIN_SPRING: SpringConfig = SpringConfig::new(1225., 70., 1.);
 
 pub(super) fn init(cx: &mut App) {
     // Kit reloads the selected config when the system appearance changes.
