@@ -8,7 +8,11 @@
 
 - 功能模块自己注册行为。能直接传回调，就不绕到 `main.rs` 用命令枚举分发。见[注册处](src/ui/mod.rs)、[快捷键](src/hotkeys.rs)和[托盘](src/platform/mod.rs)。
 - 页面组合组件，业务提供数据和回调，组件负责通用交互。见[面板注册](src/ui/panels/mod.rs)、[设置页](src/ui/panels/settings.rs)和[下拉菜单](src/ui/components/dropdown.rs)。
-- 同一状态只维护一份，能推导的值直接计算。见[侧栏宽度与动画](src/ui/main_window.rs)。
+- 同一状态只维护一份，能推导的值直接计算。见[侧栏宽度与动画](src/ui/main_window.rs)。多屏截图由一个[会话](src/ui/capture/session.rs)用桌面坐标维护选区，各[窗口](src/ui/capture.rs)负责接收事件、转换坐标和渲染。
+- 处理逻辑直接接收所需数据。截图和独立窗口共用同一套[图片编辑器](src/ui/editor/mod.rs)，编辑器只接收图像，无需知道来源。
+- 同类功能只写差异。新增椭圆只需定义[形状路径](src/ui/editor/tools/geometry.rs)并注册[预设](src/ui/editor/tools/preset.rs)。快速马赛克直接复用矩形，只改默认样式。
+- 一次操作中需要一起撤销的变化放进同一份快照。[编号工具](src/ui/editor/tools/number.rs)放置编号时同时递增计数，由[编辑器](src/ui/editor/mod.rs)统一管理撤销和重做。
+- 关闭主窗口收起到托盘。用户明确选择退出时直接退出，截图、文字输入、后台任务和保存失败都不能否决退出。全局快捷键不得占用应用的退出组合。
 
 ## 动手前先查现成能力
 
