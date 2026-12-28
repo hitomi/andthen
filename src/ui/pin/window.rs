@@ -57,46 +57,46 @@ fn placement(
     } else {
         zoom.size()
     };
-    if let Some(pos) = position
-        && let Some(display) = cx
+    let target = position.and_then(|pos| {
+        let display = cx
             .displays()
             .into_iter()
-            .find(|d| d.uuid().ok() == Some(pos.display))
-    {
+            .find(|d| d.uuid().ok() == Some(pos.display))?;
         let origin = display.bounds().origin + pos.origin;
-        let area = display.visible_bounds();
-        if origin.x >= area.left()
-            && origin.y >= area.top()
-            && origin.x + size.width <= area.right()
-            && origin.y + size.height <= area.bottom()
-        {
-            return Ok((display, Bounds::new(origin, size)));
+        display
+            .bounds()
+            .intersects(&Bounds::new(origin, size))
+            .then_some((display, origin))
+    });
+    let (display, origin) = match target {
+        Some((display, origin)) => (display, Some(origin)),
+        None => {
+            let active = if position.is_none() {
+                cx.active_display()
+            } else {
+                None
+            };
+            let display = active
+                .or_else(|| cx.primary_display())
+                .or_else(|| cx.displays().into_iter().next())
+                .ok_or_else(|| anyhow::anyhow!("No display available"))?;
+            (display, None)
         }
-    }
-    let display = if position.is_none() {
-        cx.active_display()
-    } else {
-        None
-    }
-    .or_else(|| cx.primary_display())
-    .or_else(|| cx.displays().into_iter().next())
-    .ok_or_else(|| anyhow::anyhow!("No display available"))?;
+    };
     let area = display.visible_bounds();
     if !folded {
         size = zoom.fit(area.size);
     }
-    let offset = if position.is_none() {
-        let count = cx.windows().iter().filter(|w| shows::<Pin>(w, cx)).count();
-        px(22. * (count % 8) as f32)
-    } else {
-        px(0.)
-    };
-    let bounds = fit(
-        area,
-        area.center() - size.center() + point(offset, offset),
-        size,
-    );
-    Ok((display, bounds))
+    let origin = origin.unwrap_or_else(|| {
+        let offset = if position.is_none() {
+            let count = cx.windows().iter().filter(|w| shows::<Pin>(w, cx)).count();
+            px(22. * (count % 8) as f32)
+        } else {
+            px(0.)
+        };
+        area.center() - size.center() + point(offset, offset)
+    });
+    Ok((display, fit(area, origin, size)))
 }
 
 pub(super) async fn open(
@@ -105,11 +105,14 @@ pub(super) async fn open(
     cx: &mut AsyncApp,
 ) -> anyhow::Result<Handle> {
     let tile = px(settings.folded_size.clamp(32, 160) as f32);
-    let mut zoom = Zoom::new(
-        cx.update(|cx| viewer.initial_size(cx)),
-        settings.zoom,
-        px(settings.max_initial_size.clamp(160, 4096) as f32),
-    );
+    let mut zoom = match settings.initial_size {
+        Some(size) => Zoom::new(size, settings.zoom, size.width.max(size.height)),
+        None => Zoom::new(
+            cx.update(|cx| viewer.initial_size(cx)),
+            settings.zoom,
+            px(settings.max_initial_size.clamp(160, 4096) as f32),
+        ),
+    };
     let (display, bounds) =
         cx.update(|cx| placement(settings.position, &mut zoom, settings.folded, tile, cx))?;
     let options = WindowOptions {

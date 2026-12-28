@@ -10,7 +10,7 @@ pub enum Source {
         options: VideoOptions,
     },
     Image(Arc<RenderImage>),
-    Pixels(::image::RgbaImage),
+    Pixels(Arc<::image::RgbaImage>),
     Text(SharedString),
     File(PathBuf),
 }
@@ -22,6 +22,11 @@ impl From<Arc<RenderImage>> for Source {
 }
 impl From<::image::RgbaImage> for Source {
     fn from(image: ::image::RgbaImage) -> Self {
+        Self::Pixels(Arc::new(image))
+    }
+}
+impl From<Arc<::image::RgbaImage>> for Source {
+    fn from(image: Arc<::image::RgbaImage>) -> Self {
         Self::Pixels(image)
     }
 }
@@ -83,12 +88,13 @@ impl Source {
             Source::Viewer(viewer) => viewer,
             Source::Video { path, options } => video(path, options, cx),
             Source::Image(image) => image_viewer(image, cx),
-            Source::Pixels(mut image) => {
+            Source::Pixels(image) => {
                 anyhow::ensure!(image.width() > 0 && image.height() > 0, "Empty image");
                 let frame = cx
                     .background_executor()
                     .spawn(async move {
                         // GPUI stores BGRA, while the capture result is RGBA.
+                        let mut image = Arc::unwrap_or_clone(image);
                         for pixel in image.pixels_mut() {
                             pixel.0.swap(0, 2);
                         }

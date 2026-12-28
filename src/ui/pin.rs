@@ -23,6 +23,9 @@ pub struct Position {
 pub struct Options {
     #[serde(skip)]
     pub position: Option<Position>,
+    /// Explicit logical size at 100%, independent of the default longest edge.
+    #[serde(skip)]
+    pub initial_size: Option<Size<Pixels>>,
     /// Percent, from 10 to 100.
     pub opacity: i32,
     /// Percent of the initial content size.
@@ -41,6 +44,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             position: None,
+            initial_size: None,
             opacity: 100,
             zoom: 100,
             visible: true,
