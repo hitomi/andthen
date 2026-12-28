@@ -641,6 +641,7 @@ impl Render for LibraryPanel {
         let preview = self.viewer.is_some() || self.loading.is_some();
         let body = v_flex()
             .size_full()
+            .bg(crate::ui::main_window::panel_background(cx))
             .text_size(px(13.))
             .when(preview, |d| {
                 d.track_focus(&self.focus).on_key_down(cx.listener(

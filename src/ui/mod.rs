@@ -84,6 +84,8 @@ async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(690.), px(560.))),
+        #[cfg(target_os = "macos")]
+        window_background: WindowBackgroundAppearance::Blurred,
         titlebar: Some(TitlebarOptions {
             title: Some("AndThen Next".into()),
             appears_transparent: true,
@@ -109,7 +111,10 @@ async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
             let main = view.clone();
             cx.on_release(move |_, cx| main.update(cx, |main, cx| main.close_preview(cx)))
                 .detach();
-            Root::new(view, window, cx)
+            let root = Root::new(view, window, cx);
+            #[cfg(target_os = "macos")]
+            let root = root.bg(transparent_black());
+            root
         })
     })
     .await

@@ -29,8 +29,9 @@ pub(super) fn panel_background(cx: &App) -> Rgba {
 
 pub(super) fn sidebar_style(cx: &App) -> Div {
     let dark = cx.theme().is_dark();
+    let opacity = if cfg!(target_os = "macos") { 0.7 } else { 1. };
     div()
-        .bg(rgb(if dark { 0x25262a } else { 0xeff0f3 }))
+        .bg(rgb(if dark { 0x25262a } else { 0xeff0f3 }).opacity(opacity))
         .border_color(rgb(if dark { 0x35363a } else { 0xdfe1e5 }))
 }
 
@@ -190,9 +191,8 @@ impl Render for MainWindow {
                 .flex_col()
                 .min_w_0()
                 .h_full()
-                .bg(panel_background(cx))
                 .when(view.entity_id() != self.libraries.view.entity_id(), |d| {
-                    d.child(
+                    d.bg(panel_background(cx)).child(
                         div()
                             .flex()
                             .items_center()
