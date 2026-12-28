@@ -317,7 +317,11 @@ impl Library<'_> {
         if version == THUMBNAIL_VERSION && cached.is_some() {
             return Ok(cached);
         }
-        let Some(img) = self.resolve(path).ok().and_then(|p| image::open(p).ok()) else {
+        let Some(img) = self
+            .resolve(path)
+            .ok()
+            .and_then(|p| image_processing::open(p).ok())
+        else {
             return Ok(cached);
         };
         let mut bytes = Cursor::new(Vec::new());

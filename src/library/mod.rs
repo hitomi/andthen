@@ -17,7 +17,7 @@ use std::{
 pub use metadata::Metadata;
 pub use query::{Item, Query};
 
-const THUMBNAIL_VERSION: i64 = 2;
+const THUMBNAIL_VERSION: i64 = 3;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub enum Filing {
