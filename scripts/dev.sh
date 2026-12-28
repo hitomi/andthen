@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Only dx's launch after a full build gets this flag.
+export ANDTHEN_PRUNE_DX=1
 if [[ "$(uname -s)" == Darwin ]]; then
     identity="${ANDTHEN_SIGN_IDENTITY:-}"
     if [[ -z "$identity" && -f .andthen-signing-identity ]]; then

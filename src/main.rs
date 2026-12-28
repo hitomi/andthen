@@ -18,8 +18,8 @@ pub use ui::{pin, viewer};
 rust_i18n::i18n!("locales", fallback = "en");
 
 fn main() {
-    #[cfg(all(target_os = "macos", feature = "hot-reload"))]
-    platform::init_hot_reload();
+    #[cfg(feature = "hot-reload")]
+    hot_reload::init();
 
     #[cfg(feature = "hot-reload")]
     env_logger::Builder::new()

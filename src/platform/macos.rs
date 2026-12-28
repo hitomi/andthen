@@ -192,7 +192,10 @@ pub fn init_hot_reload() {
     // receives ANDTHEN_DEV_APP, not the app opened by Launch Services.
     if let Some(app) = env::var_os("ANDTHEN_DEV_APP") {
         let mut open = Command::new("/usr/bin/open");
-        open.env_remove("ANDTHEN_DEV_APP").arg("-W").arg(app);
+        open.env_remove("ANDTHEN_DEV_APP")
+            .env_remove("ANDTHEN_PRUNE_DX")
+            .arg("-W")
+            .arg(app);
         if let Some(log) = env::var_os("ANDTHEN_DEV_LOG") {
             open.arg("--stderr").arg(log);
         }
