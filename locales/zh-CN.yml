@@ -11,6 +11,7 @@ sidebar:
   collapse: 收起侧栏
 
 library:
+  edit_image: 在编辑器中打开
   pin_image: 贴窗这张图
   pin_video: 贴窗这个视频
   pin_note: 贴窗这篇笔记
@@ -46,6 +47,7 @@ settings:
   system: 跟随系统
 
 capture:
+  refresh_failed: 截图刷新失败，仍显示上一次的画面。
   confirm: 确认
 
 shortcuts:
@@ -83,3 +85,71 @@ video:
   seek: 播放进度
   loading: 正在打开视频…
   error: 无法播放视频，请检查文件或视频格式。
+
+editor:
+  properties: 属性
+  open: 在编辑器中打开图片…
+  title: 图片编辑器
+  back: 返回编辑
+  preview: 预览
+  invalid: 无法打开这张图片
+  render_failed: 无法渲染图片，请尝试缩小图片或选区。
+  pick: 选取图片
+  select: 选择与移动
+  pen: 画笔
+  highlighter: 荧光笔
+  quick_mosaic: 快速马赛克
+  quick_blur: 快速模糊
+  red_outline: 红色标记框
+  rectangle: 矩形
+  ellipse: 椭圆
+  triangle: 三角形
+  polygon: 多边形 · 双击或按回车完成
+  arrow: 箭头
+  line: 直线
+  text: 文字 · 按 Cmd/Ctrl + 回车完成
+  number: 序号
+  checkmark: 对勾印章
+  lens: 局部放大镜
+  measure: 尺寸标注
+  watermark: 添加图片水印
+  crop: 裁剪 · 拖动四角调整，双击或按回车应用
+  frame: 画布设置
+  undo: 撤销
+  redo: 重做
+  correct: 修正手绘形状
+  raise: 上移一层
+  lower: 下移一层
+  delete: 删除对象
+  ratio: 宽高比
+  fill: 填充
+  stroke: 描边
+  solid: 纯色填充
+  mosaic: 马赛克
+  blur: 模糊
+  spotlight: 聚光灯
+  color: 颜色
+  fill_color: 填充颜色
+  width: 线宽
+  dashed: 虚线
+  double: 双向箭头
+  font: 字号
+  index: 序号
+  strength: 强度
+  radius_lens: 镜面大小
+  zoom: 倍率
+  opacity: 不透明度
+  decrease: 减小
+  increase: 增大
+  canvas: 背景
+  padding: 边距
+  radius: 圆角
+  shadow: 阴影
+  gradient: 渐变
+  start_color: 背景颜色
+  end_color: 渐变终点
+  auto: 自动
+  zoom_in: 放大
+  zoom_out: 缩小
+  actual_size: 实际大小（100%）
+  fit: 适应窗口

@@ -23,6 +23,19 @@ use windows_sys::{
 const CALLBACK: u32 = WM_APP + 1;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
+pub fn show_warning(message: &str) {
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // Keep the tray responsive while the ownerless message box is open.
+    std::thread::spawn(move || unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            w!("AndThen Next"),
+            MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    });
+}
+
 fn monitor(id: DisplayId) -> Option<RECT> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,

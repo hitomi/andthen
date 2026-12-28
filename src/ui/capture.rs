@@ -5,7 +5,7 @@ mod session;
 mod shortcuts;
 mod toolbar;
 
-use crate::{hotkeys::Hotkeys, platform::TrayMenu};
+use crate::{hotkeys::Hotkeys, platform::TrayMenu, ui::editor};
 use gpui::{prelude::*, *};
 use session::{CaptureSession, Event};
 #[cfg(windows)]
@@ -43,9 +43,22 @@ impl Viewport {
         }
     }
 
-    fn position(&self, p: Point<Pixels>, window: &Window, cx: &App) -> Point<Pixels> {
-        cx.global::<CaptureSession>().context.screens[self.index]
-            .desktop_point(p, window.viewport_size())
+    fn key_down(action: Option<&str>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+        if !event.is_held
+            && let Some(tool) = action.and_then(editor::floating::tool_shortcut)
+        {
+            cx.stop_propagation();
+            return CaptureSession::edit(tool, window.window_handle(), cx);
+        }
+        if let Some(key) = shortcuts::pressed(&event.keystroke, cx) {
+            cx.stop_propagation();
+            let action = if event.is_held {
+                Event::Repeat(key)
+            } else {
+                Event::Action(key)
+            };
+            CaptureSession::dispatch(action, cx);
+        }
     }
 }
 
@@ -57,7 +70,7 @@ impl Render for Viewport {
         let screen = &context.screens[self.index];
         let frame = screen.frame.clone();
         let live = session.is_live();
-        let refreezing = session.refreezing();
+        let transparent_refresh = session.transparent_refresh();
         let selected = session.selected();
         let cursor = session.cursor();
         #[cfg(target_os = "macos")]
@@ -68,83 +81,148 @@ impl Render for Viewport {
         let rect = session.preview().filter(|r| r.intersects(&screen.bounds));
         #[cfg(windows)]
         self.show_camera(camera.is_some());
-        let preview = rect.map(|r| {
+        let local = |r: Bounds<Pixels>| {
             Bounds::from_corners(
                 screen.local(r.origin, size),
                 screen.local(r.bottom_right(), size),
             )
-        });
+        };
+        let index = self.index;
+        let position = move |p, window: &Window, cx: &App| {
+            cx.global::<CaptureSession>().context.screens[index]
+                .desktop_point(p, window.viewport_size())
+        };
+        let down = move |e: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            let pos = position(e.position, window, cx);
+            let event = if e.button == MouseButton::Right {
+                Event::Back(pos)
+            } else {
+                Event::Down(pos, e.click_count)
+            };
+            CaptureSession::dispatch(event, cx);
+        };
+        // A drag can end outside this window or before the first dragging frame.
+        let pointer = gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        CaptureSession::dispatch(Event::Move(position(e.position, window, cx)), cx);
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        CaptureSession::dispatch(Event::Up(position(e.position, window, cx)), cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        let canvas = div().size_full().overflow_hidden().child(pointer);
+        if let Some(selection) = selected
+            && let Some(editor) = selection.active_editor()
+        {
+            let area = local(selection.rect);
+            let pointer = context.pointer;
+            let surface = editor::surface(
+                editor,
+                area,
+                size,
+                &self.focus,
+                move |cx| CaptureSession::dispatch(Event::Back(pointer), cx),
+                Self::key_down,
+                cx,
+            );
+            // Object gestures take precedence. Only an empty selection-tool drag moves the capture.
+            let active = editor.clone();
+            let surface =
+                surface.on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                    if area.contains(&e.position) && active.read(cx).can_move_selection() {
+                        down(e, window, cx);
+                    }
+                });
+            let canvas = canvas
+                // Refresh belongs to the capture even when text input owns the keyboard.
+                .capture_key_down(|event, _, cx| {
+                    if let Some(key @ shortcuts::Shortcut::Refresh) =
+                        shortcuts::pressed(&event.keystroke, cx)
+                    {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            CaptureSession::dispatch(Event::Action(key), cx);
+                        }
+                    }
+                })
+                .child(
+                    img(frame)
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+                .child(div().absolute().size_full().bg(black().opacity(0.38)))
+                .child(surface);
+            #[cfg(target_os = "macos")]
+            let canvas = canvas.capture_any_mouse_down(|_, window, _| {
+                crate::platform::capture::focus(window);
+            });
+            let toolbar = (selection.toolbar_screen(context) == Some(screen.id))
+                .then(|| toolbar::bounds(area, size, Some(editor), cx));
+            let mut canvas = canvas;
+            if !session.busy() {
+                canvas = canvas.child(selection::controls(area, None, size, false, toolbar));
+                let radius = px(7.).min(area.size.width.min(area.size.height) / 4.);
+                for (edge, p) in selection::handles(area) {
+                    let drag = selection::Drag::Resize(area, p, edge);
+                    canvas = canvas.child(
+                        div()
+                            .absolute()
+                            .left(p.x - radius)
+                            .top(p.y - radius)
+                            .size(radius * 2.)
+                            .occlude()
+                            .cursor(drag.cursor(false))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |e: &MouseDownEvent, window, cx| {
+                                    let p = position(e.position, window, cx);
+                                    CaptureSession::dispatch(Event::Resize(p, edge), cx);
+                                },
+                            ),
+                    );
+                }
+            }
+            if let Some(bounds) = toolbar {
+                canvas = canvas.child(toolbar::render(bounds, Some(editor), cx));
+            }
+            return canvas;
+        }
         let preview = self.motion.frame(
-            preview,
+            rect.map(local),
             session.window_preview() && !cx.reduce_motion(),
             window,
         );
         let label = rect
             .filter(|r| !live && context.label_screen(*r) == Some(screen.id))
             .map(|r| {
-                let (w, h) = image::dimensions(r, context.density(r));
+                let (w, h) = image::dimensions(r, image::density(&context.screens, r));
                 format!("{w} × {h}")
             });
-        let down =
-            |view: &mut Self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
-                let pos = view.position(e.position, window, cx);
-                let event = if e.button == MouseButton::Right {
-                    Event::Back(pos)
-                } else {
-                    Event::Down(pos, e.click_count)
-                };
-                CaptureSession::dispatch(event, cx);
-            };
-        let up =
-            |view: &mut Self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>| {
-                CaptureSession::dispatch(Event::Up(view.position(e.position, window, cx)), cx);
-            };
-        let index = self.index;
-        let mut canvas = div()
-            .size_full()
-            .overflow_hidden()
+        let mut canvas = canvas
             .track_focus(&self.focus)
             .cursor(cursor)
-            .capture_key_up(cx.listener(|_, e: &KeyUpEvent, _, cx| {
+            .capture_key_up(|e, _, cx| {
                 if let Some(action) = shortcuts::released(&e.keystroke, cx) {
                     CaptureSession::dispatch(Event::Release(action), cx);
                 }
-            }))
-            .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
-                if let Some(key) = shortcuts::pressed(&e.keystroke, cx) {
-                    cx.stop_propagation();
-                    let event = if e.is_held {
-                        Event::Repeat(key)
-                    } else {
-                        Event::Action(key)
-                    };
-                    CaptureSession::dispatch(event, cx);
-                }
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(down))
-            .on_mouse_down(MouseButton::Left, cx.listener(down))
-            .on_mouse_up(MouseButton::Left, cx.listener(up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(up))
-            // A captured drag can leave the originating window's hitbox.
-            .child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
-                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Capture {
-                                return;
-                            }
-                            let screen = &cx.global::<CaptureSession>().context.screens[index];
-                            let pos = screen.desktop_point(e.position, window.viewport_size());
-                            CaptureSession::dispatch(Event::Move(pos), cx);
-                        });
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
+            })
+            .on_key_down(|event, window, cx| {
+                Self::key_down(editor::shortcut(&event.keystroke, cx), event, window, cx)
+            })
+            .on_mouse_down(MouseButton::Right, down)
+            .on_mouse_down(MouseButton::Left, down);
         // Keep the desktop visible until every new frame is ready.
-        if refreezing {
+        if transparent_refresh {
             return canvas.bg(rgba(0x00000001));
         }
         if live {
@@ -182,6 +260,22 @@ impl Render for Viewport {
                 .size_full()
                 .object_fit(ObjectFit::Fill),
         );
+        // Clip the last edited frame while dragging. Recompose only on release.
+        if let Some(r) = preview
+            && let Some(old) = session.resizing()
+            && let Some(editor) = old.active_editor()
+        {
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(r.left())
+                    .top(r.top())
+                    .w(r.size.width)
+                    .h(r.size.height)
+                    .overflow_hidden()
+                    .child(editor::preview(editor, local(old.rect), cx)),
+            );
+        }
         // Paint adjacent edges together so separate layout passes cannot leave a pixel gap.
         canvas = canvas.child(
             gpui::canvas(
@@ -213,16 +307,16 @@ impl Render for Viewport {
         if let Some(r) = preview {
             let toolbar = selected
                 .filter(|s| s.toolbar_screen(context) == Some(screen.id))
-                .map(|_| toolbar::bounds(r, size));
+                .map(|_| toolbar::bounds(r, size, None, cx));
             canvas = canvas.child(selection::controls(
                 r,
                 label,
                 size,
-                selected.is_none(),
+                selected.is_none() || session.busy(),
                 toolbar,
             ));
             if let Some(frame) = toolbar {
-                canvas = canvas.child(toolbar::render(frame, cx));
+                canvas = canvas.child(toolbar::render(frame, None, cx));
             }
         }
         canvas

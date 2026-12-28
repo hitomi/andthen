@@ -114,3 +114,20 @@ pub fn place(window: &Window, id: DisplayId) {
         );
     }
 }
+
+pub fn raise(window: &Window, top: bool) {
+    if let Some(hwnd) = overlay(window) {
+        let level = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                level,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}

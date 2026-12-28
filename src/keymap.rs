@@ -8,6 +8,7 @@ pub static KEYMAP: LazyLock<Keymap> = LazyLock::new(|| {
 pub struct Keymap {
     pub global: HashMap<String, String>,
     pub pin: HashMap<String, String>,
+    pub editor: HashMap<String, Vec<String>>,
     pub video: HashMap<String, String>,
     pub capture: HashMap<CaptureShortcut, String>,
 }

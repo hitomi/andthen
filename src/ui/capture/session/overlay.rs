@@ -1,7 +1,44 @@
 use super::*;
+use crate::ui::editor;
+
+#[cfg(target_os = "macos")]
+pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<skia_safe::Image>> {
+    cx.spawn(async move |cx| {
+        let path = capture::pick_file(owner, &rust_i18n::t!("editor.pick"), cx).await?;
+        editor::load_image(path, Some(owner), cx).await
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<skia_safe::Image>> {
+    use std::rc::Rc;
+
+    let mut app = cx.to_async();
+    let context = &mut cx.global_mut::<CaptureSession>().context;
+    let windows = context.windows.clone();
+    let raise = move |top, cx: &mut AsyncApp| {
+        for handle in &windows {
+            let _ = handle.update(cx, |_, window, _| capture::raise(window, top));
+        }
+    };
+    // A replacement picker can start before GPUI drops the cancelled task.
+    let restore = context.restore_overlays.upgrade().unwrap_or_else(|| {
+        let raise = raise.clone();
+        let restore = Rc::new(Subscription::new(move || raise(true, &mut app)));
+        context.restore_overlays = Rc::downgrade(&restore);
+        restore
+    });
+    cx.spawn(async move |cx| {
+        raise(false, cx);
+        let selected = cx.update(editor::pick_path).await;
+        drop(restore);
+        let _ = owner.update(cx, |_, window, _| window.activate_window());
+        editor::load_image(selected?, Some(owner), cx).await
+    })
+}
 
 pub(super) async fn select(
-    receiver: async_channel::Receiver<Option<RgbaImage>>,
+    receiver: async_channel::Receiver<Task<Option<RgbaImage>>>,
     cx: &mut AsyncApp,
 ) -> Option<RgbaImage> {
     #[cfg(target_os = "macos")]
@@ -36,7 +73,7 @@ pub(super) async fn select(
         let opened = cx
             .open_window(options, move |window, cx| {
                 capture::place(window, id);
-                cx.new(|cx| {
+                let view = cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
                     let context = &mut cx.global_mut::<CaptureSession>().context;
@@ -82,7 +119,8 @@ pub(super) async fn select(
                         index,
                         focus,
                     }
-                })
+                });
+                cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(transparent_black()))
             })
             .await;
         match opened {
@@ -103,7 +141,7 @@ pub(super) async fn select(
         {
             previous = cx.update(|cx| capture::activate_capture(cx));
         }
-        receiver.recv().await.ok().flatten()
+        receiver.recv().await.ok()
     } else {
         None
     };
@@ -118,5 +156,9 @@ pub(super) async fn select(
     if let Some(app) = previous {
         capture::restore_focus(app);
     }
-    image
+    let result = image?.await;
+    if result.is_none() {
+        crate::platform::show_warning(&rust_i18n::t!("editor.render_failed"));
+    }
+    result
 }

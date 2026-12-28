@@ -26,25 +26,29 @@ impl Screen {
         )
     }
 
-    fn density(&self) -> f32 {
+    pub fn density(&self) -> f32 {
         self.frame.size(0).width.0 as f32 / f32::from(self.bounds.size.width)
     }
 }
 
 pub(in crate::ui::capture) struct CaptureContext {
     pub screens: Vec<Screen>,
-    pub windows: Vec<WindowHandle<Viewport>>,
+    pub windows: Vec<WindowHandle<gpui_component::Root>>,
+    #[cfg(windows)]
+    pub restore_overlays: std::rc::Weak<Subscription>,
     pub pointer: Pos,
     pub frozen: Vec<WindowTarget>,
     pub display_mode: bool,
-    pub result: async_channel::Sender<Option<RgbaImage>>,
+    pub result: async_channel::Sender<Task<Option<RgbaImage>>>,
 }
 
 impl CaptureContext {
-    pub(super) fn new(result: async_channel::Sender<Option<RgbaImage>>) -> Self {
+    pub(super) fn new(result: async_channel::Sender<Task<Option<RgbaImage>>>) -> Self {
         Self {
             screens: vec![],
             windows: vec![],
+            #[cfg(windows)]
+            restore_overlays: Default::default(),
             pointer: Pos::default(),
             frozen: vec![],
             display_mode: false,
@@ -84,14 +88,6 @@ impl CaptureContext {
             .map(|s| s.id)
     }
 
-    pub fn density(&self, rect: Rect) -> f32 {
-        self.screens
-            .iter()
-            .filter(|s| s.bounds.intersects(&rect))
-            .map(Screen::density)
-            .fold(1., f32::max)
-    }
-
     pub fn snap(&self, p: Pos) -> Pos {
         let bounds = self.bounds();
         let p = p.clamp(&bounds.origin, &bounds.bottom_right());
@@ -100,26 +96,12 @@ impl CaptureContext {
     }
 
     pub fn cancel(&self) {
-        let _ = self.result.try_send(None);
+        self.result.close();
     }
 
     pub fn confirm(&self, rect: Rect, cx: &App) {
-        let screens = self
-            .screens
-            .iter()
-            .filter(|s| s.bounds.intersects(&rect))
-            .cloned()
-            .collect::<Vec<_>>();
-        if screens.is_empty() {
-            return;
-        }
-        let scale = self.density(rect);
-        let result = self.result.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let image = crate::ui::capture::image::compose(&screens, rect, scale);
-                let _ = result.try_send(Some(image));
-            })
-            .detach();
+        let screens = self.screens.clone();
+        let image = cx.background_spawn(async move { image::compose(&screens, rect) });
+        let _ = self.result.try_send(image);
     }
 }

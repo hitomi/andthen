@@ -3,7 +3,7 @@ use gpui::{ResizeEdge::*, prelude::*, *};
 type Rect = Bounds<Pixels>;
 type Pos = Point<Pixels>;
 
-fn handles(r: Rect) -> [(ResizeEdge, Pos); 8] {
+pub(super) fn handles(r: Rect) -> [(ResizeEdge, Pos); 8] {
     let c = r.center();
     [
         (TopLeft, r.origin),
@@ -111,11 +111,11 @@ pub fn controls(
     r: Rect,
     dimensions: Option<String>,
     size: Size<Pixels>,
-    dragging: bool,
+    hide_handles: bool,
     toolbar: Option<Rect>,
 ) -> Div {
     let mut layer = div().absolute().size_full();
-    if !dragging {
+    if !hide_handles {
         let dot = px(7.).min(r.size.width.min(r.size.height) / 3.);
         for (_, p) in handles(r) {
             layer = layer.child(

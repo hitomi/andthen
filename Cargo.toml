@@ -27,6 +27,8 @@ subsecond = { version = "0.7.10", optional = true }
 log = { version = "0.4", optional = true }
 async-channel = "2.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+skia-safe = { version = "=0.159.0", features = ["ganesh", "textlayout"] }
+unicode-segmentation = "1"
 raw-window-handle = "0.6"
 dirs = "6"
 global-hotkey = "0.11"
@@ -39,9 +41,14 @@ sys-locale = "0.3"
 env_logger = { version = "0.11", default-features = false, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+skia-safe = { version = "=0.159.0", features = ["metal"] }
+gpui_apple = { package = "gpui-fast-apple", version = "=0.1.24" }
 rustix = { version = "1", features = ["fs"] }
 core-foundation = "0.10"
 block2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "CFDate", "CFString", "CFURL", "CFUserNotification",
+] }
 objc2-core-graphics = "0.3"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
     "AVAsset", "AVAssetImageGenerator", "block2", "objc2-core-graphics", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
@@ -56,6 +63,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",
     "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-quartz-core",
+    "NSWindow", "NSOpenPanel", "NSSavePanel", "NSPanel", "block2",
 ] }
 
 [target.'cfg(windows)'.dependencies]
@@ -87,3 +95,7 @@ gpui-fast = { opt-level = 3 }
 
 [profile.release]
 strip = true
+
+[patch.crates-io]
+# Share GPUI's Metal texture and command queue with Skia until upstream exposes them.
+gpui-fast-apple = { path = "vendor/gpui-fast-apple" }

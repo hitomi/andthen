@@ -15,6 +15,24 @@ use rust_i18n::t;
 
 actions!(andthen, [CloseWindow, Quit]);
 
+pub fn show_warning(message: &str) {
+    use objc2_core_foundation::{
+        CFString, CFUserNotification, kCFUserNotificationCautionAlertLevel,
+    };
+
+    // A one-way notice needs no host window or app-modal event loop.
+    CFUserNotification::display_notice(
+        0.,
+        kCFUserNotificationCautionAlertLevel,
+        None,
+        None,
+        None,
+        Some(&CFString::from_str("AndThen Next")),
+        Some(&CFString::from_str(message)),
+        None,
+    );
+}
+
 fn bitmap(image: &CGImage) -> Option<image::RgbaImage> {
     let w = CGImage::width(Some(image));
     let h = CGImage::height(Some(image));
@@ -52,12 +70,16 @@ fn screen(id: DisplayId) -> Option<Retained<NSScreen>> {
 }
 
 fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+    native_view(window)?.window()
+}
+
+fn native_view(window: &Window) -> Option<&NSView> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return None;
     };
     // GPUI owns the NSView for the lifetime of the borrowed window handle.
-    unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window()
+    Some(unsafe { handle.ns_view.cast::<NSView>().as_ref() })
 }
 
 pub fn install_app_menu(cx: &mut App) {

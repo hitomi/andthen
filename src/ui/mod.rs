@@ -1,5 +1,6 @@
 mod capture;
 mod components;
+mod editor;
 mod main_window;
 mod panels;
 pub mod pin;
@@ -18,7 +19,11 @@ impl Global for MainView {}
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     #[cfg(target_os = "macos")]
     cx.on_window_closed(|cx, _| {
-        if !cx.windows().iter().any(|w| shows::<MainWindow>(w, cx)) {
+        if !cx
+            .windows()
+            .iter()
+            .any(|w| shows::<MainWindow>(w, cx) || shows::<editor::EditorWindow>(w, cx))
+        {
             cx.set_activation_policy(ActivationPolicy::Accessory);
         }
     })
@@ -27,6 +32,7 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     cx.set_global(MainView(view));
     tray.register("library.title", show);
     capture::init(cx, tray);
+    editor::init(tray, cx);
     Hotkeys::register(cx, "toggle-library", "shortcuts.toggle_library", |cx| {
         if !hide_active(cx) {
             show(cx);

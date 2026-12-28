@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) struct Dragging {
-    previous: Option<Selected>,
+    pub(super) previous: Option<Selected>,
     pub drag: Drag,
     snap: Option<Rect>,
     rect: Option<Rect>,
@@ -22,9 +22,16 @@ impl Dragging {
         })
     }
 
-    pub fn handle(&mut self, event: Event, context: &CaptureContext) -> Option<State> {
+    pub fn handle(
+        &mut self,
+        event: Event,
+        context: &CaptureContext,
+        cx: &mut App,
+    ) -> Option<State> {
         match event {
-            Event::Back(_) => return Some(self.previous.map_or(State::Hover, State::Selected)),
+            Event::Back(_) => {
+                return Some(self.previous.take().map_or(State::Hover, State::Selected));
+            }
             Event::Move(pos) | Event::Up(pos) => {
                 if self.snap.is_some()
                     && let Drag::Draw(start) = self.drag
@@ -41,12 +48,18 @@ impl Dragging {
                 }
                 if matches!(event, Event::Up(_)) {
                     if let Some(rect) = self.bounds().filter(|r| context.visible(*r)) {
+                        if let Some(mut previous) = self.previous.take() {
+                            previous.toolbar_anchor = pos;
+                            return Some(previous.resize(rect, context, cx));
+                        }
                         return Some(State::Selected(Selected {
                             rect,
                             toolbar_anchor: pos,
+                            editor: None,
+                            paused: false,
                         }));
                     }
-                    return Some(self.previous.map_or(State::Hover, State::Selected));
+                    return Some(self.previous.take().map_or(State::Hover, State::Selected));
                 }
             }
             Event::Action(Shortcut::Cancel) => context.cancel(),

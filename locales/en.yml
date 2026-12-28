@@ -11,6 +11,7 @@ sidebar:
   collapse: Collapse sidebar
 
 library:
+  edit_image: Open in editor
   pin_image: Pin this image
   pin_video: Pin this video
   pin_note: Pin this note
@@ -46,6 +47,7 @@ settings:
   system: Follow System
 
 capture:
+  refresh_failed: Could not refresh the screenshot. The previous image is still shown.
   confirm: Confirm
 
 shortcuts:
@@ -83,3 +85,71 @@ video:
   seek: Playback position
   loading: Opening video…
   error: Could not play this video. Check the file or its format.
+
+editor:
+  properties: Properties
+  open: Open image in editor…
+  title: Image editor
+  back: Back to editing
+  preview: Preview
+  invalid: Unable to open this image
+  render_failed: Unable to render this image. Try a smaller image or selection.
+  pick: Choose image
+  select: Select and move
+  pen: Freehand
+  highlighter: Highlighter
+  quick_mosaic: Quick Mosaic
+  quick_blur: Quick Blur
+  red_outline: Red Outline
+  rectangle: Rectangle
+  ellipse: Ellipse
+  triangle: Triangle
+  polygon: Polygon · Double-click or press Enter to finish
+  arrow: Arrow
+  line: Line
+  text: Text · Press Cmd/Ctrl + Enter to finish
+  number: Number
+  checkmark: Checkmark stamp
+  lens: Magnifier
+  measure: Measure
+  watermark: Add image watermark
+  crop: Crop · Drag the corners, double-click or press Enter to apply
+  frame: Canvas settings
+  undo: Undo
+  redo: Redo
+  correct: Correct freehand shape
+  raise: Bring forward
+  lower: Send backward
+  delete: Delete object
+  ratio: Aspect ratio
+  fill: Fill
+  stroke: Stroke
+  solid: Solid fill
+  mosaic: Mosaic
+  blur: Blur
+  spotlight: Spotlight
+  color: Color
+  fill_color: Fill color
+  width: Width
+  dashed: Dashed line
+  double: Double-ended arrow
+  font: Font size
+  index: Number
+  strength: Strength
+  radius_lens: Lens size
+  zoom: Zoom
+  opacity: Opacity
+  decrease: Decrease
+  increase: Increase
+  canvas: Background
+  padding: Inset
+  radius: Corners
+  shadow: Shadow
+  gradient: Gradient
+  start_color: Background color
+  end_color: Gradient end
+  auto: Auto
+  zoom_in: Zoom in
+  zoom_out: Zoom out
+  actual_size: Actual size (100%)
+  fit: Fit to window

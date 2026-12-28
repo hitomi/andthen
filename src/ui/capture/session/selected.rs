@@ -1,18 +1,81 @@
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::ui::capture) struct Selected {
-    pub(super) rect: Rect,
+    pub(in crate::ui::capture) rect: Rect,
+    pub(super) editor: Option<Entity<Editor>>,
+    pub(super) paused: bool,
     pub(super) toolbar_anchor: Pos,
 }
 
 impl Selected {
+    // Returning to the selection hides the editor but keeps its history and preset settings.
+    pub fn active_editor(&self) -> Option<&Entity<Editor>> {
+        self.editor.as_ref().filter(|_| !self.paused)
+    }
+
     pub fn toolbar_screen(&self, context: &CaptureContext) -> Option<DisplayId> {
         context
             .at(self.toolbar_anchor)
             .filter(|screen| screen.bounds.intersects(&self.rect))
             .map(|screen| screen.id)
             .or_else(|| context.label_screen(self.rect))
+    }
+
+    pub(super) fn resize(mut self, rect: Rect, context: &CaptureContext, cx: &App) -> State {
+        if rect == self.rect || self.editor.is_none() {
+            self.rect = rect;
+            return State::Selected(self);
+        }
+        self.prepare(rect, None, context, cx)
+    }
+
+    pub(super) fn prepare(
+        self,
+        rect: Rect,
+        pending: Option<Pending>,
+        context: &CaptureContext,
+        cx: &App,
+    ) -> State {
+        let image = image::edit(&context.screens, rect, cx);
+        let task = cx.spawn(async move |cx| {
+            let image = image.await;
+            cx.update(|cx| {
+                let session = cx.global::<CaptureSession>();
+                let State::Preparing {
+                    ref selection,
+                    pending,
+                    ..
+                } = session.state
+                else {
+                    return;
+                };
+                let mut next = selection.clone();
+                let Some(image) = image else {
+                    CaptureSession::resume(Some(next), None, cx);
+                    crate::platform::show_warning(&rust_i18n::t!("editor.render_failed"));
+                    return;
+                };
+                if let Some(editor) = &next.editor {
+                    let screens = &session.context.screens;
+                    let scale = image::density(screens, rect);
+                    let ratio = scale / image::density(screens, next.rect);
+                    let shift = (next.rect.origin - rect.origin) * scale;
+                    let delta = skia_safe::Point::new(shift.x.into(), shift.y.into());
+                    editor.update(cx, |e, cx| e.resize_base(image, delta, ratio, cx));
+                } else {
+                    next.editor = Some(Editor::new(image, cx));
+                }
+                next.rect = rect;
+                CaptureSession::resume(Some(next), pending, cx);
+            });
+        });
+        State::Preparing {
+            selection: self,
+            rect,
+            pending,
+            _task: task,
+        }
     }
 
     pub(super) fn handle(
@@ -22,20 +85,39 @@ impl Selected {
         cx: &mut App,
     ) -> Option<State> {
         match event {
-            Event::Back(_) => return Some(State::Hover),
+            Event::Back(_) if self.active_editor().is_none() => return Some(State::Hover),
+            Event::Back(_) | Event::Action(Shortcut::Cancel)
+                if self.active_editor().is_some_and(|e| e.read(cx).unchanged()) =>
+            {
+                self.paused = true;
+            }
+            Event::Action(Shortcut::Cancel) => context.cancel(),
+            Event::Resize(p, edge) => {
+                return Some(Dragging::begin(
+                    Drag::Resize(self.rect, p, edge),
+                    Some(self.clone()),
+                    None,
+                    context,
+                ));
+            }
             Event::Down(p, clicks) => {
                 let drag = Drag::begin(self.rect, p, context.ui_scale_at(p));
                 if clicks == 2 && matches!(drag, Drag::Move(..)) {
-                    context.confirm(self.rect, cx);
+                    return self.handle(Event::Action(Shortcut::Confirm), context, cx);
+                }
+                return Some(Dragging::begin(drag, Some(self.clone()), None, context));
+            }
+            Event::Action(Shortcut::Refresh) => {
+                return Some(Refreshing::begin(context, Some(self.clone()), false, cx));
+            }
+            Event::Action(Shortcut::Confirm) => {
+                if let Some(editor) = self.active_editor() {
+                    let image = editor.update(cx, |e, cx| e.render_image(cx));
+                    let _ = context.result.try_send(image);
                 } else {
-                    return Some(Dragging::begin(drag, Some(*self), None, context));
+                    context.confirm(self.rect, cx);
                 }
             }
-            Event::Action(Shortcut::Cancel) => context.cancel(),
-            Event::Action(Shortcut::Refresh) => {
-                return Some(Refreshing::begin(context, Some(*self), false, cx));
-            }
-            Event::Action(Shortcut::Confirm) => context.confirm(self.rect, cx),
             Event::Action(key) | Event::Repeat(key) => {
                 let (x, y) = match key {
                     Shortcut::MoveLeft => (-1., 0.),
@@ -44,14 +126,14 @@ impl Selected {
                     Shortcut::MoveDown => (0., 1.),
                     _ => return None,
                 };
-                let step = px(1. / context.density(self.rect));
+                let step = px(1. / image::density(&context.screens, self.rect));
                 let moved = crate::ui::capture::selection::moved(
                     self.rect,
                     point(step * x, step * y),
                     context.bounds(),
                 );
                 if context.visible(moved) {
-                    self.rect = moved;
+                    return Some(self.clone().resize(moved, context, cx));
                 }
             }
             _ => {}

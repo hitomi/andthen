@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::pin;
+use crate::ui::{editor, pin};
 use gpui_component::{
     description_list::DescriptionList, native_menu::NativeMenu, scroll::ScrollableElement,
 };
@@ -8,6 +8,13 @@ use std::ops::Range;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = library, no_json)]
 struct PinAsset {
+    library: i64,
+    path: PathBuf,
+}
+
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = library, no_json)]
+struct EditImage {
     library: i64,
     path: PathBuf,
 }
@@ -36,6 +43,24 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
 }
 
 impl LibraryPanel {
+    fn edit_image(&mut self, asset: &EditImage, window: &mut Window, cx: &mut Context<Self>) {
+        let EditImage { library, path } = asset.clone();
+        let owner = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok(path) = asset_path(library, path, cx).await else {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(t!("editor.invalid").into_owned());
+                    cx.notify();
+                });
+                return;
+            };
+            if let Some(image) = editor::load_image(path, Some(owner), cx).await {
+                editor::open(image, cx).await;
+            }
+        })
+        .detach();
+    }
+
     fn pin_asset(&mut self, asset: &PinAsset, _: &mut Window, cx: &mut Context<Self>) {
         let PinAsset { library, path } = asset.clone();
         cx.spawn(async move |this, cx| {
@@ -103,6 +128,7 @@ impl LibraryPanel {
                 .min_h_0()
                 .track_focus(&self.focus)
                 .on_action(cx.listener(Self::pin_asset))
+                .on_action(cx.listener(Self::edit_image))
                 .child(list)
                 .vertical_scrollbar(&self.scroll),
         )
@@ -193,9 +219,20 @@ impl LibraryPanel {
                     };
                     this.selected = Some(ix);
                     window.focus(&this.focus, cx);
-                    NativeMenu::new()
-                        .menu(t!(label).into_owned(), Box::new(action))
-                        .show(e.position, window, cx);
+                    let mut menu = NativeMenu::new().menu(t!(label).into_owned(), Box::new(action));
+                    if item.kind == "image"
+                        && image::ImageFormat::from_path(&item.path)
+                            .is_ok_and(|f| f.reading_enabled())
+                    {
+                        menu = menu.menu(
+                            t!("library.edit_image").into_owned(),
+                            Box::new(EditImage {
+                                library: item.library,
+                                path: item.path.clone(),
+                            }),
+                        );
+                    }
+                    menu.show(e.position, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 });

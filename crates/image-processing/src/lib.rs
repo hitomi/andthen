@@ -2,7 +2,25 @@ use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
-use image::{DynamicImage, RgbImage, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
+use std::path::Path;
+
+pub fn check_rgba(width: u32, height: u32) -> image::ImageResult<()> {
+    image::Limits::default().reserve_buffer(width, height, image::ColorType::Rgba8)
+}
+
+pub fn open(path: impl AsRef<Path>) -> image::ImageResult<DynamicImage> {
+    let mut decoder = ImageReader::open(path)?.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    check_rgba(width, height)?;
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
 
 fn resize(src: ImageRef<'_>, (w, h): (u32, u32), options: ResizeOptions) -> Option<Vec<u8>> {
     let mut dst = Image::new(w, h, src.pixel_type());
