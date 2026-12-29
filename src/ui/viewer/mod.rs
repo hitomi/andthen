@@ -78,11 +78,12 @@ impl Viewer {
         }
     }
 
-    pub(crate) fn menu(&self, menu: NativeMenu, cx: &App) -> NativeMenu {
+    pub(crate) fn menu(&self, menu: NativeMenu, folded: bool, cx: &App) -> NativeMenu {
         match self {
-            Self::View(_) | Self::Image(_) => menu,
-            Self::Video(video) => video.read(cx).menu(menu),
-            Self::Text(text) => text.menu(menu),
+            Self::Image(_) => image::menu(menu),
+            Self::Video(video) if !folded => video.read(cx).menu(menu),
+            Self::Text(text) if !folded => text.menu(menu),
+            _ => menu,
         }
     }
 

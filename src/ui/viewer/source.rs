@@ -93,11 +93,8 @@ impl Source {
                 let frame = cx
                     .background_executor()
                     .spawn(async move {
-                        // GPUI stores BGRA, while the capture result is RGBA.
                         let mut image = Arc::unwrap_or_clone(image);
-                        for pixel in image.pixels_mut() {
-                            pixel.0.swap(0, 2);
-                        }
+                        image_processing::swap_red_blue(&mut image);
                         RenderImage::new([::image::Frame::new(image)])
                     })
                     .await;

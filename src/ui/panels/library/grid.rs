@@ -261,7 +261,7 @@ impl LibraryPanel {
                     }
                     if editable(item) {
                         menu = menu.menu(
-                            t!("library.edit_image").into_owned(),
+                            t!("image.edit").into_owned(),
                             Box::new(EditImage {
                                 library,
                                 path: path.clone(),

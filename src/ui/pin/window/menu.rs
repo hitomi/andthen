@@ -21,6 +21,7 @@ impl Pin {
                 self.rounded,
                 Box::new(ToggleRounded),
             );
+        menu = self.viewer.menu(menu, self.folded, cx);
         if !self.folded {
             let mut opacity = NativeMenu::new();
             for percent in (MIN_OPACITY..=100).rev().step_by(10) {
@@ -30,7 +31,6 @@ impl Pin {
                     Box::new(Opacity(percent)),
                 );
             }
-            menu = self.viewer.menu(menu, cx);
             if !self.viewer.free_resize() {
                 menu = menu.menu(t!("pin.reset_size").into_owned(), Box::new(ResetSize));
             }

@@ -1,6 +1,34 @@
 use super::ViewerSize;
+use crate::{clipboard, ui::editor};
 use gpui::{prelude::*, *};
+use gpui_component::native_menu::NativeMenu;
+use image::RgbaImage;
+use rust_i18n::t;
 use std::sync::Arc;
+
+#[derive(Action, Clone, Copy, PartialEq)]
+#[action(namespace = viewer, no_json)]
+enum ImageAction {
+    Copy,
+    Edit,
+}
+
+pub(super) fn menu(menu: NativeMenu) -> NativeMenu {
+    menu.separator()
+        .menu(t!("global.copy").into_owned(), Box::new(ImageAction::Copy))
+        .menu(t!("image.edit").into_owned(), Box::new(ImageAction::Edit))
+}
+
+fn pixels(image: &RenderImage) -> Option<RgbaImage> {
+    let size = image.size(0);
+    let mut pixels = RgbaImage::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        image.as_bytes(0)?.to_vec(),
+    )?;
+    image_processing::swap_red_blue(&mut pixels);
+    Some(pixels)
+}
 
 pub(super) fn paint_cover(
     image: Arc<RenderImage>,
@@ -42,11 +70,31 @@ impl ImageViewer {
         content: Size<Pixels>,
         folded: bool,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
         let image = self.image.clone();
         let preview = resample(&image, content, folded, window, cx);
-        move |radius, _| div().size_full().child(paint_cover(image, preview, radius))
+        let body = div().size_full().on_action(cx.listener(Self::action));
+        move |radius, _| body.child(paint_cover(image, preview, radius))
+    }
+
+    fn action(&mut self, action: &ImageAction, _: &mut Window, cx: &mut Context<Self>) {
+        let image = self.image.clone();
+        match action {
+            ImageAction::Copy => clipboard::copy_pixels(move || pixels(&image), cx),
+            ImageAction::Edit => {
+                let frame =
+                    cx.background_spawn(async move { pixels(&image).and_then(editor::from_image) });
+                cx.spawn(async move |_, cx| {
+                    if let Some(image) = frame.await {
+                        editor::open(image, cx).await;
+                    } else {
+                        crate::platform::show_warning(&t!("editor.invalid"));
+                    }
+                })
+                .detach();
+            }
+        }
     }
 
     pub fn replace_image(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {

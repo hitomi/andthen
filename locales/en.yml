@@ -37,7 +37,6 @@ library:
   local_meta: Keep new metadata on this device
   local_meta_hint: Existing sidecar files still take priority
   save: Save
-  edit_image: Open in editor
   pin_video: Pin this video
   pin_note: Pin this note
   back: Back to assets
@@ -111,6 +110,7 @@ settings:
   steps_hint: Hold %{key} for fine adjustments (step changes also apply to open pins)
 
 image:
+  edit: Open in editor
   pin: Pin this image
   save_as: Save as PNG…
   save_to_library: Save to screenshot library

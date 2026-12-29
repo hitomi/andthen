@@ -1,5 +1,5 @@
 use crate::platform;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use gpui::{App, AppContext, Global, Image, ImageFormat, Task};
 use image::RgbaImage;
 use std::{fs, path::PathBuf, sync::Arc};
@@ -50,6 +50,13 @@ pub fn write(content: impl Into<Content>, cx: &mut App) {
     begin_write(cx).send(content.into(), cx);
 }
 
+pub(crate) fn copy_pixels(
+    pixels: impl FnOnce() -> Option<RgbaImage> + Send + 'static,
+    cx: &mut App,
+) {
+    begin_write(cx).encode(move || pixels().context("Missing image pixels"), cx);
+}
+
 pub(crate) fn copy_asset(path: Task<Result<PathBuf>>, cx: &mut App) {
     let id = begin_write(cx);
     let read = cx.background_spawn(async move { read_asset(path.await?) });
@@ -61,6 +68,11 @@ impl WriteId {
         let image = cx.background_spawn(async move {
             Ok(Image::from_bytes(ImageFormat::Png, Arc::unwrap_or_clone(bytes)).into())
         });
+        self.after(image, cx);
+    }
+
+    fn encode(self, pixels: impl FnOnce() -> Result<RgbaImage> + Send + 'static, cx: &mut App) {
+        let image = cx.background_spawn(async move { png(pixels()?) });
         self.after(image, cx);
     }
 
@@ -89,15 +101,11 @@ impl WriteId {
                     copy_failed();
                 }
             }
-            Content::Pixels(pixels) => {
-                self.after(cx.background_spawn(async move { png(pixels) }), cx)
-            }
-            Content::Image(image) if needs_png(image.format) => {
-                let converted = cx.background_spawn(async move {
-                    png(image::load_from_memory(&image.bytes)?.into_rgba8())
-                });
-                self.after(converted, cx);
-            }
+            Content::Pixels(pixels) => self.encode(move || Ok(pixels), cx),
+            Content::Image(image) if needs_png(image.format) => self.encode(
+                move || Ok(image::load_from_memory(&image.bytes)?.into_rgba8()),
+                cx,
+            ),
             Content::Image(image) => cx.write_to_clipboard(image.into()),
         }
     }

@@ -5,6 +5,13 @@ use fast_image_resize::{
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
 use std::path::Path;
 
+// GPUI uses BGRA, while image and the editor use RGBA.
+pub fn swap_red_blue(image: &mut RgbaImage) {
+    for pixel in image.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+}
+
 pub fn encode_png(pixels: &RgbaImage) -> image::ImageResult<Vec<u8>> {
     let mut bytes = Vec::new();
     pixels.write_with_encoder(image::codecs::png::PngEncoder::new(&mut bytes))?;

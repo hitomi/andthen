@@ -74,9 +74,7 @@ impl Preview {
             if rgba.width().max(rgba.height()) > MAX_TEXTURE {
                 rgba = image_processing::thumbnail(rgba.into(), MAX_TEXTURE)?.into_rgba8();
             }
-            for p in rgba.pixels_mut() {
-                p.0.swap(0, 2);
-            }
+            image_processing::swap_red_blue(&mut rgba);
             *raster = Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])));
         }
         window

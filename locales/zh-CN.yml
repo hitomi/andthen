@@ -37,7 +37,6 @@ library:
   local_meta: 仅在本机保存新建的元数据
   local_meta_hint: 已有旁车文件仍优先使用，只读时无法修改
   save: 保存
-  edit_image: 在编辑器中打开
   pin_video: 贴窗这个视频
   pin_note: 贴窗这篇笔记
   back: 返回资源网格
@@ -111,6 +110,7 @@ settings:
   steps_hint: 按住 %{key} 进行精细调整（步长更改也会应用到已打开的贴窗）
 
 image:
+  edit: 在编辑器中打开
   pin: 贴窗这张图
   save_as: 另存为 PNG…
   save_to_library: 保存到截图资料库
