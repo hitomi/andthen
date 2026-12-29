@@ -55,6 +55,7 @@ impl Keymap {
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut shortcuts = vec![];
+        let mut overrides = vec![];
         let presets = presets.collect::<Vec<_>>();
         for scope in ["global", "library", "capture", "editor", "pin", "video"] {
             let defaults = &DEFAULTS[scope];
@@ -81,8 +82,11 @@ impl Keymap {
                     .and_then(|map| map.get(id))
                     .and_then(|keys| parse(keys).ok())
                     .filter(|keys| keys.iter().all(|key| Self::allowed(scope, key, cx)))
-                    .filter(|keys| scope != "global" || keys.len() <= 1)
-                    .unwrap_or_else(|| defaults.clone());
+                    .filter(|keys| scope != "global" || keys.len() <= 1);
+                if let Some(keys) = &keys {
+                    overrides.push((shortcuts.len(), keys.clone()));
+                }
+                let keys = keys.unwrap_or_else(|| defaults.clone());
                 shortcuts.push(Shortcut {
                     scope,
                     id,
@@ -92,7 +96,12 @@ impl Keymap {
                 });
             }
         }
-        cx.set_global(Self(shortcuts));
+        // Saved bindings take priority over defaults introduced by an update.
+        let mut map = Self(shortcuts);
+        for (index, keys) in map.conflicts(&overrides) {
+            map.0[index].keys = keys;
+        }
+        cx.set_global(map);
     }
 
     pub fn quit() -> &'static str {
