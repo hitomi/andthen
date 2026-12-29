@@ -12,7 +12,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-const OUTPUT_COUNT: usize = 3;
+const OUTPUT_COUNT: usize = 4;
 
 fn placement(
     r: Bounds<Pixels>,
@@ -56,6 +56,10 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
     };
     let confirm = t!("capture.confirm").into_owned();
     [
+        button("open-editor", t!("image.edit").into_owned())
+            .ghost()
+            .icon(IconName::ExternalLink)
+            .on_click(|_, _, cx| CaptureSession::dispatch(Event::OpenEditor, cx)),
         button("save-as", t!("image.save_as").into_owned())
             .ghost()
             .icon(IconName::Save)

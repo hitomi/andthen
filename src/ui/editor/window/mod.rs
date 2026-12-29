@@ -96,6 +96,16 @@ pub(in crate::ui) struct EditorWindow {
 }
 
 pub(in crate::ui) async fn open(image: Image, cx: &mut AsyncApp) {
+    let editor = cx.update(|cx| Editor::new(image, cx));
+    if open_existing(editor, cx).await.is_err() {
+        crate::platform::show_warning(&t!("editor.open_failed"));
+    }
+}
+
+pub(in crate::ui) async fn open_existing(
+    editor: Entity<Editor>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
     let bounds = cx.update(|cx| Bounds::centered(None, size(px(1060.), px(740.)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -106,36 +116,33 @@ pub(in crate::ui) async fn open(image: Image, cx: &mut AsyncApp) {
         }),
         ..Default::default()
     };
-    if let Err(err) = cx
-        .open_window(options, move |window, cx| {
-            #[cfg(target_os = "macos")]
-            cx.set_activation_policy(ActivationPolicy::Regular);
-            let editor = Editor::new(image, cx);
-            let view = cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                cx.observe_global_in::<crate::i18n::LocaleChanged>(window, |_, window, _| {
-                    window.set_window_title(&t!("editor.title"));
-                })
-                .detach();
-                EditorWindow {
-                    editor,
-                    focus,
-                    inspector: true,
-                    zoom: None,
-                    scroll: ScrollHandle::default(),
-                    pan_key: None,
-                    pan: None,
-                }
-            });
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
-        })
-        .await
-    {
-        eprintln!("Could not open editor: {err}");
-    } else {
-        cx.update(|cx| cx.activate(true));
-    }
+    cx.open_window(options, move |window, cx| {
+        editor.update(cx, |e, cx| e.finish(cx));
+        #[cfg(target_os = "macos")]
+        cx.set_activation_policy(ActivationPolicy::Regular);
+        let view = cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            cx.observe_global_in::<crate::i18n::LocaleChanged>(window, |_, window, _| {
+                window.set_window_title(&t!("editor.title"));
+            })
+            .detach();
+            EditorWindow {
+                editor,
+                focus,
+                inspector: true,
+                zoom: None,
+                scroll: ScrollHandle::default(),
+                pan_key: None,
+                pan: None,
+            }
+        });
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
+    })
+    .await
+    .inspect_err(|err| eprintln!("Could not open editor: {err}"))?;
+    cx.update(|cx| cx.activate(true));
+    Ok(())
 }
 
 impl EditorWindow {

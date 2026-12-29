@@ -38,11 +38,11 @@ pub(in crate::ui::capture) struct CaptureContext {
     pub pointer: Pos,
     pub frozen: Vec<WindowTarget>,
     pub display_mode: bool,
-    pub(super) result: async_channel::Sender<Submission>,
+    pub(super) result: async_channel::Sender<Completion>,
 }
 
 impl CaptureContext {
-    pub(super) fn new(result: async_channel::Sender<Submission>) -> Self {
+    pub(super) fn new(result: async_channel::Sender<Completion>) -> Self {
         Self {
             screens: vec![],
             windows: vec![],
@@ -103,6 +103,6 @@ impl CaptureContext {
             .cloned()
             .collect();
         let image = cx.background_spawn(async move { image::compose(&screens, rect) });
-        let _ = self.result.try_send((output, image));
+        let _ = self.result.try_send(Completion::Image((output, image)));
     }
 }

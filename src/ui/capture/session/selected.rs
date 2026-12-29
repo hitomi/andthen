@@ -49,10 +49,15 @@ impl Selected {
         context: &CaptureContext,
         cx: &App,
     ) -> State {
-        let image = image::edit(&context.screens, rect, cx);
+        let image = (self.editor.is_none() || rect != self.rect)
+            .then(|| image::edit(&context.screens, rect, cx));
+        let result = context.result.clone();
         let task = cx.spawn(async move |cx| {
-            let image = image.await;
-            cx.update(|cx| {
+            let image = match image {
+                Some(task) => task.await,
+                None => None,
+            };
+            let open = cx.update(|cx| {
                 let session = cx.global::<CaptureSession>();
                 let State::Preparing {
                     ref selection,
@@ -60,27 +65,47 @@ impl Selected {
                     ..
                 } = session.state
                 else {
-                    return;
+                    return None;
                 };
                 let mut next = selection.clone();
-                let Some(image) = image else {
-                    CaptureSession::resume(Some(next), None, cx);
-                    crate::platform::show_warning(&rust_i18n::t!("editor.render_failed"));
-                    return;
+                let editor = match (&next.editor, image) {
+                    (Some(editor), _) if rect == next.rect => editor.clone(),
+                    (Some(editor), Some(image)) => {
+                        let screens = &session.context.screens;
+                        let scale = image::density(screens, rect);
+                        let ratio = scale / image::density(screens, next.rect);
+                        let shift = (next.rect.origin - rect.origin) * scale;
+                        let delta = skia_safe::Point::new(shift.x.into(), shift.y.into());
+                        editor.update(cx, |e, cx| e.resize_base(image, delta, ratio, cx));
+                        next.rect = rect;
+                        editor.clone()
+                    }
+                    (None, Some(image)) => Editor::new(image, cx),
+                    (_, None) => {
+                        CaptureSession::resume(Some(next), None, cx);
+                        overlay::warn(rust_i18n::t!("editor.render_failed").into_owned(), cx);
+                        return None;
+                    }
                 };
-                if let Some(editor) = &next.editor {
-                    let screens = &session.context.screens;
-                    let scale = image::density(screens, rect);
-                    let ratio = scale / image::density(screens, next.rect);
-                    let shift = (next.rect.origin - rect.origin) * scale;
-                    let delta = skia_safe::Point::new(shift.x.into(), shift.y.into());
-                    editor.update(cx, |e, cx| e.resize_base(image, delta, ratio, cx));
-                } else {
-                    next.editor = Some(Editor::new(image, cx));
+                // Only inline editing attaches a new editor to the capture.
+                if matches!(pending, Some(Event::OpenEditor)) {
+                    return Some((editor, next));
                 }
-                next.rect = rect;
+                next.editor = Some(editor);
                 CaptureSession::resume(Some(next), pending, cx);
+                None
             });
+            let Some((editor, selection)) = open else {
+                return;
+            };
+            if crate::ui::editor::open_existing(editor, cx).await.is_ok() {
+                let _ = result.try_send(Completion::EditorOpened);
+            } else {
+                cx.update(|cx| {
+                    CaptureSession::transition(State::Selected(selection), cx);
+                    overlay::warn(rust_i18n::t!("editor.open_failed").into_owned(), cx);
+                });
+            }
         });
         State::Preparing {
             selection: self,
@@ -103,7 +128,7 @@ impl Selected {
                     .as_ref()?
                     .update(cx, |e, cx| e.activate(tool, cx));
             }
-            Event::Tool(_) => {
+            Event::Tool(_) | Event::OpenEditor => {
                 return Some(self.clone().prepare(self.rect, Some(event), context, cx));
             }
             Event::Back(_) if self.active_editor().is_none() => return Some(State::Hover),
@@ -139,7 +164,7 @@ impl Selected {
             Event::Action(Shortcut::Submit(output)) => {
                 if let Some(editor) = self.active_editor() {
                     let image = editor.update(cx, |e, cx| e.render_image(cx));
-                    let _ = context.result.try_send((output, image));
+                    let _ = context.result.try_send(Completion::Image((output, image)));
                 } else {
                     context.submit(self.rect, output, cx);
                 }

@@ -42,7 +42,10 @@ impl Live {
                 .await;
             if let Some(image) = image {
                 if result
-                    .try_send((Output::Confirm, Task::ready(Some(image))))
+                    .try_send(Completion::Image((
+                        Output::Confirm,
+                        Task::ready(Some(image)),
+                    )))
                     .is_ok()
                 {
                     #[cfg(feature = "hot-reload")]

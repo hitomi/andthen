@@ -1,7 +1,23 @@
 use super::*;
+use gpui_component::{WindowExt, notification::Notification};
+
+pub(super) fn warn(message: String, cx: &mut App) {
+    let windows = &cx.global::<CaptureSession>().context.windows;
+    let active = cx.active_window().map(|w| w.window_id());
+    if let Some(window) = windows
+        .iter()
+        .find(|w| Some(w.window_id()) == active)
+        .or(windows.first())
+        .copied()
+    {
+        let _ = window.update(cx, |_, window, cx| {
+            window.push_notification(Notification::warning(message), cx);
+        });
+    }
+}
 
 pub(super) async fn select(
-    receiver: async_channel::Receiver<Submission>,
+    receiver: async_channel::Receiver<Completion>,
     cx: &mut AsyncApp,
 ) -> Option<Submission> {
     #[cfg(target_os = "macos")]
@@ -95,7 +111,7 @@ pub(super) async fn select(
     }
     #[cfg(target_os = "macos")]
     let mut previous = None;
-    let submission = if windows.len() == displays.len() && !windows.is_empty() {
+    let result = if windows.len() == displays.len() && !windows.is_empty() {
         cx.update(|cx| {
             cx.global_mut::<CaptureSession>().context.windows = windows.clone();
         });
@@ -114,6 +130,11 @@ pub(super) async fn select(
             window.remove_window();
         });
     }
+    let submission = match result {
+        Some(Completion::EditorOpened) => return None,
+        Some(Completion::Image(submission)) => Some(submission),
+        None => None,
+    };
     #[cfg(target_os = "macos")]
     if let Some(app) = previous {
         capture::restore_focus(app);

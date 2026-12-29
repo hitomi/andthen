@@ -198,6 +198,7 @@ editor:
   open: Open image in editor…
   title: Image editor
   invalid: Unable to open this image
+  open_failed: Could not open the image editor
   watermark_failed: Could not load the watermark. It won’t appear in the output
   render_failed: Unable to render this image. Try a smaller image or selection.
   pick: Choose image

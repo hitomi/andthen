@@ -198,6 +198,7 @@ editor:
   open: 在编辑器中打开图片…
   title: 图片编辑器
   invalid: 无法打开这张图片
+  open_failed: 无法打开图片编辑器
   watermark_failed: 无法加载水印，输出图片将不包含此水印
   render_failed: 无法渲染图片，请尝试缩小图片或选区。
   pick: 选取图片

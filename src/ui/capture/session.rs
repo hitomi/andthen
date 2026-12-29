@@ -20,6 +20,11 @@ use std::sync::Arc;
 type Rect = Bounds<Pixels>;
 type Pos = Point<Pixels>;
 
+enum Completion {
+    Image(Submission),
+    EditorOpened,
+}
+
 enum State {
     Hover,
     Dragging(Dragging),
@@ -44,6 +49,7 @@ impl Global for CaptureSession {}
 #[derive(Clone, Copy)]
 pub(super) enum Event {
     Tool(&'static Preset),
+    OpenEditor,
     Down(Pos, usize),
     Resize(Pos, ResizeEdge),
     Back(Pos),
@@ -67,14 +73,14 @@ impl CaptureSession {
             context: CaptureContext::new(result),
         });
         cx.spawn(async move |cx| {
-            let submission = overlay::select(receiver, cx).await;
+            let result = overlay::select(receiver, cx).await;
             cx.update(|cx| {
                 cx.set_cursor_hide_mode(cursor_mode);
                 let session = cx.remove_global::<Self>();
                 for screen in session.context.screens {
                     cx.drop_image(screen.frame, None);
                 }
-                if let Some(submission) = submission {
+                if let Some(submission) = result {
                     complete(submission, cx);
                 }
             });
@@ -124,7 +130,7 @@ impl CaptureSession {
                 State::Refreshing(refresh) => (refresh.selection.as_mut(), &mut refresh.pending),
             };
             match event {
-                Event::Action(Shortcut::Submit(_)) => {
+                Event::Action(Shortcut::Submit(_)) | Event::OpenEditor => {
                     if let Some(editor) = selection?.active_editor() {
                         editor.update(cx, |e, cx| e.pause_input(cx));
                     }
@@ -142,6 +148,7 @@ impl CaptureSession {
                 }
                 Event::Action(Shortcut::Cancel) => {
                     context.cancel();
+                    // Drop the pending task immediately, including any queued window request.
                     return Some(State::Hover);
                 }
                 _ => {}
@@ -159,7 +166,10 @@ impl CaptureSession {
             State::Refreshing(refresh) => &refresh.pending,
             _ => return false,
         };
-        matches!(pending, Some(Event::Action(Shortcut::Submit(_))))
+        matches!(
+            pending,
+            Some(Event::Action(Shortcut::Submit(_)) | Event::OpenEditor)
+        )
     }
 
     pub(super) fn resizing(&self) -> Option<&Selected> {

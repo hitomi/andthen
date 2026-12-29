@@ -31,7 +31,7 @@ pub(super) use render::from_image;
 pub(super) use surface::{preview, surface};
 #[cfg(target_os = "macos")]
 pub(super) use window::EditorWindow;
-pub(super) use window::{init, load_image, open};
+pub(super) use window::{init, load_image, open, open_existing};
 
 pub(super) fn capture_tool(id: &str) -> Option<&'static Preset> {
     preset::CAPTURE_GROUPS

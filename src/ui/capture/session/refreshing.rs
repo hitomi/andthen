@@ -1,5 +1,4 @@
 use super::*;
-use gpui_component::{WindowExt, notification::Notification};
 
 pub(super) struct Refreshing {
     pub selection: Option<Selected>,
@@ -40,19 +39,13 @@ impl Refreshing {
                 let pending = refresh.pending.take();
                 let selection = refresh.selection.take();
                 let Some((screens, replacement)) = refreshed else {
-                    CaptureSession::resume(selection, None, cx);
-                    let warning =
-                        Notification::warning(rust_i18n::t!("capture.refresh_failed").into_owned());
-                    let active = cx.active_window().map(|w| w.window_id());
-                    if let Some(window) = windows
-                        .iter()
-                        .find(|w| Some(w.window_id()) == active)
-                        .or(windows.first())
-                    {
-                        let _ = window.update(cx, |_, window, cx| {
-                            window.push_notification(warning, cx);
-                        });
-                    }
+                    // Editing can continue on the previous frame. Never export it implicitly.
+                    CaptureSession::resume(
+                        selection,
+                        pending.filter(|e| matches!(e, Event::OpenEditor)),
+                        cx,
+                    );
+                    overlay::warn(rust_i18n::t!("capture.refresh_failed").into_owned(), cx);
                     return;
                 };
                 if let Some((editor, rect, image)) = replacement {
