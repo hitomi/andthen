@@ -44,6 +44,7 @@ pub(super) fn ignored(name: &str) -> bool {
 // Read and prepare searchable content before taking the SQLite write lock.
 struct Entry {
     key: String,
+    source: Source,
     kind: &'static str,
     size: u64,
     modified: i64,
@@ -53,6 +54,12 @@ struct Entry {
     body: String,
     favorite: bool,
     pinned: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Direct,
+    Scan(Option<(u64, i64, Option<i64>)>),
 }
 
 const BATCH_SIZE: usize = 128;
@@ -143,11 +150,14 @@ impl Library {
         let mut changed = rebuild;
         for (path, info) in files {
             let side = sides.get(&sidecar(&path)?).copied();
-            if old.remove(&path) == Some((info.len(), modified(&info)?, side)) && !rebuild {
+            let previous = old.remove(&path);
+            if !rebuild && previous == Some((info.len(), modified(&info)?, side)) {
                 continue;
             }
             changed = true;
-            entries.push(self.entry(text(&path)?, &info, side, None)?);
+            let mut entry = self.entry(text(&path)?, &info, side, None)?;
+            entry.source = Source::Scan(previous);
+            entries.push(entry);
             if entries.len() == BATCH_SIZE {
                 self.write_entries(&entries, rebuild)?;
                 entries.clear();
@@ -318,6 +328,7 @@ impl Library {
         };
         Ok(Entry {
             key: key.to_owned(),
+            source: Source::Direct,
             kind,
             size: info.len(),
             modified: modified(info)?,
@@ -332,26 +343,38 @@ impl Library {
 
     fn write_entries(&self, entries: &[Entry], rebuild: bool) -> Result<()> {
         let db = self.db()?;
+        // A scan can finish after a direct writer, even for a previously unindexed file.
+        // Only replace the version seen before walking the directory.
         let mut insert = db.prepare_cached(
             "INSERT INTO idx.items(library,path,kind,size,modified,sidecar_modified,meta,favorite,pinned)
             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(library,path) DO UPDATE SET
             kind=excluded.kind,size=excluded.size,modified=excluded.modified,sidecar_modified=excluded.sidecar_modified,
             meta=excluded.meta,favorite=excluded.favorite,pinned=excluded.pinned,
-            thumbnail=CASE WHEN NOT ?10 AND modified=excluded.modified AND size=excluded.size THEN thumbnail END RETURNING id",
+            thumbnail=CASE WHEN NOT ?10 AND modified=excluded.modified AND size=excluded.size THEN thumbnail END
+            WHERE ?11 OR (size,modified,sidecar_modified) IS (?12,?13,?14) RETURNING id",
         )?;
         let mut search = db.prepare_cached(
             "INSERT OR REPLACE INTO idx.search(rowid,path,info,body) VALUES(?,?,?,?)",
         )?;
         let tx = db.unchecked_transaction()?;
         for e in entries {
-            let id: i64 = insert.query_row(
-                params![
-                    self.id, e.key, e.kind, e.size, e.modified, e.side, e.json, e.favorite,
-                    e.pinned, rebuild
-                ],
-                |r| r.get(0),
-            )?;
-            search.execute(params![id, e.key.to_lowercase(), e.searchable, e.body])?;
+            let (direct, size, modified, side) = match e.source {
+                Source::Direct => (true, None, None, None),
+                Source::Scan(None) => (false, None, None, None),
+                Source::Scan(Some((s, m, side))) => (false, Some(s), Some(m), side),
+            };
+            let id: Option<i64> = insert
+                .query_row(
+                    params![
+                        self.id, e.key, e.kind, e.size, e.modified, e.side, e.json, e.favorite,
+                        e.pinned, rebuild, direct, size, modified, side
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                search.execute(params![id, e.key.to_lowercase(), e.searchable, e.body])?;
+            }
         }
         tx.commit()?;
         Ok(())

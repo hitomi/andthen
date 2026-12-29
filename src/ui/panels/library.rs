@@ -33,7 +33,7 @@ use hashlink::LinkedHashMap;
 use rust_i18n::t;
 use sidebar::{Add, Purpose};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -676,6 +676,7 @@ impl LibraryPanel {
     fn insert_items(&mut self, added: impl IntoIterator<Item = Item>, cx: &mut Context<Self>) {
         let scope = self.scope.as_deref().map(sidebar::location);
         let mut folders = HashSet::new();
+        let mut updates = HashMap::new();
         for item in added {
             if let Some(parent) = item.path.parent().filter(|p| !p.as_os_str().is_empty())
                 && folders.insert((item.library, parent.to_owned()))
@@ -687,31 +688,41 @@ impl LibraryPanel {
             {
                 continue;
             }
-            if self.switching {
-                self.page = None;
-                continue;
-            }
-            let ix = self
-                .items
-                .partition_point(|old| old.sort_key() < item.sort_key());
-            if self
-                .items
-                .get(ix)
-                .is_some_and(|old| old.sort_key() == item.sort_key())
-            {
-                continue;
-            }
-            if self.more && ix == self.items.len() {
-                continue;
-            }
-            self.items.insert(ix, item);
-            if let Some(selected) = &mut self.selected
-                && *selected >= ix
-            {
-                *selected += 1;
-            }
+            updates
+                .entry(item.library)
+                .or_insert_with(HashMap::new)
+                .insert(item.path.clone(), item);
         }
-        if self.switching || self.items.is_empty() {
+        if updates.is_empty() {
+            return;
+        }
+        // A pending page may contain an older version of the same recording.
+        let paging = self.page.take().is_some();
+        if !self.switching {
+            let selected = self.selected.map(|ix| {
+                let item = &self.items[ix];
+                (item.library, item.path.clone())
+            });
+            let end = self.items.last().filter(|_| self.more).map(Item::sort_key);
+            self.items.retain(|item| {
+                !updates
+                    .get(&item.library)
+                    .is_some_and(|paths| paths.contains_key(&item.path))
+            });
+            self.items.extend(
+                updates
+                    .into_values()
+                    .flat_map(HashMap::into_values)
+                    .filter(|item| end.is_none_or(|key| item.sort_key() <= key)),
+            );
+            self.items.sort_by_key(Item::sort_key);
+            self.selected = selected.and_then(|(library, path)| {
+                self.items
+                    .iter()
+                    .position(|item| item.library == library && item.path == path)
+            });
+        }
+        if self.switching || paging || self.items.is_empty() {
             self.next_page(cx);
         }
         cx.notify();
