@@ -12,54 +12,47 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-const BUTTON_COUNT: usize = 3;
+const OUTPUT_COUNT: usize = 3;
 
-pub(super) fn bounds(
+fn placement(
     r: Bounds<Pixels>,
     screen: Size<Pixels>,
-    editor: Option<&Entity<Editor>>,
-    cx: &App,
-) -> Bounds<Pixels> {
+    extent: Size<Pixels>,
+) -> (Point<Pixels>, bool) {
     let gap = px(7.);
-    let Size {
-        width: w,
-        height: h,
-    } = floating::size(editor, screen.width, BUTTON_COUNT, cx);
+    // Choose the side once for both rows. The tool row stays next to the selection.
+    let h = floating::max_height();
+    let w = extent.width;
     let r = r.intersect(&Bounds::new(Point::default(), screen));
-    let mut x = r.right() - w;
-    let y = if r.bottom() + gap + h <= screen.height {
-        r.bottom() + gap
+    let x = r.right() - w;
+    let (x, y, above) = if r.bottom() + gap + h <= screen.height {
+        (x, r.bottom() + gap, false)
     } else if r.top() >= h + gap {
-        r.top() - gap - h
+        (x, r.top() - gap - h, true)
     } else if r.right() + gap + w <= screen.width {
-        x = r.right() + gap;
-        r.center().y - h / 2.
+        (r.right() + gap, r.center().y - h / 2., false)
     } else if r.left() >= w + gap {
-        x = r.left() - gap - w;
-        r.center().y - h / 2.
+        (r.left() - gap - w, r.center().y - h / 2., false)
     } else if screen.height - r.bottom() >= r.top() {
-        screen.height - gap - h
+        (x, screen.height - gap - h, true)
     } else {
-        gap
+        (x, gap, false)
     };
-    Bounds::new(
-        point(
-            x.clamp(px(0.), screen.width - w),
-            y.clamp(px(0.), (screen.height - h).max(px(0.))),
-        ),
-        size(w, h),
-    )
+    let y = y.clamp(px(0.), (screen.height - h).max(px(0.)));
+    let y = if above { y + h - extent.height } else { y };
+    (point(x.clamp(px(0.), screen.width - w), y), above)
 }
 
-fn buttons(cx: &App) -> [Button; BUTTON_COUNT] {
+fn button(id: &'static str, title: String) -> Button {
+    floating::toolbar_button(id)
+        .accessibility_label(title.clone())
+        .tooltip(title)
+        .tooltip_placement(Placement::Top)
+}
+
+fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
     let submit = |output, cx: &mut App| {
         CaptureSession::dispatch(Event::Action(Shortcut::Submit(output)), cx)
-    };
-    let button = |id, title: String| {
-        floating::toolbar_button(id)
-            .accessibility_label(title.clone())
-            .tooltip(title)
-            .tooltip_placement(Placement::Top)
     };
     let confirm = t!("capture.confirm").into_owned();
     [
@@ -89,9 +82,22 @@ fn buttons(cx: &App) -> [Button; BUTTON_COUNT] {
     ]
 }
 
-pub(super) fn render(frame: Bounds<Pixels>, editor: Option<&Entity<Editor>>, cx: &App) -> Div {
-    floating::bar(editor, frame.size, buttons(cx), CaptureSession::edit, cx)
+pub(super) fn render(
+    selection: Bounds<Pixels>,
+    screen: Size<Pixels>,
+    editor: Option<&Entity<Editor>>,
+    cx: &App,
+) -> (Bounds<Pixels>, Div) {
+    let extent = floating::size(editor, screen.width, OUTPUT_COUNT, cx);
+    let (origin, above) = placement(selection, screen, extent);
+    let close = button("close", t!("global.cancel").into_owned())
+        .ghost()
+        .icon(IconName::X)
+        .on_click(|_, _, cx| cx.global::<CaptureSession>().context.cancel());
+    let panel = floating::bar(editor, extent, close, outputs(cx), CaptureSession::edit, cx)
+        .when(above, |panel| panel.flex_col_reverse())
         .absolute()
-        .left(frame.left())
-        .top(frame.top())
+        .left(origin.x)
+        .top(origin.y);
+    (Bounds::new(origin, extent), panel)
 }

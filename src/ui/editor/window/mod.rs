@@ -428,7 +428,7 @@ impl Render for EditorWindow {
                     &[components::LOWER, components::RAISE, components::DELETE],
                     components::HISTORY,
                 ],
-                &editor,
+                Some(&editor),
                 Placement::Bottom,
                 cx,
             ))

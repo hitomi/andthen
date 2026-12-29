@@ -31,7 +31,7 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
         }
     })
     .detach();
-    crate::keymap::Keymap::init(editor::preset_ids(), cx);
+    crate::keymap::Keymap::init(editor::preset_shortcuts(), cx);
     let libraries = panels::library::register(cx);
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));

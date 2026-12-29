@@ -63,7 +63,7 @@ impl Viewport {
 
     fn key_down(action: Option<&str>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         if !event.is_held
-            && let Some(tool) = action.and_then(editor::floating::tool_shortcut)
+            && let Some(tool) = action.and_then(editor::capture_tool)
         {
             cx.stop_propagation();
             return CaptureSession::edit(tool, window.window_handle(), cx);
@@ -193,10 +193,10 @@ impl Render for Viewport {
                 crate::platform::capture::focus(window);
             });
             let toolbar = (selection.toolbar_screen(context) == Some(screen.id))
-                .then(|| toolbar::bounds(area, size, Some(editor), cx));
+                .then(|| toolbar::render(area, size, Some(editor), cx));
             let mut canvas = canvas;
             if !session.busy() {
-                canvas = canvas.child(selection::controls(area, None, size, false, toolbar, cx));
+                canvas = canvas.child(selection::controls(area, None, size, false, None, cx));
                 let radius = selection::HANDLE.min(area.size.width.min(area.size.height) / 4.);
                 for (edge, p) in selection::handles(area) {
                     let drag = selection::Drag::Resize(area, p, edge);
@@ -218,8 +218,8 @@ impl Render for Viewport {
                     );
                 }
             }
-            if let Some(bounds) = toolbar {
-                canvas = canvas.child(toolbar::render(bounds, Some(editor), cx));
+            if let Some((_, panel)) = toolbar {
+                canvas = canvas.child(panel);
             }
             return canvas;
         }
@@ -339,17 +339,17 @@ impl Render for Viewport {
         if let Some(r) = preview {
             let toolbar = selected
                 .filter(|s| s.toolbar_screen(context) == Some(screen.id))
-                .map(|_| toolbar::bounds(r, size, None, cx));
+                .map(|_| toolbar::render(r, size, None, cx));
             canvas = canvas.child(selection::controls(
                 r,
                 label,
                 size,
                 selected.is_none() || session.busy(),
-                toolbar,
+                toolbar.as_ref().map(|(frame, _)| *frame),
                 cx,
             ));
-            if let Some(frame) = toolbar {
-                canvas = canvas.child(toolbar::render(frame, None, cx));
+            if let Some((_, panel)) = toolbar {
+                canvas = canvas.child(panel);
             }
         }
         canvas

@@ -12,6 +12,7 @@ pub struct Shortcut {
     pub id: &'static str,
     pub keys: Vec<Key>,
     pub defaults: Vec<Key>,
+    in_capture: bool,
 }
 
 impl Shortcut {
@@ -22,7 +23,7 @@ impl Shortcut {
         }
         match (self.scope, other.scope) {
             ("video", "library" | "pin") | ("library" | "pin", "video") => true,
-            ("capture", "editor") => !matches!(other.id, "pan" | "crop") && self.id != other.id,
+            ("capture", "editor") => other.in_capture && self.id != other.id,
             ("editor", "capture") => other.overlaps(self),
             _ => false,
         }
@@ -33,7 +34,7 @@ pub struct Keymap(pub Vec<Shortcut>);
 impl Global for Keymap {}
 
 impl Keymap {
-    pub fn init(presets: impl Iterator<Item = &'static str>, cx: &mut App) {
+    pub fn init(presets: impl Iterator<Item = (&'static str, bool)>, cx: &mut App) {
         let saved: File = preferences::load("keymap.yml", || {
             let mut saved = File::new();
             for id in DEFAULTS["global"].keys() {
@@ -54,18 +55,23 @@ impl Keymap {
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut shortcuts = vec![];
-        let mut presets = presets;
+        let presets = presets.collect::<Vec<_>>();
         for scope in ["global", "library", "capture", "editor", "pin", "video"] {
             let defaults = &DEFAULTS[scope];
             let mut ids = defaults.keys().map(String::as_str).collect::<Vec<_>>();
             if scope == "editor" {
-                for id in presets.by_ref() {
+                for &(id, _) in &presets {
                     if !defaults.contains_key(id) {
                         ids.push(id);
                     }
                 }
             }
             for id in ids {
+                let in_capture = scope == "editor"
+                    && presets.iter().find(|(name, _)| *name == id).map_or(
+                        !matches!(id, "pan" | "lower" | "raise"),
+                        |&(_, available)| available,
+                    );
                 let defaults = defaults
                     .get(id)
                     .map(|v| parse(v).expect("Invalid shortcut"))
@@ -80,6 +86,7 @@ impl Keymap {
                 shortcuts.push(Shortcut {
                     scope,
                     id,
+                    in_capture,
                     keys,
                     defaults,
                 });

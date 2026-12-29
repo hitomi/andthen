@@ -21,48 +21,65 @@ impl Preset {
 
 pub(in crate::ui::editor) const SELECT: Preset =
     Preset::new(&Tool::DEFAULT, IconName::MousePointer);
-const DRAW: &[Preset] = &[
-    Preset::new(&contour::PEN, IconName::Pencil),
-    Preset {
-        style: Style {
-            color: [255, 230, 0, 89],
-            width: 24.,
-            ..Style::DEFAULT
-        },
-        ..Preset::new(&highlighter::TOOL, IconName::Highlighter)
+const PEN: Preset = Preset::new(&contour::PEN, IconName::Pencil);
+const HIGHLIGHTER: Preset = Preset {
+    style: Style {
+        color: [255, 230, 0, 89],
+        width: 24.,
+        ..Style::DEFAULT
     },
-    Preset::new(&geometry::RECT, IconName::RectangleHorizontal),
-    Preset::new(&geometry::OVAL, IconName::Circle),
+    ..Preset::new(&highlighter::TOOL, IconName::Highlighter)
+};
+const RECT: Preset = Preset::new(&geometry::RECT, IconName::RectangleHorizontal);
+const OVAL: Preset = Preset::new(&geometry::OVAL, IconName::Circle);
+const ARROW: Preset = Preset::new(&arrow::TOOL, IconName::ArrowUpRight);
+const MOSAIC: Preset = Preset {
+    id: "quick_mosaic",
+    tool: &geometry::RECT,
+    icon: IconName::Grid3x3,
+    tint: None,
+    style: Style {
+        stroke: false,
+        fill: Fill::Mosaic,
+        strength: 16.,
+        ..Style::DEFAULT
+    },
+};
+const BLUR: Preset = Preset {
+    id: "quick_blur",
+    tool: &geometry::RECT,
+    icon: IconName::Droplet,
+    tint: None,
+    style: Style {
+        stroke: false,
+        fill: Fill::Blur,
+        strength: 20.,
+        ..Style::DEFAULT
+    },
+};
+const TEXT: Preset = Preset::new(&label::TOOL, IconName::Type);
+const NUMBER: Preset = Preset::new(&number::TOOL, IconName::Hash);
+
+pub(in crate::ui::editor) const CAPTURE_GROUPS: &[&[Preset]] = &[
+    &[SELECT],
+    &[PEN, HIGHLIGHTER, RECT, OVAL, ARROW],
+    &[MOSAIC, BLUR],
+    &[TEXT, NUMBER],
+];
+
+const DRAW: &[Preset] = &[
+    PEN,
+    HIGHLIGHTER,
+    RECT,
+    OVAL,
     Preset::new(&geometry::TRIANGLE, IconName::Triangle),
     Preset::new(&contour::POLYGON, IconName::Pentagon),
-    Preset::new(&arrow::TOOL, IconName::ArrowUpRight),
+    ARROW,
     Preset::new(&line::TOOL, IconName::Slash),
 ];
 const QUICK: &[Preset] = &[
-    Preset {
-        id: "quick_mosaic",
-        tool: &geometry::RECT,
-        icon: IconName::Grid3x3,
-        tint: None,
-        style: Style {
-            stroke: false,
-            fill: Fill::Mosaic,
-            strength: 16.,
-            ..Style::DEFAULT
-        },
-    },
-    Preset {
-        id: "quick_blur",
-        tool: &geometry::RECT,
-        icon: IconName::Droplet,
-        tint: None,
-        style: Style {
-            stroke: false,
-            fill: Fill::Blur,
-            strength: 20.,
-            ..Style::DEFAULT
-        },
-    },
+    MOSAIC,
+    BLUR,
     Preset {
         id: "red_outline",
         tool: &geometry::RECT,
@@ -76,8 +93,8 @@ const QUICK: &[Preset] = &[
     },
 ];
 const LABELS: &[Preset] = &[
-    Preset::new(&label::TOOL, IconName::Type),
-    Preset::new(&number::TOOL, IconName::Hash),
+    TEXT,
+    NUMBER,
     Preset {
         style: Style {
             color: [52, 199, 89, 255],
@@ -98,7 +115,4 @@ pub(in crate::ui::editor) const GROUPS: &[&[Preset]] = &[
 ];
 pub(in crate::ui::editor) fn all() -> impl Iterator<Item = &'static Preset> {
     GROUPS.iter().copied().flatten()
-}
-pub(in crate::ui::editor) fn capture() -> impl Iterator<Item = &'static Preset> {
-    all().filter(|preset| preset.tool.gesture != Gesture::Crop)
 }

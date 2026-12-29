@@ -2,7 +2,7 @@ use super::{
     Editor, Fill, Preset,
     components::color::Swatch,
     components::{self, TOOL_GAP, actions, divider, label, properties, row, tool_button},
-    preset,
+    preset::CAPTURE_GROUPS,
     tools::properties::{Color, Number, Property},
 };
 use crate::ui::{
@@ -18,62 +18,64 @@ use gpui_kit_assets::IconName as Icon;
 
 const GROUPS: &[&[components::ActionButton]] = &[&[components::DELETE], components::HISTORY];
 
-pub(in crate::ui) fn tool_shortcut(id: &str) -> Option<&'static Preset> {
-    preset::capture().find(|tool| tool.id == id)
-}
-
 const GAP: Pixels = px(6.);
 const PADDING: f32 = 6.;
 const BORDER: f32 = 1.;
 const FRAME: Pixels = px(2. * (PADDING + BORDER));
 
+pub(in crate::ui) fn max_height() -> Pixels {
+    FRAME + theme::CONTROL_HEIGHT * 2. + GAP
+}
+
 pub(in crate::ui) fn size(
     editor: Option<&Entity<Editor>>,
     available: Pixels,
-    button_count: usize,
+    output_count: usize,
     cx: &App,
 ) -> Size<Pixels> {
     let has_options = editor.is_some_and(|e| !e.read(cx).properties().is_empty());
-    // The capture actions stay fixed to the right of the scrollable strip.
-    let stride = theme::CONTROL_COMPACT + TOOL_GAP;
-    let tools = stride * preset::capture().count() as f32;
-    let actions = if editor.is_some() {
-        GROUPS
-            .iter()
-            .map(|group| stride * group.len() as f32 + components::DIVIDER_SPACE + TOOL_GAP)
-            .sum::<Pixels>()
-    } else {
-        Pixels::ZERO
+    // Each group after the close button starts with a divider.
+    let group_width = |count: usize| {
+        components::DIVIDER_SPACE + TOOL_GAP + (theme::CONTROL_COMPACT + TOOL_GAP) * count as f32
     };
-    let mut height = FRAME + theme::CONTROL_HEIGHT;
-    if has_options {
-        height += theme::CONTROL_HEIGHT + GAP;
+    let mut width = FRAME + theme::CONTROL_COMPACT + group_width(output_count);
+    for group in CAPTURE_GROUPS {
+        width += group_width(group.len());
     }
-    gpui::size(
-        available.min(tools + actions + FRAME + GAP + stride * button_count as f32 - TOOL_GAP),
-        height,
-    )
+    for group in GROUPS {
+        width += group_width(group.len());
+    }
+    let height = if has_options {
+        max_height()
+    } else {
+        FRAME + theme::CONTROL_HEIGHT
+    };
+    gpui::size(available.min(width), height)
 }
 
 pub(in crate::ui) fn bar(
     editor: Option<&Entity<Editor>>,
     extent: Size<Pixels>,
-    buttons: impl IntoIterator<Item = Button>,
+    close: Button,
+    outputs: impl IntoIterator<Item = Button>,
     choose: fn(&'static Preset, AnyWindowHandle, &mut App),
     cx: &App,
 ) -> Div {
-    let strip = row().children(preset::capture().map(|tool| {
-        tool_button(
-            tool,
-            editor,
-            Placement::Top,
-            move |window, cx| choose(tool, window.window_handle(), cx),
-            cx,
-        )
-    }));
-    let strip = strip.when_some(editor, |strip, entity| {
-        actions(strip.child(divider()), GROUPS, entity, Placement::Top, cx)
-    });
+    let mut strip = row();
+    for (index, group) in CAPTURE_GROUPS.iter().enumerate() {
+        if index > 0 {
+            strip = strip.child(divider());
+        }
+        strip = strip.children(group.iter().map(|tool| {
+            tool_button(
+                tool,
+                editor,
+                Placement::Top,
+                move |window, cx| choose(tool, window.window_handle(), cx),
+                cx,
+            )
+        }));
+    }
     let mut panel = div()
         .w(extent.width)
         .h(extent.height)
@@ -98,9 +100,13 @@ pub(in crate::ui) fn bar(
         .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             row()
-                .gap(GAP)
+                .child(close.flex_shrink_0())
+                .child(divider())
                 .child(strip.flex_1().min_w_0().overflow_x_scrollbar())
-                .child(row().children(buttons)),
+                .child(divider())
+                .child(actions(row(), GROUPS, editor, Placement::Top, cx))
+                .child(divider())
+                .child(row().children(outputs)),
         );
     if let Some(entity) = editor {
         let e = entity.read(cx);

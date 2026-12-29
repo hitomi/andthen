@@ -152,23 +152,26 @@ pub(super) fn tool_button(
 pub(super) fn actions(
     mut strip: Div,
     groups: &[&[ActionButton]],
-    entity: &Entity<Editor>,
+    editor: Option<&Entity<Editor>>,
     placement: Placement,
     cx: &App,
 ) -> Div {
-    let e = entity.read(cx);
+    let state = editor.map(|e| e.read(cx));
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
             strip = strip.child(divider());
         }
         for &(id, icon, enabled, run) in *group {
-            let target = entity.clone();
             strip = strip.child(
                 button(id, icon)
                     .tooltip(hint(id, id, cx))
                     .tooltip_placement(placement)
-                    .disabled(!enabled(e, cx))
-                    .on_click(move |_, window, cx| target.update(cx, |e, cx| run(e, window, cx))),
+                    .disabled(!state.is_some_and(|e| enabled(e, cx)))
+                    .when_some(editor.cloned(), |button, target| {
+                        button.on_click(move |_, window, cx| {
+                            target.update(cx, |e, cx| run(e, window, cx))
+                        })
+                    }),
             );
         }
     }

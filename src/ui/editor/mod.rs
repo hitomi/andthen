@@ -37,8 +37,16 @@ pub(super) use window::{load_image, load_watermark, open};
 
 pub(super) use window::init;
 
-pub(super) fn preset_ids() -> impl Iterator<Item = &'static str> {
-    preset::all().map(|preset| preset.id)
+pub(super) fn capture_tool(id: &str) -> Option<&'static Preset> {
+    preset::CAPTURE_GROUPS
+        .iter()
+        .copied()
+        .flatten()
+        .find(|tool| tool.id == id)
+}
+
+pub(super) fn preset_shortcuts() -> impl Iterator<Item = (&'static str, bool)> {
+    preset::all().map(|p| (p.id, capture_tool(p.id).is_some()))
 }
 
 pub(super) fn preset_icon(id: &str) -> Option<gpui_kit_assets::IconName> {
