@@ -37,6 +37,14 @@ impl TextViewer {
         let space = theme.spacing_tokens();
         let source = self.source.clone();
         let card = div()
+            .capture_action(|_: &gpui_component::input::Copy, window, cx| {
+                let selection = gpui_base::TextSelection::selected_text(window, cx);
+                let text = selection.trim();
+                if !text.is_empty() {
+                    crate::clipboard::write(text, cx);
+                    cx.stop_propagation();
+                }
+            })
             .on_action(move |_: &CopyText, _, cx| {
                 crate::clipboard::write(source.as_ref(), cx);
             })

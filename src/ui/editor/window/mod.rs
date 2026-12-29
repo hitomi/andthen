@@ -297,6 +297,7 @@ impl Render for EditorWindow {
         }
         let editor = self.editor.clone();
         let body = div()
+            .map(crate::ui::track_input_copies)
             .size_full()
             .bg(overlay::workspace(cx))
             .overflow_hidden();

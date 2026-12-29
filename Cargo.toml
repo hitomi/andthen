@@ -37,6 +37,7 @@ raw-window-handle = "0.6"
 dirs = "6"
 global-hotkey = "0.11"
 gpui = { package = "gpui-fast", version = "=0.1.25" }
+gpui-base = { version = "=1.2.0", default-features = false, features = ["gpui-fast"] }
 gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-fast"] }
 gpui-kit-assets = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "bundled"] }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.25", default-features = false, features = ["font-kit", "runtime_shaders"] }

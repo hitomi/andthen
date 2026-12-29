@@ -132,6 +132,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "global-hotkey",
+ "gpui-base",
  "gpui-component",
  "gpui-fast",
  "gpui-fast-apple",

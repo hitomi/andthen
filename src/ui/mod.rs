@@ -10,7 +10,7 @@ pub mod viewer;
 
 use crate::{hotkeys::Hotkeys, platform::TrayMenu};
 use gpui::{prelude::*, *};
-use gpui_component::{Root, Theme};
+use gpui_component::{Root, Theme, WindowExt, input};
 use main_window::MainWindow;
 
 const TRAFFIC_LIGHT_INSET: f32 = 14.;
@@ -81,6 +81,20 @@ fn screenshot((output, image): capture::Submission, cx: &mut App) {
         }
     };
     result.submit(image, "Screenshot", None, cx);
+}
+
+// Kit writes directly to the clipboard. Observe its actions before the input consumes them.
+fn track_input_copies(view: Div) -> Div {
+    let track = |cut: bool, window: &mut Window, cx: &mut App| {
+        if let Some(input::AnyInputState::Input(input)) = window.focused_input(cx) {
+            let state = input.read(cx);
+            if state.is_copyable() && (!cut || state.is_editable()) {
+                crate::clipboard::begin_write(cx);
+            }
+        }
+    };
+    view.capture_action(move |_: &input::Copy, window, cx| track(false, window, cx))
+        .capture_action(move |_: &input::Cut, window, cx| track(true, window, cx))
 }
 
 fn shows<V: 'static>(handle: &AnyWindowHandle, cx: &App) -> bool {

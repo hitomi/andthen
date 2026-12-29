@@ -107,6 +107,7 @@ impl Render for MainWindow {
             active.view.clone()
         };
         let columns = div()
+            .map(super::track_input_copies)
             .flex()
             .size_full()
             .when(view.entity_id() == self.libraries.view.entity_id(), |d| {

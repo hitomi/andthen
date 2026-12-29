@@ -137,7 +137,11 @@ impl Render for Viewport {
         )
         .absolute()
         .size_full();
-        let canvas = div().size_full().overflow_hidden().child(pointer);
+        let canvas = div()
+            .map(super::track_input_copies)
+            .size_full()
+            .overflow_hidden()
+            .child(pointer);
         if let Some(selection) = selected
             && let Some(editor) = selection.active_editor()
         {
