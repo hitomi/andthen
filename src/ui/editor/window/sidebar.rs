@@ -5,7 +5,7 @@ use crate::ui::editor::{
     components::{self, label, properties, row},
     preset,
     tools::properties::{Color, Property},
-    window::pick,
+    window::pick_watermark,
 };
 use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
@@ -61,7 +61,7 @@ pub(super) fn rail(editor: &Entity<Editor>, focus: &FocusHandle, cx: &App) -> im
                             Placement::Right,
                             move |window, cx| {
                                 window.focus(&focus, cx);
-                                tool.activate(&target, pick, cx);
+                                target.update(cx, |e, cx| e.activate(tool, pick_watermark, cx));
                             },
                             cx,
                         )

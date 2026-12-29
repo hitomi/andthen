@@ -130,6 +130,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "env_logger",
+ "futures-util",
  "global-hotkey",
  "gpui-component",
  "gpui-fast",

@@ -184,7 +184,9 @@ impl CaptureSession {
         };
         if let Some(editor) = selection.editor.clone() {
             selection.paused = false;
-            return tool.activate(&editor, |cx| overlay::pick_image(owner, cx), cx);
+            return editor.update(cx, |e, cx| {
+                e.activate(tool, |cx| overlay::pick_image(owner, cx), cx)
+            });
         }
         let selection = selection.clone();
         let rect = selection.rect;

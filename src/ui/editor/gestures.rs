@@ -29,13 +29,13 @@ pub(super) enum Interaction {
 
 impl Editor {
     pub(super) fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.pending_image.take().is_some() {
-            return true;
-        }
         if !matches!(self.interaction, Interaction::Idle) {
             self.end_edit();
             self.restore(self.history.current().unwrap().clone(), cx);
-        } else if self.selected.take().is_some() || self.preset.tool.gesture != Gesture::Select {
+        } else if self.pending_image.is_some()
+            || self.selected.is_some()
+            || self.preset.tool.gesture != Gesture::Select
+        {
             self.choose(&preset::SELECT, cx);
         } else {
             return false;
@@ -45,7 +45,6 @@ impl Editor {
 
     // The surface is about to stop receiving events. Keep multi-click drafts editable.
     pub(in crate::ui) fn pause_input(&mut self, cx: &mut Context<Self>) {
-        self.pending_image = None;
         match &mut self.interaction {
             Interaction::Draw | Interaction::Transform { .. } => self.finish(cx),
             Interaction::Text { selecting, .. } => *selecting = false,
@@ -54,7 +53,6 @@ impl Editor {
     }
 
     pub(super) fn finish(&mut self, cx: &mut Context<Self>) {
-        self.pending_image = None;
         self.end_edit();
         match std::mem::replace(&mut self.interaction, Interaction::Idle) {
             Interaction::Idle => return,
@@ -144,7 +142,6 @@ impl Editor {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        self.pending_image = None;
         let crop = self.state.page.crop.into();
         if let Interaction::Text { input, selecting } = &mut self.interaction {
             let o = &self.state.page.layers[self.selected.unwrap()];
@@ -187,6 +184,8 @@ impl Editor {
                 });
             }
             if let Some(i) = self.selected {
+                // A press on empty space can start a capture drag or double-click submit.
+                self.pending_image = None;
                 let original = self.state.page.layers[i].clone();
                 if original.tool.gesture == Gesture::Text
                     && (clicks >= 2 || gesture == Gesture::Text)

@@ -29,6 +29,7 @@ serde-saphyr = "1"
 subsecond = { version = "0.7.10", optional = true }
 log = { version = "0.4", optional = true }
 async-channel = "2.5"
+futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 skia-safe = { version = "=0.159.0", features = ["ganesh", "textlayout"] }
 unicode-segmentation = "1"

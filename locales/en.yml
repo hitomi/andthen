@@ -195,6 +195,7 @@ editor:
   back: Back to editing
   preview: Preview
   invalid: Unable to open this image
+  watermark_failed: Could not load the watermark. It won’t appear in the output
   render_failed: Unable to render this image. Try a smaller image or selection.
   pick: Choose image
   select: Select and move

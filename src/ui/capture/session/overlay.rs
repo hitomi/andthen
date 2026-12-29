@@ -5,7 +5,7 @@ use crate::ui::editor;
 pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<skia_safe::Image>> {
     cx.spawn(async move |cx| {
         let path = capture::pick_file(owner, &rust_i18n::t!("editor.pick"), cx).await?;
-        editor::load_image(path, Some(owner), cx).await
+        editor::load_watermark(path, cx).await
     })
 }
 
@@ -33,7 +33,7 @@ pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<sk
         let selected = cx.update(editor::pick_path).await;
         drop(restore);
         let _ = owner.update(cx, |_, window, _| window.activate_window());
-        editor::load_image(selected?, Some(owner), cx).await
+        editor::load_watermark(selected?, cx).await
     })
 }
 

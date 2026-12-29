@@ -18,9 +18,12 @@ use skia_safe::Image;
 
 pub(in crate::ui) fn init(tray: &mut TrayMenu) {
     tray.register("editor.open", |cx| {
-        let image = pick(cx);
+        let owner = cx.active_window();
+        let path = pick_path(cx);
         cx.spawn(async move |cx| {
-            if let Some(image) = image.await {
+            if let Some(path) = path.await
+                && let Some(image) = load_image(path, owner, cx).await
+            {
                 open(image, cx).await;
             }
         })
@@ -40,10 +43,28 @@ pub(in crate::ui) fn pick_path(
     async move { paths.await.ok()?.ok()??.pop() }
 }
 
-pub(super) fn pick(cx: &mut App) -> Task<Option<Image>> {
-    let owner = cx.active_window();
+fn pick_watermark(cx: &mut App) -> Task<Option<Image>> {
     let path = pick_path(cx);
-    cx.spawn(async move |cx| load_image(path.await?, owner, cx).await)
+    cx.spawn(async move |cx| load_watermark(path.await?, cx).await)
+}
+
+pub(in crate::ui) async fn load_watermark(
+    path: std::path::PathBuf,
+    cx: &AsyncApp,
+) -> Option<Image> {
+    let image = decode(path, cx).await;
+    if image.is_none() {
+        crate::platform::show_warning(&t!("editor.watermark_failed"));
+    }
+    image
+}
+
+fn decode(path: std::path::PathBuf, cx: &AsyncApp) -> Task<Option<Image>> {
+    cx.background_executor().spawn(async move {
+        image_processing::open(path)
+            .ok()
+            .and_then(super::from_image)
+    })
 }
 
 pub(in crate::ui) async fn load_image(
@@ -51,14 +72,7 @@ pub(in crate::ui) async fn load_image(
     owner: Option<AnyWindowHandle>,
     cx: &mut AsyncApp,
 ) -> Option<Image> {
-    let image = cx
-        .background_executor()
-        .spawn(async move {
-            image_processing::open(path)
-                .ok()
-                .and_then(super::from_image)
-        })
-        .await;
+    let image = decode(path, cx).await;
     if image.is_some() {
         return image;
     }
@@ -384,7 +398,7 @@ impl Render for EditorWindow {
                         let Some(tool) = super::preset::all().find(|tool| tool.id == id) else {
                             return;
                         };
-                        tool.activate(&target_editor, pick, cx);
+                        target_editor.update(cx, |e, cx| e.activate(tool, pick_watermark, cx));
                     }
                     _ => return,
                 }

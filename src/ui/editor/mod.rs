@@ -9,6 +9,10 @@ mod tools;
 mod window;
 
 use document::{Content, Fill, Object, Page, Style};
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use gestures::Interaction;
 use gpui::{App, AppContext, Context, Entity, Keystroke, Task, Window};
 use gpui_component::history::History;
@@ -29,7 +33,7 @@ pub(super) use surface::{preview, surface};
 pub(super) use window::EditorWindow;
 #[cfg(windows)]
 pub(super) use window::pick_path;
-pub(super) use window::{load_image, open};
+pub(super) use window::{load_image, load_watermark, open};
 
 pub(super) use window::init;
 
@@ -52,9 +56,19 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn place(&mut self, mut object: Object) {
+        (object.tool.on_place)(&mut object, self);
+        self.page.layers.push(Arc::new(object));
+    }
+
     fn layer_mut(&mut self, i: usize) -> &mut Object {
         Arc::make_mut(&mut self.page.layers[i])
     }
+}
+
+struct PendingImage {
+    layer: Shared<BoxFuture<'static, Option<Object>>>,
+    _insert: Task<()>,
 }
 
 /// An editing session owns image pixels, never a path, library record or screen.
@@ -65,7 +79,7 @@ pub(super) struct Editor {
     preset: &'static Preset,
     styles: HashMap<&'static str, Style>,
     interaction: Interaction,
-    pending_image: Option<Task<()>>,
+    pending_image: Option<PendingImage>,
     // A field edits the working snapshot in place until release, blur or another command.
     editing: Option<&'static str>,
     last_scroll: Option<Instant>,
@@ -141,10 +155,18 @@ impl Editor {
 
     pub fn render_image(&mut self, cx: &mut Context<Self>) -> Task<Option<RgbaImage>> {
         self.finish(cx);
-        let page = self.state.page.clone();
+        let mut state = self.state.clone();
         let image = self.base.clone();
-        cx.background_executor()
-            .spawn(async move { page.export(&image) })
+        // Keep the submitted snapshot independent of later edits and window closure.
+        let pending = self.pending_image.as_ref().map(|p| p.layer.clone());
+        cx.background_spawn(async move {
+            if let Some(layer) = pending
+                && let Some(layer) = layer.await
+            {
+                state.place(layer);
+            }
+            state.page.export(&image)
+        })
     }
 
     fn repaint(&mut self, cx: &mut Context<Self>) {
@@ -181,7 +203,45 @@ impl Editor {
         self.styles.get(preset.id).copied().unwrap_or(preset.style)
     }
 
+    pub fn activate(
+        &mut self,
+        preset: &'static Preset,
+        pick: impl FnOnce(&mut App) -> Task<Option<Image>>,
+        cx: &mut Context<Self>,
+    ) {
+        if preset.tool.gesture != Gesture::Image {
+            return self.choose(preset, cx);
+        }
+        self.choose(&preset::SELECT, cx);
+        let style = self.preset_style(preset);
+        let layer = pick(cx)
+            .map(move |image| {
+                let mut layer = Object::new(preset.tool, skia_safe::Point::default(), style);
+                layer.content = Content::Image(image?);
+                Some(layer)
+            })
+            .boxed()
+            .shared();
+        let load = layer.clone();
+        let insert = cx.spawn(async move |editor, cx| {
+            let layer = load.await;
+            let _ = editor.update(cx, |editor, cx| {
+                editor.pending_image = None;
+                if let Some(layer) = layer {
+                    editor.place(layer, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        });
+        self.pending_image = Some(PendingImage {
+            layer,
+            _insert: insert,
+        });
+    }
+
     fn choose(&mut self, preset: &'static Preset, cx: &mut Context<Self>) {
+        self.pending_image = None;
         // Switching tools dismisses the pending crop without applying it.
         if matches!(self.interaction, Interaction::Crop(_)) {
             self.interaction = Interaction::Idle;
@@ -290,13 +350,10 @@ impl Editor {
         self.state.page.layers.push(Arc::new(object));
     }
 
-    fn place(&mut self, mut object: Object, cx: &mut Context<Self>) {
+    fn place(&mut self, object: Object, cx: &mut Context<Self>) {
         self.selected =
             (object.tool.gesture != Gesture::Stamp).then_some(self.state.page.layers.len());
-        self.command(None, cx, |state| {
-            (object.tool.on_place)(&mut object, state);
-            state.page.layers.push(Arc::new(object));
-        });
+        self.command(None, cx, |state| state.place(object));
     }
 
     fn command(
@@ -361,13 +418,16 @@ impl Editor {
                 !redo
             }
             Interaction::Idle if redo => self.history.can_forward(),
-            Interaction::Idle => self.history.can_back(),
+            Interaction::Idle => self.pending_image.is_some() || self.history.can_back(),
             _ => !redo,
         }
     }
 
     fn change_history(&mut self, redo: bool, window: &Window, cx: &mut Context<Self>) {
-        self.pending_image = None;
+        if !redo && self.pending_image.is_some() {
+            self.cancel(cx);
+            return;
+        }
         self.end_edit();
         if let Interaction::Text { input, .. } = &self.interaction {
             input.update(cx, |text, cx| text.restore(redo, window, cx));
@@ -377,6 +437,7 @@ impl Editor {
             } else {
                 self.history.back()
             } {
+                self.pending_image = None;
                 self.restore(snapshot, cx);
             }
         } else if !redo {

@@ -17,7 +17,7 @@ use super::{
     render::{self as paint, paragraph},
 };
 use gpui_kit_assets::IconName;
-use skia_safe::{Image, Path, PathBuilder, Point, Rect, Surface};
+use skia_safe::{Path, PathBuilder, Point, Rect, Surface};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Gesture {
@@ -28,6 +28,7 @@ pub(super) enum Gesture {
     Polygon,
     Text,
     Stamp,
+    Image,
     Crop,
 }
 
@@ -37,7 +38,6 @@ use properties::*;
 
 pub(super) struct Tool {
     pub(super) on_place: fn(&mut Object, &mut Snapshot),
-    pub(super) on_image: Option<fn(Image, skia_safe::IRect, Style) -> Object>,
     pub(super) id: &'static str,
     pub(super) gesture: Gesture,
     pub(super) properties: fn(Style) -> &'static [Property],
@@ -50,7 +50,6 @@ pub(super) struct Tool {
 impl Tool {
     const DEFAULT: Self = Self {
         on_place: |_, _| {},
-        on_image: None,
         id: "select",
         gesture: Gesture::Select,
         properties: |_| &[],

@@ -1,6 +1,5 @@
-use super::super::Editor;
 use super::*;
-use gpui::{App, Entity, Task};
+
 pub(in crate::ui) struct Preset {
     pub(in crate::ui::editor) id: &'static str,
     pub(in crate::ui::editor) tool: &'static Tool,
@@ -18,31 +17,8 @@ impl Preset {
             style: Style::DEFAULT,
         }
     }
-    pub fn activate(
-        &'static self,
-        editor: &Entity<Editor>,
-        pick: impl FnOnce(&mut App) -> Task<Option<Image>>,
-        cx: &mut App,
-    ) {
-        let Some(make_layer) = self.tool.on_image else {
-            return editor.update(cx, |e, cx| e.choose(self, cx));
-        };
-        let image = pick(cx);
-        editor.update(cx, |e, cx| {
-            e.pending_image = Some(cx.spawn(async move |editor, cx| {
-                let image = image.await;
-                let _ = editor.update(cx, |e, cx| {
-                    e.pending_image = None;
-                    if let Some(image) = image {
-                        e.choose(&SELECT, cx);
-                        let layer = make_layer(image, e.state.page.crop, e.preset_style(self));
-                        e.place(layer, cx);
-                    }
-                });
-            }));
-        });
-    }
 }
+
 pub(in crate::ui::editor) const SELECT: Preset =
     Preset::new(&Tool::DEFAULT, IconName::MousePointer);
 const DRAW: &[Preset] = &[
