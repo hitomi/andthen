@@ -1,3 +1,4 @@
+mod video;
 use super::{
     Callbacks, Output, image,
     screen::{self, Screen},
@@ -15,10 +16,12 @@ use gpui::{prelude::*, *};
 use gpui_component::{Selectable, button::ButtonVariants};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
+use std::time::Instant;
+use video::Video;
 
 type Rect = Bounds<Pixels>;
 
-const TOOL_COUNT: usize = 4;
+const TOOL_COUNT: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -35,6 +38,7 @@ struct Viewfinder {
     locked: bool,
     screens: Vec<Screen<()>>,
     callbacks: Callbacks,
+    video: Option<Video>,
 }
 
 // Only panel-local data affects drawing. Moving a native window doesn't change it.
@@ -43,6 +47,9 @@ enum Content {
     Hidden,
     Strip { ring: Rect, locked: bool },
     Toolbar { fullscreen: bool, locked: bool },
+    Starting,
+    Recording(Instant),
+    Stopping(u64),
 }
 
 struct Panel {
@@ -65,6 +72,7 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
         locked: false,
         screens,
         callbacks,
+        video: None,
     });
     let target = finder.clone();
     let watch = native::observe_displays(cx, move |cx| target.update(cx, Viewfinder::reposition));
@@ -112,6 +120,7 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
             }
         }
         let _ = closed.recv().await;
+        finder.update(cx, Viewfinder::stop_video);
         for handle in panels {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -144,6 +153,9 @@ impl Viewfinder {
             .or_else(|| screen::best(&screens, self.rect))
             .unwrap_or(&screens[0]);
         let delta = target.bounds.origin - old.bounds.origin;
+        if target != old {
+            self.stop_video(cx);
+        }
         let mut region = self.rect;
         region.origin += delta;
         // Preserve a spanning region when its displays have moved together.
@@ -191,12 +203,18 @@ impl Viewfinder {
                 extent.height,
             );
             let frame = screen.desktop_rect(Rect::new(origin, extent));
-            let content = Content::Toolbar { fullscreen, locked };
+            let content = match &self.video {
+                Some(Video::Starting { .. }) => Content::Starting,
+                Some(Video::Recording(_, start)) => Content::Recording(*start),
+                Some(Video::Stopping(seconds)) => Content::Stopping(*seconds),
+                None => Content::Toolbar { fullscreen, locked },
+            };
             return (Some(frame), content);
         }
         if fullscreen {
             return (None, Content::Hidden);
         }
+        let locked = locked || self.video.is_some();
         let width = selection::HANDLE * screen.ui_scale;
         let mut outer = self.rect.dilate(width);
         if self.rect.intersect(&screen.bounds) == self.rect {
@@ -230,6 +248,9 @@ impl Panel {
             native::set_passive(window, passive(content));
         }
         self.content = content;
+        if let Content::Recording(start) = content {
+            self.tick(start, cx);
+        }
         cx.notify();
     }
 
@@ -247,7 +268,7 @@ impl Panel {
             );
         let bar = match self.content {
             Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked),
-            _ => unreachable!(),
+            _ => self.recording_controls(bar),
         };
         bar.child(
             toolbar::button("photo", t!("capture.photo").into_owned())
@@ -271,6 +292,7 @@ impl Panel {
         };
         let lock = self.finder.clone();
         let finder = self.finder.clone();
+        let video = self.finder.clone();
         bar.child(
             toolbar::button("lock-position", lock_title.into_owned())
                 .ghost()
@@ -288,6 +310,12 @@ impl Panel {
                 .ghost()
                 .icon(icon)
                 .on_click(move |_, _, cx| finder.update(cx, Viewfinder::toggle_display)),
+        )
+        .child(
+            toolbar::button("record", t!("capture.record").into_owned())
+                .ghost()
+                .icon(IconName::Video)
+                .on_click(move |_, _, cx| video.update(cx, Viewfinder::record)),
         )
     }
 

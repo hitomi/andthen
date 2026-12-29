@@ -4,7 +4,7 @@ use super::{Editor, Interaction, components, surface};
 use crate::platform::TrayMenu;
 use crate::ui::{
     components::toolbar_icon,
-    image_output::ImageOutput,
+    media_output::ImageOutput,
     theme::{self, Typography, overlay},
 };
 use gpui::{prelude::*, *};

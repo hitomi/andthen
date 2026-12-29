@@ -10,8 +10,10 @@ mod viewfinder;
 use crate::{
     hotkeys::Hotkeys,
     platform::{TrayMenu, capture},
+    recording::{Recording, Region},
     ui::{editor, theme::overlay},
 };
+use futures_util::future::LocalBoxFuture;
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
 use screen::Screen;
@@ -40,6 +42,7 @@ pub(super) type Submission = (Output, Task<Option<::image::RgbaImage>>);
 #[derive(Clone, Copy)]
 pub(super) struct Callbacks {
     pub image: fn(Submission, &mut App),
+    pub video: fn(u64, Region, &mut App) -> LocalBoxFuture<'static, anyhow::Result<Recording>>,
 }
 
 pub(super) fn init(cx: &mut App, tray: &mut TrayMenu, callbacks: Callbacks) {

@@ -1,4 +1,4 @@
-use andthen_next::library::{Item, Libraries, local_dir};
+use andthen_next::library::{Item, Libraries, Library, local_dir};
 use anyhow::{Context, Result};
 use std::{
     fs,
@@ -18,9 +18,15 @@ fn pending_dir() -> Result<PathBuf> {
 
 pub fn pending_folder() -> Option<PathBuf> {
     let dir = pending_dir().ok()?;
-    let mut files = fs::read_dir(&dir).ok()?;
-    files
-        .any(|entry| entry.is_ok_and(|e| e.path().extension().is_some_and(|ext| ext == "png")))
+    fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .any(|entry| {
+            matches!(
+                entry.path().extension().and_then(|ext| ext.to_str()),
+                Some("png" | "mp4")
+            ) && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
         .then_some(dir)
 }
 
@@ -34,6 +40,50 @@ fn stage(name: &str, png: &[u8]) -> Result<PathBuf> {
     let path = file.path().with_extension("png");
     file.persist_noclobber(&path)?;
     Ok(path)
+}
+
+pub struct RecordingPath {
+    pub path: PathBuf,
+    archive: Option<(Library, PathBuf)>,
+}
+
+fn screenshot_library() -> Result<Library> {
+    Libraries::local()?
+        .screenshot_library()?
+        .context("No screenshot library")
+}
+
+fn recording_name() -> PathBuf {
+    let time = jiff::Zoned::now().strftime("%Y-%m-%d %H-%M-%S-%3f");
+    format!("Recording {time}.mp4").into()
+}
+
+pub fn recording_path() -> Result<RecordingPath> {
+    let library = screenshot_library()?;
+    let relative = library.prepare_file(&recording_name())?;
+    Ok(RecordingPath {
+        path: library.root().join(&relative),
+        archive: Some((library, relative)),
+    })
+}
+
+pub fn local_recording_path() -> Result<RecordingPath> {
+    let dir = pending_dir()?;
+    fs::create_dir_all(&dir)?;
+    Ok(RecordingPath {
+        path: dir.join(recording_name()),
+        archive: None,
+    })
+}
+
+pub fn save_recording(target: RecordingPath) -> Saved {
+    let Some((library, relative)) = target.archive else {
+        return Saved::Local(target.path);
+    };
+    match library.index_new_file(&relative) {
+        Ok(Some(item)) => Saved::Indexed(Box::new(item)),
+        _ => Saved::Unindexed(target.path),
+    }
 }
 
 pub fn save(name: &str, png: &[u8]) -> Result<Saved> {
@@ -52,10 +102,7 @@ pub fn save(name: &str, png: &[u8]) -> Result<Saved> {
 }
 
 fn archive(name: &str, png: &[u8]) -> Result<Saved> {
-    let libraries = Libraries::local()?;
-    let library = libraries
-        .screenshot_library()?
-        .context("No screenshot library")?;
+    let library = screenshot_library()?;
     let path = library.save(Path::new(&format!("{name}.png")), png, None)?;
     // An index failure doesn't undo a successful file write.
     Ok(match library.get(&path) {

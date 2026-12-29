@@ -1,8 +1,8 @@
 mod capture;
 mod components;
 mod editor;
-mod image_output;
 mod main_window;
+mod media_output;
 mod panels;
 pub mod pin;
 mod theme;
@@ -36,7 +36,14 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
     tray.register("library.title", show);
-    capture::init(cx, tray, capture::Callbacks { image: screenshot });
+    capture::init(
+        cx,
+        tray,
+        capture::Callbacks {
+            image: screenshot,
+            video: media_output::recording,
+        },
+    );
     editor::init(tray);
     Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {
@@ -48,7 +55,7 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
 fn screenshot((output, image): capture::Submission, cx: &mut App) {
     use crate::preferences::Preferences;
     use capture::Output;
-    use image_output::ImageOutput;
+    use media_output::ImageOutput;
 
     let prefs = cx.global::<Preferences>();
     let settings = prefs.screenshots;

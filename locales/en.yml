@@ -16,10 +16,10 @@ sidebar:
 
 library:
   screenshots: Screenshot library
-  screenshot_hint: Choose or create a library for screenshots. You can change it in Settings. Until then, screenshots are saved locally.
-  pending: View pending images
-  staged_path: "Image saved locally at %{path}"
-  staged: Image saved locally. Click to reveal it
+  screenshot_hint: Choose a library for screenshots and recordings. A local drive is recommended for recording. Until then, files are saved locally
+  pending: View pending files
+  staged_path: "File saved locally at %{path}"
+  staged: File saved locally. Click to reveal it
   settings: Library settings
   storage: Storage
   filing: Save new assets
@@ -79,7 +79,7 @@ settings:
   general: General
   back: Back to Library
   libraries: Screenshots & Library
-  screenshot_hint: Saved locally if the library is unavailable
+  screenshot_hint: Use a local drive for recording to avoid network interruptions. Files are saved locally if the library is unavailable at start
   local_screenshots: Local folder
   thumbnail_cache: Thumbnail cache
   cache_usage: "Using %{size} of memory"
@@ -123,6 +123,11 @@ image:
 capture:
   viewfinder: Create viewfinder
   photo: Take photo
+  record: Start recording
+  stop_recording: Stop and save recording
+  recording_region: Choose a region of at least 2 × 2 pixels on a single display to record
+  recording_interrupted: "Recording interrupted. The video was finalized. %{error}"
+  recording_failed: "Screen recording failed. %{error}"
   lock_position: Lock position and size
   unlock_position: Unlock position and size
   full_display: Use full display

@@ -16,10 +16,10 @@ sidebar:
 
 library:
   screenshots: 截图资料库
-  screenshot_hint: 选择或新建一个资料库来保存截图，之后可在全局设置中更改。暂未设置时，截图会保存在本机。
-  pending: 查看暂存图片
-  staged_path: "图片已暂存到本机 %{path}"
-  staged: 图片已暂存到本机，点击查看文件
+  screenshot_hint: 选择或新建资料库来保存截图和录屏。录屏建议使用本地磁盘，避免网络中断。暂未设置时，文件会保存在本机
+  pending: 查看暂存文件
+  staged_path: "文件已暂存到本机 %{path}"
+  staged: 文件已暂存到本机，点击查看文件
   settings: 资料库设置
   storage: 存储
   filing: 新资源的保存方式
@@ -79,7 +79,7 @@ settings:
   general: 通用
   back: 返回资料库
   libraries: 截图与资料库
-  screenshot_hint: 资料库不可用时，截图会暂存到本机
+  screenshot_hint: 建议使用本地磁盘，避免网络中断影响录屏。开始时资料库不可用，文件会暂存到本机
   local_screenshots: 本地暂存
   thumbnail_cache: 缩略图缓存
   cache_usage: "当前占用 %{size} 内存"
@@ -123,6 +123,11 @@ image:
 capture:
   viewfinder: 创建取景框
   photo: 拍照
+  record: 开始录屏
+  stop_recording: 停止并保存录屏
+  recording_region: 请在同一台显示器内选择至少 2 × 2 像素的区域后录屏
+  recording_interrupted: "录屏中断，已生成视频文件。%{error}"
+  recording_failed: "录屏失败，%{error}"
   lock_position: 锁定位置和尺寸
   unlock_position: 解锁位置和尺寸
   full_display: 切换到全屏

@@ -9,7 +9,7 @@ use crate::ui::{
     viewer::{Source, Viewer},
 };
 use crate::{
-    image_file::{self, Saved},
+    media_file::{self, Saved},
     preferences::{Layout, Preferences},
     ui::components::{ICON_BUTTON_SIZE, icon_button, icon_menu, inactive_icon, shortcut_hint},
 };
@@ -41,7 +41,7 @@ use std::{
 pub(in crate::ui) fn register(cx: &mut App) -> LibraryViews {
     let view = cx.new(LibraryPanel::new);
     let panel = view.downgrade();
-    crate::ui::image_output::on_saved(cx, move |saved, cx| {
+    crate::ui::media_output::on_saved(cx, move |saved, cx| {
         let _ = panel.update(cx, |this, cx| match saved {
             Saved::Indexed(item) => this.insert_items([*item], cx),
             Saved::Local(path) => {
@@ -258,7 +258,7 @@ impl LibraryPanel {
     fn check_pending(this: WeakEntity<Self>, cx: &mut App) {
         cx.spawn(async move |cx| {
             let folder = cx
-                .background_spawn(async { image_file::pending_folder() })
+                .background_spawn(async { media_file::pending_folder() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.pending_folder != folder {

@@ -1,9 +1,10 @@
 use super::{pin, preferred_or_main};
 use crate::{
     clipboard,
-    image_file::{self, Saved},
-    platform,
+    media_file::{self, Saved},
+    platform, recording,
 };
+use futures_util::{FutureExt, future::LocalBoxFuture, select_biased};
 use gpui::{prelude::*, *};
 use gpui_component::{WindowExt, notification::Notification};
 use image::RgbaImage;
@@ -109,14 +110,20 @@ impl ImageOutput {
                 let png = png.clone();
                 cx.background_spawn(async move {
                     if let Some(path) = dialog.await?? {
-                        image_file::save_as(path, &png)?;
+                        media_file::save_as(path, &png)?;
                     }
                     Ok::<_, anyhow::Error>(())
                 })
             });
             cx.update(|cx| {
                 if let Some(name) = name.filter(|_| self.archive) {
-                    archive(name, png.clone(), self.notify_saved, window, cx);
+                    let png = png.clone();
+                    archive(
+                        move || media_file::save(&name, &png),
+                        self.notify_saved,
+                        window,
+                        cx,
+                    );
                 }
                 if let Some(copy) = copy {
                     copy.write_png(png, cx);
@@ -133,13 +140,12 @@ impl ImageOutput {
 }
 
 fn archive(
-    name: String,
-    png: Arc<Vec<u8>>,
+    save: impl FnOnce() -> anyhow::Result<Saved> + Send + 'static,
     notify_saved: bool,
     window: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
-    let save = cx.background_spawn(async move { image_file::save(&name, &png) });
+    let save = cx.background_spawn(async move { save() });
     cx.spawn(async move |cx| {
         let saved = match save.await {
             Ok(saved) => saved,
@@ -147,16 +153,82 @@ fn archive(
                 return platform::show_warning(&t!("image.save_failed", error = err.to_string()));
             }
         };
-        cx.update(|cx| {
-            if notify_saved || !matches!(saved, Saved::Indexed(_)) {
-                show_saved(&saved, window, cx);
-            }
-            if let Some(callback) = cx.try_global::<OnSaved>().map(|handler| handler.0.clone()) {
-                callback(saved, cx);
-            }
-        });
+        cx.update(|cx| saved_notice(saved, notify_saved, window, cx));
     })
     .detach();
+}
+
+pub(super) fn recording(
+    display: u64,
+    region: recording::Region,
+    cx: &mut App,
+) -> LocalBoxFuture<'static, anyhow::Result<recording::Recording>> {
+    let cx = cx.to_async();
+    // Poll startup in the caller's task so cancellation cannot strand a running recorder.
+    Box::pin(async move {
+        let (recording, target) = start_recording(display, region, &cx).await?;
+        let finished = recording.finished();
+        let on_quit = recording.clone();
+        let quit = cx.update(|cx| {
+            cx.on_app_quit(move |_| {
+                on_quit.stop();
+                on_quit.finished().map(|_| ())
+            })
+        });
+        // Keep processing stream events and finalize the file independently of the window.
+        cx.spawn(async move |cx| {
+            let _quit = quit;
+            match finished.await {
+                Ok(warning) => {
+                    let save = move || Ok(media_file::save_recording(target));
+                    cx.update(|cx| archive(save, true, None, cx));
+                    if let Some(error) = warning {
+                        platform::show_warning(&t!("capture.recording_interrupted", error = error));
+                    }
+                }
+                Err(error) => {
+                    platform::show_warning(&t!("capture.recording_failed", error = error))
+                }
+            }
+        })
+        .detach();
+        Ok(recording)
+    })
+}
+
+async fn start_recording(
+    display: u64,
+    region: recording::Region,
+    cx: &AsyncApp,
+) -> anyhow::Result<(recording::Recording, media_file::RecordingPath)> {
+    // A stalled network mount must not keep the viewfinder in Starting.
+    let library = select_biased! {
+        result = cx.background_spawn(async { media_file::recording_path() }).fuse() => result.ok(),
+        _ = cx.background_executor().timer(recording::START_TIMEOUT).fuse() => None,
+    };
+    let start = async |target: media_file::RecordingPath| {
+        let recording = recording::start(display, region, target.path.clone(), true).await?;
+        anyhow::Ok((recording, target))
+    };
+    if let Some(target) = library {
+        match start(target).await {
+            Err(error) if error.is::<recording::CreateFile>() => {}
+            result => return result,
+        }
+    }
+    let local = cx
+        .background_spawn(async { media_file::local_recording_path() })
+        .await?;
+    start(local).await
+}
+
+fn saved_notice(saved: Saved, notify_saved: bool, window: Option<AnyWindowHandle>, cx: &mut App) {
+    if notify_saved || !matches!(saved, Saved::Indexed(_)) {
+        show_saved(&saved, window, cx);
+    }
+    if let Some(callback) = cx.try_global::<OnSaved>().map(|handler| handler.0.clone()) {
+        callback(saved, cx);
+    }
 }
 
 fn show_saved(saved: &Saved, window: Option<AnyWindowHandle>, cx: &mut App) {
