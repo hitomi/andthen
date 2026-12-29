@@ -16,10 +16,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName as Icon;
 
-const GROUPS: &[&[components::ActionButton]] = &[
-    &[components::CORRECT, components::DELETE],
-    components::HISTORY,
-];
+const GROUPS: &[&[components::ActionButton]] = &[&[components::DELETE], components::HISTORY];
 
 pub(in crate::ui) fn tool_shortcut(id: &str) -> Option<&'static Preset> {
     preset::capture().find(|tool| tool.id == id)

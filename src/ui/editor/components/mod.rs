@@ -1,7 +1,7 @@
 pub(super) mod color;
 pub(super) mod number;
 pub(super) mod properties;
-use super::{Editor, Interaction, Preset, tools};
+use super::{Editor, Interaction, Preset};
 use crate::ui::theme;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -77,15 +77,6 @@ pub(super) type ActionButton = (
     fn(&mut Editor, &Window, &mut Context<Editor>),
 );
 
-pub(super) const CORRECT: ActionButton = (
-    "correct",
-    Icon::Wand,
-    |e, _| {
-        matches!(e.interaction, Interaction::Idle)
-            && e.selected().and_then(tools::correct).is_some()
-    },
-    |e, _, cx| e.correct(cx),
-);
 pub(super) const LOWER: ActionButton = (
     "lower",
     Icon::SendToBack,

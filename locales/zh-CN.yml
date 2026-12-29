@@ -223,7 +223,6 @@ editor:
   frame: 画布设置
   undo: 撤销
   redo: 重做
-  correct: 修正手绘形状
   raise: 上移一层
   lower: 下移一层
   delete: 删除对象

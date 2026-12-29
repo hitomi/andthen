@@ -425,12 +425,7 @@ impl Render for EditorWindow {
             .child(components::actions(
                 div().flex().items_center(),
                 &[
-                    &[
-                        components::CORRECT,
-                        components::LOWER,
-                        components::RAISE,
-                        components::DELETE,
-                    ],
+                    &[components::LOWER, components::RAISE, components::DELETE],
                     components::HISTORY,
                 ],
                 &editor,

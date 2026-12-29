@@ -131,5 +131,3 @@ fn line_hit(object: &Object, p: Point, tolerance: f32) -> bool {
     let t = (u.dot(v) / v.dot(v).max(0.001)).clamp(0., 1.);
     Point::distance(p, object.a + v.scaled(t)) <= tolerance + object.style.width / 2.
 }
-
-pub(super) use contour::correct;

@@ -223,7 +223,6 @@ editor:
   frame: Canvas settings
   undo: Undo
   redo: Redo
-  correct: Correct freehand shape
   raise: Bring forward
   lower: Send backward
   delete: Delete object

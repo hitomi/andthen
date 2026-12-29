@@ -479,12 +479,4 @@ impl Editor {
             self.command(None, cx, |s| s.page.layers.swap(i, next));
         }
     }
-
-    fn correct(&mut self, cx: &mut Context<Self>) {
-        if let Some(i) = self.selected
-            && let Some(tool) = tools::correct(&self.state.page.layers[i])
-        {
-            self.command(None, cx, |s| s.layer_mut(i).correct(tool));
-        }
-    }
 }
