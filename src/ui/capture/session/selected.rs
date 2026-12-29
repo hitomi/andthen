@@ -42,10 +42,10 @@ impl Selected {
         self.prepare(rect, None, context, cx)
     }
 
-    pub(super) fn prepare(
+    fn prepare(
         self,
         rect: Rect,
-        pending: Option<Pending>,
+        pending: Option<Event>,
         context: &CaptureContext,
         cx: &App,
     ) -> State {
@@ -97,6 +97,15 @@ impl Selected {
         cx: &mut App,
     ) -> Option<State> {
         match event {
+            Event::Tool(tool) if self.editor.is_some() => {
+                self.paused = false;
+                self.editor
+                    .as_ref()?
+                    .update(cx, |e, cx| e.activate(tool, cx));
+            }
+            Event::Tool(_) => {
+                return Some(self.clone().prepare(self.rect, Some(event), context, cx));
+            }
             Event::Back(_) if self.active_editor().is_none() => return Some(State::Hover),
             Event::Back(_) | Event::Action(Shortcut::Cancel)
                 if self.active_editor().is_some_and(|e| e.read(cx).unchanged()) =>

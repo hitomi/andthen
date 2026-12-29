@@ -3,7 +3,7 @@ use gpui_component::{WindowExt, notification::Notification};
 
 pub(super) struct Refreshing {
     pub selection: Option<Selected>,
-    pub pending: Option<Pending>,
+    pub pending: Option<Event>,
     pub transparent: bool,
     _task: Task<()>,
 }

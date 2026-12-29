@@ -58,7 +58,7 @@ pub(in crate::ui) fn bar(
     extent: Size<Pixels>,
     close: Button,
     outputs: impl IntoIterator<Item = Button>,
-    choose: fn(&'static Preset, AnyWindowHandle, &mut App),
+    choose: fn(&'static Preset, &mut App),
     cx: &App,
 ) -> Div {
     let mut strip = row();
@@ -71,7 +71,7 @@ pub(in crate::ui) fn bar(
                 tool,
                 editor,
                 Placement::Top,
-                move |window, cx| choose(tool, window.window_handle(), cx),
+                move |_, cx| choose(tool, cx),
                 cx,
             )
         }));

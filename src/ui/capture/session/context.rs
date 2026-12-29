@@ -35,12 +35,10 @@ impl Screen {
 pub(in crate::ui::capture) struct CaptureContext {
     pub screens: Vec<Screen>,
     pub windows: Vec<WindowHandle<gpui_component::Root>>,
-    #[cfg(windows)]
-    pub restore_overlays: std::rc::Weak<Subscription>,
     pub pointer: Pos,
     pub frozen: Vec<WindowTarget>,
     pub display_mode: bool,
-    pub result: async_channel::Sender<Submission>,
+    pub(super) result: async_channel::Sender<Submission>,
 }
 
 impl CaptureContext {
@@ -48,8 +46,6 @@ impl CaptureContext {
         Self {
             screens: vec![],
             windows: vec![],
-            #[cfg(windows)]
-            restore_overlays: Default::default(),
             pointer: Pos::default(),
             frozen: vec![],
             display_mode: false,

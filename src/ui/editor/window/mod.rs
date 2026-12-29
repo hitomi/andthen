@@ -32,9 +32,7 @@ pub(in crate::ui) fn init(tray: &mut TrayMenu) {
     });
 }
 
-pub(in crate::ui) fn pick_path(
-    cx: &mut App,
-) -> impl Future<Output = Option<std::path::PathBuf>> + use<> {
+fn pick_path(cx: &mut App) -> impl Future<Output = Option<std::path::PathBuf>> + use<> {
     let paths = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -44,20 +42,15 @@ pub(in crate::ui) fn pick_path(
     async move { paths.await.ok()?.ok()??.pop() }
 }
 
-fn pick_watermark(cx: &mut App) -> Task<Option<Image>> {
+pub(super) fn pick_watermark(cx: &mut App) -> Task<Option<Image>> {
     let path = pick_path(cx);
-    cx.spawn(async move |cx| load_watermark(path.await?, cx).await)
-}
-
-pub(in crate::ui) async fn load_watermark(
-    path: std::path::PathBuf,
-    cx: &AsyncApp,
-) -> Option<Image> {
-    let image = decode(path, cx).await;
-    if image.is_none() {
-        crate::platform::show_warning(&t!("editor.watermark_failed"));
-    }
-    image
+    cx.spawn(async move |cx| {
+        let image = decode(path.await?, cx).await;
+        if image.is_none() {
+            crate::platform::show_warning(&t!("editor.watermark_failed"));
+        }
+        image
+    })
 }
 
 fn decode(path: std::path::PathBuf, cx: &AsyncApp) -> Task<Option<Image>> {
@@ -370,7 +363,7 @@ impl Render for EditorWindow {
                         let Some(tool) = super::preset::all().find(|tool| tool.id == id) else {
                             return;
                         };
-                        target_editor.update(cx, |e, cx| e.activate(tool, pick_watermark, cx));
+                        target_editor.update(cx, |e, cx| e.activate(tool, cx));
                     }
                     _ => return,
                 }

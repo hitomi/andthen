@@ -94,10 +94,17 @@ pub(super) fn render(
         .ghost()
         .icon(IconName::X)
         .on_click(|_, _, cx| cx.global::<CaptureSession>().context.cancel());
-    let panel = floating::bar(editor, extent, close, outputs(cx), CaptureSession::edit, cx)
-        .when(above, |panel| panel.flex_col_reverse())
-        .absolute()
-        .left(origin.x)
-        .top(origin.y);
+    let panel = floating::bar(
+        editor,
+        extent,
+        close,
+        outputs(cx),
+        |tool, cx| CaptureSession::dispatch(Event::Tool(tool), cx),
+        cx,
+    )
+    .when(above, |panel| panel.flex_col_reverse())
+    .absolute()
+    .left(origin.x)
+    .top(origin.y);
     (Bounds::new(origin, extent), panel)
 }

@@ -31,11 +31,7 @@ pub(super) use render::from_image;
 pub(super) use surface::{preview, surface};
 #[cfg(target_os = "macos")]
 pub(super) use window::EditorWindow;
-#[cfg(windows)]
-pub(super) use window::pick_path;
-pub(super) use window::{load_image, load_watermark, open};
-
-pub(super) use window::init;
+pub(super) use window::{init, load_image, open};
 
 pub(super) fn capture_tool(id: &str) -> Option<&'static Preset> {
     preset::CAPTURE_GROUPS
@@ -211,18 +207,13 @@ impl Editor {
         self.styles.get(preset.id).copied().unwrap_or(preset.style)
     }
 
-    pub fn activate(
-        &mut self,
-        preset: &'static Preset,
-        pick: impl FnOnce(&mut App) -> Task<Option<Image>>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn activate(&mut self, preset: &'static Preset, cx: &mut Context<Self>) {
         if preset.tool.gesture != Gesture::Image {
             return self.choose(preset, cx);
         }
         self.choose(&preset::SELECT, cx);
         let style = self.preset_style(preset);
-        let layer = pick(cx)
+        let layer = window::pick_watermark(cx)
             .map(move |image| {
                 let mut layer = Object::new(preset.tool, skia_safe::Point::default(), style);
                 layer.content = Content::Image(image?);

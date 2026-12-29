@@ -4,11 +4,11 @@ use block2::RcBlock;
 use gpui::{DisplayId, Window};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSModalResponseOK, NSOpenPanel, NSRunningApplication, NSScreenSaverWindowLevel,
-    NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace,
+    NSRunningApplication, NSScreenSaverWindowLevel, NSWindowAnimationBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_graphics::{CGDisplayBounds, CGImage};
-use objc2_foundation::{MainThreadMarker, NSArray, NSString};
+use objc2_foundation::{MainThreadMarker, NSArray};
 pub use target::{capture_window, desktop, targets};
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
@@ -205,40 +205,4 @@ pub fn focus(window: &Window) {
         }
         panel.makeFirstResponder(Some(view));
     }
-}
-
-// GPUI's app-wide picker has no owner. A sheet stays above the frozen display.
-pub async fn pick_file(
-    owner: gpui::AnyWindowHandle,
-    prompt: &str,
-    cx: &mut gpui::AsyncApp,
-) -> Option<std::path::PathBuf> {
-    // Present outside the GPUI window update. AppKit may synchronously change focus.
-    let parent = owner
-        .update(cx, |_, window, _| native_window(window))
-        .ok()??;
-    if !parent.isKeyWindow() {
-        parent.makeKeyAndOrderFront(None);
-    }
-    // Like GPUI, allow for AppKit returning nil when creating the panel.
-    let panel: Option<Retained<NSOpenPanel>> = unsafe { msg_send![class!(NSOpenPanel), openPanel] };
-    let panel = panel?;
-    panel.setPrompt(Some(&NSString::from_str(prompt)));
-    let (tx, rx) = async_channel::bounded(1);
-    let done = RcBlock::new(move |response| {
-        let _ = tx.try_send(response);
-    });
-    panel.beginSheetModalForWindow_completionHandler(&parent, &done);
-    let cancel = gpui::Subscription::new({
-        let panel = panel.clone();
-        // The foreground task can be cancelled from another display. No sender is needed.
-        move || unsafe { panel.cancel(None) }
-    });
-    let response = rx.recv().await.ok()?;
-    cancel.detach();
-    owner.update(cx, |_, window, _| focus(window)).ok()?;
-    if response != NSModalResponseOK {
-        return None;
-    }
-    panel.URL()?.to_file_path()
 }

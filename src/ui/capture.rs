@@ -61,12 +61,12 @@ impl Viewport {
         }
     }
 
-    fn key_down(action: Option<&str>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    fn key_down(action: Option<&str>, event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
         if !event.is_held
             && let Some(tool) = action.and_then(editor::capture_tool)
         {
             cx.stop_propagation();
-            return CaptureSession::edit(tool, window.window_handle(), cx);
+            return CaptureSession::dispatch(Event::Tool(tool), cx);
         }
         if let Some(key) = shortcuts::pressed(&event.keystroke, cx) {
             cx.stop_propagation();

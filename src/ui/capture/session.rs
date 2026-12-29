@@ -19,11 +19,6 @@ use std::sync::Arc;
 
 type Rect = Bounds<Pixels>;
 type Pos = Point<Pixels>;
-#[derive(Clone, Copy)]
-enum Pending {
-    Tool(&'static Preset, AnyWindowHandle),
-    Submit(Output),
-}
 
 enum State {
     Hover,
@@ -32,7 +27,7 @@ enum State {
     Preparing {
         selection: Selected,
         rect: Rect,
-        pending: Option<Pending>,
+        pending: Option<Event>,
         _task: Task<()>,
     },
     Live(Live),
@@ -46,7 +41,9 @@ pub(super) struct CaptureSession {
 
 impl Global for CaptureSession {}
 
+#[derive(Clone, Copy)]
 pub(super) enum Event {
+    Tool(&'static Preset),
     Down(Pos, usize),
     Resize(Pos, ResizeEdge),
     Back(Pos),
@@ -87,6 +84,11 @@ impl CaptureSession {
 
     pub(super) fn dispatch(event: Event, cx: &mut App) {
         let session = cx.global::<Self>();
+        if session.confirming()
+            && !matches!(event, Event::Back(_) | Event::Action(Shortcut::Cancel))
+        {
+            return;
+        }
         match event {
             Event::Move(p) => {
                 let track = match &session.state {
@@ -122,16 +124,26 @@ impl CaptureSession {
                 State::Refreshing(refresh) => (refresh.selection.as_mut(), &mut refresh.pending),
             };
             match event {
-                Event::Action(Shortcut::Submit(output)) => {
+                Event::Action(Shortcut::Submit(_)) => {
                     if let Some(editor) = selection?.active_editor() {
                         editor.update(cx, |e, cx| e.pause_input(cx));
                     }
-                    *pending = Some(Pending::Submit(output));
+                    *pending = Some(event);
+                }
+                Event::Tool(_) => {
+                    let selection = selection?;
+                    if selection.editor.is_some() {
+                        return selection.handle(event, context, cx);
+                    }
+                    *pending = Some(event);
                 }
                 Event::Back(_) => {
                     return Some(selection.map_or(State::Hover, |s| State::Selected(s.clone())));
                 }
-                Event::Action(Shortcut::Cancel) => context.cancel(),
+                Event::Action(Shortcut::Cancel) => {
+                    context.cancel();
+                    return Some(State::Hover);
+                }
                 _ => {}
             }
             None
@@ -147,7 +159,7 @@ impl CaptureSession {
             State::Refreshing(refresh) => &refresh.pending,
             _ => return false,
         };
-        matches!(pending, Some(Pending::Submit(_)))
+        matches!(pending, Some(Event::Action(Shortcut::Submit(_))))
     }
 
     pub(super) fn resizing(&self) -> Option<&Selected> {
@@ -159,49 +171,10 @@ impl CaptureSession {
         }
     }
 
-    pub(super) fn edit(tool: &'static Preset, owner: AnyWindowHandle, cx: &mut App) {
-        if cx.global::<Self>().confirming() {
-            return;
-        }
-        let choice = Some(Pending::Tool(tool, owner));
-        let selection = match &mut cx.global_mut::<Self>().state {
-            State::Selected(selection) => selection,
-            State::Refreshing(refresh) => {
-                let Some(selection) = &mut refresh.selection else {
-                    return;
-                };
-                if selection.editor.is_none() {
-                    refresh.pending = choice;
-                    return;
-                }
-                selection
-            }
-            State::Preparing { pending, .. } => {
-                *pending = choice;
-                return;
-            }
-            _ => return,
-        };
-        if let Some(editor) = selection.editor.clone() {
-            selection.paused = false;
-            return editor.update(cx, |e, cx| {
-                e.activate(tool, |cx| overlay::pick_image(owner, cx), cx)
-            });
-        }
-        let selection = selection.clone();
-        let rect = selection.rect;
-        let next = selection.prepare(rect, choice, &cx.global::<Self>().context, cx);
-        Self::transition(next, cx);
-    }
-
-    fn resume(selection: Option<Selected>, pending: Option<Pending>, cx: &mut App) {
+    fn resume(selection: Option<Selected>, pending: Option<Event>, cx: &mut App) {
         Self::transition(selection.map_or(State::Hover, State::Selected), cx);
-        match pending {
-            Some(Pending::Tool(tool, owner)) => Self::edit(tool, owner, cx),
-            Some(Pending::Submit(output)) => {
-                Self::dispatch(Event::Action(Shortcut::Submit(output)), cx)
-            }
-            None => {}
+        if let Some(event) = pending {
+            Self::dispatch(event, cx);
         }
     }
 

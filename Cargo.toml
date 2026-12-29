@@ -68,7 +68,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPasteboard", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",
     "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-quartz-core",
-    "NSWindow", "NSOpenPanel", "NSSavePanel", "NSPanel", "block2",
+    "NSWindow", "block2",
 ] }
 
 [target.'cfg(windows)'.dependencies]

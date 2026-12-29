@@ -1,41 +1,4 @@
 use super::*;
-use crate::ui::editor;
-
-#[cfg(target_os = "macos")]
-pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<skia_safe::Image>> {
-    cx.spawn(async move |cx| {
-        let path = capture::pick_file(owner, &rust_i18n::t!("editor.pick"), cx).await?;
-        editor::load_watermark(path, cx).await
-    })
-}
-
-#[cfg(windows)]
-pub(super) fn pick_image(owner: AnyWindowHandle, cx: &mut App) -> Task<Option<skia_safe::Image>> {
-    use std::rc::Rc;
-
-    let mut app = cx.to_async();
-    let context = &mut cx.global_mut::<CaptureSession>().context;
-    let windows = context.windows.clone();
-    let raise = move |top, cx: &mut AsyncApp| {
-        for handle in &windows {
-            let _ = handle.update(cx, |_, window, _| capture::raise(window, top));
-        }
-    };
-    // A replacement picker can start before GPUI drops the cancelled task.
-    let restore = context.restore_overlays.upgrade().unwrap_or_else(|| {
-        let raise = raise.clone();
-        let restore = Rc::new(Subscription::new(move || raise(true, &mut app)));
-        context.restore_overlays = Rc::downgrade(&restore);
-        restore
-    });
-    cx.spawn(async move |cx| {
-        raise(false, cx);
-        let selected = cx.update(editor::pick_path).await;
-        drop(restore);
-        let _ = owner.update(cx, |_, window, _| window.activate_window());
-        editor::load_watermark(selected?, cx).await
-    })
-}
 
 pub(super) async fn select(
     receiver: async_channel::Receiver<Submission>,
