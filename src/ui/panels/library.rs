@@ -9,6 +9,7 @@ use crate::ui::{
     viewer::{Source, Viewer},
 };
 use crate::{
+    image_file::{self, Saved},
     preferences::{Layout, Preferences},
     ui::components::{ICON_BUTTON_SIZE, icon_button, icon_menu, inactive_icon, shortcut_hint},
 };
@@ -39,6 +40,17 @@ use std::{
 
 pub(in crate::ui) fn register(cx: &mut App) -> LibraryViews {
     let view = cx.new(LibraryPanel::new);
+    let panel = view.downgrade();
+    crate::ui::image_output::on_saved(cx, move |saved, cx| {
+        let _ = panel.update(cx, |this, cx| match saved {
+            Saved::Indexed(item) => this.insert_items([*item], cx),
+            Saved::Local(path) => {
+                this.pending_folder = path.parent().map(PathBuf::from);
+                cx.notify();
+            }
+            Saved::Unindexed(_) => {}
+        });
+    });
     LibraryViews {
         expanded: cx.new(|_| sidebar::Sidebar(view.clone())).into(),
         collapsed: cx.new(|_| sidebar::Icons(view.clone())).into(),
@@ -243,62 +255,10 @@ impl LibraryPanel {
         .detach();
     }
 
-    pub(in crate::ui) fn save_screenshot(
-        panel: WeakEntity<Self>,
-        name: String,
-        png: Arc<Vec<u8>>,
-        cx: &mut App,
-    ) {
-        use crate::{
-            platform,
-            screenshot::{self, Saved},
-            ui::{MainWindow, shows},
-        };
-        use gpui_component::{WindowExt, notification::Notification};
-
-        let save = cx.background_spawn(async move { screenshot::save(&name, &png) });
-        cx.spawn(async move |cx| {
-            let result = save.await;
-            cx.update(|cx| {
-                let notice = match result {
-                    Ok(Saved::Indexed(item)) => {
-                        let _ = panel.update(cx, |panel, cx| panel.insert_items([*item], cx));
-                        return;
-                    }
-                    Ok(Saved::Local(path)) => {
-                        let _ = panel.update(cx, |this, cx| {
-                            this.pending_folder = path.parent().map(|dir| dir.to_owned());
-                            cx.notify();
-                        });
-                        Notification::info(t!("library.staged").into_owned())
-                            .on_click(move |_, _, cx| cx.reveal_path(&path))
-                    }
-                    Ok(Saved::Unindexed(path)) => Notification::warning(
-                        t!("library.unindexed", path = path.display()).into_owned(),
-                    ),
-                    Err(err) => {
-                        return platform::show_warning(&t!(
-                            "library.screenshot_failed",
-                            error = err.to_string()
-                        ));
-                    }
-                };
-                if let Some(window) = cx
-                    .windows()
-                    .into_iter()
-                    .find(|w| shows::<MainWindow>(w, cx))
-                {
-                    let _ = window.update(cx, |_, window, cx| window.push_notification(notice, cx));
-                }
-            });
-        })
-        .detach();
-    }
-
     fn check_pending(this: WeakEntity<Self>, cx: &mut App) {
         cx.spawn(async move |cx| {
             let folder = cx
-                .background_spawn(async { crate::screenshot::pending_folder() })
+                .background_spawn(async { image_file::pending_folder() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.pending_folder != folder {

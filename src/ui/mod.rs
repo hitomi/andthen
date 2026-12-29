@@ -1,10 +1,10 @@
 mod capture;
 mod components;
 mod editor;
+mod image_output;
 mod main_window;
 mod panels;
 pub mod pin;
-mod screenshots;
 mod theme;
 pub mod viewer;
 
@@ -33,19 +33,54 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     .detach();
     crate::keymap::Keymap::init(editor::preset_ids(), cx);
     let libraries = panels::library::register(cx);
-    let panel = libraries.view.downgrade();
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
     tray.register("library.title", show);
-    capture::init(cx, tray, move |submission, cx| {
-        screenshots::finish(submission, panel.clone(), cx)
-    });
+    capture::init(cx, tray, screenshot);
     editor::init(tray);
     Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {
             show(cx);
         }
     });
+}
+
+fn screenshot((output, image): capture::Submission, cx: &mut App) {
+    use crate::preferences::Preferences;
+    use capture::Output;
+    use image_output::ImageOutput;
+
+    let prefs = cx.global::<Preferences>();
+    let settings = prefs.screenshots;
+    let result = match output {
+        Output::Confirm => ImageOutput {
+            archive: true,
+            ..ImageOutput::copy()
+        },
+        Output::SaveAs => ImageOutput {
+            copy: settings.copy_on_save_as,
+            archive: settings.archive_on_save_as,
+            ..ImageOutput::save_as()
+        },
+        Output::Pin(target) => {
+            let mut options = prefs.pin;
+            if let Some((display, bounds)) = target {
+                options.position = Some(pin::Position {
+                    display,
+                    origin: bounds.origin,
+                });
+                options.initial_size = Some(bounds.size);
+                options.zoom = 100;
+                options.folded = false;
+            }
+            ImageOutput {
+                copy: settings.copy_on_pin,
+                archive: settings.archive_on_pin,
+                ..ImageOutput::pin(options)
+            }
+        }
+    };
+    result.submit(image, "Screenshot", None, cx);
 }
 
 fn shows<V: 'static>(handle: &AnyWindowHandle, cx: &App) -> bool {
@@ -75,12 +110,15 @@ pub fn show(cx: &mut App) {
     cx.spawn(async move |cx| open(cx, view).await).detach();
 }
 
+fn preferred_or_main(preferred: Option<AnyWindowHandle>, cx: &App) -> Option<AnyWindowHandle> {
+    let windows = cx.windows();
+    preferred
+        .filter(|w| windows.contains(w))
+        .or_else(|| windows.into_iter().find(|w| shows::<MainWindow>(w, cx)))
+}
+
 async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
-    if let Some(handle) = cx.update(|cx| {
-        cx.windows()
-            .into_iter()
-            .find(|w| shows::<MainWindow>(w, cx))
-    }) {
+    if let Some(handle) = cx.update(|cx| preferred_or_main(None, cx)) {
         cx.update(|cx| {
             cx.activate(true);
             let _ = handle.update(cx, |_, window, _| window.activate_window());

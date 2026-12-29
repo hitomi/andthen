@@ -8,10 +8,10 @@ pub mod clipboard;
 mod hot_reload;
 mod hotkeys;
 mod i18n;
+mod image_file;
 mod keymap;
 mod platform;
 mod preferences;
-mod screenshot;
 mod ui;
 
 use gpui::{App, QuitMode};

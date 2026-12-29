@@ -17,9 +17,9 @@ sidebar:
 library:
   screenshots: Screenshot library
   screenshot_hint: Choose or create a library for screenshots. You can change it in Settings. Until then, screenshots are saved locally.
-  pending: View pending screenshots
-  staged: Screenshot saved locally. Click to reveal it.
-  screenshot_failed: "Could not save screenshot. %{error}"
+  pending: View pending images
+  staged_path: "Image saved locally at %{path}"
+  staged: Image saved locally. Click to reveal it
   settings: Library settings
   storage: Storage
   filing: Save new assets
@@ -111,12 +111,16 @@ settings:
   opacity_fine: Fine opacity step
   steps_hint: Hold %{key} for fine adjustments (step changes also apply to open pins)
 
-capture:
+image:
   save_as: Save as PNG…
+  saved: Saved to screenshot library
+  save_failed: "Could not save image. %{error}"
+  encode_failed: "Could not encode image as PNG. %{error}"
+  save_as_failed: "Could not save image to the selected location. %{error}"
+  pin_failed: "Could not pin image. %{error}"
+
+capture:
   pin: Pin screenshot
-  encode_failed: "Could not encode screenshot as PNG. %{error}"
-  save_as_failed: "Could not save screenshot to the selected location. %{error}"
-  pin_failed: "Could not pin screenshot. %{error}"
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.
   confirm: Confirm
 

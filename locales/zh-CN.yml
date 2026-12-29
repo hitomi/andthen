@@ -17,9 +17,9 @@ sidebar:
 library:
   screenshots: 截图资料库
   screenshot_hint: 选择或新建一个资料库来保存截图，之后可在全局设置中更改。暂未设置时，截图会保存在本机。
-  pending: 查看暂存截图
-  staged: 截图已暂存到本机，点击查看文件。
-  screenshot_failed: "截图保存失败。%{error}"
+  pending: 查看暂存图片
+  staged_path: "图片已暂存到本机 %{path}"
+  staged: 图片已暂存到本机，点击查看文件
   settings: 资料库设置
   storage: 存储
   filing: 新资源的保存方式
@@ -111,12 +111,16 @@ settings:
   opacity_fine: 精细调整不透明度步长
   steps_hint: 按住 %{key} 进行精细调整（步长更改也会应用到已打开的贴窗）
 
-capture:
+image:
   save_as: 另存为 PNG…
-  pin: 贴图
-  encode_failed: "截图编码为 PNG 失败。%{error}"
-  save_as_failed: "无法将截图保存到所选位置。%{error}"
+  saved: 已保存到截图资料库
+  save_failed: "图片保存失败。%{error}"
+  encode_failed: "图片编码为 PNG 失败。%{error}"
+  save_as_failed: "无法将图片保存到所选位置。%{error}"
   pin_failed: "贴图失败。%{error}"
+
+capture:
+  pin: 贴图
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
   confirm: 确认
 

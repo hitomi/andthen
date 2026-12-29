@@ -63,7 +63,7 @@ fn buttons(cx: &App) -> [Button; BUTTON_COUNT] {
     };
     let confirm = t!("capture.confirm").into_owned();
     [
-        button("save-as", t!("capture.save_as").into_owned())
+        button("save-as", t!("image.save_as").into_owned())
             .ghost()
             .icon(IconName::Save)
             .on_click(move |_, _, cx| submit(Output::SaveAs, cx)),
