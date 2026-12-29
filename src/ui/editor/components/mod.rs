@@ -2,19 +2,21 @@ pub(super) mod color;
 pub(super) mod number;
 pub(super) mod properties;
 use super::{Editor, Interaction, Preset};
-use crate::ui::theme;
+use crate::ui::{
+    components::toolbar::{self, TOOL_GAP},
+    theme,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Placement, Selectable, Sizable,
+    Disableable, Placement, Selectable,
     button::{Button, ButtonVariants},
     separator::Separator,
 };
 use gpui_kit_assets::IconName as Icon;
 use rust_i18n::t;
 
-const TOOL_ICON: Pixels = px(22.);
 const RAIL_BUTTON: Size<Pixels> = size(px(36.), px(34.));
-pub(super) const TOOL_GAP: Pixels = px(2.);
+
 const DIVIDER_WIDTH: f32 = 1.;
 const DIVIDER_HEIGHT: Pixels = px(18.);
 const DIVIDER_MARGIN: f32 = 4.;
@@ -41,19 +43,10 @@ pub(super) fn divider() -> Separator {
         .mx(px(DIVIDER_MARGIN))
 }
 
-pub(in crate::ui) fn toolbar_button(id: &'static str) -> Button {
-    Button::new(id)
-        .with_size(TOOL_ICON)
-        .size(theme::CONTROL_COMPACT)
-}
-
 fn button(id: &'static str, icon: Icon) -> Button {
-    let title = label(id);
-    toolbar_button(id)
+    toolbar::button(id, label(id))
         .ghost()
         .icon(icon)
-        .accessibility_label(title.clone())
-        .tooltip(title)
         .tooltip_placement(Placement::Bottom)
 }
 

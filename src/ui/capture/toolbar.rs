@@ -1,11 +1,10 @@
 use super::{CaptureSession, Event, Output, shortcuts::Shortcut};
 use crate::ui::{
-    components::{floating_window::FloatingWindow, shortcut_hint},
+    components::{floating_window::FloatingWindow, shortcut_hint, toolbar::button},
     editor::floating,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Placement,
     button::{Button, ButtonVariants},
     spinner::Spinner,
 };
@@ -14,14 +13,13 @@ use rust_i18n::t;
 
 const OUTPUT_COUNT: usize = 4;
 
-fn placement(
+pub(super) fn placement(
     r: Bounds<Pixels>,
     screen: Size<Pixels>,
     extent: Size<Pixels>,
+    h: Pixels,
 ) -> (Point<Pixels>, bool) {
     let gap = px(7.);
-    // Choose the side once for both rows. The tool row stays next to the selection.
-    let h = floating::max_height();
     let w = extent.width;
     let r = r.intersect(&Bounds::new(Point::default(), screen));
     let x = r.right() - w;
@@ -40,14 +38,10 @@ fn placement(
     };
     let y = y.clamp(px(0.), (screen.height - h).max(px(0.)));
     let y = if above { y + h - extent.height } else { y };
-    (point(x.clamp(px(0.), screen.width - w), y), above)
-}
-
-fn button(id: &'static str, title: String) -> Button {
-    floating::toolbar_button(id)
-        .accessibility_label(title.clone())
-        .tooltip(title)
-        .tooltip_placement(Placement::Top)
+    (
+        point(x.clamp(px(0.), (screen.width - w).max(px(0.))), y),
+        above,
+    )
 }
 
 fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
@@ -104,7 +98,8 @@ fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
         selected.rect.size / screen.ui_scale,
     );
     let extent = floating::size(selected.active_editor(), size.width, OUTPUT_COUNT, cx);
-    let (origin, above) = placement(rect, size, extent);
+    // Reserve both rows so opening the editor options never flips the toolbar.
+    let (origin, above) = placement(rect, size, extent, floating::max_height());
     let bounds = Bounds::new(origin, extent);
     Some(Layout {
         extent,

@@ -1,15 +1,18 @@
 use super::{
     Editor, Fill, Preset,
     components::color::Swatch,
-    components::{self, TOOL_GAP, actions, divider, label, properties, row, tool_button},
+    components::{self, actions, divider, label, properties, row, tool_button},
     preset::CAPTURE_GROUPS,
     tools::properties::{Color, Number, Property},
 };
 use crate::ui::{
-    components::compact_icon,
-    theme::{self, Typography},
+    components::{
+        compact_icon,
+        toolbar::{FRAME, TOOL_GAP, panel},
+    },
+    theme,
 };
-pub(in crate::ui) use components::toolbar_button;
+
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Placement, button::Button, scroll::ScrollableElement,
@@ -19,10 +22,6 @@ use gpui_kit_assets::IconName as Icon;
 const GROUPS: &[&[components::ActionButton]] = &[&[components::DELETE], components::HISTORY];
 
 const GAP: Pixels = px(6.);
-const PADDING: f32 = 6.;
-const BORDER: f32 = 1.;
-const FRAME: Pixels = px(2. * (PADDING + BORDER));
-
 pub(in crate::ui) fn max_height() -> Pixels {
     FRAME + theme::CONTROL_HEIGHT * 2. + GAP
 }
@@ -76,22 +75,9 @@ pub(in crate::ui) fn bar(
             )
         }));
     }
-    let mut panel = div()
-        .w(extent.width)
-        .h(extent.height)
-        .flex()
+    let mut panel = panel(extent, cx)
         .flex_col()
         .gap(GAP)
-        .p(px(PADDING))
-        .rounded(cx.theme().radius_tokens().xl)
-        .border(px(BORDER))
-        .border_color(cx.theme().border)
-        .type_style(theme::CAPTION)
-        .text_color(cx.theme().foreground)
-        .bg(cx.theme().popover)
-        .shadow_md()
-        .occlude()
-        .cursor_default()
         .when_some(editor.cloned(), |panel, editor| {
             let target = editor.clone();
             panel

@@ -4,6 +4,7 @@ pub(super) mod form;
 pub(super) mod keycap;
 pub(super) mod loupe;
 pub(super) mod sidebar;
+pub(super) mod toolbar;
 
 use gpui::{App, ClickEvent, Context, ElementId, IntoElement, Rems, Styled, Window, rems};
 use gpui_component::{
