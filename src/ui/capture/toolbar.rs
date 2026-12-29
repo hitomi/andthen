@@ -12,7 +12,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-const OUTPUT_COUNT: usize = 5;
+const OUTPUT_COUNT: usize = 4;
 
 fn placement(
     r: Bounds<Pixels>,
@@ -56,16 +56,6 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
     };
     let confirm = t!("capture.confirm").into_owned();
     [
-        button("pick-color", t!("shortcuts.pick_color").into_owned())
-            .ghost()
-            .icon(IconName::Palette)
-            .tooltip(shortcut_hint(
-                t!("shortcuts.pick_color").into_owned(),
-                "capture",
-                "pick-color",
-                cx,
-            ))
-            .on_click(|_, _, cx| CaptureSession::dispatch(Event::Action(Shortcut::PickColor), cx)),
         button("open-editor", t!("image.edit").into_owned())
             .ghost()
             .icon(IconName::ExternalLink)
