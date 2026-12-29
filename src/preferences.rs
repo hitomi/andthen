@@ -1,4 +1,5 @@
 use crate::{i18n::Language, pin, recording, viewer::VideoOptions};
+use andthen_next::ocr;
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::PathBuf};
@@ -44,6 +45,7 @@ pub fn save(name: &str, value: &impl Serialize) {
 #[serde(default)]
 pub struct Preferences {
     pub language: Language,
+    pub ocr: ocr::Backend,
     pub library: Library,
     pub screenshots: Screenshots,
     pub recording: recording::Options,

@@ -103,6 +103,16 @@ settings:
   visible_only: "仅保留可见图片"
   language: 语言
   system: 跟随系统
+  ocr:
+    title: 文字识别（OCR）
+    engine: 识别引擎
+    system: 系统
+    tiny: PaddleOCR Tiny
+    small: PaddleOCR Small
+    medium: PaddleOCR Medium
+    hint: Tiny 已内置。首次选择 Small（约 31 MB）或 Medium（约 139 MB）时，会下载并缓存到本机
+    downloading: "正在下载 %{model}（%{percent}%）"
+    failed: "未能下载 %{model}，请重新选择该模型以重试"
 
   shortcuts: 快捷键
   video: 视频播放

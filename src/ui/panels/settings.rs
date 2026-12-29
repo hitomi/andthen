@@ -1,3 +1,4 @@
+mod ocr;
 mod pin;
 mod shortcuts;
 
@@ -57,7 +58,7 @@ fn wheel_setting(
 struct Page {
     title: &'static str,
     icon: IconName,
-    content: fn(&Settings, Pixels, &mut Window, &mut App) -> SettingsPage,
+    content: fn(&Settings, Pixels, &mut Window, &mut Context<Settings>) -> SettingsPage,
 }
 
 const PAGES: &[Page] = &[
@@ -103,6 +104,7 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
         Settings {
             page: &PAGES[0],
             library,
+            ocr: ocr::Download::Idle,
         }
     });
     cx.subscribe(&settings, |main, _, _, cx| main.back_to_library(cx))
@@ -118,6 +120,7 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
 struct Settings {
     page: &'static Page,
     library: Entity<LibraryPanel>,
+    ocr: ocr::Download,
 }
 
 impl EventEmitter<DismissEvent> for Settings {}
@@ -231,7 +234,7 @@ impl Settings {
             }))
     }
 
-    fn general(&self, width: Pixels, cx: &App) -> SettingsPage {
+    fn general(&self, width: Pixels, cx: &Context<Self>) -> SettingsPage {
         let prefs = cx.global::<Preferences>();
         let language = dropdown(
             "language",
@@ -277,6 +280,7 @@ impl Settings {
                 )],
                 cx,
             ),
+            self.ocr_section(cx),
             preview(
                 "video",
                 t!("settings.video").into_owned(),

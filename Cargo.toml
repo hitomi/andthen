@@ -13,16 +13,20 @@ image-processing = { path = "crates/image-processing" }
 anyhow = "1"
 uuid = "1"
 hashlink = "0.12"
+hex = "0.4"
 jiff = "0.2"
 mime_guess = "2"
 notify = "9"
 once_cell = "1"
 parking_lot = "0.12"
+qppocr-core = "0.5"
 r2d2 = "0.8"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 trash = "5.4"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 walkdir = "2"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "1"
@@ -54,9 +58,13 @@ dispatch2 = "0.3"
 core-foundation = "0.10"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
-    "CFDate", "CFString", "CFURL", "CFUserNotification",
+    "CFData", "CFDate", "CFString", "CFURL", "CFUserNotification",
 ] }
 objc2-core-graphics = "0.3"
+objc2-vision = { version = "0.3.2", default-features = false, features = [
+    "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes",
+    "objc2-core-foundation", "objc2-core-graphics",
+] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
     "AVError", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings",
     "AVAsset", "AVAssetImageGenerator", "block2", "objc2-core-graphics", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
@@ -81,7 +89,7 @@ windows-capture = "1.5"
 # Match the D3D types exposed by windows-capture.
 windows-capture-d3d = { package = "windows", version = "0.61.3", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
 windows = { version = "0.62.2", features = [
-    "Foundation", "Graphics_DirectX_Direct3D11", "Media_Core", "Media_Playback", "Storage_Streams",
+    "Foundation", "Graphics_DirectX_Direct3D11", "Graphics_Imaging", "Media_Core", "Media_Ocr", "Media_Playback", "Storage_Streams",
     "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition",
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation", "Win32_System_WinRT_Direct3D11", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell",
@@ -94,9 +102,11 @@ windows-sys = { version = "0.61", features = [
 [build-dependencies]
 embed-resource = "3"
 
-# Keep image decoding and GPUI's pixel conversion fast in development.
+# Keep image processing, OCR and GPUI's pixel conversion fast in development.
 [profile.dev.package]
 image-processing = { opt-level = 3 }
+qppocr-core = { opt-level = 3 }
+qppocr-kernels = { opt-level = 3 }
 fast_image_resize = { opt-level = 3 }
 image = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }

@@ -103,6 +103,16 @@ settings:
   visible_only: "Visible only"
   language: Language
   system: Follow System
+  ocr:
+    title: Text recognition (OCR)
+    engine: Recognition engine
+    system: System
+    tiny: PaddleOCR Tiny
+    small: PaddleOCR Small
+    medium: PaddleOCR Medium
+    hint: Tiny is built in. Select Small (about 31 MB) or Medium (about 139 MB) to download and cache it on this device
+    downloading: "Downloading %{model} (%{percent}%)"
+    failed: "Couldn’t download %{model}. Select it again to retry"
 
   shortcuts: Shortcuts
   video: Video playback

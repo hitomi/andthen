@@ -12,7 +12,7 @@ cargo build --locked --release
 mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "${CARGO_TARGET_DIR:-target}/release/andthen-next" "$contents/MacOS/AndThen Next"
 install -m 644 "$assets/Info.plist" "$contents/Info.plist"
-install -m 644 LICENSE LICENSE-LUCIDE "$contents/Resources/"
+install -m 644 LICENSE LICENSE-LUCIDE LICENSE-PADDLEOCR "$contents/Resources/"
 for file in locales/*.yml; do
     mkdir -p "$contents/Resources/$(basename "$file" .yml).lproj"
 done
