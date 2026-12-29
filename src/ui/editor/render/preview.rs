@@ -8,10 +8,16 @@ use std::{
 // GPUI's Metal and D3D11 texture limits. Only reduce the display copy.
 const MAX_TEXTURE: u32 = 16384;
 
+pub(in crate::ui) enum SampleError {
+    Pending,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub(in crate::ui::editor) struct Preview {
     raster: RefCell<Option<Arc<RenderImage>>>,
     failed: Cell<bool>,
+    waiting_reader: Cell<Option<gpui::EntityId>>,
     #[cfg(target_os = "macos")]
     target: RefCell<Option<Metal>>,
     #[cfg(target_os = "macos")]
@@ -24,6 +30,38 @@ impl Preview {
         #[cfg(target_os = "macos")]
         self.ready.set(false);
     }
+    // Coordinates are relative to the displayed image, including downscaled rasters.
+    pub(in crate::ui::editor) fn pixel(
+        &self,
+        u: f32,
+        v: f32,
+        reader: Option<gpui::EntityId>,
+    ) -> Result<u32, SampleError> {
+        if self.failed.get() {
+            return Err(SampleError::Unavailable);
+        }
+        let offset = |span: i32, fraction: f32| ((fraction * span as f32) as i32).min(span - 1);
+        if let Some(image) = self.raster.borrow().as_ref() {
+            let size = image.size(0);
+            let x = offset(size.width.0, u);
+            let y = offset(size.height.0, v);
+            return Ok(bgra(
+                image.as_bytes(0).ok_or(SampleError::Unavailable)?,
+                x + y * size.width.0,
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if self.ready.get() {
+            let mut target = self.target.borrow_mut();
+            let target = target.as_mut().ok_or(SampleError::Unavailable)?;
+            return target
+                .pixel(offset(target.size.width, u), offset(target.size.height, v))
+                .ok_or(SampleError::Unavailable);
+        }
+        self.waiting_reader.set(reader);
+        Err(SampleError::Pending)
+    }
+
     pub fn view(
         editor: &gpui::Entity<Editor>,
         bounds: Bounds<Pixels>,
@@ -51,6 +89,9 @@ impl Preview {
                 {
                     preview.failed.set(true);
                     window.request_animation_frame();
+                }
+                if let Some(reader) = preview.waiting_reader.take() {
+                    cx.notify(reader);
                 }
             },
         )
@@ -109,6 +150,7 @@ impl Preview {
         }
         let target = target.as_mut().unwrap();
         if !self.ready.get() {
+            target.samples = None;
             page.draw(&mut target.surface, base)
                 .ok_or_else(|| anyhow::anyhow!("Skia drawing failed"))?;
             target
@@ -122,8 +164,14 @@ impl Preview {
     }
 }
 
+fn bgra(bytes: &[u8], index: i32) -> u32 {
+    let i = index as usize * 4;
+    u32::from_be_bytes([0, bytes[i + 2], bytes[i + 1], bytes[i]])
+}
+
 #[cfg(target_os = "macos")]
 struct Metal {
+    samples: Option<(skia_safe::IRect, Vec<u8>)>,
     size: skia_safe::ISize,
     texture: Target,
     surface: skia_safe::Surface,
@@ -131,6 +179,39 @@ struct Metal {
 }
 #[cfg(target_os = "macos")]
 impl Metal {
+    // Each Metal readback waits for the GPU. Reuse one block until the next draw.
+    fn pixel(&mut self, x: i32, y: i32) -> Option<u32> {
+        use skia_safe::{AlphaType, ColorType, Contains, IPoint, IRect, ImageInfo};
+        const SIDE: i32 = 128;
+        if self
+            .samples
+            .as_ref()
+            .is_none_or(|(rect, _)| !rect.contains(IPoint::new(x, y)))
+        {
+            let origin = |p: i32, limit: i32| (p - SIDE / 2).clamp(0, (limit - SIDE).max(0));
+            let (w, h) = (self.size.width, self.size.height);
+            let rect = IRect::from_xywh(origin(x, w), origin(y, h), w.min(SIDE), h.min(SIDE));
+            let info = ImageInfo::new(
+                (rect.width(), rect.height()),
+                ColorType::BGRA8888,
+                AlphaType::Premul,
+                None,
+            );
+            let mut pixels = vec![0; info.compute_min_byte_size()];
+            if !self.surface.read_pixels(
+                &info,
+                &mut pixels,
+                info.min_row_bytes(),
+                (rect.left, rect.top),
+            ) {
+                return None;
+            }
+            self.samples = Some((rect, pixels));
+        }
+        let (rect, pixels) = self.samples.as_ref()?;
+        Some(bgra(pixels, (y - rect.top) * rect.width() + x - rect.left))
+    }
+
     fn new(size: skia_safe::ISize) -> anyhow::Result<Self> {
         use anyhow::Context;
         use gpui::DevicePixels;
@@ -164,6 +245,7 @@ impl Metal {
         )
         .context("Metal surface")?;
         Ok(Self {
+            samples: None,
             size,
             texture,
             ctx,

@@ -20,6 +20,7 @@ use image::RgbaImage;
 pub(super) use preset::Preset;
 use render::backdrop::Backdrop;
 use render::preview::Preview;
+pub(super) use render::preview::SampleError;
 use skia_safe::Image;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tools::{

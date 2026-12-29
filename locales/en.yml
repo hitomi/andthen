@@ -122,6 +122,9 @@ image:
 
 capture:
   pin: Pin screenshot
+  click_to_copy: Click to copy color
+  pick_failed: Could not sample this color. Click to try again
+  copied_color: Copied %{color}
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.
   confirm: Confirm
 
@@ -138,6 +141,9 @@ shortcuts:
   pin: Pin selected asset
   refresh: Refresh frozen screen
   toggle_display: Switch window / display selection
+  toggle_loupe: Toggle cursor magnifier
+  cycle_color_format: Cycle color format
+  pick_color: Pick color
   live_window: Capture a window (hold)
   move_left: Move left
   move_right: Move right

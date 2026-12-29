@@ -2,6 +2,20 @@ use super::super::{desktop_point, toolbar::Toolbar};
 use super::*;
 use crate::ui::components::floating_window::FloatingWindow;
 use gpui_component::{WindowExt, notification::Notification};
+use loupe::LoupeWindow;
+
+pub(super) fn picked(color: Option<String>, cx: &mut App) {
+    cx.defer(move |cx| {
+        let notification = match color {
+            Some(color) => Notification::success(
+                rust_i18n::t!("capture.copied_color", color = color).into_owned(),
+            ),
+            None => Notification::warning(rust_i18n::t!("capture.pick_failed").into_owned()),
+        };
+        notify(notification, cx);
+    });
+}
+
 pub(super) fn warn(message: String, cx: &mut App) {
     notify(Notification::warning(message), cx);
 }
@@ -89,6 +103,7 @@ pub(super) async fn select(
                             session.confirming(),
                             session.transparent_refresh(),
                             preview,
+                            session.picking(),
                             editor.map(|e| e.entity_id()),
                             session.cursor(index),
                         );
@@ -124,9 +139,14 @@ pub(super) async fn select(
     }
     let ready = windows.len() == displays.len() && !windows.is_empty();
     if ready {
-        match FloatingWindow::open(false, Toolbar::new, cx).await {
-            Ok(handle) => windows.push(handle),
-            Err(error) => eprintln!("Could not open screenshot panel: {error}"),
+        for panel in [
+            FloatingWindow::open(false, Toolbar::new, cx).await,
+            FloatingWindow::open(true, LoupeWindow::new, cx).await,
+        ] {
+            match panel {
+                Ok(handle) => windows.push(handle),
+                Err(error) => eprintln!("Could not open screenshot panel: {error}"),
+            }
         }
     }
     #[cfg(target_os = "macos")]

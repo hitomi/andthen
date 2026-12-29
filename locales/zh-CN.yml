@@ -122,6 +122,9 @@ image:
 
 capture:
   pin: 贴图
+  click_to_copy: 单击复制颜色
+  pick_failed: 未能读取该位置的颜色，请再次单击取色
+  copied_color: 已复制 %{color}
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
   confirm: 确认
 
@@ -138,6 +141,9 @@ shortcuts:
   pin: 贴窗选中的资源
   refresh: 刷新冻结画面
   toggle_display: 切换窗口吸附与显示器选择
+  toggle_loupe: 切换跟随放大镜
+  cycle_color_format: 切换色值格式
+  pick_color: 取色
   live_window: 单独截取窗口（按住）
   move_left: 向左移动
   move_right: 向右移动

@@ -17,6 +17,9 @@ capture:
   confirm: [enter]
   cancel: [escape]
   refresh: [f5]
+  toggle-loupe: [z]
+  cycle-color-format: [c]
+  pick-color: [i]
 
 pin:
   close: [escape]

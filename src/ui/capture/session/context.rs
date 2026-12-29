@@ -31,6 +31,38 @@ impl Screen {
         )
     }
 
+    pub(super) fn pixel_step(&self) -> Pos {
+        let size = self.frame.size(0);
+        point(
+            self.bounds.size.width / size.width.0 as f32,
+            self.bounds.size.height / size.height.0 as f32,
+        )
+    }
+
+    // Sample native pixels, even on a display with a fractional desktop scale.
+    pub(super) fn pixels(&self, p: Pos, side: usize) -> impl Iterator<Item = (Pos, u32)> + '_ {
+        let size = self.frame.size(0);
+        let (w, h) = (size.width.0, size.height.0);
+        let bytes = self.frame.as_bytes(0).unwrap();
+        let pos = p - self.bounds.origin;
+        let point_step = self.pixel_step();
+        let (dx, dy) = (point_step.x, point_step.y);
+        let x = ((pos.x / dx) as i32).min(w - 1) - (side / 2) as i32;
+        let y = ((pos.y / dy) as i32).min(h - 1) - (side / 2) as i32;
+        (0..side * side).map(move |i| {
+            let u = x + (i % side) as i32;
+            let v = y + (i / side) as i32;
+            let center = self.bounds.origin + point(dx * (u as f32 + 0.5), dy * (v as f32 + 0.5));
+            let color = if (0..w).contains(&u) && (0..h).contains(&v) {
+                let i = (v as usize * w as usize + u as usize) * 4;
+                u32::from_be_bytes([0, bytes[i + 2], bytes[i + 1], bytes[i]])
+            } else {
+                0
+            };
+            (center, color)
+        })
+    }
+
     pub fn density(&self) -> f32 {
         self.frame.size(0).width.0 as f32 / f32::from(self.bounds.size.width)
     }

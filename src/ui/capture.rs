@@ -160,7 +160,9 @@ impl Render for Viewport {
                         .object_fit(ObjectFit::Fill),
                 )
             });
-        if let Some(selection) = selected
+        let picking = session.picking();
+        if !picking
+            && let Some(selection) = selected
             && let Some(editor) = selection.active_editor()
         {
             let area = local(selection.rect);
@@ -251,6 +253,15 @@ impl Render for Viewport {
         // Keep the desktop visible until every new frame is ready.
         if transparent_refresh {
             return canvas.bg(overlay::CAPTURE_SURFACE);
+        }
+        if picking {
+            if let Some(selection) = selected
+                && selection.rect.intersects(&screen.bounds)
+                && let Some(editor) = selection.active_editor()
+            {
+                canvas = canvas.child(editor::preview(editor, local(selection.rect), cx));
+            }
+            return canvas;
         }
         let preview = self.motion.frame(
             rect.map(local),

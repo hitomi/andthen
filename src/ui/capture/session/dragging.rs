@@ -68,6 +68,48 @@ impl Dragging {
         None
     }
 
+    // Use the moving handle, not the grab point. Choose the actual snapped
+    // edge even after the pointer has crossed the opposite side.
+    pub(super) fn guides(&self, pointer: Pos) -> Option<(Pos, Option<Pixels>, Option<Pixels>)> {
+        use ResizeEdge::*;
+        if self.snap.is_some() {
+            return None;
+        }
+        let rect = self.rect?;
+        let (anchor, vertical, horizontal) = match self.drag {
+            Drag::Draw(_) => (pointer, true, true),
+            Drag::Move(..) => return None,
+            Drag::Resize(original, start, edge) => {
+                let (_, origin) = super::super::selection::handles(original)
+                    .into_iter()
+                    .find(|(e, _)| *e == edge)?;
+                (
+                    origin + (pointer - start),
+                    !matches!(edge, Top | Bottom),
+                    !matches!(edge, Left | Right),
+                )
+            }
+        };
+        let mid = rect.center();
+        let x = vertical.then_some(if anchor.x < mid.x {
+            rect.left()
+        } else {
+            rect.right()
+        });
+        let y = horizontal.then_some(if anchor.y < mid.y {
+            rect.top()
+        } else {
+            rect.bottom()
+        });
+        // Bias the sample into the selected pixel, including at a display seam.
+        let inside = |edge: Pixels, mid: Pixels| edge + (mid - edge).clamp(px(-0.25), px(0.25));
+        let center = point(
+            x.map_or(pointer.x, |x| inside(x, mid.x)),
+            y.map_or(pointer.y, |y| inside(y, mid.y)),
+        );
+        Some((center, x, y))
+    }
+
     pub fn bounds(&self) -> Option<Rect> {
         self.snap.or(self.rect)
     }

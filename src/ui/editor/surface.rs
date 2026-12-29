@@ -1,5 +1,5 @@
 use super::{
-    Editor,
+    Editor, SampleError,
     gestures::Interaction,
     text,
     tools::{Gesture, corners},
@@ -48,6 +48,31 @@ impl Projection {
             self.local(Pos::new(r.left(), r.top())),
             self.local(Pos::new(r.right(), r.bottom())),
         )
+    }
+}
+
+impl Editor {
+    pub(in crate::ui) fn preview_sampler<'a>(
+        &self,
+        area: Bounds<Pixels>,
+        clip: Bounds<Pixels>,
+        reader: Option<EntityId>,
+        cx: &'a App,
+    ) -> impl Fn(Point<Pixels>, u32) -> Result<u32, SampleError> + 'a {
+        let preview = self.preview.read(cx);
+        let frame = Projection::new(&self.state.page, area).frame;
+        let visible = frame.intersect(&clip);
+        move |p, background| {
+            if !visible.contains(&p) {
+                return Ok(background);
+            }
+            let local = p - frame.origin;
+            preview.pixel(
+                local.x / frame.size.width,
+                local.y / frame.size.height,
+                reader,
+            )
+        }
     }
 }
 

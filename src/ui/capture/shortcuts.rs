@@ -5,6 +5,9 @@ use gpui::{App, Keystroke};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Shortcut {
     ToggleDisplay,
+    ToggleLoupe,
+    CycleColorFormat,
+    PickColor,
     LiveWindow,
     MoveLeft,
     MoveRight,
@@ -18,6 +21,9 @@ pub(super) enum Shortcut {
 pub(super) fn pressed(key: &Keystroke, cx: &App) -> Option<Shortcut> {
     Some(match Keymap::action("capture", key, cx)? {
         "toggle-display" => Shortcut::ToggleDisplay,
+        "toggle-loupe" => Shortcut::ToggleLoupe,
+        "cycle-color-format" => Shortcut::CycleColorFormat,
+        "pick-color" => Shortcut::PickColor,
         "live-window" => Shortcut::LiveWindow,
         "move-left" => Shortcut::MoveLeft,
         "move-right" => Shortcut::MoveRight,

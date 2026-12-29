@@ -2,6 +2,7 @@ pub(super) mod dropdown;
 pub(super) mod floating_window;
 pub(super) mod form;
 pub(super) mod keycap;
+pub(super) mod loupe;
 pub(super) mod sidebar;
 
 use gpui::{App, ClickEvent, Context, ElementId, IntoElement, Rems, Styled, Window, rems};

@@ -2,6 +2,7 @@ pub(super) mod context;
 mod dragging;
 mod hover;
 mod live;
+mod loupe;
 mod overlay;
 mod refreshing;
 mod selected;
@@ -45,6 +46,7 @@ enum State {
 pub(super) struct CaptureSession {
     state: State,
     pub context: CaptureContext,
+    loupe: loupe::Loupe,
     pub(super) toolbar: Entity<FloatingWindow>,
 }
 
@@ -77,6 +79,7 @@ impl CaptureSession {
             toolbar,
             state: State::Hover,
             context: CaptureContext::new(result),
+            loupe: Default::default(),
         });
         cx.spawn(async move |cx| {
             let result = overlay::select(receiver, cx).await;
@@ -111,6 +114,11 @@ impl CaptureSession {
             || session.cursor_at(old) != session.cursor_at(p)
         {
             cx.global_mut::<Self>().context.target = target;
+        } else if session.loupe.visible()
+            && !session.is_live()
+            && let Some(view) = session.loupe.view
+        {
+            cx.notify(view);
         }
     }
 
@@ -131,6 +139,13 @@ impl CaptureSession {
                 && session.context.pointer.replace(p) != p
             {
                 session.refresh_target();
+            }
+            let picking = session.picking();
+            if !session.is_live() && session.handle_loupe(event, cx) {
+                if picking != session.picking() {
+                    session.refresh_target();
+                }
+                return None;
             }
             let context = &mut session.context;
             let (selection, pending) = match &mut session.state {
@@ -214,7 +229,7 @@ impl CaptureSession {
 
     fn target_at(&self, p: Pos) -> Option<Rect> {
         match &self.state {
-            State::Hover => self.context.hover(p),
+            State::Hover if !self.picking() => self.context.hover(p),
             State::Live(live) => live.target(p).map(|target| target.bounds),
             _ => None,
         }
@@ -281,7 +296,7 @@ impl CaptureSession {
     fn cursor_at(&self, p: Pos) -> CursorStyle {
         match &self.state {
             State::Dragging(drag) => drag.drag.cursor(true),
-            State::Selected(selected) if selected.active_editor().is_none() => {
+            State::Selected(selected) if !self.picking() && selected.active_editor().is_none() => {
                 Drag::begin(selected.rect, p, self.context.ui_scale_at(p)).cursor(false)
             }
             _ => CursorStyle::Crosshair,
