@@ -86,53 +86,52 @@ pub fn request_access(cx: &gpui::App) -> bool {
 }
 
 pub async fn freeze(
-    displays: &[(DisplayId, Option<u32>)],
+    displays: &[DisplayId],
+    excluded: &[u32],
     _cx: &gpui::AsyncApp,
 ) -> Option<Vec<image::RgbaImage>> {
     // Read NSScreen on the main thread. Each receiver keeps its display's
     // position in the result even when captures finish out of order.
     let mut requests = Vec::new();
     let mut receivers = Vec::new();
-    for &(id, overlay) in displays {
+    for &id in displays {
         let scale = screen(id)?.backingScaleFactor();
         let rect = CGDisplayBounds(u64::from(id) as u32);
         let width = (rect.size.width * scale).round() as usize;
         let height = (rect.size.height * scale).round() as usize;
         let (tx, rx) = async_channel::bounded(1);
-        requests.push((id, overlay, width, height, tx));
+        requests.push((id, width, height, tx));
         receivers.push(rx);
     }
 
     // ScreenCaptureKit lends one shareable-content snapshot to the whole batch.
+    let excluded = excluded.to_vec();
     let ready = RcBlock::new(
         move |content: *const AnyObject, _: *const AnyObject| unsafe {
             let Some(content) = content.as_ref() else {
-                for (_, _, _, _, tx) in &requests {
+                for (_, _, _, tx) in &requests {
                     let _ = tx.try_send(None);
                 }
                 return;
             };
             let sources: Retained<NSArray<AnyObject>> = msg_send![content, displays];
             let windows: Retained<NSArray<AnyObject>> = msg_send![content, windows];
-            for (id, overlay, width, height, tx) in &requests {
+            // Hidden panels are absent from the on-screen snapshot.
+            let hidden = windows
+                .iter()
+                .filter(|w| {
+                    let id: u32 = msg_send![&**w, windowID];
+                    excluded.contains(&id)
+                })
+                .collect::<Vec<_>>();
+            let excluded = NSArray::from_retained_slice(&hidden);
+            for (id, width, height, tx) in &requests {
                 let Some(display) = sources.iter().find(|d| {
                     let value: u32 = msg_send![&**d, displayID];
                     u64::from(value) == u64::from(*id)
                 }) else {
                     let _ = tx.try_send(None);
                     continue;
-                };
-                let excluded = if let Some(number) = overlay {
-                    let Some(hidden) = windows.iter().find(|w| {
-                        let value: u32 = msg_send![&**w, windowID];
-                        value == *number
-                    }) else {
-                        let _ = tx.try_send(None);
-                        continue;
-                    };
-                    NSArray::from_retained_slice(&[hidden])
-                } else {
-                    NSArray::new()
                 };
                 let alloc: objc2::rc::Allocated<AnyObject> =
                     msg_send![class!(SCContentFilter), alloc];

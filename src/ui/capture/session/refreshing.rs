@@ -77,19 +77,16 @@ pub(super) async fn freeze(
     windows: &[WindowHandle<gpui_component::Root>],
     cx: &mut AsyncApp,
 ) -> Option<Vec<Screen>> {
-    let mut requests = Vec::new();
-    for (index, &id) in ids.iter().enumerate() {
-        let overlay = match windows.get(index) {
-            Some(handle) => Some(
-                handle
-                    .update(cx, |_, window, _| capture::overlay(window))
-                    .ok()??,
-            ),
-            None => None,
-        };
-        requests.push((id, overlay));
+    let mut excluded = Vec::new();
+    for handle in windows {
+        // A panel that has never been shown may not have a native window number.
+        excluded.extend(
+            handle
+                .update(cx, |_, window, _| capture::overlay(window))
+                .ok()?,
+        );
     }
-    let Some(frames) = capture::freeze(&requests, cx).await else {
+    let Some(frames) = capture::freeze(ids, &excluded, cx).await else {
         eprintln!("Could not capture displays");
         return None;
     };

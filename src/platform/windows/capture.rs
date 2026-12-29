@@ -22,22 +22,21 @@ impl Drop for ExcludedOverlay {
 }
 
 pub async fn freeze(
-    displays: &[(DisplayId, Option<HWND>)],
+    displays: &[DisplayId],
+    windows: &[HWND],
     cx: &gpui::AsyncApp,
 ) -> Option<Vec<image::RgbaImage>> {
     let mut excluded = Vec::new();
-    for &(_, overlay) in displays {
-        if let Some(hwnd) = overlay {
-            if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
-                return None;
-            }
-            excluded.push(ExcludedOverlay(hwnd));
+    for &hwnd in windows {
+        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+            return None;
         }
+        excluded.push(ExcludedOverlay(hwnd));
     }
 
     // Acquire, use and release all GDI resources on the same worker thread.
     let mut tasks = Vec::new();
-    for &(id, _) in displays {
+    for &id in displays {
         tasks.push(cx.background_executor().spawn(async move { bitmap(id) }));
     }
     let mut frames = Vec::new();
