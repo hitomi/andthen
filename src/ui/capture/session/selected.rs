@@ -23,13 +23,9 @@ impl Selected {
     }
 
     pub fn pin_output(&self, context: &CaptureContext) -> Output {
-        let target = context.screen_for(self.rect).and_then(|screen| {
-            let origin = (self.rect.origin - screen.bounds.origin) / screen.ui_scale;
-            Some((
-                screen.uuid?,
-                Rect::new(origin, self.rect.size / screen.ui_scale),
-            ))
-        });
+        let target = context
+            .screen_for(self.rect)
+            .and_then(|screen| Some((screen.uuid?, screen.local_rect(self.rect))));
         Output::Pin(target)
     }
 

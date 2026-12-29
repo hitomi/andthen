@@ -7,9 +7,40 @@ pub fn configure(window: &Window, passive: bool) {
         return;
     };
     unsafe {
-        let mut flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_NOACTIVATE;
+        let flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_NOACTIVATE;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, flags as _);
+    }
+    if passive {
+        set_passive(window, true);
+    }
+}
+
+// Keep these controls out of display capture, including simultaneous recordings.
+pub fn configure_viewfinder<T: 'static>(
+    window: &Window,
+    _toolbar: bool,
+    _cx: &mut gpui::Context<T>,
+) {
+    if let Some(hwnd) = native_window(window)
+        && !super::capture::exclude_window(hwnd)
+    {
+        eprintln!(
+            "Could not exclude viewfinder from capture: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+pub fn set_passive(window: &Window, passive: bool) {
+    let Some(hwnd) = native_window(window) else {
+        return;
+    };
+    unsafe {
+        let mut flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if passive {
             flags |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        } else {
+            flags &= !(WS_EX_LAYERED | WS_EX_TRANSPARENT);
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, flags as _);
         if passive {
@@ -39,4 +70,14 @@ pub fn place(window: &Window, bounds: Option<Bounds<Pixels>>, cx: &App) -> Optio
             );
         }
     }))
+}
+
+pub fn pointer() -> gpui::Point<Pixels> {
+    let mut p = windows_sys::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut p) };
+    gpui::point(gpui::px(p.x as f32), gpui::px(p.y as f32))
+}
+
+pub fn observe_displays(cx: &mut App, changed: impl Fn(&mut App) + 'static) -> gpui::Subscription {
+    cx.observe_displays(move |_, cx| changed(cx))
 }

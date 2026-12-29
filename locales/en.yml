@@ -121,6 +121,13 @@ image:
   pin_failed: "Could not pin image. %{error}"
 
 capture:
+  viewfinder: Create viewfinder
+  photo: Take photo
+  lock_position: Lock position and size
+  unlock_position: Unlock position and size
+  full_display: Use full display
+  restore_region: Restore region
+  viewfinder_failed: Could not open the viewfinder
   pin: Pin screenshot
   click_to_copy: Click to copy color
   pick_failed: Could not sample this color. Click to try again

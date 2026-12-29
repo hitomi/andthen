@@ -5,13 +5,14 @@ use crate::ui::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
+    Disableable,
     button::{Button, ButtonVariants},
     spinner::Spinner,
 };
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-const OUTPUT_COUNT: usize = 4;
+const OUTPUT_COUNT: usize = 5;
 
 pub(super) fn placement(
     r: Bounds<Pixels>,
@@ -50,6 +51,11 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
     };
     let confirm = t!("capture.confirm").into_owned();
     [
+        button("viewfinder", t!("capture.viewfinder").into_owned())
+            .ghost()
+            .icon(IconName::Scan)
+            .disabled(cx.global::<CaptureSession>().busy())
+            .on_click(|_, _, cx| cx.global::<CaptureSession>().open_viewfinder()),
         button("open-editor", t!("image.edit").into_owned())
             .ghost()
             .icon(IconName::ExternalLink)
@@ -93,10 +99,7 @@ fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
     let selected = session.selected()?;
     let screen = selected.toolbar_screen(&session.context)?;
     let size = screen.viewport();
-    let rect = Bounds::new(
-        screen.local(selected.rect.origin, size),
-        selected.rect.size / screen.ui_scale,
-    );
+    let rect = screen.local_rect(selected.rect);
     let extent = floating::size(selected.active_editor(), size.width, OUTPUT_COUNT, cx);
     // Reserve both rows so opening the editor options never flips the toolbar.
     let (origin, above) = placement(rect, size, extent, floating::max_height());

@@ -36,7 +36,7 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
     tray.register("library.title", show);
-    capture::init(cx, tray, screenshot);
+    capture::init(cx, tray, capture::Callbacks { image: screenshot });
     editor::init(tray);
     Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {

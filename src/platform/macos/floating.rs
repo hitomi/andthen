@@ -19,7 +19,7 @@ pub fn configure(window: &Window, passive: bool) {
     panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
     panel.setAcceptsMouseMovedEvents(!passive);
     if passive {
-        window.set_input_region(Some(&[]));
+        set_passive(window, true);
     }
 }
 
@@ -43,4 +43,79 @@ pub fn place(window: &Window, bounds: Option<Bounds<Pixels>>, cx: &App) -> Optio
             panel.orderFrontRegardless();
         }
     }))
+}
+
+pub fn configure_viewfinder<T: 'static>(window: &Window, toolbar: bool, cx: &mut gpui::Context<T>) {
+    if let Some(panel) = native_window(window) {
+        // Stay below the next screenshot session, including its frozen overlays.
+        panel.setLevel(NSScreenSaverWindowLevel - if toolbar { 1 } else { 2 });
+        panel.setHasShadow(toolbar);
+        super::capture::exclude_window(&panel, cx);
+    }
+}
+
+pub fn pointer() -> gpui::Point<Pixels> {
+    let p = objc2_app_kit::NSEvent::mouseLocation();
+    let top = CGDisplayBounds(CGMainDisplayID()).size.height;
+    gpui::point(gpui::px(p.x as f32), gpui::px((top - p.y) as f32))
+}
+
+pub fn set_passive(window: &Window, passive: bool) {
+    window.set_input_region(if passive { Some(&[]) } else { None });
+}
+
+// GPUI updates cursor rects on the key window. These panels deliberately never take focus.
+pub fn frame_cursor(style: gpui::CursorStyle) {
+    use gpui::CursorStyle::*;
+    use objc2_app_kit::{
+        NSCursor, NSCursorFrameResizeDirections as Directions,
+        NSCursorFrameResizePosition as Position,
+    };
+    let resize = |position| {
+        if objc2::available!(macos = 15.0) {
+            NSCursor::frameResizeCursorFromPosition_inDirections(position, Directions::All)
+        } else {
+            NSCursor::crosshairCursor()
+        }
+    };
+    let cursor = match style {
+        OpenHand => NSCursor::openHandCursor(),
+        ClosedHand => NSCursor::closedHandCursor(),
+        ResizeLeftRight => resize(Position::Left),
+        ResizeUpDown => resize(Position::Top),
+        ResizeUpLeftDownRight => resize(Position::TopLeft),
+        ResizeUpRightDownLeft => resize(Position::TopRight),
+        _ => NSCursor::arrowCursor(),
+    };
+    cursor.set();
+}
+
+// GPUI reports only the size of a Mac display. AppKit also reports changes
+// to its desktop origin, including a rearrangement without a resize.
+pub fn observe_displays(cx: &mut App, changed: impl Fn(&mut App) + 'static) -> gpui::Subscription {
+    use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
+    use objc2_foundation::NSNotificationCenter;
+
+    let (tx, rx) = async_channel::bounded(1);
+    let block = block2::RcBlock::new(move |_| {
+        let _ = tx.try_send(());
+    });
+    let center = NSNotificationCenter::defaultCenter();
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    let task = cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(&changed);
+        }
+    });
+    gpui::Subscription::new(move || {
+        unsafe { center.removeObserver((*observer).as_ref()) };
+        drop(task);
+    })
 }

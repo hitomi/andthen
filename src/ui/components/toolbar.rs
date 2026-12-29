@@ -8,6 +8,11 @@ const PADDING: f32 = 6.;
 const BORDER: f32 = 1.;
 pub(in crate::ui) const FRAME: Pixels = px(2. * (PADDING + BORDER));
 
+pub(in crate::ui) fn compact_size(buttons: usize) -> Size<Pixels> {
+    let width = theme::CONTROL_COMPACT * buttons as f32 + TOOL_GAP * (buttons - 1) as f32;
+    gpui::size(width + FRAME, theme::CONTROL_HEIGHT + FRAME)
+}
+
 pub(in crate::ui) fn panel(extent: Size<Pixels>, cx: &App) -> Div {
     div()
         .w(extent.width)

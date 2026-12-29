@@ -63,7 +63,7 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = ["C
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "NSArray", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
+    "std", "NSArray", "NSNotification", "NSOperation", "block2", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPasteboard", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",

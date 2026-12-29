@@ -1,7 +1,7 @@
 mod target;
 use super::monitor;
 pub use super::native_window as overlay;
-use gpui::{DisplayId, Window};
+use gpui::{Bounds, DisplayId, Pixels, Window};
 use std::ptr::null_mut;
 pub use target::{capture_window, desktop, targets};
 use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
@@ -11,7 +11,15 @@ pub fn show_cursor(visible: bool) {
     unsafe { ShowCursor(visible.into()) };
 }
 
-// Keep the overlay on the UI thread and restore it even if F5 is cancelled.
+pub fn density(_id: DisplayId) -> f32 {
+    1.
+}
+
+pub(super) fn exclude_window(hwnd: HWND) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 }
+}
+
+// Keep the overlay on the UI thread and restore it even if capture is cancelled.
 struct ExcludedOverlay(HWND);
 
 impl Drop for ExcludedOverlay {
@@ -22,13 +30,22 @@ impl Drop for ExcludedOverlay {
 }
 
 pub async fn freeze(
-    displays: &[DisplayId],
+    regions: &[(DisplayId, Bounds<Pixels>)],
     windows: &[HWND],
     cx: &gpui::AsyncApp,
 ) -> Option<Vec<image::RgbaImage>> {
+    // Display affinity is per window. One capture must not restore it during another.
+    static SNAPSHOT: futures_util::lock::Mutex<()> = futures_util::lock::Mutex::new(());
+    let _guard = SNAPSHOT.lock().await;
     let mut excluded = Vec::new();
     for &hwnd in windows {
-        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+        // The panel may have closed while this request waited for the lock.
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != std::process::id() {
+            continue;
+        }
+        if !exclude_window(hwnd) {
             return None;
         }
         excluded.push(ExcludedOverlay(hwnd));
@@ -36,8 +53,11 @@ pub async fn freeze(
 
     // Acquire, use and release all GDI resources on the same worker thread.
     let mut tasks = Vec::new();
-    for &id in displays {
-        tasks.push(cx.background_executor().spawn(async move { bitmap(id) }));
+    for &(id, region) in regions {
+        tasks.push(
+            cx.background_executor()
+                .spawn(async move { bitmap(id, region) }),
+        );
     }
     let mut frames = Vec::new();
     for task in tasks {
@@ -46,9 +66,13 @@ pub async fn freeze(
     Some(frames)
 }
 
-fn bitmap(id: DisplayId) -> Option<image::RgbaImage> {
-    let r = monitor(id)?;
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
+fn bitmap(id: DisplayId, region: Bounds<Pixels>) -> Option<image::RgbaImage> {
+    if region.is_empty() || desktop(id).intersect(&region) != region {
+        return None;
+    }
+    let r = region.to_device_pixels(1.);
+    let (x, y) = (r.origin.x.0, r.origin.y.0);
+    let (w, h) = (r.size.width.0, r.size.height.0);
     // A negative DIB height gives GPUI top-down BGRA rows at native resolution.
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -74,7 +98,7 @@ fn bitmap(id: DisplayId) -> Option<image::RgbaImage> {
         if !dc.is_null() && !bitmap.is_null() {
             let previous = SelectObject(dc, bitmap);
             if !previous.is_null()
-                && BitBlt(dc, 0, 0, w, h, screen, r.left, r.top, SRCCOPY | CAPTUREBLT) != 0
+                && BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0
             {
                 GdiFlush();
                 let mut bytes =

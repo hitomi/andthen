@@ -1,3 +1,4 @@
+use super::screen::{self, Screen};
 use crate::ui::theme::{self, Typography, overlay};
 use gpui::{ResizeEdge::*, prelude::*, *};
 use gpui_component::ActiveTheme;
@@ -55,23 +56,21 @@ impl Drag {
             Self::Draw(_) => CursorStyle::Crosshair,
             Self::Move(..) if dragging => CursorStyle::ClosedHand,
             Self::Move(..) => CursorStyle::OpenHand,
-            Self::Resize(_, _, Left | Right) => CursorStyle::ResizeLeftRight,
-            Self::Resize(_, _, Top | Bottom) => CursorStyle::ResizeUpDown,
-            Self::Resize(_, _, TopLeft | BottomRight) => CursorStyle::ResizeUpLeftDownRight,
-            Self::Resize(_, _, TopRight | BottomLeft) => CursorStyle::ResizeUpRightDownLeft,
+            Self::Resize(_, _, edge) => resize_cursor(edge),
         }
     }
 
-    pub fn update(self, context: &super::session::context::CaptureContext) -> Option<Rect> {
-        let p = context.pointer.get();
+    pub fn update<T>(self, p: Pos, screens: &[Screen<T>]) -> Option<Rect> {
+        let bounds = screen::bounds(screens);
+        let snap = |p: Pos| {
+            let p = p.clamp(&bounds.origin, &bounds.bottom_right());
+            let scale = screen::at(screens, p).map_or(1., |s| s.density);
+            p.map(|v| (v * scale).round() / scale)
+        };
         let (a, b) = match self {
             Self::Draw(start) => (start, p),
             Self::Move(r, start) => {
-                return Some(moved(
-                    r,
-                    context.snap(p) - context.snap(start),
-                    context.bounds(),
-                ));
+                return Some(moved(r, snap(p) - snap(start), bounds));
             }
             Self::Resize(r, start, edge) => {
                 // Apply the delta to the original edge, preserving the grab offset.
@@ -91,7 +90,7 @@ impl Drag {
                 (a, b)
             }
         };
-        let (a, b) = (context.snap(a), context.snap(b));
+        let (a, b) = (snap(a), snap(b));
         let rect = Rect::from_corners(a.min(&b), a.max(&b));
         if a.x != b.x && a.y != b.y {
             Some(rect)
@@ -109,6 +108,29 @@ pub fn moved(r: Rect, delta: Pos, bounds: Rect) -> Rect {
         (r.origin + delta).clamp(&bounds.origin, &limit.max(&bounds.origin)),
         r.size,
     )
+}
+
+pub(super) fn resize_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        Left | Right => CursorStyle::ResizeLeftRight,
+        Top | Bottom => CursorStyle::ResizeUpDown,
+        TopLeft | BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        TopRight | BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+pub(super) fn resize_handles(rect: Rect) -> impl Iterator<Item = (ResizeEdge, Div)> {
+    let radius = HANDLE.min(rect.size.width.min(rect.size.height) / 4.);
+    handles(rect).into_iter().map(move |(edge, p)| {
+        let grip = div()
+            .absolute()
+            .left(p.x - radius)
+            .top(p.y - radius)
+            .size(radius * 2.)
+            .occlude()
+            .cursor(resize_cursor(edge));
+        (edge, grip)
+    })
 }
 
 pub fn controls(

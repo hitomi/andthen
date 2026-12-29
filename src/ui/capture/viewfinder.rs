@@ -1,0 +1,412 @@
+use super::{
+    Callbacks, Output, image,
+    screen::{self, Screen},
+    selection::{self, Drag},
+    toolbar::placement,
+};
+use crate::{
+    platform::floating as native,
+    ui::{
+        components::{floating_window::FloatingWindow, toolbar},
+        theme::overlay,
+    },
+};
+use gpui::{prelude::*, *};
+use gpui_component::{Selectable, button::ButtonVariants};
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
+
+type Rect = Bounds<Pixels>;
+
+const TOOL_COUNT: usize = 4;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Toolbar,
+}
+
+struct Viewfinder {
+    rect: Rect,
+    fullscreen: bool,
+    locked: bool,
+    screens: Vec<Screen<()>>,
+    callbacks: Callbacks,
+}
+
+// Only panel-local data affects drawing. Moving a native window doesn't change it.
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    Hidden,
+    Strip { ring: Rect, locked: bool },
+    Toolbar { fullscreen: bool, locked: bool },
+}
+
+struct Panel {
+    content: Content,
+    finder: Entity<Viewfinder>,
+    part: Part,
+    window: FloatingWindow,
+    drag: Option<Drag>,
+}
+
+// Four narrow panels leave the desktop inside the frame completely interactive.
+pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
+    let screens = Screen::displays(cx);
+    if screens.is_empty() {
+        return;
+    }
+    let finder = cx.new(|_| Viewfinder {
+        rect,
+        fullscreen: false,
+        locked: false,
+        screens,
+        callbacks,
+    });
+    let target = finder.clone();
+    let watch = native::observe_displays(cx, move |cx| target.update(cx, Viewfinder::reposition));
+    cx.spawn(async move |cx| {
+        let _watch = watch;
+        use Part::*;
+        let (close, closed) = async_channel::bounded::<()>(1);
+        let mut panels = Vec::new();
+        for part in [Top, Bottom, Left, Right, Toolbar] {
+            let finder = finder.clone();
+            let on_close = close.clone();
+            let panel = FloatingWindow::open(
+                false,
+                move |window, cx: &mut Context<Panel>| {
+                    native::configure_viewfinder(window, part == Toolbar, cx);
+                    cx.on_release(move |_, _| {
+                        on_close.close();
+                    })
+                    .detach();
+                    cx.observe_in(&finder, window, |this, _, window, cx| {
+                        this.place(window, cx);
+                    })
+                    .detach();
+                    let mut panel = Panel {
+                        content: Content::Hidden,
+                        finder,
+                        part,
+                        window: FloatingWindow::default(),
+                        drag: None,
+                    };
+                    panel.place(window, cx);
+                    panel
+                },
+                cx,
+            )
+            .await;
+            match panel {
+                Ok(handle) => panels.push(handle),
+                Err(error) => {
+                    eprintln!("Could not open viewfinder: {error}");
+                    crate::platform::show_warning(&t!("capture.viewfinder_failed"));
+                    close.close();
+                    break;
+                }
+            }
+        }
+        let _ = closed.recv().await;
+        for handle in panels {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    })
+    .detach();
+}
+
+impl Viewfinder {
+    fn screen(&self) -> &Screen<()> {
+        screen::best(&self.screens, self.rect).unwrap_or(&self.screens[0])
+    }
+
+    fn region(&self) -> Rect {
+        if self.fullscreen {
+            self.screen().bounds
+        } else {
+            self.rect
+        }
+    }
+
+    fn reposition(&mut self, cx: &mut Context<Self>) {
+        let screens = Screen::displays(cx);
+        if screens.is_empty() || self.screens == screens {
+            return;
+        }
+        let old = self.screen();
+        let target = screens
+            .iter()
+            .find(|s| s.id == old.id)
+            .or_else(|| screen::best(&screens, self.rect))
+            .unwrap_or(&screens[0]);
+        let delta = target.bounds.origin - old.bounds.origin;
+        let mut region = self.rect;
+        region.origin += delta;
+        // Preserve a spanning region when its displays have moved together.
+        let still_visible = self
+            .screens
+            .iter()
+            .filter(|s| s.bounds.intersects(&self.rect))
+            .all(|s| {
+                let mut tile = s.bounds.intersect(&self.rect);
+                tile.origin += delta;
+                screens
+                    .iter()
+                    .any(|next| next.bounds.intersect(&tile) == tile)
+            });
+        if !still_visible {
+            region.size = region.size.min(&target.bounds.size);
+            region = selection::moved(region, Point::default(), target.bounds);
+        }
+        self.rect = region;
+        self.screens = screens;
+        cx.notify();
+    }
+
+    fn photo(&self, cx: &mut App) {
+        let photo = image::photo(&self.screens, self.region(), cx);
+        (self.callbacks.image)((Output::Confirm, photo), cx);
+    }
+
+    fn toggle_display(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen = !self.fullscreen;
+        cx.notify();
+    }
+
+    // Keep handles reachable when the selection touches a display edge.
+    fn layout(&self, part: Part) -> (Option<Rect>, Content) {
+        let screen = self.screen();
+        let locked = self.locked;
+        let fullscreen = self.fullscreen;
+        if part == Part::Toolbar {
+            let extent = toolbar::compact_size(TOOL_COUNT);
+            let (origin, _) = placement(
+                screen.local_rect(self.region()),
+                screen.viewport(),
+                extent,
+                extent.height,
+            );
+            let frame = screen.desktop_rect(Rect::new(origin, extent));
+            let content = Content::Toolbar { fullscreen, locked };
+            return (Some(frame), content);
+        }
+        if fullscreen {
+            return (None, Content::Hidden);
+        }
+        let width = selection::HANDLE * screen.ui_scale;
+        let mut outer = self.rect.dilate(width);
+        if self.rect.intersect(&screen.bounds) == self.rect {
+            outer = outer.intersect(&screen.bounds);
+        }
+        let horizontal = size(outer.size.width, width);
+        let vertical = size(width, (outer.size.height - width * 2.).max(px(1.)));
+        let frame = match part {
+            Part::Top => Rect::new(outer.origin, horizontal),
+            Part::Bottom => Rect::new(point(outer.left(), outer.bottom() - width), horizontal),
+            Part::Left => Rect::new(point(outer.left(), outer.top() + width), vertical),
+            Part::Right => Rect::new(point(outer.right() - width, outer.top() + width), vertical),
+            Part::Toolbar => unreachable!(),
+        };
+        let mut ring = outer.inset(width / 2.);
+        ring.origin -= frame.origin;
+        (Some(frame), Content::Strip { ring, locked })
+    }
+}
+
+impl Panel {
+    fn place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (frame, content) = self.finder.read(cx).layout(self.part);
+        self.window.place(frame, window, cx);
+        if self.content == content {
+            return;
+        }
+        let passive = |c| matches!(c, Content::Strip { locked: true, .. });
+        if passive(self.content) != passive(content) {
+            self.drag = None;
+            native::set_passive(window, passive(content));
+        }
+        self.content = content;
+        cx.notify();
+    }
+
+    fn toolbar(&self, cx: &App) -> Div {
+        let camera = self.finder.clone();
+        let bar = toolbar::panel(toolbar::compact_size(TOOL_COUNT), cx)
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                toolbar::button("close", t!("window.close").into_owned())
+                    .ghost()
+                    .icon(IconName::X)
+                    .on_click(|_, window, _| window.remove_window()),
+            );
+        let bar = match self.content {
+            Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked),
+            _ => unreachable!(),
+        };
+        bar.child(
+            toolbar::button("photo", t!("capture.photo").into_owned())
+                .primary()
+                .rounded_full()
+                .icon(IconName::Camera)
+                .on_click(move |_, _, cx| camera.update(cx, |finder, cx| finder.photo(cx))),
+        )
+    }
+
+    fn controls(&self, bar: Div, fullscreen: bool, locked: bool) -> Div {
+        let (icon, title) = if fullscreen {
+            (IconName::Minimize, t!("capture.restore_region"))
+        } else {
+            (IconName::Maximize, t!("capture.full_display"))
+        };
+        let (lock_icon, lock_title) = if locked {
+            (IconName::Lock, t!("capture.unlock_position"))
+        } else {
+            (IconName::LockOpen, t!("capture.lock_position"))
+        };
+        let lock = self.finder.clone();
+        let finder = self.finder.clone();
+        bar.child(
+            toolbar::button("lock-position", lock_title.into_owned())
+                .ghost()
+                .icon(lock_icon)
+                .selected(locked)
+                .on_click(move |_, _, cx| {
+                    lock.update(cx, |finder, cx| {
+                        finder.locked = !finder.locked;
+                        cx.notify();
+                    })
+                }),
+        )
+        .child(
+            toolbar::button("fullscreen", title.into_owned())
+                .ghost()
+                .icon(icon)
+                .on_click(move |_, _, cx| finder.update(cx, Viewfinder::toggle_display)),
+        )
+    }
+
+    fn drag_area(area: Div, edge: Option<ResizeEdge>, cx: &Context<Self>) -> Div {
+        let area = area.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let rect = this.finder.read(cx).rect;
+                let p = native::pointer();
+                let drag = match edge {
+                    Some(edge) => Drag::Resize(rect, p, edge),
+                    None => Drag::Move(rect, p),
+                };
+                this.drag = Some(drag);
+                #[cfg(target_os = "macos")]
+                native::frame_cursor(drag.cursor(true));
+                cx.notify();
+            }),
+        );
+        #[cfg(target_os = "macos")]
+        let area = area.on_mouse_move(move |event, _, cx| {
+            if !event.dragging() {
+                let style = edge.map_or(CursorStyle::OpenHand, selection::resize_cursor);
+                native::frame_cursor(style);
+                cx.stop_propagation();
+            }
+        });
+        area
+    }
+
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(_drag) = self.drag.take() {
+            #[cfg(target_os = "macos")]
+            native::frame_cursor(_drag.cursor(false));
+            cx.notify();
+        }
+    }
+
+    fn drag(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        if !e.dragging() {
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        native::frame_cursor(drag.cursor(true));
+        let finder = self.finder.read(cx);
+        let Some(rect) = drag.update(native::pointer(), &finder.screens) else {
+            return;
+        };
+        if rect != finder.rect && screen::best(&finder.screens, rect).is_some() {
+            self.finder.update(cx, |finder, cx| {
+                finder.rect = rect;
+                cx.notify();
+            });
+        }
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (ring, locked) = match self.content {
+            Content::Hidden => return div(),
+            Content::Strip { ring, locked } => (ring, locked),
+            _ => return self.toolbar(cx),
+        };
+        // A side can live on a different DPI display than the toolbar.
+        let scale = if cfg!(windows) {
+            window.scale_factor()
+        } else {
+            1.
+        };
+        let local = Rect::new(ring.origin / scale, ring.size / scale);
+        let strip = div().size_full().overflow_hidden().child(
+            div()
+                .absolute()
+                .left(local.left())
+                .top(local.top())
+                .w(local.size.width)
+                .h(local.size.height)
+                .border_2()
+                .border_color(rgb(overlay::SELECTION)),
+        );
+        if locked {
+            return strip;
+        }
+        let drag = cx.listener(Self::drag);
+        let cursor = self.drag.map(|d| d.cursor(true));
+        let mut strip = Self::drag_area(strip, None, cx)
+            .bg(overlay::CAPTURE_SURFACE)
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+            .child(canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(cursor) = cursor {
+                        window.set_window_cursor_style(cursor);
+                    }
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            drag(e, window, cx);
+                        }
+                    });
+                },
+            ))
+            .child(selection::controls(
+                local,
+                None,
+                window.viewport_size(),
+                false,
+                None,
+                cx,
+            ));
+        for (edge, grip) in selection::resize_handles(local) {
+            strip = strip.child(Self::drag_area(grip, Some(edge), cx));
+        }
+        strip
+    }
+}

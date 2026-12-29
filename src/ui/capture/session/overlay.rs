@@ -40,7 +40,7 @@ fn notify(notification: Notification, cx: &mut App) {
 pub(super) async fn select(
     receiver: async_channel::Receiver<Completion>,
     cx: &mut AsyncApp,
-) -> Option<Submission> {
+) -> Option<Completion> {
     #[cfg(target_os = "macos")]
     if !cx.update(|cx| capture::request_access(cx)) {
         return None;
@@ -48,7 +48,7 @@ pub(super) async fn select(
     let displays = cx.update(|cx| cx.displays());
     let ids = displays.iter().map(|d| d.id()).collect::<Vec<_>>();
     let frozen = capture::targets();
-    let screens = refreshing::freeze(&ids, &[], cx).await?;
+    let screens = super::super::freeze(&ids, &[], cx).await?;
     cx.update(|cx| {
         let context = &mut cx.global_mut::<CaptureSession>().context;
         context.screens = screens;
@@ -170,14 +170,11 @@ pub(super) async fn select(
             window.remove_window();
         });
     }
-    let submission = match result {
-        Some(Completion::EditorOpened) => return None,
-        Some(Completion::Image(submission)) => Some(submission),
-        None => None,
-    };
     #[cfg(target_os = "macos")]
-    if let Some(app) = previous {
+    if !matches!(result, Some(Completion::EditorOpened))
+        && let Some(app) = previous
+    {
         capture::restore_focus(app);
     }
-    submission
+    result
 }

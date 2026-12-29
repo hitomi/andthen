@@ -22,7 +22,7 @@ impl Refreshing {
         let task = cx.spawn(async move |cx| {
             let targets = capture::targets();
             let refreshed = async {
-                let screens = freeze(&ids, &windows, cx).await?;
+                let screens = super::super::freeze(&ids, &windows, cx).await?;
                 let replacement = if let Some((editor, rect)) = target {
                     Some((editor, rect, image::edit(&screens, rect, cx).await?))
                 } else {
@@ -70,38 +70,4 @@ impl Refreshing {
             _task: task,
         })
     }
-}
-
-pub(super) async fn freeze(
-    ids: &[DisplayId],
-    windows: &[WindowHandle<gpui_component::Root>],
-    cx: &mut AsyncApp,
-) -> Option<Vec<Screen>> {
-    let mut excluded = Vec::new();
-    for handle in windows {
-        // A panel that has never been shown may not have a native window number.
-        excluded.extend(
-            handle
-                .update(cx, |_, window, _| capture::overlay(window))
-                .ok()?,
-        );
-    }
-    let Some(frames) = capture::freeze(ids, &excluded, cx).await else {
-        eprintln!("Could not capture displays");
-        return None;
-    };
-    let displays = cx.update(|cx| cx.displays());
-    let mut screens = Vec::new();
-    for (&id, frame) in ids.iter().zip(frames) {
-        let bounds = capture::desktop(id);
-        let display = displays.iter().find(|d| d.id() == id)?;
-        screens.push(Screen {
-            id,
-            uuid: display.uuid().ok(),
-            bounds,
-            ui_scale: bounds.size.width / display.bounds().size.width,
-            frame: Arc::new(RenderImage::new([::image::Frame::new(frame)])),
-        });
-    }
-    Some(screens)
 }

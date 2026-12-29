@@ -18,7 +18,7 @@ impl Dragging {
             drag,
             previous,
             snap,
-            rect: drag.update(context),
+            rect: drag.update(context.pointer.get(), &context.screens),
         })
     }
 
@@ -44,7 +44,7 @@ impl Dragging {
                     }
                 }
                 if self.snap.is_none() {
-                    self.rect = self.drag.update(context);
+                    self.rect = self.drag.update(context.pointer.get(), &context.screens);
                 }
                 if matches!(event, Event::Up(_)) {
                     if let Some(rect) = self.bounds().filter(|r| context.visible(*r)) {

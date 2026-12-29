@@ -121,6 +121,13 @@ image:
   pin_failed: "贴图失败。%{error}"
 
 capture:
+  viewfinder: 创建取景框
+  photo: 拍照
+  lock_position: 锁定位置和尺寸
+  unlock_position: 解锁位置和尺寸
+  full_display: 切换到全屏
+  restore_region: 恢复取景范围
+  viewfinder_failed: 无法打开取景框
   pin: 贴图
   click_to_copy: 单击复制颜色
   pick_failed: 未能读取该位置的颜色，请再次单击取色

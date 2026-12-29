@@ -1,14 +1,19 @@
 mod target;
 use super::{bitmap, native_view, native_window, screen};
+use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
-use gpui::{DisplayId, Window};
-use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{
-    NSRunningApplication, NSScreenSaverWindowLevel, NSWindowAnimationBehavior, NSWindowStyleMask,
-    NSWorkspace,
+use gpui::{Bounds, DisplayId, Pixels, Window};
+use objc2::{
+    class, msg_send,
+    rc::{Allocated, Retained},
+    runtime::AnyObject,
 };
-use objc2_core_graphics::{CGDisplayBounds, CGImage};
-use objc2_foundation::{MainThreadMarker, NSArray};
+use objc2_app_kit::{
+    NSRunningApplication, NSScreenSaverWindowLevel, NSWindow, NSWindowAnimationBehavior,
+    NSWindowStyleMask, NSWorkspace,
+};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{MainThreadMarker, NSArray, NSError, NSPoint, NSRect, NSSize};
 pub use target::{capture_window, desktop, targets};
 
 #[link(name = "ScreenCaptureKit", kind = "framework")]
@@ -85,88 +90,126 @@ pub fn request_access(cx: &gpui::App) -> bool {
     false
 }
 
-pub async fn freeze(
-    displays: &[DisplayId],
-    excluded: &[u32],
-    _cx: &gpui::AsyncApp,
-) -> Option<Vec<image::RgbaImage>> {
-    // Read NSScreen on the main thread. Each receiver keeps its display's
-    // position in the result even when captures finish out of order.
-    let mut requests = Vec::new();
-    let mut receivers = Vec::new();
-    for &id in displays {
-        let scale = screen(id)?.backingScaleFactor();
-        let rect = CGDisplayBounds(u64::from(id) as u32);
-        let width = (rect.size.width * scale).round() as usize;
-        let height = (rect.size.height * scale).round() as usize;
-        let (tx, rx) = async_channel::bounded(1);
-        requests.push((id, width, height, tx));
-        receivers.push(rx);
-    }
+pub fn density(id: DisplayId) -> f32 {
+    screen(id).map_or(1., |screen| screen.backingScaleFactor() as f32)
+}
 
-    // ScreenCaptureKit lends one shareable-content snapshot to the whole batch.
-    let excluded = excluded.to_vec();
+static EXCLUDED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+
+pub(super) fn exclude_window<T: 'static>(window: &NSWindow, cx: &mut gpui::Context<T>) {
+    if let Ok(id) = u32::try_from(window.windowNumber()) {
+        EXCLUDED.lock().push(id);
+        cx.on_release(move |_, _| EXCLUDED.lock().retain(|&n| n != id))
+            .detach();
+    }
+}
+
+// Use a single SCShareableContent snapshot for every display and its exclusions.
+pub(crate) async fn display_filters(
+    ids: &[u64],
+    excluded: &[u32],
+    on_screen_only: bool,
+) -> Result<Vec<Retained<AnyObject>>> {
+    let (tx, rx) = async_channel::bounded(1);
     let ready = RcBlock::new(
-        move |content: *const AnyObject, _: *const AnyObject| unsafe {
-            let Some(content) = content.as_ref() else {
-                for (_, _, _, tx) in &requests {
-                    let _ = tx.try_send(None);
-                }
-                return;
+        move |content: *mut AnyObject, error: *const NSError| unsafe {
+            let result = match error.as_ref() {
+                Some(error) => Err(anyhow!("{}", error.localizedDescription())),
+                None => Retained::retain(content).context("Missing screen capture sources"),
             };
-            let sources: Retained<NSArray<AnyObject>> = msg_send![content, displays];
-            let windows: Retained<NSArray<AnyObject>> = msg_send![content, windows];
-            // Hidden panels are absent from the on-screen snapshot.
-            let hidden = windows
-                .iter()
-                .filter(|w| {
-                    let id: u32 = msg_send![&**w, windowID];
-                    excluded.contains(&id)
-                })
-                .collect::<Vec<_>>();
-            let excluded = NSArray::from_retained_slice(&hidden);
-            for (id, width, height, tx) in &requests {
-                let Some(display) = sources.iter().find(|d| {
-                    let value: u32 = msg_send![&**d, displayID];
-                    u64::from(value) == u64::from(*id)
-                }) else {
-                    let _ = tx.try_send(None);
-                    continue;
-                };
-                let alloc: objc2::rc::Allocated<AnyObject> =
-                    msg_send![class!(SCContentFilter), alloc];
-                let filter: Retained<AnyObject> =
-                    msg_send![alloc, initWithDisplay: &*display, excludingWindows: &*excluded];
-                let config: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
-                let _: () = msg_send![&*config, setWidth: *width];
-                let _: () = msg_send![&*config, setHeight: *height];
-                let _: () = msg_send![&*config, setCaptureResolution: 1isize];
-                let _: () = msg_send![&*config, setShowsCursor: false];
-                let _: () = msg_send![&*config, setIgnoreShadowsDisplay: false];
-                let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: false];
-                let result = tx.clone();
-                let done = RcBlock::new(move |image: *const CGImage, error: *const AnyObject| {
-                    let frame = if error.is_null() {
-                        image.as_ref().and_then(bitmap)
-                    } else {
-                        None
-                    };
-                    let _ = result.try_send(frame);
-                });
-                let _: () = msg_send![class!(SCScreenshotManager),
-                    captureImageWithFilter: &*filter,
-                    configuration: &*config,
-                    completionHandler: &*done
-                ];
-            }
+            let _ = tx.try_send(result);
         },
     );
     unsafe {
         let _: () = msg_send![class!(SCShareableContent),
             getShareableContentExcludingDesktopWindows: false,
-            onScreenWindowsOnly: true,
+            onScreenWindowsOnly: on_screen_only,
             completionHandler: &*ready
         ];
+    }
+    let content = rx.recv().await??;
+    unsafe {
+        let displays: Retained<NSArray<AnyObject>> = msg_send![&*content, displays];
+        let windows: Retained<NSArray<AnyObject>> = msg_send![&*content, windows];
+        let hidden = windows
+            .iter()
+            .filter(|w| {
+                let id: u32 = msg_send![&**w, windowID];
+                excluded.contains(&id)
+            })
+            .collect::<Vec<_>>();
+        let hidden = NSArray::from_retained_slice(&hidden);
+        ids.iter()
+            .map(|&id| {
+                let display = displays
+                    .iter()
+                    .find(|d| {
+                        let value: u32 = msg_send![&**d, displayID];
+                        u64::from(value) == id
+                    })
+                    .context("Capture display not found")?;
+                let alloc: Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
+                let filter: Retained<AnyObject> =
+                    msg_send![alloc, initWithDisplay: &*display, excludingWindows: &*hidden];
+                Ok(filter)
+            })
+            .collect()
+    }
+}
+
+pub async fn freeze(
+    regions: &[(DisplayId, Bounds<Pixels>)],
+    excluded: &[u32],
+    _cx: &gpui::AsyncApp,
+) -> Option<Vec<image::RgbaImage>> {
+    // Read NSScreen on the main thread. Each receiver keeps its display's
+    // position in the result even when captures finish out of order.
+    let ids = regions
+        .iter()
+        .map(|&(id, _)| u64::from(id))
+        .collect::<Vec<_>>();
+    let mut hidden = EXCLUDED.lock().clone();
+    hidden.extend_from_slice(excluded);
+    let filters = display_filters(&ids, &hidden, true).await.ok()?;
+    let mut receivers = Vec::new();
+    for (&(id, region), filter) in regions.iter().zip(filters) {
+        let scale = screen(id)?.backingScaleFactor();
+        let bounds = desktop(id);
+        // ScreenCaptureKit crops in display-local points and outputs physical pixels.
+        let size = NSSize::new(region.size.width.into(), region.size.height.into());
+        let source = (region != bounds).then(|| {
+            let origin = region.origin - bounds.origin;
+            NSRect::new(NSPoint::new(origin.x.into(), origin.y.into()), size)
+        });
+        let width = (size.width * scale).round() as usize;
+        let height = (size.height * scale).round() as usize;
+        let (result, rx) = async_channel::bounded(1);
+        receivers.push(rx);
+        unsafe {
+            let config: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+            if let Some(source) = source {
+                let _: () = msg_send![&*config, setSourceRect: source];
+            }
+            let _: () = msg_send![&*config, setWidth: width];
+            let _: () = msg_send![&*config, setHeight: height];
+            let _: () = msg_send![&*config, setCaptureResolution: 1isize];
+            let _: () = msg_send![&*config, setShowsCursor: false];
+            let _: () = msg_send![&*config, setIgnoreShadowsDisplay: false];
+            let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: false];
+            let done = RcBlock::new(move |image: *const CGImage, error: *const AnyObject| {
+                let frame = if error.is_null() {
+                    image.as_ref().and_then(bitmap)
+                } else {
+                    None
+                };
+                let _ = result.try_send(frame);
+            });
+            let _: () = msg_send![class!(SCScreenshotManager),
+                captureImageWithFilter: &*filter,
+                configuration: &*config,
+                completionHandler: &*done
+            ];
+        }
     }
     let mut frames = Vec::new();
     for rx in receivers {

@@ -1,20 +1,24 @@
 mod animation;
 mod image;
+mod screen;
 mod selection;
 mod session;
 mod shortcuts;
 mod toolbar;
+mod viewfinder;
 
 use crate::{
     hotkeys::Hotkeys,
-    platform::TrayMenu,
+    platform::{TrayMenu, capture},
     ui::{editor, theme::overlay},
 };
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
+use screen::Screen;
 use session::{CaptureSession, Event};
+use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 #[cfg(windows)]
 static CAMERA: LazyLock<Arc<Image>> = LazyLock::new(|| {
@@ -33,14 +37,55 @@ pub(super) enum Output {
 
 pub(super) type Submission = (Output, Task<Option<::image::RgbaImage>>);
 
-pub(super) fn init(
-    cx: &mut App,
-    tray: &mut TrayMenu,
-    complete: impl Fn(Submission, &mut App) + Clone + 'static,
-) {
-    let start = move |cx: &mut App| CaptureSession::start(cx, complete.clone());
-    tray.register("shortcuts.capture", start.clone());
+#[derive(Clone, Copy)]
+pub(super) struct Callbacks {
+    pub image: fn(Submission, &mut App),
+}
+
+pub(super) fn init(cx: &mut App, tray: &mut TrayMenu, callbacks: Callbacks) {
+    let start = move |cx: &mut App| CaptureSession::start(cx, callbacks);
+    tray.register("shortcuts.capture", start);
     Hotkeys::register(cx, "capture", start);
+}
+
+async fn freeze(
+    ids: &[DisplayId],
+    windows: &[WindowHandle<gpui_component::Root>],
+    cx: &mut AsyncApp,
+) -> Option<Vec<Screen>> {
+    let regions = ids
+        .iter()
+        .map(|&id| (id, capture::desktop(id)))
+        .collect::<Vec<_>>();
+    let frames = snapshot(&regions, windows, cx).await?;
+    let displays = cx.update(|cx| cx.displays());
+    regions
+        .into_iter()
+        .zip(frames)
+        .map(|((id, bounds), frame)| {
+            let display = displays.iter().find(|d| d.id() == id)?;
+            let density = frame.width() as f32 / f32::from(bounds.size.width);
+            let frame = Arc::new(RenderImage::new([::image::Frame::new(frame)]));
+            Some(Screen::new(display.as_ref(), bounds, density, frame))
+        })
+        .collect()
+}
+
+async fn snapshot(
+    regions: &[(DisplayId, Bounds<Pixels>)],
+    windows: &[WindowHandle<gpui_component::Root>],
+    cx: &mut AsyncApp,
+) -> Option<Vec<::image::RgbaImage>> {
+    let mut excluded = Vec::new();
+    for handle in windows {
+        // A panel that has never been shown may not have a native window number.
+        excluded.extend(
+            handle
+                .update(cx, |_, window, _| capture::overlay(window))
+                .ok()?,
+        );
+    }
+    capture::freeze(regions, &excluded, cx).await
 }
 
 struct Viewport {
@@ -211,25 +256,14 @@ impl Render for Viewport {
             let mut canvas = canvas;
             if !session.busy() {
                 canvas = canvas.child(selection::controls(area, None, size, false, None, cx));
-                let radius = selection::HANDLE.min(area.size.width.min(area.size.height) / 4.);
-                for (edge, p) in selection::handles(area) {
-                    let drag = selection::Drag::Resize(area, p, edge);
-                    canvas = canvas.child(
-                        div()
-                            .absolute()
-                            .left(p.x - radius)
-                            .top(p.y - radius)
-                            .size(radius * 2.)
-                            .occlude()
-                            .cursor(drag.cursor(false))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |e: &MouseDownEvent, window, cx| {
-                                    let p = desktop_point(frame, e.position, window);
-                                    CaptureSession::dispatch(Event::Resize(p, edge), cx);
-                                },
-                            ),
-                    );
+                for (edge, grip) in selection::resize_handles(area) {
+                    canvas = canvas.child(grip.on_mouse_down(
+                        MouseButton::Left,
+                        move |e: &MouseDownEvent, window, cx| {
+                            let p = desktop_point(frame, e.position, window);
+                            CaptureSession::dispatch(Event::Resize(p, edge), cx);
+                        },
+                    ));
                 }
             }
             return canvas;

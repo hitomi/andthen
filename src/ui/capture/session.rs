@@ -7,19 +7,19 @@ mod overlay;
 mod refreshing;
 mod selected;
 
-use super::{Output, Submission, Viewport, image, selection::Drag, shortcuts::Shortcut};
+use super::screen::{self, Screen};
+use super::{Callbacks, Output, Submission, Viewport, image, selection::Drag, shortcuts::Shortcut};
 use crate::platform::{WindowTarget, capture};
 use crate::ui::{
     components::floating_window::FloatingWindow,
     editor::{Editor, Preset},
 };
-use context::{CaptureContext, Screen};
+use context::CaptureContext;
 use dragging::Dragging;
 use gpui::{prelude::*, *};
 use live::Live;
 use refreshing::Refreshing;
 use selected::Selected;
-use std::sync::Arc;
 
 type Rect = Bounds<Pixels>;
 type Pos = Point<Pixels>;
@@ -27,6 +27,7 @@ type Pos = Point<Pixels>;
 enum Completion {
     Image(Submission),
     EditorOpened,
+    Viewfinder(Rect),
 }
 
 enum State {
@@ -67,7 +68,16 @@ pub(super) enum Event {
 }
 
 impl CaptureSession {
-    pub(super) fn start(cx: &mut App, complete: impl FnOnce(Submission, &mut App) + 'static) {
+    pub(super) fn open_viewfinder(&self) {
+        if let Some(selection) = self.selected() {
+            let _ = self
+                .context
+                .result
+                .try_send(Completion::Viewfinder(selection.rect));
+        }
+    }
+
+    pub(super) fn start(cx: &mut App, callbacks: Callbacks) {
         if cx.has_global::<Self>() {
             return;
         }
@@ -89,8 +99,12 @@ impl CaptureSession {
                 for screen in session.context.screens {
                     cx.drop_image(screen.frame, None);
                 }
-                if let Some(submission) = result {
-                    complete(submission, cx);
+                match result {
+                    Some(Completion::Image(submission)) => (callbacks.image)(submission, cx),
+                    Some(Completion::Viewfinder(rect)) => {
+                        super::viewfinder::open(rect, callbacks, cx)
+                    }
+                    _ => {}
                 }
             });
         })
@@ -257,12 +271,10 @@ impl CaptureSession {
 
     pub(super) fn toolbar_bounds(&self, screen: &Screen, cx: &App) -> Option<Rect> {
         let frame = self.toolbar.read(cx).frame()?;
-        screen.bounds.intersects(&frame).then(|| {
-            Rect::new(
-                (frame.origin - screen.bounds.origin) / screen.ui_scale,
-                frame.size / screen.ui_scale,
-            )
-        })
+        screen
+            .bounds
+            .intersects(&frame)
+            .then(|| screen.local_rect(frame))
     }
 
     pub(super) fn window_preview(&self) -> bool {
