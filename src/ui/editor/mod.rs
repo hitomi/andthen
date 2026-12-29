@@ -88,7 +88,7 @@ pub(super) struct Editor {
     editing: Option<&'static str>,
     last_scroll: Option<Instant>,
     base: Image,
-    preview: Preview,
+    preview: Entity<Preview>,
 }
 
 const HISTORY_LIMIT: usize = 150;
@@ -102,9 +102,9 @@ impl Editor {
             next_number: 1,
         };
         history.push(state.clone());
-        cx.new(|_| Self {
+        cx.new(|cx| Self {
             base,
-            preview: Preview::default(),
+            preview: cx.new(|_| Preview::default()),
             state,
             history,
             selected: None,
@@ -174,7 +174,7 @@ impl Editor {
     }
 
     fn repaint(&mut self, cx: &mut Context<Self>) {
-        self.preview.invalidate();
+        self.preview.read(cx).invalidate();
         cx.notify();
     }
 
@@ -399,7 +399,7 @@ impl Editor {
         self.interaction = Interaction::Idle;
         self.selected = None;
         if self.state.page != snapshot.page {
-            self.preview.invalidate();
+            self.preview.read(cx).invalidate();
         }
         if self.history.current() != Some(&snapshot) {
             self.history.replace_current(snapshot.clone());

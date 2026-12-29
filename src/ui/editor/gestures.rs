@@ -70,12 +70,12 @@ impl Editor {
                 }
                 if self.state.page.crop != crop {
                     self.state.page.crop = crop;
-                    self.preview.invalidate();
+                    self.preview.read(cx).invalidate();
                 }
             }
             Interaction::Text { input, .. } => {
                 let text = input.read(cx);
-                self.sync_text(text);
+                self.sync_text(text, cx);
                 if text.value().is_empty() {
                     self.state.page.layers.remove(self.selected.take().unwrap());
                 }
@@ -85,7 +85,7 @@ impl Editor {
                 if o.tool.gesture == Gesture::Polygon {
                     o.points.pop(); // Discard the point that tracks the pointer.
                     o.points.dedup();
-                    self.preview.invalidate();
+                    self.preview.read(cx).invalidate();
                 }
                 if !o.valid_drawing() {
                     self.restore(self.history.current().unwrap().clone(), cx);
@@ -98,7 +98,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn sync_text(&mut self, input: &TextInput) {
+    fn sync_text(&mut self, input: &TextInput, cx: &gpui::App) {
         let layer = &mut self.state.page.layers[self.selected.unwrap()];
         let changed = layer.text() != input.value();
         if !changed && (layer.style.font, layer.style.color) == input.style() {
@@ -109,7 +109,7 @@ impl Editor {
             layer.content = Content::Text(input.value().to_owned());
         }
         (layer.style.font, layer.style.color) = input.style();
-        self.preview.invalidate();
+        self.preview.read(cx).invalidate();
     }
 
     fn start_text(&mut self, click: Option<Point>, cx: &mut Context<Self>) {
@@ -122,7 +122,7 @@ impl Editor {
             if let Interaction::Text { input: active, .. } = &editor.interaction
                 && *active == input
             {
-                editor.sync_text(input.read(cx));
+                editor.sync_text(input.read(cx), cx);
                 cx.notify();
             }
         })
@@ -229,7 +229,7 @@ impl Editor {
             _ => self.interaction = Interaction::Draw,
         }
         if gesture == Gesture::Freehand {
-            self.preview.invalidate();
+            self.preview.read(cx).invalidate();
         }
         cx.notify();
     }
@@ -240,7 +240,7 @@ impl Editor {
             let last = o.points.last_mut().unwrap();
             if *last != p {
                 *last = p;
-                self.repaint(cx);
+                self.redraw_gesture(cx);
             }
         }
     }
@@ -316,13 +316,17 @@ impl Editor {
             }
         };
         if changed {
-            self.preview.invalidate();
+            self.redraw_gesture(cx);
         }
         if end {
             self.finish(cx);
-        } else if changed {
-            cx.notify();
         }
+    }
+
+    // Only the canvas and its samplers need intermediate drawing positions.
+    fn redraw_gesture(&self, cx: &mut gpui::App) {
+        self.preview.read(cx).invalidate();
+        cx.notify(self.preview.entity_id());
     }
 
     pub(super) fn wheel(&mut self, change: f32, cx: &mut Context<Self>) -> bool {

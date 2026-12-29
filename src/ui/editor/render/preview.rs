@@ -18,8 +18,8 @@ pub(in crate::ui::editor) struct Preview {
     ready: Cell<bool>,
 }
 impl Preview {
-    pub fn invalidate(&mut self) {
-        self.raster.take();
+    pub fn invalidate(&self) {
+        self.raster.borrow_mut().take();
         self.failed.set(false);
         #[cfg(target_os = "macos")]
         self.ready.set(false);
@@ -29,7 +29,7 @@ impl Preview {
         bounds: Bounds<Pixels>,
         cx: &gpui::App,
     ) -> gpui::AnyElement {
-        if editor.read(cx).preview.failed.get() {
+        if editor.read(cx).preview.read(cx).failed.get() {
             return div()
                 .absolute()
                 .size_full()
@@ -44,11 +44,12 @@ impl Preview {
             |_, _, _| (),
             move |_, _, window, cx| {
                 let e = editor.read(cx);
-                if e.preview
+                let preview = e.preview.read(cx);
+                if preview
                     .paint(&e.state.page, &e.base, bounds, window)
                     .is_none()
                 {
-                    e.preview.failed.set(true);
+                    preview.failed.set(true);
                     window.request_animation_frame();
                 }
             },
