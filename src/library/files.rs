@@ -119,7 +119,7 @@ impl Library {
         Ok(())
     }
 
-    fn destination(&self, name: &Path, dir: Option<&Path>) -> Result<PathBuf> {
+    fn destination(&self, name: &Path, dir: Option<&Path>, direct: bool) -> Result<PathBuf> {
         filename(name)?;
         let mut folder = dir
             .map(Path::to_owned)
@@ -128,8 +128,14 @@ impl Library {
         folder.push(name);
         let mut dest = folder.clone();
         let mut n = 2;
+        // Direct writers skip names with old personal data instead of clearing it on completion.
         while self.root.join(&dest).try_exists()?
             || sidecar(&self.root.join(&dest))?.try_exists()?
+            || (direct
+                && self
+                    .personal()?
+                    .prepare_cached("SELECT 1 FROM personal WHERE path=?")?
+                    .exists([path_key(&dest)?])?)
         {
             let stem = name.file_stem().unwrap().to_string_lossy();
             let ext = name
@@ -153,7 +159,7 @@ impl Library {
         dir: Option<&Path>,
         meta: Option<(Metadata, Location)>,
     ) -> Result<(PathBuf, Option<anyhow::Error>)> {
-        let dest = self.destination(name, dir)?;
+        let dest = self.destination(name, dir, false)?;
         let key = path_key(&dest)?;
         let full = self.root.join(&dest);
         let mut tmp = temporary(&full)?;
@@ -189,6 +195,19 @@ impl Library {
         ensure!(source.is_file(), "Expected a file");
         let name = source.file_name().context("Missing file name")?;
         self.save(Path::new(name), fs::File::open(source)?, dir)
+    }
+
+    /// Select an archive path for a direct writer. The caller must create it exclusively.
+    pub fn prepare_file(&self, name: &Path) -> Result<PathBuf> {
+        self.destination(name, None, true)
+    }
+
+    pub fn index_new_file(&self, path: &Path) -> Result<Option<Item>> {
+        let key = path_key(path)?;
+        let (_, info) = self.inspect(path)?;
+        ensure!(info.is_file(), "Expected a file");
+        self.refresh_file(&key, &info, false)?;
+        self.get(path)
     }
 
     pub fn update(&self, path: &Path, data: &[u8]) -> Result<()> {
