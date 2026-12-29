@@ -1,4 +1,4 @@
-use super::{CreateFile, Event, Region};
+use super::{CreateFile, Event, Options, Region};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_channel::{Receiver, Sender};
 use block2::{DynBlock, RcBlock};
@@ -88,10 +88,14 @@ define_class!(
 
 // Static desktops produce no new images. Repeat the latest frame once per
 // second to advance fragments, and once at stop to preserve the final duration.
-fn repeat(sample: &CMSampleBuffer, elapsed: Duration) -> Result<CFRetained<CMSampleBuffer>> {
+fn repeat(
+    sample: &CMSampleBuffer,
+    elapsed: Duration,
+    fps: i32,
+) -> Result<CFRetained<CMSampleBuffer>> {
     unsafe {
         let timing = CMSampleTimingInfo {
-            duration: CMTime::new(1, 30),
+            duration: CMTime::new(1, fps),
             presentationTimeStamp: sample
                 .presentation_time_stamp()
                 .add(CMTime::with_seconds(elapsed.as_secs_f64(), 60_000)),
@@ -112,7 +116,7 @@ fn repeat(sample: &CMSampleBuffer, elapsed: Duration) -> Result<CFRetained<CMSam
     }
 }
 
-fn video_input(region: Region) -> Retained<AVAssetWriterInput> {
+fn video_input(region: Region, fps: i32) -> Retained<AVAssetWriterInput> {
     unsafe {
         let compression = NSDictionary::from_slices(
             &[
@@ -122,10 +126,10 @@ fn video_input(region: Region) -> Retained<AVAssetWriterInput> {
                 AVVideoExpectedSourceFrameRateKey.unwrap(),
             ],
             &[
-                &*NSNumber::new_i32(30),
+                &*NSNumber::new_i32(fps),
                 &*NSNumber::new_i32(1),
                 &*NSNumber::new_bool(false),
-                &*NSNumber::new_i32(30),
+                &*NSNumber::new_i32(fps),
             ],
         );
         let settings = NSDictionary::<NSString, AnyObject>::from_slices(
@@ -183,6 +187,7 @@ fn writer_error(error: &NSError) -> anyhow::Error {
 fn write_video(
     path: PathBuf,
     region: Region,
+    fps: i32,
     frames: mpsc::Receiver<Frame>,
     events: &Sender<Event>,
 ) -> Result<()> {
@@ -195,7 +200,7 @@ fn write_video(
         let writer =
             AVAssetWriter::assetWriterWithURL_fileType_error(&url, AVFileTypeMPEG4.unwrap())
                 .map_err(|error| writer_error(&error))?;
-        let input = video_input(region);
+        let input = video_input(region, fps);
         writer.setMovieFragmentInterval(CMTime::new(1, 1));
         ensure!(writer.canAddInput(&input), "Unsupported recording format");
         writer.addInput(&input);
@@ -229,8 +234,10 @@ fn write_video(
             if input.isReadyForMoreMediaData() {
                 let frame = match next {
                     Ok(Frame(frame)) => frame,
-                    Err(_) if received.elapsed() < Duration::from_secs_f64(1. / 30.) => break,
-                    Err(_) => repeat(&last, received.elapsed())?,
+                    Err(_) if received.elapsed() < Duration::from_secs_f64(1. / f64::from(fps)) => {
+                        break;
+                    }
+                    Err(_) => repeat(&last, received.elapsed(), fps)?,
                 };
                 if frame
                     .presentation_time_stamp()
@@ -286,13 +293,14 @@ impl Recorder {
         display: u64,
         region: Region,
         path: PathBuf,
-        show_cursor: bool,
+        options: Options,
         sender: Sender<Event>,
     ) -> Result<Self> {
         ensure!(
             available!(macos = 15.0),
             "Recording requires macOS 15 or later"
         );
+        let fps = i32::try_from(options.fps)?;
         let excluded = crate::platform::capture::recording_exclusions();
         let filter = display_filter(display, &excluded.recv().await?).await?;
         let (tx, frames) = mpsc::sync_channel(1);
@@ -318,8 +326,8 @@ impl Recorder {
             let _: () = msg_send![&*config, setSourceRect: source];
             let _: () = msg_send![&*config, setWidth: region.width as usize];
             let _: () = msg_send![&*config, setHeight: region.height as usize];
-            let _: () = msg_send![&*config, setMinimumFrameInterval: CMTime::new(1, 30)];
-            let _: () = msg_send![&*config, setShowsCursor: show_cursor];
+            let _: () = msg_send![&*config, setMinimumFrameInterval: CMTime::new(1, fps)];
+            let _: () = msg_send![&*config, setShowsCursor: options.show_cursor];
             let _: () = msg_send![&*config, setPixelFormat: u32::from_be_bytes(*b"420v")];
 
             let delegate: Retained<Delegate> = msg_send![super(delegate), init];
@@ -335,7 +343,7 @@ impl Recorder {
             added.map_err(|error| anyhow!("{}", error.localizedDescription()))?;
             let notify = sender.clone();
             std::thread::Builder::new().spawn(move || {
-                let result = autoreleasepool(|_| write_video(path, region, frames, &notify));
+                let result = autoreleasepool(|_| write_video(path, region, fps, frames, &notify));
                 let _ = notify.try_send(Event::Finished(result));
             })?;
             // A cancellation can race a pending native start. If it wins, stop

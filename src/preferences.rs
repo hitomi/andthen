@@ -1,4 +1,4 @@
-use crate::{i18n::Language, pin, viewer::VideoOptions};
+use crate::{i18n::Language, pin, recording, viewer::VideoOptions};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::PathBuf};
@@ -46,6 +46,7 @@ pub struct Preferences {
     pub language: Language,
     pub library: Library,
     pub screenshots: Screenshots,
+    pub recording: recording::Options,
     pub pin: pin::Options,
     pub video: VideoOptions,
     pub zoom_step: pin::Steps,
@@ -55,6 +56,7 @@ pub struct Preferences {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Screenshots {
+    pub scroll_interval_ms: u64,
     pub pin_on_double_click: bool,
     pub copy_on_save_as: bool,
     pub archive_on_save_as: bool,
@@ -65,6 +67,7 @@ pub struct Screenshots {
 impl Default for Screenshots {
     fn default() -> Self {
         Self {
+            scroll_interval_ms: 80,
             pin_on_double_click: false,
             copy_on_save_as: true,
             archive_on_save_as: true,

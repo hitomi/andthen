@@ -1,5 +1,5 @@
 use super::{Mode, Output, Panel, Viewfinder, image::Area};
-use crate::{platform, ui::components::toolbar};
+use crate::{platform, preferences::Preferences, ui::components::toolbar};
 use ::image::RgbaImage;
 use async_io::Timer;
 use futures_util::{FutureExt, select_biased};
@@ -12,8 +12,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-
-const PERIOD: Duration = Duration::from_millis(80);
 
 pub(super) struct Scroll {
     pub progress: Progress,
@@ -75,6 +73,8 @@ impl Viewfinder {
         if !matches!(self.mode, Mode::Idle) {
             return;
         }
+        let interval =
+            Duration::from_millis(cx.global::<Preferences>().screenshots.scroll_interval_ms);
         let area = Arc::new(Area::new(&self.screens, self.region()));
         let (action, actions) = async_channel::unbounded();
         let result = cx.spawn(async move |this, cx| {
@@ -127,7 +127,7 @@ impl Viewfinder {
                         _ = tick.fuse() => {}
                     }
                 }
-                next_capture = Instant::now() + PERIOD;
+                next_capture = Instant::now() + interval;
                 let frames = area.capture(cx).await;
                 // A display change or undo during capture invalidates this sample.
                 if stitch.is_some() && !actions.is_empty() {

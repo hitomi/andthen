@@ -90,8 +90,13 @@ settings:
   title: Settings
   general: General
   back: Back to Library
-  libraries: Screenshots & Library
-  screenshot_hint: Use a local drive for recording to avoid network interruptions. Files are saved locally if the library is unavailable at start
+  scrolling_screenshots: Scrolling screenshots
+  scroll_interval: Capture interval
+  scroll_interval_hint: Shorter intervals help when scrolling quickly but use more CPU
+  recording: Screen Recording
+  frame_rate: Target frame rate
+  record_cursor: Include mouse pointer
+  screenshot_hint: Screenshots and recordings share this library. Use a local drive for recording. Files are saved locally if the library is unavailable at start
   local_screenshots: Local folder
   thumbnail_cache: Thumbnail cache
   cache_usage: "Using %{size} of memory"

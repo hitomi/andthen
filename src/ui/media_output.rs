@@ -2,7 +2,9 @@ use super::{pin, preferred_or_main};
 use crate::{
     clipboard,
     media_file::{self, Saved},
-    platform, recording,
+    platform,
+    preferences::Preferences,
+    recording,
 };
 use futures_util::{FutureExt, future::LocalBoxFuture, select_biased};
 use gpui::{prelude::*, *};
@@ -163,10 +165,11 @@ pub(super) fn recording(
     region: recording::Region,
     cx: &mut App,
 ) -> LocalBoxFuture<'static, anyhow::Result<recording::Recording>> {
+    let options = cx.global::<Preferences>().recording;
     let cx = cx.to_async();
     // Poll startup in the caller's task so cancellation cannot strand a running recorder.
     Box::pin(async move {
-        let (recording, target) = start_recording(display, region, &cx).await?;
+        let (recording, target) = start_recording(display, region, options, &cx).await?;
         let finished = recording.finished();
         let on_quit = recording.clone();
         let quit = cx.update(|cx| {
@@ -199,6 +202,7 @@ pub(super) fn recording(
 async fn start_recording(
     display: u64,
     region: recording::Region,
+    options: recording::Options,
     cx: &AsyncApp,
 ) -> anyhow::Result<(recording::Recording, media_file::RecordingPath)> {
     // A stalled network mount must not keep the viewfinder in Starting.
@@ -207,7 +211,7 @@ async fn start_recording(
         _ = cx.background_executor().timer(recording::START_TIMEOUT).fuse() => None,
     };
     let start = async |target: media_file::RecordingPath| {
-        let recording = recording::start(display, region, target.path.clone(), true).await?;
+        let recording = recording::start(display, region, target.path.clone(), options).await?;
         anyhow::Ok((recording, target))
     };
     if let Some(target) = library {

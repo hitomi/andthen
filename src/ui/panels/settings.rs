@@ -67,7 +67,17 @@ const PAGES: &[Page] = &[
         content: |settings, width, _, cx| settings.general(width, cx),
     },
     Page {
-        title: "settings.libraries",
+        title: "settings.screenshots",
+        icon: IconName::Camera,
+        content: |settings, _, _, cx| settings.screenshots(cx),
+    },
+    Page {
+        title: "settings.recording",
+        icon: IconName::Video,
+        content: |settings, _, _, cx| settings.recording(cx),
+    },
+    Page {
+        title: "library.title",
         icon: IconName::Database,
         content: |settings, _, _, cx| settings.library(cx),
     },
@@ -278,10 +288,17 @@ impl Settings {
         ])
     }
 
-    fn library(&self, cx: &App) -> SettingsPage {
-        let preferences = cx.global::<Preferences>();
-        let prefs = &preferences.library;
-        let screenshots = preferences.screenshots;
+    fn capture_destination(&self, cx: &App) -> form::SettingRow {
+        setting(
+            t!("library.screenshots").into_owned(),
+            Some(t!("settings.screenshot_hint").into_owned()),
+            LibraryPanel::screenshot_selector(&self.library, cx),
+            cx,
+        )
+    }
+
+    fn screenshots(&self, cx: &App) -> SettingsPage {
+        let screenshots = cx.global::<Preferences>().screenshots;
         let double_click = form::segmented(
             "screenshot-double-click",
             [
@@ -294,51 +311,21 @@ impl Settings {
             },
             cx,
         );
-        let bytes = self.library.read(cx).thumbnail_bytes();
-        let usage = match bytes {
-            0..1024 => format!("{bytes} B"),
-            1024..1048576 => format!("{:.1} KiB", bytes as f64 / 1024.),
-            _ => format!("{:.1} MiB", bytes as f64 / 1048576.),
-        };
-        let cache_title = t!("settings.thumbnail_cache").into_owned();
-        let limit = prefs.thumbnail_cache_mib;
-        let cache = dropdown(
-            "thumbnail-cache",
-            cache_title.clone(),
-            limit,
-            LIMITS,
-            |mib| match mib {
-                0 => t!("settings.visible_only").into_owned(),
-                _ => format!("{mib} MiB"),
-            },
-            |mib, cx| Preferences::update(cx, |p| p.library.thumbnail_cache_mib = mib),
+        let interval_title = t!("settings.scroll_interval").into_owned();
+        let interval = dropdown(
+            "scroll-interval",
+            interval_title.clone(),
+            screenshots.scroll_interval_ms,
+            [40, 80, 120, 200],
+            |ms| format!("{ms} ms"),
+            |ms, cx| Preferences::update(cx, |p| p.screenshots.scroll_interval_ms = ms),
         );
-        let cache = setting(
-            cache_title,
-            Some(t!("settings.cache_usage", size = usage).into_owned()),
-            cache,
-            cx,
-        );
-        let cache = if limit > 0 {
-            cache.with_progress(
-                "cache-usage",
-                bytes as f32 * 100. / (limit as f32 * 1048576.),
-                cx,
-            )
-        } else {
-            cache
-        };
         SettingsPage::new([
             section(
                 "screenshots",
-                t!("settings.screenshots").into_owned(),
+                t!("settings.general").into_owned(),
                 [
-                    setting(
-                        t!("library.screenshots").into_owned(),
-                        Some(t!("settings.screenshot_hint").into_owned()),
-                        LibraryPanel::screenshot_selector(&self.library, cx),
-                        cx,
-                    ),
+                    self.capture_destination(cx),
                     setting(
                         t!("settings.double_click").into_owned(),
                         None,
@@ -392,6 +379,86 @@ impl Settings {
                 ],
                 cx,
             ),
+            section(
+                "scrolling-screenshots",
+                t!("settings.scrolling_screenshots").into_owned(),
+                [setting(
+                    interval_title,
+                    Some(t!("settings.scroll_interval_hint").into_owned()),
+                    interval,
+                    cx,
+                )],
+                cx,
+            ),
+        ])
+    }
+
+    fn recording(&self, cx: &App) -> SettingsPage {
+        let options = cx.global::<Preferences>().recording;
+        let title = t!("settings.frame_rate").into_owned();
+        let rate = dropdown(
+            "recording-fps",
+            title.clone(),
+            options.fps,
+            [15, 24, 30, 60],
+            |fps| format!("{fps} fps"),
+            |fps, cx| Preferences::update(cx, |p| p.recording.fps = fps),
+        );
+        SettingsPage::new([section(
+            "recording",
+            t!("settings.general").into_owned(),
+            [
+                self.capture_destination(cx),
+                setting(title, None, rate, cx),
+                toggle(
+                    "settings.record_cursor",
+                    None,
+                    options.show_cursor,
+                    |v, _, cx| Preferences::update(cx, |p| p.recording.show_cursor = *v),
+                    cx,
+                ),
+            ],
+            cx,
+        )])
+    }
+
+    fn library(&self, cx: &App) -> SettingsPage {
+        let prefs = &cx.global::<Preferences>().library;
+        let bytes = self.library.read(cx).thumbnail_bytes();
+        let usage = match bytes {
+            0..1024 => format!("{bytes} B"),
+            1024..1048576 => format!("{:.1} KiB", bytes as f64 / 1024.),
+            _ => format!("{:.1} MiB", bytes as f64 / 1048576.),
+        };
+        let cache_title = t!("settings.thumbnail_cache").into_owned();
+        let limit = prefs.thumbnail_cache_mib;
+        let cache = dropdown(
+            "thumbnail-cache",
+            cache_title.clone(),
+            limit,
+            LIMITS,
+            |mib| match mib {
+                0 => t!("settings.visible_only").into_owned(),
+                _ => format!("{mib} MiB"),
+            },
+            |mib, cx| Preferences::update(cx, |p| p.library.thumbnail_cache_mib = mib),
+        );
+        let cache = setting(
+            cache_title,
+            Some(t!("settings.cache_usage", size = usage).into_owned()),
+            cache,
+            cx,
+        );
+        let cache = if limit > 0 {
+            cache.with_progress(
+                "cache-usage",
+                bytes as f32 * 100. / (limit as f32 * 1048576.),
+                cx,
+            )
+        } else {
+            cache
+        };
+        SettingsPage::new([
             section(
                 "image-viewer",
                 t!("settings.image_viewer").into_owned(),

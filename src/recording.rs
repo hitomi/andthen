@@ -17,6 +17,22 @@ use macos::Recorder;
 #[cfg(windows)]
 use windows::Recorder;
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub fps: u32,
+    pub show_cursor: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            show_cursor: true,
+        }
+    }
+}
+
 /// Physical pixels relative to the top-left of a single display.
 /// H.264 requires positive, even output dimensions.
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +88,7 @@ pub async fn start(
     display: u64,
     region: Region,
     path: PathBuf,
-    show_cursor: bool,
+    options: Options,
 ) -> Result<Recording> {
     ensure!(
         region.width > 0
@@ -81,10 +97,11 @@ pub async fn start(
             && region.height.is_multiple_of(2),
         "Recording dimensions must be positive and even"
     );
+    ensure!(options.fps > 0, "Recording frame rate must be positive");
     let (events, rx) = async_channel::unbounded();
     let start = async {
         let recorder =
-            Recorder::start(display, region, path.clone(), show_cursor, events.clone()).await?;
+            Recorder::start(display, region, path.clone(), options, events.clone()).await?;
         match rx.recv().await? {
             Event::Started => Ok(Rc::new(recorder)),
             Event::Stopping(Some(error)) => bail!(error),

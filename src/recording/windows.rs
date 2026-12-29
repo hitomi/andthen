@@ -1,4 +1,4 @@
-use super::{CreateFile, Event, Region};
+use super::{CreateFile, Event, Options, Region};
 use anyhow::{Context as _, Result, bail, ensure};
 use async_channel::Sender;
 use std::{
@@ -19,9 +19,7 @@ use windows_capture::{
 };
 use windows_capture_d3d::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
-const FPS: u64 = 30;
-const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / FPS);
-const TICKS_PER_SECOND: i64 = 10_000_000;
+const TICKS_PER_SECOND: u64 = 10_000_000;
 
 pub(super) struct Recorder {
     stop: mpsc::Sender<()>,
@@ -32,14 +30,15 @@ impl Recorder {
         display: u64,
         region: Region,
         path: PathBuf,
-        show_cursor: bool,
+        options: Options,
         notify: Sender<Event>,
     ) -> Result<Self> {
         let monitor = Monitor::from_raw_hmonitor(display as _);
         region.check_bounds(monitor.width()?, monitor.height()?)?;
+        let interval = Duration::from_secs(1) / options.fps;
         let settings = Settings::new(
             monitor,
-            if show_cursor {
+            if options.show_cursor {
                 CursorCaptureSettings::WithCursor
             } else {
                 CursorCaptureSettings::WithoutCursor
@@ -47,7 +46,7 @@ impl Recorder {
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
             if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-                MinimumUpdateIntervalSettings::Custom(FRAME_INTERVAL)
+                MinimumUpdateIntervalSettings::Custom(interval)
             } else {
                 MinimumUpdateIntervalSettings::Default
             },
@@ -71,10 +70,10 @@ impl Recorder {
                     .context(CreateFile)?
                 };
                 created = true;
-                with_writer(&file, region, |writer| {
+                with_writer(&file, region, options.fps, |writer| {
                     ensure!(!notify.is_closed(), "Recording cancelled");
                     let capture = Capture::start_free_threaded(settings)?;
-                    let encoded = encode(&capture, writer, &notify, stopped, &mut first);
+                    let encoded = encode(&capture, writer, interval, &notify, stopped, &mut first);
                     if let Err(error) = &encoded {
                         let _ = notify.try_send(Event::Stopping(Some(error.to_string())));
                     }
@@ -106,6 +105,7 @@ impl Recorder {
 fn encode(
     capture: &CaptureControl<Capture, anyhow::Error>,
     writer: &IMFSinkWriter,
+    interval: Duration,
     notify: &Sender<Event>,
     stopped: mpsc::Receiver<()>,
     first: &mut Option<Instant>,
@@ -116,7 +116,7 @@ fn encode(
         ensure!(!capture.is_finished(), "Display capture ended");
         let now = Instant::now();
         let elapsed = now.duration_since(first.unwrap_or(now));
-        let sample = frames.lock().sample(elapsed)?;
+        let sample = frames.lock().sample(elapsed, interval)?;
         if let Some(sample) = sample {
             unsafe { writer.WriteSample(0, &sample)? };
             if first.is_none() {
@@ -127,7 +127,7 @@ fn encode(
                 );
             }
         }
-        let wait = FRAME_INTERVAL.saturating_sub(now.elapsed());
+        let wait = interval.saturating_sub(now.elapsed());
         if !matches!(
             stopped.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -253,6 +253,7 @@ fn with_media_foundation<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
 fn with_writer<T>(
     file: &IMFByteStream,
     region: Region,
+    fps: u32,
     run: impl FnOnce(&IMFSinkWriter) -> Result<T>,
 ) -> Result<T> {
     unsafe {
@@ -265,7 +266,7 @@ fn with_writer<T>(
                 &MF_MT_FRAME_SIZE,
                 (u64::from(region.width) << 32) | u64::from(region.height),
             )?;
-            format.SetUINT64(&MF_MT_FRAME_RATE, (FPS << 32) | 1)?;
+            format.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
             format.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
         }
         output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -277,12 +278,11 @@ fn with_writer<T>(
         let mut settings = None;
         MFCreateAttributes(&mut settings, 1)?;
         let settings = settings.context("Missing encoder settings")?;
-        settings.SetUINT32(&CODECAPI_AVEncMPVGOPSize, FPS as u32)?;
+        settings.SetUINT32(&CODECAPI_AVEncMPVGOPSize, fps)?;
         let sink = MFCreateFMPEG4MediaSink(file, &output, None)?;
         let result = (|| {
             if let Ok(attributes) = sink.cast::<IMFAttributes>() {
-                let _ = attributes
-                    .SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, TICKS_PER_SECOND as u64);
+                let _ = attributes.SetUINT64(&MF_MPEG4SINK_MIN_FRAGMENT_DURATION, TICKS_PER_SECOND);
             }
             let writer = MFCreateSinkWriterFromMediaSink(&sink, None)?;
             writer.SetInputMediaType(0, &input, &settings)?;
@@ -298,7 +298,7 @@ fn with_writer<T>(
 }
 
 impl Capture {
-    fn sample(&mut self, elapsed: Duration) -> Result<Option<IMFSample>> {
+    fn sample(&mut self, elapsed: Duration, interval: Duration) -> Result<Option<IMFSample>> {
         if self.pixels.is_empty() {
             return Ok(None);
         }
@@ -315,7 +315,7 @@ impl Capture {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime((elapsed.as_nanos() / 100) as i64)?;
-            sample.SetSampleDuration(TICKS_PER_SECOND / FPS as i64)?;
+            sample.SetSampleDuration((interval.as_nanos() / 100) as i64)?;
             Ok(Some(sample))
         }
     }

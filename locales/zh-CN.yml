@@ -90,8 +90,13 @@ settings:
   title: 设置
   general: 通用
   back: 返回资料库
-  libraries: 截图与资料库
-  screenshot_hint: 建议使用本地磁盘，避免网络中断影响录屏。开始时资料库不可用，文件会暂存到本机
+  scrolling_screenshots: 长截图
+  scroll_interval: 采集间隔
+  scroll_interval_hint: 间隔越短，越容易跟上快速滚动，CPU 占用也会更高
+  recording: 录屏
+  frame_rate: 目标帧率
+  record_cursor: 录制鼠标指针
+  screenshot_hint: 截图和录屏共用此资料库，建议使用本地磁盘。开始时资料库不可用，文件会暂存到本机
   local_screenshots: 本地暂存
   thumbnail_cache: 缩略图缓存
   cache_usage: "当前占用 %{size} 内存"
