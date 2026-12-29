@@ -38,7 +38,6 @@ library:
   local_meta_hint: Existing sidecar files still take priority
   save: Save
   edit_image: Open in editor
-  pin_image: Pin this image
   pin_video: Pin this video
   pin_note: Pin this note
   back: Back to assets
@@ -112,7 +111,9 @@ settings:
   steps_hint: Hold %{key} for fine adjustments (step changes also apply to open pins)
 
 image:
+  pin: Pin this image
   save_as: Save as PNG…
+  save_to_library: Save to screenshot library
   saved: Saved to screenshot library
   save_failed: "Could not save image. %{error}"
   encode_failed: "Could not encode image as PNG. %{error}"
@@ -196,8 +197,6 @@ editor:
   properties: Properties
   open: Open image in editor…
   title: Image editor
-  back: Back to editing
-  preview: Preview
   invalid: Unable to open this image
   watermark_failed: Could not load the watermark. It won’t appear in the output
   render_failed: Unable to render this image. Try a smaller image or selection.

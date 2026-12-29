@@ -49,6 +49,14 @@ impl ImageOutput {
         }
     }
 
+    pub fn save_to_library() -> Self {
+        Self {
+            archive: true,
+            notify_saved: true,
+            ..Self::default()
+        }
+    }
+
     pub fn submit(
         self,
         image: Task<Option<RgbaImage>>,

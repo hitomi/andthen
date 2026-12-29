@@ -38,7 +38,6 @@ library:
   local_meta_hint: 已有旁车文件仍优先使用，只读时无法修改
   save: 保存
   edit_image: 在编辑器中打开
-  pin_image: 贴窗这张图
   pin_video: 贴窗这个视频
   pin_note: 贴窗这篇笔记
   back: 返回资源网格
@@ -112,7 +111,9 @@ settings:
   steps_hint: 按住 %{key} 进行精细调整（步长更改也会应用到已打开的贴窗）
 
 image:
+  pin: 贴窗这张图
   save_as: 另存为 PNG…
+  save_to_library: 保存到截图资料库
   saved: 已保存到截图资料库
   save_failed: "图片保存失败。%{error}"
   encode_failed: "图片编码为 PNG 失败。%{error}"
@@ -196,8 +197,6 @@ editor:
   properties: 属性
   open: 在编辑器中打开图片…
   title: 图片编辑器
-  back: 返回编辑
-  preview: 预览
   invalid: 无法打开这张图片
   watermark_failed: 无法加载水印，输出图片将不包含此水印
   render_failed: 无法渲染图片，请尝试缩小图片或选区。

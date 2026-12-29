@@ -4,6 +4,7 @@ use super::{Editor, Interaction, components, surface};
 use crate::platform::TrayMenu;
 use crate::ui::{
     components::toolbar_icon,
+    image_output::ImageOutput,
     theme::{self, Typography, overlay},
 };
 use gpui::{prelude::*, *};
@@ -93,7 +94,6 @@ pub(in crate::ui) async fn load_image(
 pub(in crate::ui) struct EditorWindow {
     editor: Entity<Editor>,
     focus: FocusHandle,
-    previewing: bool,
     inspector: bool,
     // None tracks the window. An explicit zoom is device pixels per image pixel.
     zoom: Option<f32>,
@@ -128,7 +128,6 @@ pub(in crate::ui) async fn open(image: Image, cx: &mut AsyncApp) {
                 EditorWindow {
                     editor,
                     focus,
-                    previewing: false,
                     inspector: true,
                     zoom: None,
                     scroll: ScrollHandle::default(),
@@ -237,18 +236,34 @@ impl EditorWindow {
             )
     }
 
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.previewing = false;
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    fn preview(&mut self, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.finish(cx));
-        self.previewing = true;
-        self.pan_key = None;
-        self.pan = None;
-        cx.notify();
+    fn output_buttons(&self, cx: &App) -> Div {
+        let button = |id: &'static str, icon, output: ImageOutput| {
+            let editor = self.editor.clone();
+            toolbar_icon(
+                id,
+                icon,
+                t!(id).into_owned(),
+                Placement::Bottom,
+                move |_, window, cx| {
+                    let image = editor.update(cx, |editor, cx| editor.render_image(cx));
+                    output.submit(image, "Image", Some(window.window_handle()), cx);
+                },
+            )
+        };
+        let pin = cx.global::<crate::preferences::Preferences>().pin;
+        components::row()
+            .child(button("global.copy", IconName::Copy, ImageOutput::copy()))
+            .child(button(
+                "image.save_as",
+                IconName::Save,
+                ImageOutput::save_as(),
+            ))
+            .child(button("image.pin", IconName::Pin, ImageOutput::pin(pin)))
+            .child(button(
+                "image.save_to_library",
+                IconName::Database,
+                ImageOutput::save_to_library(),
+            ))
     }
 }
 
@@ -277,55 +292,14 @@ impl Render for EditorWindow {
             .min(area.size.height / px(output.height as f32))
             * window.scale_factor();
         let zoom = self.zoom.unwrap_or(fit);
-        let body = div().size_full().bg(cx.theme().muted).overflow_hidden();
-        if self.previewing {
-            let inset = cx.theme().spacing_tokens().lg;
-            let footer = px(sidebar::FOOTER);
-            let area = Bounds::from_corners(
-                point(inset, inset),
-                point(size.width - inset, size.height - inset - footer * 2.),
-            );
-            let (w, h) = (output.width, output.height);
-            return body
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if super::shortcut(&event.keystroke, cx) == Some("cancel") {
-                        cx.stop_propagation();
-                        if !event.is_held {
-                            this.back(window, cx);
-                        }
-                    }
-                }))
-                .child(super::preview(&self.editor, area, cx))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(footer)
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .type_style(theme::BODY)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {w} × {h}", t!("editor.preview")))
-                        .child(
-                            Button::new("back")
-                                .primary()
-                                .icon(IconName::ArrowLeft)
-                                .label(t!("editor.back").into_owned())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.back(window, cx);
-                                })),
-                        ),
-                );
-        }
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
         let editor = self.editor.clone();
-        let workspace = overlay::workspace(cx);
-        let body = body.bg(workspace);
+        let body = div()
+            .size_full()
+            .bg(overlay::workspace(cx))
+            .overflow_hidden();
         let target_editor = editor.clone();
         let owner = cx.weak_entity();
         let device = window.scale_factor();
@@ -377,9 +351,6 @@ impl Render for EditorWindow {
                     Some("cancel") => window.remove_window(),
                     Some(action @ ("lower" | "raise")) => {
                         target_editor.update(cx, |e, cx| e.reorder(action == "raise", cx))
-                    }
-                    Some("confirm") => {
-                        let _ = owner.update(cx, |w, cx| w.preview(cx));
                     }
                     Some("pan") if scrollable => {
                         if matches!(
@@ -479,16 +450,8 @@ impl Render for EditorWindow {
                 )
                 .selected(self.inspector),
             )
-            .child(
-                Button::new("preview")
-                    .primary()
-                    .small()
-                    .icon(IconName::Eye)
-                    .label(t!("editor.preview").into_owned())
-                    .tooltip(components::hint("preview", "confirm", cx))
-                    .tooltip_placement(Placement::Bottom)
-                    .on_click(cx.listener(|this, _, _, cx| this.preview(cx))),
-            );
+            .child(components::divider())
+            .child(self.output_buttons(cx));
         let footer = div()
             .absolute()
             .bottom_0()

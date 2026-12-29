@@ -54,7 +54,7 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
 
 fn pin_label(item: &Item) -> Option<&'static str> {
     match item.kind.as_str() {
-        "image" => Some("library.pin_image"),
+        "image" => Some("image.pin"),
         "video" => Some("library.pin_video"),
         "note" => Some("library.pin_note"),
         _ => None,
