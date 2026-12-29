@@ -39,6 +39,18 @@ library:
   save: Save
   pin_video: Pin this video
   pin_note: Pin this note
+  focus: Focus mode
+  exit_focus: Exit focus mode
+  preview: Toggle preview
+  previous: Previous asset
+  next: Next asset
+  reveal: Show in folder
+  copy_path: Copy file path
+  dimensions: Dimensions
+  file: File information
+  no_preview: Preview unavailable
+  tags: Tags
+  description: Description
   back: Back to assets
   title: Library
   all: "All assets"
@@ -96,6 +108,9 @@ settings:
   pin: Pins
   new_pin: New pin appearance
   folded: Start collapsed
+  image_viewer: Image viewer
+  wheel_zoom: Zoom
+  wheel_browse: Browse
   wheel: Scroll wheel
   wheel_hint: Hold %{key} to switch temporarily
   interaction: Interaction

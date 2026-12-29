@@ -163,30 +163,10 @@ pub(super) fn page(width: Pixels, window: &mut Window, cx: &mut App) -> Settings
         ],
         cx,
     );
-    let wheel = form::segmented(
-        "wheel",
-        [
-            t!("editor.zoom").into_owned(),
-            t!("pin.opacity").into_owned(),
-        ],
-        usize::from(pin.wheel_opacity),
-        |index, _, cx| Preferences::update(cx, |p| p.pin.wheel_opacity = *index == 1),
-        cx,
-    );
-    let wheel = setting(
-        t!("settings.wheel").into_owned(),
-        Some(
-            t!(
-                "settings.wheel_hint",
-                key = if cfg!(target_os = "macos") {
-                    "Option"
-                } else {
-                    "Alt"
-                }
-            )
-            .into_owned(),
-        ),
-        wheel,
+    let wheel = wheel_setting(
+        "pin.opacity",
+        pin.wheel_opacity,
+        |p, v| p.pin.wheel_opacity = v,
         cx,
     );
     let steps = |normal, fine| {

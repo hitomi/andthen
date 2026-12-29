@@ -25,13 +25,13 @@ impl LibraryPanel {
         let Some(root) = self.roots.get(&id) else {
             return;
         };
+        self.immersive = false;
         self.editing = Some(LibraryPage {
             id,
             path: root.path.display().to_string(),
             options: root.options.clone(),
         });
-        self.viewer = None;
-        self.loading = None;
+        self.preview = None;
         cx.notify();
     }
 

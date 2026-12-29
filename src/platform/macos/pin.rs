@@ -1,7 +1,7 @@
 use super::{native_window, screen};
 use gpui::{App, Bounds, Pixels, PlatformDisplay, Window};
 use objc2_app_kit::{NSFloatingWindowLevel, NSWindowAnimationBehavior, NSWindowStyleMask};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 pub fn configure(window: &Window, shadow: bool) {
     let Some(panel) = native_window(window) else {
@@ -18,19 +18,6 @@ pub fn set_shadow(window: &Window, enabled: bool) {
     if let Some(panel) = native_window(window) {
         panel.setHasShadow(enabled);
     }
-}
-
-// Some mouse drivers send accelerated pixel deltas without a trackpad gesture.
-pub fn is_mouse_wheel() -> bool {
-    use objc2_app_kit::{NSApplication, NSEventType};
-    let mtm = MainThreadMarker::new().expect("AppKit runs on the main thread");
-    NSApplication::sharedApplication(mtm)
-        .currentEvent()
-        .is_some_and(|event| {
-            event.r#type() == NSEventType::ScrollWheel
-                && event.phase().is_empty()
-                && event.momentumPhase().is_empty()
-        })
 }
 
 pub fn set_visible(window: &Window, visible: bool) {

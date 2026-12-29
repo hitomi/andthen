@@ -35,6 +35,10 @@ video:
   loop: []
 
 library:
+  preview: [space]
+  focus: [f]
+  previous: [left]
+  next: [right]
   back: [escape]
   refresh: []
   import: []

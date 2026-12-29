@@ -39,6 +39,18 @@ library:
   save: 保存
   pin_video: 贴窗这个视频
   pin_note: 贴窗这篇笔记
+  focus: 专注模式
+  exit_focus: 退出专注模式
+  preview: 打开或关闭预览
+  previous: 上一个资源
+  next: 下一个资源
+  reveal: 在文件夹中显示
+  copy_path: 复制文件路径
+  dimensions: 尺寸
+  file: 文件信息
+  no_preview: 无法预览此文件
+  tags: 标签
+  description: 描述
   back: 返回资源网格
   title: 资料库
   all: "全部资源"
@@ -96,6 +108,9 @@ settings:
   pin: 贴窗
   new_pin: 新贴窗外观
   folded: 打开时收起
+  image_viewer: 图片浏览
+  wheel_zoom: 缩放
+  wheel_browse: 切换资源
   wheel: 滚轮操作
   wheel_hint: 按住 %{key} 临时切换操作
   interaction: 交互

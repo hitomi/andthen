@@ -79,6 +79,7 @@ impl Default for Screenshots {
 pub struct Library {
     pub thumbnail_cache_mib: usize,
     pub scan_on_startup: bool,
+    pub wheel_browse: bool,
 }
 
 impl Default for Library {
@@ -86,6 +87,7 @@ impl Default for Library {
         Self {
             thumbnail_cache_mib: 64,
             scan_on_startup: true,
+            wheel_browse: false,
         }
     }
 }

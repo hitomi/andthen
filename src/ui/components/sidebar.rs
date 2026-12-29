@@ -13,7 +13,7 @@ const INSET: Pixels = px(10.);
 const ICON_COLUMN: Pixels = px(36.);
 const ROW_HEIGHT: Pixels = px(34.);
 const GROUP_HEIGHT: Pixels = px(26.);
-const COLLAPSED: Pixels = if cfg!(target_os = "macos") {
+pub(in crate::ui) const COLLAPSED: Pixels = if cfg!(target_os = "macos") {
     // Keep the three native buttons (62 pt including gaps) centered.
     px(62. + 2. * TRAFFIC_LIGHT_INSET)
 } else {

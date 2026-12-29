@@ -1,7 +1,21 @@
 use super::ViewerSize;
-use crate::{clipboard, ui::editor};
+use crate::{
+    clipboard,
+    ui::{
+        components::toolbar_icon,
+        editor,
+        theme::{self, Typography},
+    },
+};
 use gpui::{prelude::*, *};
-use gpui_component::native_menu::NativeMenu;
+use gpui_component::{
+    ActiveTheme, Placement, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    native_menu::NativeMenu,
+    v_flex,
+};
+use gpui_kit_assets::IconName;
 use image::RgbaImage;
 use rust_i18n::t;
 use std::sync::Arc;
@@ -54,14 +68,25 @@ pub(super) fn paint_cover(
 
 pub struct ImageViewer {
     image: Arc<RenderImage>,
+    // None fits the viewport. 100% maps one source pixel to one display pixel.
+    zoom: Option<f32>,
+    pan: Point<Pixels>,
+    grab: Option<Point<Pixels>>,
+    viewport: ScrollHandle,
 }
 
 impl ImageViewer {
     pub fn new(image: Arc<RenderImage>) -> Self {
-        Self { image }
+        Self {
+            image,
+            zoom: None,
+            pan: Point::default(),
+            grab: None,
+            viewport: ScrollHandle::new(),
+        }
     }
 
-    pub(super) fn size(&self) -> Size<Pixels> {
+    pub(in crate::ui) fn size(&self) -> Size<Pixels> {
         self.image.size(0).to_pixels(1.)
     }
 
@@ -109,21 +134,189 @@ impl ImageViewer {
 
 impl EventEmitter<ViewerSize> for ImageViewer {}
 impl Render for ImageViewer {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let image = self.image.clone();
-        container_query(move |size, window, cx| {
-            let bounds =
-                ObjectFit::Contain.get_bounds(Bounds::new(Point::default(), size), image.size(0));
-            // Let GPUI advance animated images instead of caching their first frame.
-            let preview = if image.frame_count() == 1 {
-                resample(&image, bounds.size, false, window, cx)
-            } else {
-                None
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        container_query(cx.processor(Self::browser))
+    }
+}
+
+impl ImageViewer {
+    fn browser(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let scale = window.scale_factor();
+        let natural = Point::from(self.size()) / scale;
+        let area = point(size.width, size.height - theme::CONTROL_HEIGHT).map(|n| n.max(px(1.)));
+        let inset = cx.theme().spacing_tokens().lg;
+        let fit = ((area.x - inset * 2.) / natural.x)
+            .min((area.y - inset * 2.) / natural.y)
+            .clamp(0.001, 16.);
+        let zoom = self.zoom.unwrap_or(fit);
+        let extent = natural * zoom;
+        let limit = ((extent - area) * 0.5).map(|v| v.max(px(0.)));
+        self.pan = self.pan.clamp(&(Point::default() - limit), &limit);
+        let origin = ((area - extent) * 0.5 + self.pan).map(|v| (v * scale).round() / scale);
+        let pan = limit != Point::default();
+        if !pan || !window.is_window_active() {
+            self.grab = None;
+        }
+        let zoom_to = move |this: &mut Self,
+                            value: Option<f32>,
+                            at: Option<Point<Pixels>>,
+                            cx: &mut Context<Self>| {
+            let next = value.map(|z| z.clamp(fit.min(0.05), 32.));
+            let anchor = at
+                .map(|p| p - this.viewport.bounds().center())
+                .unwrap_or_default();
+            this.pan = match next {
+                Some(z) => anchor + (this.pan - anchor) * (z / this.zoom.unwrap_or(fit)),
+                None => Point::default(),
             };
-            img(preview.unwrap_or(image))
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-        })
+            this.zoom = next;
+            this.grab = None;
+            cx.notify();
+        };
+        let image = self.image.clone();
+        let preview = if image.frame_count() == 1 {
+            resample(&image, extent.into(), false, window, cx)
+        } else {
+            None
+        };
+        let release =
+            |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if this.grab.take().is_some() {
+                    cx.notify();
+                }
+            };
+        let canvas = div()
+            .id("image-viewport")
+            .track_scroll(&self.viewport)
+            .relative()
+            .w_full()
+            .h(area.y)
+            .overflow_hidden()
+            .child(
+                img(preview.unwrap_or(image))
+                    .absolute()
+                    .left(origin.x)
+                    .top(origin.y)
+                    .w(extent.x)
+                    .h(extent.y)
+                    .object_fit(ObjectFit::Fill),
+            )
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    zoom_to(
+                        this,
+                        this.zoom.is_none().then_some(1.),
+                        Some(e.position()),
+                        cx,
+                    );
+                }
+            }))
+            .on_pinch(cx.listener(move |this, e: &PinchEvent, _, cx| {
+                if e.delta != 0. {
+                    zoom_to(
+                        this,
+                        Some(this.zoom.unwrap_or(fit) * (1. + e.delta)),
+                        Some(e.position),
+                        cx,
+                    );
+                }
+            }))
+            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                let delta = e.delta.pixel_delta(px(1.));
+                if crate::platform::precise_scroll(e.delta) {
+                    if pan {
+                        this.pan += delta;
+                        cx.notify();
+                    }
+                } else if super::wheel_browses(e, cx) {
+                    // Let the host navigate without changing the image scale.
+                    return;
+                } else if delta.y != px(0.) {
+                    let factor = if delta.y > px(0.) { 1.2 } else { 1. / 1.2 };
+                    zoom_to(
+                        this,
+                        Some(this.zoom.unwrap_or(fit) * factor),
+                        Some(e.position),
+                        cx,
+                    );
+                }
+                cx.stop_propagation();
+            }))
+            .when(pan, |d| {
+                d.cursor(if self.grab.is_some() {
+                    CursorStyle::ClosedHand
+                } else {
+                    CursorStyle::OpenHand
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.grab = Some(e.position - this.pan);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    if e.dragging()
+                        && let Some(anchor) = this.grab
+                    {
+                        this.pan = e.position - anchor;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(release))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+            });
+        let button = |id, icon, label: &'static str, value| {
+            toolbar_icon(
+                id,
+                icon,
+                t!(label).into_owned(),
+                Placement::Top,
+                cx.listener(move |this, _, _, cx| zoom_to(this, value, None, cx)),
+            )
+        };
+        let controls = h_flex()
+            .w_full()
+            .h(theme::CONTROL_HEIGHT)
+            .px_3()
+            .gap_1()
+            .justify_center()
+            .when(size.width > px(320.), |bar| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .type_style(theme::CAPTION)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{} × {} px",
+                            self.image.size(0).width.0,
+                            self.image.size(0).height.0
+                        )),
+                )
+            })
+            .child(button(
+                "zoom-out",
+                IconName::ZoomOut,
+                "editor.zoom_out",
+                Some(zoom / 1.25),
+            ))
+            .child(
+                Button::new("actual-size")
+                    .ghost()
+                    .small()
+                    .label(format!("{}%", (zoom * 1000.).round() / 10.))
+                    .tooltip_placement(Placement::Top)
+                    .tooltip(t!("editor.actual_size").into_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| zoom_to(this, Some(1.), None, cx))),
+            )
+            .child(button(
+                "zoom-in",
+                IconName::ZoomIn,
+                "editor.zoom_in",
+                Some(zoom * 1.25),
+            ))
+            .child(button("fit", IconName::Maximize, "editor.fit", None));
+        v_flex().size_full().child(canvas).child(controls)
     }
 }
 

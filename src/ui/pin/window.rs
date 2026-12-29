@@ -359,10 +359,7 @@ impl Pin {
         } else {
             delta.y
         };
-        let precise = e.delta.precise();
-        #[cfg(target_os = "macos")]
-        let precise = precise && !native::is_mouse_wheel();
-        let ticks = if precise {
+        let ticks = if crate::platform::precise_scroll(e.delta) {
             self.gesture.ticks(distance / px(30.), e.touch_phase)
         } else if distance != px(0.) {
             // The OS can report several lines for one wheel notch.

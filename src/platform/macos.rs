@@ -17,6 +17,19 @@ use rust_i18n::t;
 
 actions!(andthen, [CloseWindow]);
 
+// Some mouse drivers send accelerated pixel deltas without a trackpad gesture.
+pub fn is_mouse_wheel() -> bool {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    let mtm = MainThreadMarker::new().expect("AppKit runs on the main thread");
+    NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|event| {
+            event.r#type() == NSEventType::ScrollWheel
+                && event.phase().is_empty()
+                && event.momentumPhase().is_empty()
+        })
+}
+
 pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};

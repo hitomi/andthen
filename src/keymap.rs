@@ -22,7 +22,10 @@ impl Shortcut {
             return true;
         }
         match (self.scope, other.scope) {
-            ("video", "library" | "pin") | ("library" | "pin", "video") => true,
+            // While watching a video, its player owns the preview key.
+            ("video", "library") => other.id != "preview",
+            ("library", "video") => other.overlaps(self),
+            ("video", "pin") | ("pin", "video") => true,
             ("capture", "editor") => other.in_capture && self.id != other.id,
             ("editor", "capture") => other.overlaps(self),
             _ => false,

@@ -25,6 +25,35 @@ const SAMPLE_WIDTH: Pixels = px(256.);
 const PLAYBACK_HEIGHT: Pixels = px(40.);
 const LIMITS: [usize; 7] = [0, 16, 32, 64, 128, 256, 512];
 
+fn wheel_setting(
+    alternative: &'static str,
+    selected: bool,
+    set: fn(&mut Preferences, bool),
+    cx: &App,
+) -> form::SettingRow {
+    let key = if cfg!(target_os = "macos") {
+        "Option"
+    } else {
+        "Alt"
+    };
+    let wheel = form::segmented(
+        alternative,
+        [
+            t!("settings.wheel_zoom").into_owned(),
+            t!(alternative).into_owned(),
+        ],
+        usize::from(selected),
+        move |index, _, cx| Preferences::update(cx, |p| set(p, *index == 1)),
+        cx,
+    );
+    setting(
+        t!("settings.wheel").into_owned(),
+        Some(t!("settings.wheel_hint", key = key).into_owned()),
+        wheel,
+        cx,
+    )
+}
+
 struct Page {
     title: &'static str,
     icon: IconName,
@@ -361,6 +390,17 @@ impl Settings {
                         cx,
                     ),
                 ],
+                cx,
+            ),
+            section(
+                "image-viewer",
+                t!("settings.image_viewer").into_owned(),
+                [wheel_setting(
+                    "settings.wheel_browse",
+                    prefs.wheel_browse,
+                    |p, v| p.library.wheel_browse = v,
+                    cx,
+                )],
                 cx,
             ),
             section(

@@ -11,6 +11,13 @@ pub use video::{Video, VideoOptions};
 
 pub(crate) struct ViewerSize(pub Size<Pixels>);
 
+pub(in crate::ui) fn wheel_browses(event: &ScrollEvent, cx: &App) -> bool {
+    cx.global::<crate::preferences::Preferences>()
+        .library
+        .wheel_browse
+        != event.modifiers.alt
+}
+
 pub enum Viewer {
     Image(Entity<ImageViewer>),
     Text(TextViewer),

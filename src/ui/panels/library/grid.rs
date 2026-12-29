@@ -3,9 +3,7 @@ use crate::{
     clipboard,
     ui::{editor, pin},
 };
-use gpui_component::{
-    description_list::DescriptionList, native_menu::NativeMenu, scroll::ScrollableElement,
-};
+use gpui_component::{native_menu::NativeMenu, scroll::ScrollableElement};
 use std::ops::Range;
 
 #[derive(Action, Clone, PartialEq)]
@@ -52,7 +50,7 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
         .ok()
 }
 
-fn pin_label(item: &Item) -> Option<&'static str> {
+pub(super) fn pin_label(item: &Item) -> Option<&'static str> {
     match item.kind.as_str() {
         "image" => Some("image.pin"),
         "video" => Some("library.pin_video"),
@@ -61,7 +59,7 @@ fn pin_label(item: &Item) -> Option<&'static str> {
     }
 }
 
-fn editable(item: &Item) -> bool {
+pub(super) fn editable(item: &Item) -> bool {
     item.kind == "image"
         && image::ImageFormat::from_path(&item.path).is_ok_and(|f| f.reading_enabled())
 }
@@ -82,6 +80,7 @@ impl LibraryPanel {
         let library = item.library;
         let path = item.path.clone();
         match action {
+            "copy" => self.copy_asset(&CopyAsset { library, path }, window, cx),
             "pin" if pin_label(item).is_some() => {
                 self.pin_asset(&PinAsset { library, path }, window, cx)
             }
@@ -152,6 +151,12 @@ impl LibraryPanel {
         if self.items.is_empty() {
             return None;
         }
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(ix) = self.selected
+        {
+            self.scroll
+                .scroll_to_item(ix / columns, ScrollStrategy::Nearest);
+        }
         let rows = self.items.len().div_ceil(columns);
         let list = uniform_list(
             "assets",
@@ -206,7 +211,7 @@ impl LibraryPanel {
             .p(CARD_PADDING)
             .bg(style.background)
             .shadow(style.shadows)
-            .child(self.preview(ix, width, inner_radius, cx))
+            .child(self.thumbnail(ix, width, inner_radius, cx))
             .child(
                 h_flex()
                     .h(CAPTION_HEIGHT)
@@ -301,13 +306,13 @@ impl LibraryPanel {
         }
     }
 
-    fn load_visible(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+    pub(super) fn load_visible(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         if self.switching {
             return;
         }
-        let detail = self
-            .selected
-            .filter(|ix| cx.global::<Layout>().details && !range.contains(ix));
+        let detail = self.selected.filter(|ix| {
+            (self.preview.is_some() || cx.global::<Layout>().details) && !range.contains(ix)
+        });
         self.pending.clear();
         let mut visible = 0;
         for ix in range.chain(detail).rev() {
@@ -353,7 +358,13 @@ impl LibraryPanel {
         }));
     }
 
-    fn preview(&self, ix: usize, height: Pixels, top_radius: Pixels, cx: &App) -> impl IntoElement {
+    pub(super) fn thumbnail(
+        &self,
+        ix: usize,
+        height: Pixels,
+        top_radius: Pixels,
+        cx: &App,
+    ) -> impl IntoElement {
         let loading = || Spinner::new().small().into_any_element();
         let item = &self.items[ix];
         let content = match self.thumbnails.get(&ThumbnailKey::from(item)) {
@@ -395,60 +406,5 @@ impl LibraryPanel {
                         .border_color(theme::library_background(cx)),
                 )
             })
-    }
-
-    pub(super) fn info(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut panel = v_flex()
-            .id("info")
-            .size_full()
-            .overflow_y_scroll()
-            .px_4()
-            .pb_4()
-            .gap_3();
-        if let Some(ix) = self.selected {
-            let item = &self.items[ix];
-            let source = self
-                .roots
-                .get(&item.library)
-                .map(|r| r.node.label.clone())
-                .unwrap_or_default();
-            let size = if item.bytes < 1024 {
-                format!("{} B", item.bytes)
-            } else if item.bytes < 1048576 {
-                format!("{:.1} KB", item.bytes as f64 / 1024.)
-            } else {
-                format!("{:.1} MB", item.bytes as f64 / 1048576.)
-            };
-            let modified = jiff::Timestamp::from_nanosecond(item.modified_ns.into())
-                .map(|ts| {
-                    ts.to_zoned(jiff::tz::TimeZone::system())
-                        .strftime("%Y-%m-%d %H:%M")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            panel = panel
-                .child(self.preview(ix, px(200.), px(0.), cx))
-                .child(div().type_style(theme::EMPHASIS).child(title(item)))
-                .child(
-                    DescriptionList::vertical()
-                        .columns(1)
-                        .bordered(false)
-                        .item(t!("library.source").into_owned(), source, 1)
-                        .item(
-                            t!("library.location").into_owned(),
-                            item.path.display().to_string(),
-                            1,
-                        )
-                        .item(t!("library.size").into_owned(), size, 1)
-                        .item(t!("library.modified").into_owned(), modified, 1),
-                );
-        } else {
-            panel = panel.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!("library.select").into_owned()),
-            );
-        }
-        panel
     }
 }

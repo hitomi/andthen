@@ -21,6 +21,15 @@ pub(super) struct MainWindow {
 impl MainWindow {
     pub(super) fn new(libraries: panels::LibraryViews, cx: &mut Context<Self>) -> Self {
         let panels = panels::register(libraries.view.clone(), cx);
+        let mut immersive = false;
+        cx.observe(&libraries.view, move |_, panel, cx| {
+            let next = panel.read(cx).immersive;
+            if next != immersive {
+                immersive = next;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&libraries.tree, |_, _, cx| cx.notify()).detach();
         Self {
             panels,
@@ -116,7 +125,10 @@ impl Render for MainWindow {
                     library.update(cx, |panel, cx| panel.key_down(e, window, cx))
                 })
             })
-            .when(!active.standalone, |d| d.child(self.sidebar(cx)))
+            .when(
+                !active.standalone && !self.libraries.view.read(cx).immersive,
+                |d| d.child(self.sidebar(cx)),
+            )
             .child(div().flex_1().min_w_0().h_full().child(view));
         #[cfg(windows)]
         let columns = div()

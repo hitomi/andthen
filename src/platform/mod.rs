@@ -16,6 +16,14 @@ use windows as native;
 
 pub use native::{capture, copy_file, floating, pin, show_warning, video};
 
+pub fn precise_scroll(delta: gpui::ScrollDelta) -> bool {
+    #[cfg(target_os = "macos")]
+    if macos::is_mouse_wheel() {
+        return false;
+    }
+    delta.precise()
+}
+
 struct Item {
     label: &'static str,
     run: Box<dyn Fn(&mut App)>,

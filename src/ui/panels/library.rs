@@ -1,4 +1,6 @@
+mod details;
 mod grid;
+mod inspector;
 mod preferences;
 mod settings;
 mod sidebar;
@@ -15,9 +17,10 @@ use crate::{
 };
 use andthen_next::library::{Item, Libraries, Options, Query};
 use anyhow::Result;
+use details::Preview;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Icon, Sizable,
+    ActiveTheme, Icon, Sizable, VirtualListScrollHandle,
     button::{Button, ButtonVariants},
     empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
@@ -122,8 +125,10 @@ pub(in crate::ui) struct LibraryPanel {
     items: Vec<Item>,
     selected: Option<usize>,
     editing: Option<settings::LibraryPage>,
-    viewer: Option<Viewer>,
-    loading: Option<Task<()>>,
+    preview: Option<Preview>,
+    pub(in crate::ui) immersive: bool,
+    strip: VirtualListScrollHandle,
+    reveal_selection: bool,
     focus: FocusHandle,
     slider: Entity<SliderState>,
     preload_count: usize,
@@ -197,8 +202,10 @@ impl LibraryPanel {
             items: vec![],
             selected: None,
             editing: None,
-            viewer: None,
-            loading: None,
+            preview: None,
+            immersive: false,
+            strip: VirtualListScrollHandle::new(),
+            reveal_selection: false,
             focus: cx.focus_handle(),
             slider,
             preload_count: 0,
@@ -338,8 +345,10 @@ impl LibraryPanel {
 
     pub(in crate::ui) fn close_preview(&mut self, cx: &mut Context<Self>) {
         self.editing = None;
-        self.loading = None;
-        self.viewer = None;
+        self.immersive = false;
+        if self.preview.take().is_some() {
+            self.reveal_selection = true;
+        }
         cx.notify();
     }
 
@@ -351,32 +360,10 @@ impl LibraryPanel {
         cx.background_spawn(async move { andthen_next::library::resolve(&root, &path) })
     }
 
-    fn open_preview(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let item = &self.items[ix];
-        let path = self.asset_path(item.library, item.path.clone(), cx);
-        self.error = None;
-        window.focus(&self.focus, cx);
-        self.loading = Some(cx.spawn(async move |this, cx| {
-            let result = async {
-                let path = path.await?;
-                Source::File(path).load(true, cx).await
-            }
-            .await;
-            this.update(cx, |this, cx| {
-                this.loading = None;
-                match result {
-                    Ok(viewer) => this.viewer = Some(viewer),
-                    Err(_) => this.error = Some(t!("viewer.unreadable").into_owned()),
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
     fn browse(&mut self, cx: &mut Context<Self>) {
         self.close_preview(cx);
         self.selected = None;
+        self.reveal_selection = false;
         self.scroll = UniformListScrollHandle::new();
         self.reload(cx);
     }
@@ -459,6 +446,7 @@ impl LibraryPanel {
                                 item.library == old.library && item.path == old.path
                             })
                         });
+                    this.sync_preview();
                     this.items.clear();
                     this.pending.clear();
                     if result.as_ref().is_ok_and(|(items, _)| items.is_empty()) {
@@ -513,6 +501,9 @@ impl LibraryPanel {
             .flex_shrink_0()
             .px_4()
             .gap_2()
+            .when(self.immersive && cfg!(target_os = "macos"), |d| {
+                d.pl(crate::ui::components::sidebar::COLLAPSED)
+            })
             .when(preview, |d| {
                 d.child(icon_button(
                     "back",
@@ -528,22 +519,38 @@ impl LibraryPanel {
                     .type_style(theme::EMPHASIS)
                     .child(title),
             )
-            .when_some(self.pending_folder.clone(), |d, path| {
+            .when(preview, |d| {
+                let pos = self.selected.unwrap_or_default() + 1;
                 d.child(
-                    Button::new("pending-screenshots")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Folder)
-                        .label(t!("library.pending").into_owned())
-                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                    div()
+                        .type_style(theme::CAPTION)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{pos} / {}{}",
+                            self.items.len(),
+                            if self.more { "+" } else { "" }
+                        )),
                 )
             })
-            .when(scanning, |d| {
+            .when_some(
+                self.pending_folder.clone().filter(|_| !preview),
+                |d, path| {
+                    d.child(
+                        Button::new("pending-screenshots")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Folder)
+                            .label(t!("library.pending").into_owned())
+                            .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                    )
+                },
+            )
+            .when(scanning && !preview, |d| {
                 d.child(Spinner::new().small())
                     .child(t!("library.scanning").into_owned())
             })
             .when(
-                !cx.global::<Layout>().details && !self.roots.is_empty(),
+                self.immersive || (!cx.global::<Layout>().details && !self.roots.is_empty()),
                 |d| d.pr(actions_inset),
             )
     }
@@ -722,6 +729,7 @@ impl LibraryPanel {
                     .position(|item| item.library == library && item.path == path)
             });
         }
+        self.sync_preview();
         if self.switching || paging || self.items.is_empty() {
             self.next_page(cx);
         }
@@ -755,12 +763,20 @@ impl LibraryPanel {
         let Some(action) = crate::keymap::Keymap::action("library", &e.keystroke, cx) else {
             return;
         };
-        if e.is_held {
+        if e.is_held && !matches!(action, "previous" | "next") {
             return;
         }
         match action {
-            "back" if self.viewer.is_some() || self.loading.is_some() => self.close_preview(cx),
+            "focus" if self.preview.is_some() => self.toggle_focus(cx),
+            "back" if self.immersive => self.toggle_focus(cx),
+            "preview" if matches!(self.preview, Some(Preview::Ready(Viewer::Video(_)))) => return,
+            "back" | "preview" if self.preview.is_some() => self.close_preview(cx),
+            "preview" if let Some(ix) = self.selected => self.open_preview(ix, window, cx),
+            "previous" | "next" if self.preview.is_some() => {
+                self.step_preview(action == "next", window, cx);
+            }
             "refresh" => self.refresh(cx),
+            "details" if self.immersive => self.toggle_focus(cx),
             "details" => self.toggle_details(cx),
             "pin" | "edit-image" => self.selected_action(action, window, cx),
             "import" => {
@@ -813,7 +829,9 @@ impl LibraryPanel {
             .as_deref()
             .map(|key| sidebar::location(key).0)
             .or_else(|| self.selected.map(|ix| self.items[ix].library));
-        if let Some(id) = library {
+        if self.preview.is_none()
+            && let Some(id) = library
+        {
             actions.push(
                 icon_button(
                     "library-settings",
@@ -824,16 +842,39 @@ impl LibraryPanel {
                 .into_any_element(),
             );
         }
-        actions.push(
-            icon_button(
-                "refresh",
-                IconName::RefreshCw,
-                shortcut_hint(t!("library.refresh").into_owned(), "library", "refresh", cx),
-                cx.listener(|this, _, _, cx| this.refresh(cx)),
-            )
-            .into_any_element(),
-        );
-        actions.push(self.import_button(cx));
+        if self.preview.is_some() {
+            if !self.immersive && !cx.global::<Layout>().details {
+                actions.extend(self.asset_buttons(cx));
+            }
+            let (icon, label) = if self.immersive {
+                (IconName::Shrink, t!("library.exit_focus"))
+            } else {
+                (IconName::Expand, t!("library.focus"))
+            };
+            actions.push(
+                icon_button(
+                    "focus",
+                    icon,
+                    shortcut_hint(label.into_owned(), "library", "focus", cx),
+                    cx.listener(|this, _, _, cx| this.toggle_focus(cx)),
+                )
+                .into_any_element(),
+            );
+            if self.immersive {
+                return actions;
+            }
+        } else {
+            actions.push(
+                icon_button(
+                    "refresh",
+                    IconName::RefreshCw,
+                    shortcut_hint(t!("library.refresh").into_owned(), "library", "refresh", cx),
+                    cx.listener(|this, _, _, cx| this.refresh(cx)),
+                )
+                .into_any_element(),
+            );
+            actions.push(self.import_button(cx));
+        }
         actions.push(
             icon_button(
                 "details",
@@ -953,7 +994,7 @@ impl Render for LibraryPanel {
         let space = cx.theme().spacing_tokens();
         let actions_inset =
             space.lg + (ICON_BUTTON_SIZE * window.rem_size() + space.sm) * actions.len() as f32;
-        let preview = self.viewer.is_some() || self.loading.is_some();
+        let preview = self.preview.is_some();
         let body = v_flex()
             .size_full()
             .bg(theme::library_background(cx))
@@ -982,25 +1023,29 @@ impl Render for LibraryPanel {
                 )
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(match &self.viewer {
-                        Some(viewer) => viewer.embedded(cx),
-                        None if self.loading.is_some() => div()
-                            .size_full()
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .child(Spinner::new())
-                            .into_any_element(),
-                        None => container_query(
+                div().flex_1().min_h_0().overflow_hidden().child(
+                    match (&self.preview, self.selected) {
+                        (Some(preview), Some(ix)) => {
+                            self.detail_page(preview, ix, cx).into_any_element()
+                        }
+                        _ => container_query(
                             cx.processor(|this, size, _, cx| this.browser(size, cx)),
                         )
                         .into_any_element(),
-                    }),
+                    },
+                ),
             );
+        let actions = h_flex()
+            .absolute()
+            .top_0()
+            .right(space.lg)
+            .gap(space.sm)
+            .h(theme::LIBRARY_HEADER_HEIGHT)
+            .children(actions);
+        let surface = div().size_full().relative();
+        if self.immersive {
+            return surface.child(body).child(actions);
+        }
         let details_width = px(220.)..px(420.);
         let split = window.use_keyed_state("details-size", cx, |_, _| ResizableState::default());
         let width = split.read(cx).sizes().get(1).copied().unwrap_or_else(|| {
@@ -1023,7 +1068,7 @@ impl Render for LibraryPanel {
                             .child(t!("library.details").into_owned()),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(self.info(cx)));
+            .child(div().flex_1().min_h_0().child(self.info(window, cx)));
         let sidebar = crate::ui::components::sidebar::inspector(cx);
         let motion = SpringAnimation::new(theme::SIDEBAR_SPRING).to(cx.global::<Layout>().details);
         let layout =
@@ -1067,20 +1112,6 @@ impl Render for LibraryPanel {
                             ))
                         })
                 });
-        div()
-            .relative()
-            .size_full()
-            .child(layout)
-            .when(!actions.is_empty(), |d| {
-                d.child(
-                    h_flex()
-                        .absolute()
-                        .top_0()
-                        .right(space.lg)
-                        .gap(space.sm)
-                        .h(theme::LIBRARY_HEADER_HEIGHT)
-                        .children(actions),
-                )
-            })
+        surface.child(layout).child(actions)
     }
 }
