@@ -63,7 +63,7 @@ impl Drag {
     }
 
     pub fn update(self, context: &super::session::context::CaptureContext) -> Option<Rect> {
-        let p = context.pointer;
+        let p = context.pointer.get();
         let (a, b) = match self {
             Self::Draw(start) => (start, p),
             Self::Move(r, start) => {

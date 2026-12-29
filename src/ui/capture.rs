@@ -80,17 +80,49 @@ impl Viewport {
     }
 }
 
+fn desktop_point(frame: Bounds<Pixels>, p: Point<Pixels>, window: &Window) -> Point<Pixels> {
+    let size = window.viewport_size();
+    frame.origin
+        + point(
+            p.x * (frame.size.width / size.width),
+            p.y * (frame.size.height / size.height),
+        )
+}
+
+// Track in the capture phase, including over toolbar buttons and popovers.
+fn track_pointer(frame: Bounds<Pixels>) -> impl IntoElement {
+    // A drag can end outside this window or before the first dragging frame.
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    CaptureSession::move_pointer(desktop_point(frame, e.position, window), cx);
+                }
+            });
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                    CaptureSession::dispatch(
+                        Event::Up(desktop_point(frame, e.position, window)),
+                        cx,
+                    );
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 impl Render for Viewport {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let session = cx.global::<CaptureSession>();
         let context = &session.context;
         let screen = &context.screens[self.index];
-        let frame = screen.frame.clone();
         let live = session.is_live();
         let transparent_refresh = session.transparent_refresh();
         let selected = session.selected();
-        let cursor = session.cursor();
         #[cfg(target_os = "macos")]
         crate::platform::capture::live_cursor(window, live, live && session.preview().is_some());
         #[cfg(windows)]
@@ -105,13 +137,9 @@ impl Render for Viewport {
                 screen.local(r.bottom_right(), size),
             )
         };
-        let index = self.index;
-        let position = move |p, window: &Window, cx: &App| {
-            cx.global::<CaptureSession>().context.screens[index]
-                .desktop_point(p, window.viewport_size())
-        };
+        let frame = screen.bounds;
         let down = move |e: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-            let pos = position(e.position, window, cx);
+            let pos = desktop_point(frame, e.position, window);
             let event = if e.button == MouseButton::Right {
                 Event::Back(pos)
             } else {
@@ -119,40 +147,32 @@ impl Render for Viewport {
             };
             CaptureSession::dispatch(event, cx);
         };
-        // A drag can end outside this window or before the first dragging frame.
-        let pointer = gpui::canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        CaptureSession::dispatch(Event::Move(position(e.position, window, cx)), cx);
-                    }
-                });
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                        CaptureSession::dispatch(Event::Up(position(e.position, window, cx)), cx);
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_full();
         let canvas = div()
             .map(super::track_input_copies)
             .size_full()
             .overflow_hidden()
-            .child(pointer);
+            .child(track_pointer(frame))
+            .when(!live && !transparent_refresh, |view| {
+                view.child(
+                    img(screen.frame.clone())
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+            });
         if let Some(selection) = selected
             && let Some(editor) = selection.active_editor()
         {
             let area = local(selection.rect);
-            let pointer = context.pointer;
             let surface = editor::surface(
                 editor,
                 area,
                 size,
                 &self.focus,
-                move |cx| CaptureSession::dispatch(Event::Back(pointer), cx),
+                |cx| {
+                    let p = cx.global::<CaptureSession>().context.pointer.get();
+                    CaptureSession::dispatch(Event::Back(p), cx)
+                },
                 Self::key_down,
                 cx,
             );
@@ -164,11 +184,11 @@ impl Render for Viewport {
                         down(e, window, cx);
                     }
                 });
-            let typing = editor.read(cx).editing_text();
+            let editor = editor.clone();
             let canvas = canvas
                 // Function keys still refresh while typing, printable keys belong to the draft.
                 .capture_key_down(move |event, _, cx| {
-                    if typing && event.keystroke.key_char.is_some() {
+                    if event.keystroke.key_char.is_some() && editor.read(cx).editing_text() {
                         return;
                     }
                     if let Some(key @ shortcuts::Shortcut::Refresh) =
@@ -180,20 +200,12 @@ impl Render for Viewport {
                         }
                     }
                 })
-                .child(
-                    img(frame)
-                        .absolute()
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
                 .child(div().absolute().size_full().bg(overlay::CAPTURE_SHADE))
                 .child(surface);
             #[cfg(target_os = "macos")]
             let canvas = canvas.capture_any_mouse_down(|_, window, _| {
                 crate::platform::capture::focus(window);
             });
-            let toolbar = (selection.toolbar_screen(context) == Some(screen.id))
-                .then(|| toolbar::render(area, size, Some(editor), cx));
             let mut canvas = canvas;
             if !session.busy() {
                 canvas = canvas.child(selection::controls(area, None, size, false, None, cx));
@@ -211,32 +223,18 @@ impl Render for Viewport {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 move |e: &MouseDownEvent, window, cx| {
-                                    let p = position(e.position, window, cx);
+                                    let p = desktop_point(frame, e.position, window);
                                     CaptureSession::dispatch(Event::Resize(p, edge), cx);
                                 },
                             ),
                     );
                 }
             }
-            if let Some((_, panel)) = toolbar {
-                canvas = canvas.child(panel);
-            }
             return canvas;
         }
-        let preview = self.motion.frame(
-            rect.map(local),
-            session.window_preview() && !cx.reduce_motion(),
-            window,
-        );
-        let label = rect
-            .filter(|r| !live && context.screen_for(*r).is_some_and(|s| s.id == screen.id))
-            .map(|r| {
-                let (w, h) = image::dimensions(r, image::density(&context.screens, r));
-                format!("{w} × {h}")
-            });
         let mut canvas = canvas
             .track_focus(&self.focus)
-            .cursor(cursor)
+            .cursor(session.cursor(self.index))
             .capture_key_up(|e, _, cx| {
                 if crate::keymap::Keymap::keys("capture", "live-window", cx)
                     .iter()
@@ -254,7 +252,17 @@ impl Render for Viewport {
         if transparent_refresh {
             return canvas.bg(overlay::CAPTURE_SURFACE);
         }
+        let preview = self.motion.frame(
+            rect.map(local),
+            session.window_preview() && !cx.reduce_motion(),
+            window,
+        );
         if live {
+            // Windows draws the camera cursor inside the current viewport.
+            #[cfg(windows)]
+            let canvas = canvas.when(camera.is_some(), |d| {
+                d.on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+            });
             let highlight = rgb(overlay::LIVE_WINDOW);
             return canvas
                 .bg(overlay::CAPTURE_SURFACE)
@@ -286,12 +294,12 @@ impl Render for Viewport {
                     d
                 });
         }
-        canvas = canvas.child(
-            img(frame)
-                .absolute()
-                .size_full()
-                .object_fit(ObjectFit::Fill),
-        );
+        let label = rect
+            .filter(|r| context.screen_for(*r).is_some_and(|s| s.id == screen.id))
+            .map(|r| {
+                let (w, h) = image::dimensions(r, image::density(&context.screens, r));
+                format!("{w} × {h}")
+            });
         // Clip the last edited frame while dragging. Recompose only on release.
         if let Some(r) = preview
             && let Some(old) = session.resizing()
@@ -337,20 +345,14 @@ impl Render for Viewport {
             .size_full(),
         );
         if let Some(r) = preview {
-            let toolbar = selected
-                .filter(|s| s.toolbar_screen(context) == Some(screen.id))
-                .map(|_| toolbar::render(r, size, None, cx));
             canvas = canvas.child(selection::controls(
                 r,
                 label,
                 size,
                 selected.is_none() || session.busy(),
-                toolbar.as_ref().map(|(frame, _)| *frame),
+                session.toolbar_bounds(screen, cx),
                 cx,
             ));
-            if let Some((_, panel)) = toolbar {
-                canvas = canvas.child(panel);
-            }
         }
         canvas
     }

@@ -6,7 +6,7 @@ pub(in crate::ui::capture) struct Selected {
     pub(in crate::ui::capture) rect: Rect,
     pub(super) editor: Option<Entity<Editor>>,
     pub(super) paused: bool,
-    pub(super) toolbar_anchor: Pos,
+    pub(in crate::ui::capture) toolbar_anchor: Pos,
 }
 
 impl Selected {
@@ -15,12 +15,11 @@ impl Selected {
         self.editor.as_ref().filter(|_| !self.paused)
     }
 
-    pub fn toolbar_screen(&self, context: &CaptureContext) -> Option<DisplayId> {
+    pub fn toolbar_screen<'a>(&self, context: &'a CaptureContext) -> Option<&'a Screen> {
         context
             .at(self.toolbar_anchor)
             .filter(|screen| screen.bounds.intersects(&self.rect))
             .or_else(|| context.screen_for(self.rect))
-            .map(|screen| screen.id)
     }
 
     pub fn pin_output(&self, context: &CaptureContext) -> Output {

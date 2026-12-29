@@ -8,7 +8,10 @@ mod selected;
 
 use super::{Output, Submission, Viewport, image, selection::Drag, shortcuts::Shortcut};
 use crate::platform::{WindowTarget, capture};
-use crate::ui::editor::{Editor, Preset};
+use crate::ui::{
+    components::floating_window::FloatingWindow,
+    editor::{Editor, Preset},
+};
 use context::{CaptureContext, Screen};
 use dragging::Dragging;
 use gpui::{prelude::*, *};
@@ -42,6 +45,7 @@ enum State {
 pub(super) struct CaptureSession {
     state: State,
     pub context: CaptureContext,
+    pub(super) toolbar: Entity<FloatingWindow>,
 }
 
 impl Global for CaptureSession {}
@@ -68,7 +72,9 @@ impl CaptureSession {
         let (result, receiver) = async_channel::bounded(1);
         let cursor_mode = cx.cursor_hide_mode();
         cx.set_cursor_hide_mode(CursorHideMode::Never);
+        let toolbar = cx.new(|_| FloatingWindow::default());
         cx.set_global(Self {
+            toolbar,
             state: State::Hover,
             context: CaptureContext::new(result),
         });
@@ -88,6 +94,26 @@ impl CaptureSession {
         .detach();
     }
 
+    // Pointer motion alone shouldn't wake every capture window.
+    pub(super) fn move_pointer(p: Pos, cx: &mut App) {
+        let session = cx.global::<Self>();
+        let old = session.context.pointer.replace(p);
+        if old == p || session.busy() {
+            return;
+        }
+        if matches!(session.state, State::Dragging(_)) {
+            return Self::dispatch(Event::Move(p), cx);
+        }
+        let target = session.target_at(p);
+        let screen = |pos| session.context.at(pos).map(|s| s.id);
+        if target != session.context.target
+            || screen(old) != screen(p)
+            || session.cursor_at(old) != session.cursor_at(p)
+        {
+            cx.global_mut::<Self>().context.target = target;
+        }
+    }
+
     pub(super) fn dispatch(event: Event, cx: &mut App) {
         let session = cx.global::<Self>();
         if session.confirming()
@@ -95,30 +121,18 @@ impl CaptureSession {
         {
             return;
         }
-        match event {
-            Event::Move(p) => {
-                let track = match &session.state {
-                    State::Hover | State::Dragging(_) | State::Live(_) => true,
-                    State::Selected(selection) => selection.active_editor().is_none(),
-                    State::Preparing { .. } | State::Refreshing(_) => false,
-                };
-                if !track || session.context.pointer == p {
-                    return;
-                }
-            }
-            Event::Up(_) if !matches!(session.state, State::Dragging(_) | State::Live(_)) => return,
-            _ => {}
+        if matches!(event, Event::Up(_))
+            && !matches!(session.state, State::Dragging(_) | State::Live(_))
+        {
+            return;
         }
         let next = cx.update_global::<Self, _>(|session, cx| {
-            let context = &mut session.context;
-            match event {
-                Event::Down(p, _)
-                | Event::Resize(p, _)
-                | Event::Back(p)
-                | Event::Move(p)
-                | Event::Up(p) => context.pointer = p,
-                _ => {}
+            if let Event::Down(p, _) | Event::Resize(p, _) | Event::Back(p) | Event::Up(p) = event
+                && session.context.pointer.replace(p) != p
+            {
+                session.refresh_target();
             }
+            let context = &mut session.context;
             let (selection, pending) = match &mut session.state {
                 State::Hover => return hover::handle(event, context, cx),
                 State::Dragging(drag) => return drag.handle(event, context, cx),
@@ -189,18 +203,29 @@ impl CaptureSession {
     }
 
     fn transition(next: State, cx: &mut App) {
-        cx.global_mut::<Self>().state = next;
+        let session = cx.global_mut::<Self>();
+        session.state = next;
+        session.refresh_target();
+    }
+
+    fn refresh_target(&mut self) {
+        self.context.target = self.target_at(self.context.pointer.get());
+    }
+
+    fn target_at(&self, p: Pos) -> Option<Rect> {
+        match &self.state {
+            State::Hover => self.context.hover(p),
+            State::Live(live) => live.target(p).map(|target| target.bounds),
+            _ => None,
+        }
     }
 
     pub(super) fn preview(&self) -> Option<Rect> {
         match &self.state {
-            State::Hover => self.context.hover(),
+            State::Hover | State::Live(_) => self.context.target,
             State::Dragging(drag) => drag.bounds(),
             State::Preparing { rect, .. } => Some(*rect),
             State::Selected(selected) => Some(selected.rect),
-            State::Live(live) => live
-                .target(self.context.pointer)
-                .map(|target| target.bounds),
             State::Refreshing(refresh) => refresh.selection.as_ref().map(|s| s.rect),
         }
     }
@@ -209,10 +234,20 @@ impl CaptureSession {
     pub(super) fn screen_preview(&self, index: usize) -> (Option<Rect>, Option<Pos>) {
         let bounds = self.context.screens[index].bounds;
         let rect = self.preview().filter(|r| r.intersects(&bounds));
-        let pointer = self.context.pointer;
+        let pointer = self.context.pointer.get();
         let camera =
             (self.is_live() && rect.is_some() && bounds.contains(&pointer)).then_some(pointer);
         (rect, camera)
+    }
+
+    pub(super) fn toolbar_bounds(&self, screen: &Screen, cx: &App) -> Option<Rect> {
+        let frame = self.toolbar.read(cx).frame()?;
+        screen.bounds.intersects(&frame).then(|| {
+            Rect::new(
+                (frame.origin - screen.bounds.origin) / screen.ui_scale,
+                frame.size / screen.ui_scale,
+            )
+        })
     }
 
     pub(super) fn window_preview(&self) -> bool {
@@ -243,14 +278,24 @@ impl CaptureSession {
         }
     }
 
-    pub(super) fn cursor(&self) -> CursorStyle {
+    fn cursor_at(&self, p: Pos) -> CursorStyle {
         match &self.state {
             State::Dragging(drag) => drag.drag.cursor(true),
-            State::Selected(selected) => {
-                let p = self.context.pointer;
+            State::Selected(selected) if selected.active_editor().is_none() => {
                 Drag::begin(selected.rect, p, self.context.ui_scale_at(p)).cursor(false)
             }
             _ => CursorStyle::Crosshair,
+        }
+    }
+
+    pub(super) fn cursor(&self, index: usize) -> CursorStyle {
+        let p = self.context.pointer.get();
+        if matches!(self.state, State::Dragging(_))
+            || self.context.screens[index].bounds.contains(&p)
+        {
+            self.cursor_at(p)
+        } else {
+            CursorStyle::Crosshair
         }
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 
 #[derive(Clone)]
 pub(in crate::ui::capture) struct Screen {
@@ -11,19 +12,22 @@ pub(in crate::ui::capture) struct Screen {
 }
 
 impl Screen {
-    pub fn desktop_point(&self, p: Pos, viewport: Size<Pixels>) -> Pos {
-        self.bounds.origin
-            + point(
-                p.x * (self.bounds.size.width / viewport.width),
-                p.y * (self.bounds.size.height / viewport.height),
-            )
-    }
-
     pub fn local(&self, p: Pos, viewport: Size<Pixels>) -> Pos {
         let p = p - self.bounds.origin;
         point(
             p.x * (viewport.width / self.bounds.size.width),
             p.y * (viewport.height / self.bounds.size.height),
+        )
+    }
+
+    pub fn viewport(&self) -> Size<Pixels> {
+        self.bounds.size / self.ui_scale
+    }
+
+    pub fn desktop_rect(&self, rect: Rect) -> Rect {
+        Rect::new(
+            self.bounds.origin + rect.origin * self.ui_scale,
+            rect.size.map(|n| n * self.ui_scale),
         )
     }
 
@@ -35,7 +39,8 @@ impl Screen {
 pub(in crate::ui::capture) struct CaptureContext {
     pub screens: Vec<Screen>,
     pub windows: Vec<WindowHandle<gpui_component::Root>>,
-    pub pointer: Pos,
+    pub pointer: Cell<Pos>,
+    pub(super) target: Option<Rect>,
     pub frozen: Vec<WindowTarget>,
     pub display_mode: bool,
     pub(super) result: async_channel::Sender<Completion>,
@@ -46,7 +51,8 @@ impl CaptureContext {
         Self {
             screens: vec![],
             windows: vec![],
-            pointer: Pos::default(),
+            pointer: Cell::default(),
+            target: None,
             frozen: vec![],
             display_mode: false,
             result,

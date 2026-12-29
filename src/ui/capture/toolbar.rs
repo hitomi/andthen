@@ -1,7 +1,7 @@
 use super::{CaptureSession, Event, Output, shortcuts::Shortcut};
 use crate::ui::{
-    components::shortcut_hint,
-    editor::{Editor, floating},
+    components::{floating_window::FloatingWindow, shortcut_hint},
+    editor::floating,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -86,29 +86,94 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
     ]
 }
 
-pub(super) fn render(
-    selection: Bounds<Pixels>,
-    screen: Size<Pixels>,
-    editor: Option<&Entity<Editor>>,
-    cx: &App,
-) -> (Bounds<Pixels>, Div) {
-    let extent = floating::size(editor, screen.width, OUTPUT_COUNT, cx);
-    let (origin, above) = placement(selection, screen, extent);
-    let close = button("close", t!("global.cancel").into_owned())
-        .ghost()
-        .icon(IconName::X)
-        .on_click(|_, _, cx| cx.global::<CaptureSession>().context.cancel());
-    let panel = floating::bar(
-        editor,
+struct Layout {
+    extent: Size<Pixels>,
+    desktop: Bounds<Pixels>,
+    above: bool,
+}
+
+fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
+    let selected = session.selected()?;
+    let screen = selected.toolbar_screen(&session.context)?;
+    let size = screen.viewport();
+    let rect = Bounds::new(
+        screen.local(selected.rect.origin, size),
+        selected.rect.size / screen.ui_scale,
+    );
+    let extent = floating::size(selected.active_editor(), size.width, OUTPUT_COUNT, cx);
+    let (origin, above) = placement(rect, size, extent);
+    let bounds = Bounds::new(origin, extent);
+    Some(Layout {
         extent,
-        close,
-        outputs(cx),
-        |tool, cx| CaptureSession::dispatch(Event::Tool(tool), cx),
-        cx,
-    )
-    .when(above, |panel| panel.flex_col_reverse())
-    .absolute()
-    .left(origin.x)
-    .top(origin.y);
-    (Bounds::new(origin, extent), panel)
+        desktop: screen.desktop_rect(bounds),
+        above,
+    })
+}
+
+pub(super) struct Toolbar {
+    panel: Entity<FloatingWindow>,
+}
+
+impl Toolbar {
+    fn place(&self, frame: Option<Bounds<Pixels>>, window: &Window, cx: &mut App) {
+        self.panel.update(cx, |panel, cx| {
+            if panel.place(frame, window, cx) {
+                cx.notify();
+            }
+        });
+    }
+
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut last = None;
+        cx.observe_global_in::<CaptureSession>(window, move |this, window, cx| {
+            let session = cx.global::<CaptureSession>();
+            let key = session.selected().map(|s| {
+                (
+                    s.rect,
+                    s.toolbar_anchor,
+                    s.active_editor().map(Entity::entity_id),
+                    session.busy(),
+                )
+            });
+            if key == last {
+                return;
+            }
+            // Show or hide immediately. While visible, render owns placement.
+            if last.is_none() || key.is_none() {
+                this.place(layout(session, cx).map(|l| l.desktop), window, cx);
+            }
+            last = key;
+            cx.notify();
+        })
+        .detach();
+        Self {
+            panel: cx.global::<CaptureSession>().toolbar.clone(),
+        }
+    }
+}
+
+impl Render for Toolbar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = cx.global::<CaptureSession>();
+        let Some(layout) = layout(session, cx) else {
+            return div();
+        };
+        let editor = session.selected().and_then(|s| s.active_editor()).cloned();
+        // Editor properties can add or remove a row without changing the capture state.
+        self.place(Some(layout.desktop), window, cx);
+        let close = button("close", t!("global.cancel").into_owned())
+            .ghost()
+            .icon(IconName::X)
+            .on_click(|_, _, cx| cx.global::<CaptureSession>().context.cancel());
+        floating::bar(
+            editor.as_ref(),
+            layout.extent,
+            close,
+            outputs(cx),
+            |tool, cx| CaptureSession::dispatch(Event::Tool(tool), cx),
+            cx,
+        )
+        .when(layout.above, |panel| panel.flex_col_reverse())
+        .child(super::track_pointer(layout.desktop))
+    }
 }

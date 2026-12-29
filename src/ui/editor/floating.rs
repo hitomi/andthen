@@ -92,6 +92,12 @@ pub(in crate::ui) fn bar(
         .shadow_md()
         .occlude()
         .cursor_default()
+        .when_some(editor.cloned(), |panel, editor| {
+            let target = editor.clone();
+            panel
+                .capture_any_mouse_down(move |_, _, cx| target.update(cx, |e, _| e.end_edit()))
+                .capture_any_mouse_up(move |_, _, cx| editor.update(cx, |e, _| e.end_edit()))
+        })
         .on_any_mouse_down(|_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();

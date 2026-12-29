@@ -14,7 +14,7 @@ pub use macos::install_app_menu;
 #[cfg(windows)]
 use windows as native;
 
-pub use native::{capture, copy_file, pin, show_warning, video};
+pub use native::{capture, copy_file, floating, pin, show_warning, video};
 
 struct Item {
     label: &'static str,

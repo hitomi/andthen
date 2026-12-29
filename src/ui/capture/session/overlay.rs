@@ -1,17 +1,24 @@
+use super::super::{desktop_point, toolbar::Toolbar};
 use super::*;
+use crate::ui::components::floating_window::FloatingWindow;
 use gpui_component::{WindowExt, notification::Notification};
-
 pub(super) fn warn(message: String, cx: &mut App) {
-    let windows = &cx.global::<CaptureSession>().context.windows;
-    let active = cx.active_window().map(|w| w.window_id());
-    if let Some(window) = windows
+    notify(Notification::warning(message), cx);
+}
+
+fn notify(notification: Notification, cx: &mut App) {
+    let Some(session) = cx.try_global::<CaptureSession>() else {
+        return;
+    };
+    let context = &session.context;
+    let index = context
+        .screens
         .iter()
-        .find(|w| Some(w.window_id()) == active)
-        .or(windows.first())
-        .copied()
-    {
+        .position(|s| s.bounds.contains(&context.pointer.get()))
+        .unwrap_or_default();
+    if let Some(window) = context.windows.get(index).copied() {
         let _ = window.update(cx, |_, window, cx| {
-            window.push_notification(Notification::warning(message), cx);
+            window.push_notification(notification, cx);
         });
     }
 }
@@ -55,33 +62,39 @@ pub(super) async fn select(
                 let view = cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
-                    let context = &mut cx.global_mut::<CaptureSession>().context;
+                    let session = cx.global_mut::<CaptureSession>();
                     let p = window.mouse_position();
                     if Rect::new(Pos::default(), window.viewport_size()).contains(&p) {
-                        context.pointer =
-                            context.screens[index].desktop_point(p, window.viewport_size());
+                        let pointer =
+                            desktop_point(session.context.screens[index].bounds, p, window);
+                        session.context.pointer.set(pointer);
+                        session.refresh_target();
                     }
-                    let result = context.result.clone();
+                    let result = session.context.result.clone();
                     let mut last_preview = None;
                     cx.observe_global::<CaptureSession>(move |_, cx| {
                         let Some(session) = cx.try_global::<CaptureSession>() else {
                             return;
                         };
-                        if matches!(session.state, State::Hover | State::Live(_)) {
-                            #[cfg(windows)]
-                            let preview = session.screen_preview(index);
-                            #[cfg(target_os = "macos")]
-                            let preview = session
-                                .preview()
-                                .filter(|r| r.intersects(&session.context.screens[index].bounds));
-                            let key = (session.is_live(), session.context.display_mode, preview);
-                            if last_preview.replace(key) == Some(key) {
-                                return;
-                            }
-                        } else {
-                            last_preview = None;
+                        #[cfg(windows)]
+                        let preview = session.screen_preview(index);
+                        #[cfg(target_os = "macos")]
+                        let preview = session
+                            .preview()
+                            .filter(|r| r.intersects(&session.context.screens[index].bounds));
+                        let editor = session.selected().and_then(Selected::active_editor);
+                        let key = (
+                            std::mem::discriminant(&session.state),
+                            session.context.display_mode,
+                            session.confirming(),
+                            session.transparent_refresh(),
+                            preview,
+                            editor.map(|e| e.entity_id()),
+                            session.cursor(index),
+                        );
+                        if last_preview.replace(key) != Some(key) {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .detach();
                     cx.on_release(move |_view: &mut Viewport, _| {
@@ -109,9 +122,16 @@ pub(super) async fn select(
             }
         }
     }
+    let ready = windows.len() == displays.len() && !windows.is_empty();
+    if ready {
+        match FloatingWindow::open(false, Toolbar::new, cx).await {
+            Ok(handle) => windows.push(handle),
+            Err(error) => eprintln!("Could not open screenshot panel: {error}"),
+        }
+    }
     #[cfg(target_os = "macos")]
     let mut previous = None;
-    let result = if windows.len() == displays.len() && !windows.is_empty() {
+    let result = if ready {
         cx.update(|cx| {
             cx.global_mut::<CaptureSession>().context.windows = windows.clone();
         });
@@ -123,7 +143,7 @@ pub(super) async fn select(
     } else {
         None
     };
-    for handle in windows {
+    for handle in windows.into_iter().rev() {
         let _ = handle.update(cx, |_, window, _| {
             #[cfg(target_os = "macos")]
             capture::live_cursor(window, false, false);

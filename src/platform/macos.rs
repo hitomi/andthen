@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod floating;
 pub mod pin;
 pub mod video;
 use crate::hotkeys::Quit;

@@ -1,14 +1,11 @@
 use super::*;
 
 impl CaptureContext {
-    pub fn hover(&self) -> Option<Rect> {
+    pub fn hover(&self, pointer: Pos) -> Option<Rect> {
         if self.display_mode {
-            return self.at(self.pointer).map(|s| s.bounds);
+            return self.at(pointer).map(|s| s.bounds);
         }
-        let target = self
-            .frozen
-            .iter()
-            .find(|t| t.bounds.contains(&self.pointer))?;
+        let target = self.frozen.iter().find(|t| t.bounds.contains(&pointer))?;
         Some(target.bounds.intersect(&self.bounds()))
     }
 }
@@ -20,16 +17,17 @@ pub(super) fn handle(event: Event, context: &mut CaptureContext, cx: &mut App) -
             return Some(Dragging::begin(
                 Drag::Draw(p),
                 None,
-                context.hover(),
+                context.target,
                 context,
             ));
         }
         Event::Action(Shortcut::ToggleDisplay) => {
             context.display_mode = !context.display_mode;
+            return Some(State::Hover);
         }
         Event::Action(Shortcut::LiveWindow) => return Some(State::Live(Live::new(cx))),
         Event::Action(Shortcut::Submit(output)) if context.display_mode => {
-            context.submit(context.hover()?, output, cx)
+            context.submit(context.target?, output, cx)
         }
         Event::Action(Shortcut::Refresh) => {
             return Some(Refreshing::begin(context, None, false, cx));
