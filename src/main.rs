@@ -12,6 +12,7 @@ mod image_file;
 mod keymap;
 mod platform;
 mod preferences;
+pub mod recording;
 mod ui;
 
 use gpui::{App, QuitMode};

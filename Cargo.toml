@@ -29,6 +29,7 @@ serde-saphyr = "1"
 subsecond = { version = "0.7.10", optional = true }
 log = { version = "0.4", optional = true }
 async-channel = "2.5"
+async-io = "2"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 skia-safe = { version = "=0.159.0", features = ["ganesh", "textlayout"] }
@@ -49,6 +50,7 @@ env_logger = { version = "0.11", default-features = false, optional = true }
 skia-safe = { version = "=0.159.0", features = ["metal"] }
 gpui_apple = { package = "gpui-fast-apple", version = "=0.1.25" }
 rustix = { version = "1", features = ["fs"] }
+dispatch2 = "0.3"
 core-foundation = "0.10"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
@@ -56,14 +58,17 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 ] }
 objc2-core-graphics = "0.3"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "AVError", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings",
     "AVAsset", "AVAssetImageGenerator", "block2", "objc2-core-graphics", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "objc2-quartz-core",
     "objc2-core-media", "objc2-core-foundation",
 ] }
-objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMTime"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "CMTime", "CMSampleBuffer", "CMBase", "objc2-core-video", "objc2",
+] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "std", "NSArray", "NSNotification", "NSOperation", "block2", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
+    "std", "NSArray", "FoundationErrors", "NSURLError", "NSNotification", "NSOperation", "block2", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPasteboard", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",
@@ -73,11 +78,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"
+# Match the D3D types exposed by windows-capture.
+windows-capture-d3d = { package = "windows", version = "0.61.3", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
 windows = { version = "0.62.2", features = [
     "Foundation", "Graphics_DirectX_Direct3D11", "Media_Core", "Media_Playback", "Storage_Streams",
     "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition",
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
-    "Win32_System_WinRT_Direct3D11", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell",
+    "Win32_Media_MediaFoundation", "Win32_System_WinRT_Direct3D11", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",

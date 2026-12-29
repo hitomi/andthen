@@ -94,12 +94,36 @@ pub fn density(id: DisplayId) -> f32 {
     screen(id).map_or(1., |screen| screen.backingScaleFactor() as f32)
 }
 
-static EXCLUDED: parking_lot::Mutex<Vec<u32>> = parking_lot::Mutex::new(Vec::new());
+// Each stream only needs the latest set, even if several panels open at once.
+struct Exclusions {
+    ids: Vec<u32>,
+    streams: Vec<async_channel::Sender<Vec<u32>>>,
+}
+
+static EXCLUDED: parking_lot::Mutex<Exclusions> = parking_lot::Mutex::new(Exclusions {
+    ids: Vec::new(),
+    streams: Vec::new(),
+});
+
+pub(crate) fn recording_exclusions() -> async_channel::Receiver<Vec<u32>> {
+    let (tx, rx) = async_channel::bounded(1);
+    let mut excluded = EXCLUDED.lock();
+    excluded.streams.retain(|tx| !tx.is_closed());
+    let _ = tx.try_send(excluded.ids.clone());
+    excluded.streams.push(tx);
+    rx
+}
+
+fn update_exclusions(change: impl FnOnce(&mut Vec<u32>)) {
+    let Exclusions { ids, streams } = &mut *EXCLUDED.lock();
+    change(ids);
+    streams.retain(|tx| tx.force_send(ids.clone()).is_ok());
+}
 
 pub(super) fn exclude_window<T: 'static>(window: &NSWindow, cx: &mut gpui::Context<T>) {
     if let Ok(id) = u32::try_from(window.windowNumber()) {
-        EXCLUDED.lock().push(id);
-        cx.on_release(move |_, _| EXCLUDED.lock().retain(|&n| n != id))
+        update_exclusions(|ids| ids.push(id));
+        cx.on_release(move |_, _| update_exclusions(|ids| ids.retain(|&n| n != id)))
             .detach();
     }
 }
@@ -168,7 +192,7 @@ pub async fn freeze(
         .iter()
         .map(|&(id, _)| u64::from(id))
         .collect::<Vec<_>>();
-    let mut hidden = EXCLUDED.lock().clone();
+    let mut hidden = EXCLUDED.lock().ids.clone();
     hidden.extend_from_slice(excluded);
     let filters = display_filters(&ids, &hidden, true).await.ok()?;
     let mut receivers = Vec::new();
