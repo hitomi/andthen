@@ -101,12 +101,9 @@ fn bitmap(id: DisplayId, region: Bounds<Pixels>) -> Option<image::RgbaImage> {
                 && BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0
             {
                 GdiFlush();
-                let mut bytes =
+                let bytes =
                     std::slice::from_raw_parts(bits.cast::<u8>(), w as usize * h as usize * 4)
                         .to_vec();
-                for alpha in bytes.iter_mut().skip(3).step_by(4) {
-                    *alpha = 255;
-                }
                 frame = image::RgbaImage::from_raw(w as u32, h as u32, bytes);
             }
             SelectObject(dc, previous);

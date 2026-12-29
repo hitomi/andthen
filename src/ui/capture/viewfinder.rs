@@ -1,3 +1,4 @@
+mod scroll;
 mod video;
 use super::{
     Callbacks, Output, image,
@@ -16,12 +17,12 @@ use gpui::{prelude::*, *};
 use gpui_component::{Selectable, button::ButtonVariants};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
+use scroll::{Progress, Scroll};
 use std::time::Instant;
-use video::Video;
 
 type Rect = Bounds<Pixels>;
 
-const TOOL_COUNT: usize = 5;
+const TOOL_COUNT: usize = 6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -38,7 +39,15 @@ struct Viewfinder {
     locked: bool,
     screens: Vec<Screen<()>>,
     callbacks: Callbacks,
-    video: Option<Video>,
+    mode: Mode,
+}
+
+enum Mode {
+    Idle,
+    Scrolling(Scroll),
+    Starting { _task: Task<()> },
+    Recording(crate::recording::Recording, Instant),
+    Stopping(u64),
 }
 
 // Only panel-local data affects drawing. Moving a native window doesn't change it.
@@ -47,6 +56,7 @@ enum Content {
     Hidden,
     Strip { ring: Rect, locked: bool },
     Toolbar { fullscreen: bool, locked: bool },
+    Scrolling(Progress),
     Starting,
     Recording(Instant),
     Stopping(u64),
@@ -72,7 +82,7 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
         locked: false,
         screens,
         callbacks,
-        video: None,
+        mode: Mode::Idle,
     });
     let target = finder.clone();
     let watch = native::observe_displays(cx, move |cx| target.update(cx, Viewfinder::reposition));
@@ -120,7 +130,7 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
             }
         }
         let _ = closed.recv().await;
-        finder.update(cx, Viewfinder::stop_video);
+        finder.update(cx, Viewfinder::stop);
         for handle in panels {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -153,8 +163,17 @@ impl Viewfinder {
             .or_else(|| screen::best(&screens, self.rect))
             .unwrap_or(&screens[0]);
         let delta = target.bounds.origin - old.bounds.origin;
-        if target != old {
-            self.stop_video(cx);
+        if let Mode::Scrolling(scroll) = &self.mode {
+            let area = self.region();
+            if self
+                .screens
+                .iter()
+                .any(|s| s.bounds.intersects(&area) && !screens.contains(s))
+            {
+                scroll.display_changed();
+            }
+        } else if target != old {
+            self.stop(cx);
         }
         let mut region = self.rect;
         region.origin += delta;
@@ -179,8 +198,30 @@ impl Viewfinder {
         cx.notify();
     }
 
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        match &self.mode {
+            Mode::Starting { .. } | Mode::Scrolling(_) => self.idle(cx),
+            Mode::Recording(recording, start) => {
+                recording.stop();
+                self.mode = Mode::Stopping(start.elapsed().as_secs());
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn idle(&mut self, cx: &mut Context<Self>) {
+        self.mode = Mode::Idle;
+        cx.notify();
+    }
+
     fn photo(&self, cx: &mut App) {
-        let photo = image::photo(&self.screens, self.region(), cx);
+        let area = image::Area::new(&self.screens, self.region());
+        let photo = cx.spawn(async move |cx| {
+            let frames = area.capture(cx).await?;
+            cx.background_spawn(async move { area.compose(frames) })
+                .await
+        });
         (self.callbacks.image)((Output::Confirm, photo), cx);
     }
 
@@ -203,18 +244,19 @@ impl Viewfinder {
                 extent.height,
             );
             let frame = screen.desktop_rect(Rect::new(origin, extent));
-            let content = match &self.video {
-                Some(Video::Starting { .. }) => Content::Starting,
-                Some(Video::Recording(_, start)) => Content::Recording(*start),
-                Some(Video::Stopping(seconds)) => Content::Stopping(*seconds),
-                None => Content::Toolbar { fullscreen, locked },
+            let content = match &self.mode {
+                Mode::Scrolling(scroll) => Content::Scrolling(scroll.progress),
+                Mode::Starting { .. } => Content::Starting,
+                Mode::Recording(_, start) => Content::Recording(*start),
+                Mode::Stopping(seconds) => Content::Stopping(*seconds),
+                Mode::Idle => Content::Toolbar { fullscreen, locked },
             };
             return (Some(frame), content);
         }
         if fullscreen {
             return (None, Content::Hidden);
         }
-        let locked = locked || self.video.is_some();
+        let locked = locked || !matches!(self.mode, Mode::Idle);
         let width = selection::HANDLE * screen.ui_scale;
         let mut outer = self.rect.dilate(width);
         if self.rect.intersect(&screen.bounds) == self.rect {
@@ -255,17 +297,20 @@ impl Panel {
     }
 
     fn toolbar(&self, cx: &App) -> Div {
-        let camera = self.finder.clone();
         let bar = toolbar::panel(toolbar::compact_size(TOOL_COUNT), cx)
             .flex_row()
             .items_center()
-            .justify_between()
-            .child(
-                toolbar::button("close", t!("window.close").into_owned())
-                    .ghost()
-                    .icon(IconName::X)
-                    .on_click(|_, window, _| window.remove_window()),
-            );
+            .justify_between();
+        if let Content::Scrolling(progress) = self.content {
+            return self.scroll_controls(bar, progress, cx);
+        }
+        let camera = self.finder.clone();
+        let bar = bar.child(
+            toolbar::button("close", t!("window.close").into_owned())
+                .ghost()
+                .icon(IconName::X)
+                .on_click(|_, window, _| window.remove_window()),
+        );
         let bar = match self.content {
             Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked),
             _ => self.recording_controls(bar),
@@ -292,6 +337,7 @@ impl Panel {
         };
         let lock = self.finder.clone();
         let finder = self.finder.clone();
+        let scroll = self.finder.clone();
         let video = self.finder.clone();
         bar.child(
             toolbar::button("lock-position", lock_title.into_owned())
@@ -310,6 +356,12 @@ impl Panel {
                 .ghost()
                 .icon(icon)
                 .on_click(move |_, _, cx| finder.update(cx, Viewfinder::toggle_display)),
+        )
+        .child(
+            toolbar::button("scroll", t!("capture.scroll").into_owned())
+                .ghost()
+                .icon(IconName::UnfoldVertical)
+                .on_click(move |_, _, cx| scroll.update(cx, Viewfinder::start_scroll)),
         )
         .child(
             toolbar::button("record", t!("capture.record").into_owned())

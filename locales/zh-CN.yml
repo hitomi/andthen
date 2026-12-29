@@ -123,6 +123,14 @@ image:
 capture:
   viewfinder: 创建取景框
   photo: 拍照
+  scroll: 开始长截图
+  scroll_back: 请往回滚动
+  scroll_resume: 继续长截图
+  scroll_partial: 最后一帧未能拼接，将保存已拼好的部分
+  scroll_limit: 长图已达到尺寸上限，可确认保存当前图片
+  scroll_display_changed: 采集区域所在的显示器已变化，可确认保存当前图片或取消后重新开始
+  scroll_failed: 无法开始长截图
+  scroll_interrupted: 长截图已暂停，可确认保存当前图片或继续重试
   record: 开始录屏
   stop_recording: 停止并保存录屏
   recording_region: 请在同一台显示器内选择至少 2 × 2 像素的区域后录屏

@@ -1,20 +1,10 @@
-use super::{Content, Panel, Viewfinder};
-use crate::{
-    platform,
-    recording::{Recording, Region},
-    ui::components::toolbar,
-};
+use super::{Content, Mode, Panel, Viewfinder};
+use crate::{platform, recording::Region, ui::components::toolbar};
 use gpui::{prelude::*, *};
 use gpui_component::button::ButtonVariants;
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use std::time::{Duration, Instant};
-
-pub(super) enum Video {
-    Starting { _task: Task<()> },
-    Recording(Recording, Instant),
-    Stopping(u64),
-}
 
 impl Viewfinder {
     fn recording_region(&self) -> Option<(u64, Region)> {
@@ -38,7 +28,7 @@ impl Viewfinder {
     }
 
     pub(super) fn record(&mut self, cx: &mut Context<Self>) {
-        if self.video.is_some() {
+        if !matches!(self.mode, Mode::Idle) {
             return;
         }
         let Some((display, region)) = self.recording_region() else {
@@ -50,7 +40,7 @@ impl Viewfinder {
             let recording = match start.await {
                 Ok(recording) => recording,
                 Err(error) => {
-                    let _ = this.update(cx, Self::clear_video);
+                    let _ = this.update(cx, Self::idle);
                     return platform::show_warning(&t!(
                         "capture.recording_failed",
                         error = format!("{error:#}")
@@ -60,34 +50,17 @@ impl Viewfinder {
 
             let finished = recording.finished();
             let _ = this.update(cx, |finder, cx| {
-                finder.video = Some(Video::Recording(recording, Instant::now()));
+                finder.mode = Mode::Recording(recording, Instant::now());
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let _ = finished.await;
-                    let _ = this.update(cx, Self::clear_video);
+                    let _ = this.update(cx, Self::idle);
                 })
                 .detach();
             });
         });
-        self.video = Some(Video::Starting { _task: task });
+        self.mode = Mode::Starting { _task: task };
         cx.notify();
-    }
-
-    fn clear_video(&mut self, cx: &mut Context<Self>) {
-        self.video = None;
-        cx.notify();
-    }
-
-    pub(super) fn stop_video(&mut self, cx: &mut Context<Self>) {
-        match &self.video {
-            Some(Video::Starting { .. }) => self.clear_video(cx),
-            Some(Video::Recording(recording, start)) => {
-                recording.stop();
-                self.video = Some(Video::Stopping(start.elapsed().as_secs()));
-                cx.notify();
-            }
-            _ => {}
-        }
     }
 }
 
@@ -131,7 +104,7 @@ impl Panel {
                 .rounded_full()
                 .icon(IconName::Square)
                 .loading(matches!(self.content, Content::Stopping(_)))
-                .on_click(move |_, _, cx| finder.update(cx, Viewfinder::stop_video)),
+                .on_click(move |_, _, cx| finder.update(cx, Viewfinder::stop)),
         )
     }
 }

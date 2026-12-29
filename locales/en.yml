@@ -123,6 +123,14 @@ image:
 capture:
   viewfinder: Create viewfinder
   photo: Take photo
+  scroll: Start scrolling screenshot
+  scroll_back: Scroll back
+  scroll_resume: Resume scrolling screenshot
+  scroll_partial: The last frame could not be added. Saving the last good screenshot
+  scroll_limit: The image size limit was reached. Confirm to save the current screenshot
+  scroll_display_changed: The capture display changed. Confirm to save the current screenshot or cancel to start again
+  scroll_failed: Could not start the scrolling screenshot
+  scroll_interrupted: Capture paused. Finish to save the current image or resume to try again
   record: Start recording
   stop_recording: Stop and save recording
   recording_region: Choose a region of at least 2 × 2 pixels on a single display to record

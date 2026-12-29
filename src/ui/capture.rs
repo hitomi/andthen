@@ -60,7 +60,25 @@ async fn freeze(
         .iter()
         .map(|&id| (id, capture::desktop(id)))
         .collect::<Vec<_>>();
-    let frames = snapshot(&regions, windows, cx).await?;
+    let mut excluded = Vec::new();
+    for handle in windows {
+        // A panel that has never been shown may not have a native window number.
+        excluded.extend(
+            handle
+                .update(cx, |_, window, _| capture::overlay(window))
+                .ok()?,
+        );
+    }
+    let frames = capture::freeze(&regions, &excluded, cx).await?;
+    // Only frozen GPUI images need opaque BGRA. Photos set alpha when converting to RGBA.
+    #[cfg(windows)]
+    let frames = cx
+        .background_spawn(async move {
+            let mut frames = frames;
+            frames.iter_mut().for_each(image_processing::opaque_bgra);
+            frames
+        })
+        .await;
     let displays = cx.update(|cx| cx.displays());
     regions
         .into_iter()
@@ -72,23 +90,6 @@ async fn freeze(
             Some(Screen::new(display.as_ref(), bounds, density, frame))
         })
         .collect()
-}
-
-async fn snapshot(
-    regions: &[(DisplayId, Bounds<Pixels>)],
-    windows: &[WindowHandle<gpui_component::Root>],
-    cx: &mut AsyncApp,
-) -> Option<Vec<::image::RgbaImage>> {
-    let mut excluded = Vec::new();
-    for handle in windows {
-        // A panel that has never been shown may not have a native window number.
-        excluded.extend(
-            handle
-                .update(cx, |_, window, _| capture::overlay(window))
-                .ok()?,
-        );
-    }
-    capture::freeze(regions, &excluded, cx).await
 }
 
 struct Viewport {

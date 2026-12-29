@@ -1,7 +1,7 @@
 use super::screen::Screen;
 use crate::ui::editor::from_image;
 use ::image::RgbaImage;
-use gpui::{App, AppContext, Bounds, Pixels, Task};
+use gpui::{AppContext, AsyncApp, Bounds, DisplayId, Pixels, Task};
 
 type Rect = Bounds<Pixels>;
 
@@ -27,27 +27,40 @@ pub(super) fn dimensions(rect: Rect, scale: f32) -> (u32, u32) {
     (length(rect.size.width), length(rect.size.height))
 }
 
-pub(super) fn photo(screens: &[Screen<()>], rect: Rect, cx: &mut App) -> Task<Option<RgbaImage>> {
-    let scale = density(screens, rect);
-    let regions = screens
-        .iter()
-        .filter_map(|s| s.region(rect))
-        .collect::<Vec<_>>();
-    cx.spawn(async move |cx| {
-        if regions.is_empty() {
+// The same desktop region and pixel grid are used for every frame of a scroll.
+pub(super) struct Area {
+    rect: Rect,
+    scale: f32,
+    regions: Vec<(DisplayId, Rect)>,
+}
+
+impl Area {
+    pub fn new(screens: &[Screen<()>], rect: Rect) -> Self {
+        Self {
+            rect,
+            scale: density(screens, rect),
+            regions: screens.iter().filter_map(|s| s.region(rect)).collect(),
+        }
+    }
+
+    pub async fn capture(&self, cx: &AsyncApp) -> Option<Vec<RgbaImage>> {
+        if self.regions.is_empty() {
             return None;
         }
-        let mut frames = super::snapshot(&regions, &[], cx).await?;
-        cx.background_spawn(async move {
-            if regions.len() == 1 && regions[0].1 == rect {
-                let mut image = frames.pop()?;
-                for pixel in image.pixels_mut() {
-                    pixel.0.swap(0, 2);
-                    pixel.0[3] = 255;
-                }
-                return Some(image);
-            }
-            let tiles = regions.iter().zip(&frames).map(|(&(_, bounds), image)| {
+        crate::platform::capture::freeze(&self.regions, &[], cx).await
+    }
+
+    pub fn compose(&self, mut frames: Vec<RgbaImage>) -> Option<RgbaImage> {
+        if self.regions.len() == 1 && self.regions[0].1 == self.rect {
+            let mut image = frames.pop()?;
+            image_processing::screen_rgba(&mut image);
+            return Some(image);
+        }
+        let tiles = self
+            .regions
+            .iter()
+            .zip(&frames)
+            .map(|(&(_, bounds), image)| {
                 (
                     bounds,
                     image.width() as usize,
@@ -55,10 +68,8 @@ pub(super) fn photo(screens: &[Screen<()>], rect: Rect, cx: &mut App) -> Task<Op
                     image.as_raw().as_slice(),
                 )
             });
-            composite(rect, scale, tiles)
-        })
-        .await
-    })
+        composite(self.rect, self.scale, tiles)
+    }
 }
 
 pub(super) fn compose(screens: &[Screen], rect: Rect) -> Option<RgbaImage> {
@@ -94,28 +105,15 @@ fn composite<'a>(
             continue;
         }
 
-        // Sample the center of each output pixel in the source frame (BGRA).
-        let sample = |offset: Pixels, span: Pixels, count: usize| {
-            let ratio = count as f32 / f32::from(span);
-            move |i: u32| {
-                let p = f32::from(offset) + (i as f32 + 0.5) / scale;
-                ((p * ratio) as usize).min(count - 1)
-            }
-        };
-        let offset = rect.origin - bounds.origin;
-        let x = sample(offset.x, bounds.size.width, stride);
-        let y = sample(offset.y, bounds.size.height, rows);
-        let columns = (left..right).map(x).collect::<Vec<_>>();
-        let data: &mut [u8] = output.as_mut();
-        for row in top..bottom {
-            let start = (row as usize * width as usize + left as usize) * 4;
-            let target = &mut data[start..start + columns.len() * 4];
-            let source = &bytes[y(row) * stride * 4..];
-            for (pixel, &column) in target.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-                let i = column * 4;
-                *pixel = [source[i + 2], source[i + 1], source[i], 255];
-            }
-        }
+        let origin = bounds.origin - rect.origin;
+        image_processing::blit_screen(
+            &mut output,
+            [left, top, right, bottom],
+            bytes,
+            (stride, rows),
+            [origin.x, origin.y, bounds.size.width, bounds.size.height]
+                .map(|v| f32::from(v) * scale),
+        );
     }
     Some(output)
 }
