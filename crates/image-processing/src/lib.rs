@@ -66,7 +66,18 @@ pub fn check_rgba(width: u32, height: u32) -> image::ImageResult<()> {
 }
 
 pub fn open(path: impl AsRef<Path>) -> image::ImageResult<DynamicImage> {
-    let mut decoder = ImageReader::open(path)?.into_decoder()?;
+    decode(ImageReader::open(path)?.into_decoder()?)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
+    decode(
+        ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()?
+            .into_decoder()?,
+    )
+}
+
+fn decode(mut decoder: impl ImageDecoder) -> image::ImageResult<DynamicImage> {
     let (width, height) = decoder.dimensions();
     check_rgba(width, height)?;
     let mut limits = image::Limits::default();

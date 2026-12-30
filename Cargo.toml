@@ -9,9 +9,13 @@ publish = false
 hot-reload = ["gpui/hot-reload", "dep:subsecond", "dep:env_logger", "dep:log"]
 
 [dependencies]
+andthen-javascript = { path = "crates/javascript" }
+base64 = "0.22"
+minijinja = { version = "3.1", features = ["serde"] }
+markdown = "1"
 image-processing = { path = "crates/image-processing" }
 anyhow = "1"
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 hashlink = "0.12"
 hex = "0.4"
 jiff = "0.2"
@@ -22,13 +26,14 @@ parking_lot = "0.12"
 qppocr-core = "0.5"
 r2d2 = "0.8"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
 sha2 = "0.11"
 tempfile = "3"
 trash = "5.4"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 walkdir = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde-saphyr = "1"
 subsecond = { version = "0.7.10", optional = true }
 log = { version = "0.4", optional = true }
@@ -43,7 +48,8 @@ dirs = "6"
 global-hotkey = "0.11"
 gpui = { package = "gpui-fast", version = "=0.1.25" }
 gpui-base = { version = "=1.2.0", default-features = false, features = ["gpui-fast"] }
-gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-component = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "tree-sitter-javascript", "tree-sitter-markdown"] }
+tree-sitter-jinja-dialects = "0.1.1"
 gpui-kit-assets = { version = "=1.2.0", default-features = false, features = ["gpui-fast", "bundled"] }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.25", default-features = false, features = ["font-kit", "runtime_shaders"] }
 rust-i18n = "4.2"
