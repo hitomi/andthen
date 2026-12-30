@@ -100,7 +100,7 @@ impl Source {
                     .await;
                 image_viewer(Arc::new(frame), cx)
             }
-            Source::Text(text) => Viewer::Text(cx.update(|cx| TextViewer::new(text, cx))),
+            Source::Text(text) => Viewer::Text(TextViewer::new(text, false, cx).await),
 
             Source::File(path) => {
                 let mime = mime_guess::from_path(&path).first_or_octet_stream();
@@ -120,11 +120,13 @@ impl Source {
                         .await?;
                     image_viewer(image, cx)
                 } else if mime.type_().as_str() == "text" {
+                    let markdown =
+                        matches!(mime.essence_str(), "text/markdown" | "text/x-markdown");
                     let text = cx
                         .background_executor()
                         .spawn(async move { std::fs::read_to_string(path) })
                         .await?;
-                    Viewer::Text(cx.update(|cx| TextViewer::new(text.into(), cx)))
+                    Viewer::Text(TextViewer::new(text.into(), markdown, cx).await)
                 } else {
                     anyhow::bail!("{}", t!("viewer.unreadable"));
                 }

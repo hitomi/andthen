@@ -1,11 +1,14 @@
 mod image;
+mod markdown;
 mod source;
 mod text;
 mod video;
 use gpui::{prelude::*, *};
 use gpui_component::native_menu::NativeMenu;
 pub use image::ImageViewer;
+pub(super) use markdown::preserve_breaks;
 pub use source::Source;
+pub(super) use text::TextDisplay;
 pub use text::TextViewer;
 pub use video::{Video, VideoOptions};
 
@@ -75,6 +78,7 @@ impl Viewer {
     pub(crate) fn can_drag(&self, position: Point<Pixels>) -> bool {
         match self {
             Self::Text(text) => text.can_drag(position),
+            Self::View(_) => position.y <= crate::ui::theme::CONTROL_HEIGHT,
             _ => true,
         }
     }
@@ -104,6 +108,25 @@ impl Viewer {
     ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
         let focus = focus.clone();
         let body: Box<dyn FnOnce(Pixels, f32) -> Div> = match self {
+            Self::View(_) if folded => {
+                use gpui_component::{ActiveTheme, Icon};
+                let background = cx.theme().background;
+                let foreground = cx.theme().sidebar_primary;
+                Box::new(move |radius, _| {
+                    div()
+                        .size_full()
+                        .rounded(radius)
+                        .bg(background)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(foreground)
+                        .child(
+                            Icon::new(gpui_kit_assets::IconName::AppWindow)
+                                .size(crate::ui::theme::ICON),
+                        )
+                })
+            }
             Self::View(view) => {
                 let view = view.clone();
                 Box::new(move |_, _| div().size_full().child(view))

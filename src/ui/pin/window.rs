@@ -11,7 +11,7 @@ use super::{
 use crate::ui::theme::{self, Typography, overlay};
 use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences, ui::shows};
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, GlobalState, Icon, Root};
+use gpui_component::{ActiveTheme, GlobalState, Icon, Root, WindowExt};
 use gpui_kit_assets::IconName;
 use std::time::Duration;
 
@@ -446,6 +446,7 @@ impl Render for Pin {
             },
         );
         div()
+            .map(crate::ui::track_input_copies)
             .group("pin")
             .size_full()
             .overflow_hidden()
@@ -465,6 +466,7 @@ impl Render for Pin {
             .on_key_down(cx.listener(|pin, e: &KeyDownEvent, window, cx| {
                 let action: Box<dyn Action> = match Keymap::action("pin", &e.keystroke, cx) {
                     Some("close") => Box::new(ClosePin),
+                    _ if window.focused_input(cx).is_some() => return,
                     Some("toggle-fold") => Box::new(ToggleFold),
                     Some("shadow") => Box::new(ToggleShadow),
                     Some("rounded") => Box::new(ToggleRounded),

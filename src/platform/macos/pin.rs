@@ -62,3 +62,13 @@ pub fn set_bounds(
         })
         .detach();
 }
+
+pub fn set_on_top(window: &Window, on_top: bool) {
+    if let Some(panel) = native_window(window) {
+        panel.setLevel(if on_top {
+            NSFloatingWindowLevel
+        } else {
+            objc2_app_kit::NSNormalWindowLevel
+        });
+    }
+}

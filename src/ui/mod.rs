@@ -90,13 +90,30 @@ fn screenshot((output, image): capture::Submission, cx: &mut App) {
     result.submit(image, "Screenshot", None, cx);
 }
 
-// Kit writes directly to the clipboard. Observe its actions before the input consumes them.
+// Kit writes input selections directly, so claim the copy before the input consumes it.
 fn track_input_copies(view: Div) -> Div {
+    fn can_copy(
+        state: &gpui_base::input::InputBaseState<impl input::InputModeKind>,
+        cut: bool,
+    ) -> bool {
+        state.is_copyable() && (!cut || state.is_editable())
+    }
+
     let track = |cut: bool, window: &mut Window, cx: &mut App| {
-        if let Some(input::AnyInputState::Input(input)) = window.focused_input(cx) {
-            let state = input.read(cx);
-            if state.is_copyable() && (!cut || state.is_editable()) {
-                crate::clipboard::begin_write(cx);
+        let copies = match window.focused_input(cx) {
+            Some(input::AnyInputState::Input(field)) => can_copy(field.read(cx), cut),
+            Some(input::AnyInputState::Textarea(field)) => can_copy(field.read(cx), cut),
+            Some(input::AnyInputState::Editor(field)) => can_copy(field.read(cx), cut),
+            _ => false,
+        };
+        if copies {
+            crate::clipboard::begin_write(cx);
+        } else if !cut {
+            let selection = gpui_base::TextSelection::selected_text(window, cx);
+            let text = selection.trim();
+            if !text.is_empty() {
+                crate::clipboard::write(text, cx);
+                cx.stop_propagation();
             }
         }
     };

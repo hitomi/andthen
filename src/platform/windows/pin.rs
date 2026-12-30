@@ -143,3 +143,19 @@ pub fn set_bounds(
         })
         .detach();
 }
+
+pub fn set_on_top(window: &Window, on_top: bool) {
+    if let Some(hwnd) = native_window(window) {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}

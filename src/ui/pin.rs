@@ -4,6 +4,7 @@ mod zoom;
 
 use super::viewer::Viewer;
 pub use super::viewer::{Source, VideoOptions};
+pub(super) use crate::platform::pin::set_on_top;
 use gpui::*;
 pub use steps::Steps;
 use uuid::Uuid;
