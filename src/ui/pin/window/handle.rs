@@ -57,8 +57,14 @@ impl Handle {
     /// A missing display or off-screen position falls back to the primary display.
     pub fn set_position(&self, position: Position, cx: &mut App) -> anyhow::Result<()> {
         self.update(cx, |pin, window, cx| {
-            let (display, bounds) =
-                placement(Some(position), &mut pin.zoom, pin.folded, pin.tile, cx)?;
+            let (display, bounds) = placement(
+                Some(position),
+                &mut pin.zoom,
+                pin.folded,
+                pin.tile,
+                None,
+                cx,
+            )?;
             pin.anchored = true;
             pin.tile_offset = Point::default();
             pin.settle_size = None;

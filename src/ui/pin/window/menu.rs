@@ -31,6 +31,9 @@ impl Pin {
                     Box::new(Opacity(percent)),
                 );
             }
+            if matches!(self.viewer, Viewer::Image(_)) {
+                menu = menu.menu(t!("pin.original_size").into_owned(), Box::new(OriginalSize));
+            }
             if !self.viewer.free_resize() {
                 menu = menu.menu(t!("pin.reset_size").into_owned(), Box::new(ResetSize));
             }

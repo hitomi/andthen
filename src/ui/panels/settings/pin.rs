@@ -157,6 +157,13 @@ pub(super) fn page(width: Pixels, window: &mut Window, cx: &mut App) -> Settings
                 |v, _, cx| Preferences::update(cx, |p| p.pin.folded = *v),
                 cx,
             ),
+            toggle(
+                "settings.original_image_size",
+                Some(t!("settings.original_image_size_hint").into_owned()),
+                pin.original_image_size,
+                |v, _, cx| Preferences::update(cx, |p| p.pin.original_image_size = *v),
+                cx,
+            ),
             setting(t!("settings.initial_zoom").into_owned(), None, zoom, cx),
             setting(t!("settings.limit").into_owned(), None, limit, cx),
             setting(t!("settings.folded_size").into_owned(), None, folded, cx),

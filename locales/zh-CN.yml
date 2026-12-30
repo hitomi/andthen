@@ -130,6 +130,8 @@ settings:
   wheel_hint: 按住 %{key} 临时切换操作
   interaction: 交互
   size: 尺寸与打开方式
+  original_image_size: 图片贴窗按原始尺寸打开
+  original_image_size_hint: 按 1:1 显示，超出屏幕时等比缩小，忽略初始缩放和最长边设置
   initial_zoom: 初始缩放
   limit: 100% 缩放时的最长边
   folded_size: 收起时的尺寸
@@ -225,6 +227,7 @@ shortcuts:
 pin:
   fold: 收起贴窗
   expand: 展开贴窗
+  original_size: 原始尺寸（1:1）
   reset_size: 恢复初始大小
   shadow: 显示阴影
   rounded: 圆角模式

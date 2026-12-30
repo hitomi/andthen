@@ -48,7 +48,7 @@ impl Pin {
         let viewport = window.viewport_size();
         let folded = self.folded;
         let expanded = if folded {
-            self.zoom.size()
+            self.zoom.size
         } else {
             self.settle_size.unwrap_or(viewport)
         };

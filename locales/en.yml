@@ -130,6 +130,8 @@ settings:
   wheel_hint: Hold %{key} to switch temporarily
   interaction: Interaction
   size: Size and opening
+  original_image_size: Open image pins at original size
+  original_image_size_hint: Use 1:1 instead of the initial zoom and longest edge, scaling down only to fit the screen
   initial_zoom: Initial zoom
   limit: Maximum edge at 100%
   folded_size: Collapsed size
@@ -225,6 +227,7 @@ shortcuts:
 pin:
   fold: Collapse pin
   expand: Expand pin
+  original_size: Original size (1:1)
   reset_size: Reset size
   shadow: Show shadow
   rounded: Rounded corners

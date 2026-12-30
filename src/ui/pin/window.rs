@@ -6,7 +6,7 @@ pub use handle::Handle;
 use super::{
     Options, Position, ResetSize, Viewer,
     steps::{Gesture, fine_adjustment},
-    zoom::Zoom,
+    zoom::{Zoom, fit_size},
 };
 use crate::ui::theme::{self, Typography, overlay};
 use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences, ui::shows};
@@ -21,6 +21,7 @@ actions!(
     pin,
     [
         ToggleFold,
+        OriginalSize,
         ToggleWheel,
         ToggleShadow,
         ToggleRounded,
@@ -36,10 +37,8 @@ fn grip_size(viewport: Size<Pixels>) -> Pixels {
     theme::PIN_GRIP_SIZE.min(viewport.width.min(viewport.height) / 3.)
 }
 
-fn fit(area: Bounds<Pixels>, origin: Point<Pixels>, mut size: Size<Pixels>) -> Bounds<Pixels> {
-    size *= (area.size.width / size.width)
-        .min(area.size.height / size.height)
-        .min(1.);
+fn fit(area: Bounds<Pixels>, origin: Point<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
+    let size = fit_size(size, area.size);
     let limit = area.bottom_right() - point(size.width, size.height);
     Bounds::new(origin.clamp(&area.origin, &limit), size)
 }
@@ -50,13 +49,10 @@ fn placement(
     zoom: &mut Zoom,
     folded: bool,
     tile: Pixels,
+    original: Option<Size<DevicePixels>>,
     cx: &App,
 ) -> anyhow::Result<(std::rc::Rc<dyn PlatformDisplay>, Bounds<Pixels>)> {
-    let mut size = if folded {
-        size(tile, tile)
-    } else {
-        zoom.size()
-    };
+    let mut size = if folded { size(tile, tile) } else { zoom.size };
     let target = position.and_then(|pos| {
         let display = cx
             .displays()
@@ -84,6 +80,10 @@ fn placement(
         }
     };
     let area = display.visible_bounds();
+    let scale = original.and_then(|_| native::display_scale(display.as_ref()));
+    if let (Some(pixels), Some(scale)) = (original, scale) {
+        zoom.size = pixels.to_pixels(scale);
+    }
     if !folded {
         size = zoom.fit(area.size);
     }
@@ -96,6 +96,10 @@ fn placement(
         };
         area.center() - size.center() + point(offset, offset)
     });
+    let origin = match scale {
+        Some(scale) if !folded => origin.map(|v| (v * scale).round() / scale),
+        _ => origin,
+    };
     Ok((display, fit(area, origin, size)))
 }
 
@@ -113,8 +117,24 @@ pub(super) async fn open(
             px(settings.max_initial_size.clamp(160, 4096) as f32),
         ),
     };
-    let (display, bounds) =
-        cx.update(|cx| placement(settings.position, &mut zoom, settings.folded, tile, cx))?;
+    let (display, bounds) = cx.update(|cx| {
+        let original = match &viewer {
+            Viewer::Image(image)
+                if settings.original_image_size && settings.initial_size.is_none() =>
+            {
+                Some(image.read(cx).pixel_size())
+            }
+            _ => None,
+        };
+        placement(
+            settings.position,
+            &mut zoom,
+            settings.folded,
+            tile,
+            original,
+            cx,
+        )
+    })?;
     let options = WindowOptions {
         show: settings.visible,
         focus: settings.visible,
@@ -238,29 +258,29 @@ impl Pin {
             return;
         }
         let origin = window.bounds().origin + anchor * (1. - factor);
-        self.layout(origin, window, cx);
+        self.layout(Some(origin), window, cx);
         self.show_percent(zoom, cx);
     }
 
     fn dimensions(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) {
         self.zoom.resize(size);
         if !self.folded {
-            let origin = if self.anchored {
-                window.bounds().origin
-            } else {
-                window.bounds().center() - self.zoom.size().center()
-            };
-            self.layout(origin, window, cx);
+            self.layout(self.anchored.then(|| window.bounds().origin), window, cx);
             cx.notify();
         }
     }
 
-    fn layout(&mut self, origin: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+    fn layout(&mut self, origin: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
         let Some(display) = window.display(cx) else {
             return;
         };
         let area = display.visible_bounds();
-        let bounds = fit(area, origin, self.zoom.fit(area.size));
+        let size = self.zoom.fit(area.size);
+        let origin = origin.unwrap_or_else(|| {
+            let scale = window.scale_factor();
+            (window.bounds().center() - size.center()).map(|v| (v * scale).round() / scale)
+        });
+        let bounds = fit(area, origin, size);
         self.tile_offset = Point::default();
         self.settle_size = None;
         native::set_bounds(window, display.as_ref(), bounds, cx);
@@ -314,7 +334,7 @@ impl Pin {
                     self.zoom_to(percent, Point::default(), window, cx);
                 } else {
                     self.zoom = Zoom::free(size(corner.x.max(px(190.)), corner.y.max(px(110.))));
-                    self.layout(window.bounds().origin, window, cx);
+                    self.layout(Some(window.bounds().origin), window, cx);
                 }
             }
             #[cfg(target_os = "macos")]
@@ -460,6 +480,12 @@ impl Render for Pin {
                 }
             }))
             .on_action(cx.listener(|pin, _: &ToggleFold, window, cx| pin.toggle(window, cx)))
+            .on_action(cx.listener(|pin, _: &OriginalSize, window, cx| {
+                if let Viewer::Image(image) = &pin.viewer {
+                    pin.zoom.size = image.read(cx).pixel_size().to_pixels(window.scale_factor());
+                    pin.layout(None, window, cx);
+                }
+            }))
             .on_action(cx.listener(|pin, _: &ResetSize, window, cx| {
                 pin.zoom_to(100, window.viewport_size().center(), window, cx);
             }))

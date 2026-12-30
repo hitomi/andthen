@@ -2,7 +2,8 @@ use gpui::*;
 
 pub(super) struct Zoom {
     base: Size<Pixels>,
-    zoom: i32,
+    // Keep the exact dimensions. A 1:1 image rarely lands on a whole zoom percent.
+    pub(super) size: Size<Pixels>,
     limit: Pixels,
 }
 
@@ -10,45 +11,36 @@ impl Zoom {
     pub fn new(base: Size<Pixels>, percent: i32, limit: Pixels) -> Self {
         let mut value = Self {
             base,
-            zoom: 100,
+            size: base,
             limit,
         };
         value.resize(base);
-        value.zoom = percent.max(value.minimum());
+        value.size *= percent.max(value.minimum()) as f32 / 100.;
         value
     }
 
     pub fn free(base: Size<Pixels>) -> Self {
         Self {
             base,
-            zoom: 100,
+            size: base,
             limit: base.width.max(base.height),
         }
     }
 
     pub fn percent(&self) -> i32 {
-        self.zoom
+        (100. * (self.size.width / self.base.width)).round().max(1.) as i32
     }
 
     pub fn resize(&mut self, base: Size<Pixels>) {
-        self.base = base;
-        self.base *= (self.limit / base.width.max(base.height)).min(1.);
-    }
-
-    pub fn size(&self) -> Size<Pixels> {
-        let mut size = self.base;
-        size *= self.zoom as f32 / 100.;
-        size
-    }
-
-    fn maximum(&self, limit: Size<Pixels>) -> i32 {
-        let scale = (limit.width / self.base.width).min(limit.height / self.base.height);
-        (scale * 100.).floor().max(1.) as i32
+        let scale = self.size.width / self.base.width;
+        self.base = fit_size(base, size(self.limit, self.limit));
+        self.size = self.base;
+        self.size *= scale;
     }
 
     pub(super) fn fit(&mut self, limit: Size<Pixels>) -> Size<Pixels> {
-        self.zoom = self.zoom.min(self.maximum(limit));
-        self.size()
+        self.size = fit_size(self.size, limit);
+        self.size
     }
 
     pub(super) fn drag_percent(&self, corner: Point<Pixels>, step: i32) -> i32 {
@@ -67,12 +59,21 @@ impl Zoom {
 
     // Return the relative scale so the window can keep its anchor under the pointer.
     pub(super) fn zoom_to(&mut self, percent: i32, limit: Size<Pixels>) -> Option<(f32, i32)> {
-        let next = percent.max(self.minimum()).min(self.maximum(limit));
-        if next == self.zoom {
+        let previous = self.size;
+        let minimum = self.minimum().min(self.percent());
+        self.size = self.base;
+        self.size *= percent.max(minimum) as f32 / 100.;
+        self.fit(limit);
+        if self.size == previous {
             return None;
         }
-        let factor = next as f32 / self.zoom as f32;
-        self.zoom = next;
-        Some((factor, next))
+        Some((self.size.width / previous.width, self.percent()))
     }
+}
+
+pub(super) fn fit_size(mut size: Size<Pixels>, limit: Size<Pixels>) -> Size<Pixels> {
+    size *= (limit.width / size.width)
+        .min(limit.height / size.height)
+        .min(1.);
+    size
 }

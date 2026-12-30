@@ -30,6 +30,10 @@ pub fn set_visible(window: &Window, visible: bool) {
     }
 }
 
+pub fn display_scale(display: &dyn PlatformDisplay) -> Option<f32> {
+    Some(screen(display.id())?.backingScaleFactor() as f32)
+}
+
 pub fn set_bounds(
     window: &Window,
     display: &dyn PlatformDisplay,

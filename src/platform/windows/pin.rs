@@ -108,6 +108,11 @@ pub fn set_visible(window: &Window, visible: bool) {
     }
 }
 
+pub fn display_scale(display: &dyn PlatformDisplay) -> Option<f32> {
+    let rect = monitor(display.id())?;
+    Some((rect.right - rect.left) as f32 / display.bounds().size.width.as_f32())
+}
+
 pub fn set_bounds(
     window: &Window,
     display: &dyn PlatformDisplay,
@@ -118,10 +123,9 @@ pub fn set_bounds(
         return;
     };
     // On a cross-monitor move the window still reports the previous DPI.
-    let Some(rect) = monitor(display.id()) else {
+    let Some(scale) = display_scale(display) else {
         return;
     };
-    let scale = (rect.right - rect.left) as f32 / display.bounds().size.width.as_f32();
     let bounds = bounds.to_device_pixels(scale);
     cx.foreground_executor()
         .spawn(async move {

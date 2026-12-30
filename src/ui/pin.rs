@@ -33,6 +33,7 @@ pub struct Options {
     #[serde(skip)]
     pub visible: bool,
     pub folded: bool,
+    pub original_image_size: bool,
     pub shadow: bool,
     pub rounded: bool,
     pub wheel_opacity: bool,
@@ -49,6 +50,7 @@ impl Default for Options {
             zoom: 100,
             visible: true,
             folded: false,
+            original_image_size: false,
             shadow: true,
             rounded: true,
             wheel_opacity: false,

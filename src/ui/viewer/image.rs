@@ -90,6 +90,10 @@ impl ImageViewer {
         self.image.size(0).to_pixels(1.)
     }
 
+    pub(in crate::ui) fn pixel_size(&self) -> Size<DevicePixels> {
+        self.image.size(0)
+    }
+
     pub(super) fn pin(
         &self,
         content: Size<Pixels>,
@@ -142,7 +146,7 @@ impl Render for ImageViewer {
 impl ImageViewer {
     fn browser(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let scale = window.scale_factor();
-        let natural = Point::from(self.size()) / scale;
+        let natural = Point::from(self.pixel_size().to_pixels(scale));
         let area = point(size.width, size.height - theme::CONTROL_HEIGHT).map(|n| n.max(px(1.)));
         let inset = cx.theme().spacing_tokens().lg;
         let fit = ((area.x - inset * 2.) / natural.x)
