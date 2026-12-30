@@ -245,6 +245,13 @@ impl LibraryPanel {
                 t!("image.edit").into_owned(),
             ));
         }
+        if grid::supports_actions(item, cx) {
+            buttons.push(action(
+                "follow-up",
+                IconName::Zap,
+                t!("actions.title").into_owned(),
+            ));
+        }
         buttons.push(
             icon_button(
                 "reveal",

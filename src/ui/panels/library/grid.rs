@@ -27,6 +27,15 @@ pub(super) struct EditImage {
     path: PathBuf,
 }
 
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = library, no_json)]
+pub(super) struct FollowUp {
+    pub index: (usize, usize),
+    pub library: i64,
+    pub path: PathBuf,
+    pub image: bool,
+}
+
 const CARD_PADDING: Pixels = px(1.);
 const PLACEHOLDER: Pixels = px(36.);
 const INSET: Pixels = px(10.);
@@ -59,6 +68,36 @@ pub(super) fn pin_label(item: &Item) -> Option<&'static str> {
     }
 }
 
+pub(super) fn supports_actions(item: &Item, cx: &App) -> bool {
+    matches!(item.kind.as_str(), "image" | "note" | "text")
+        && super::super::actions::groups(item.kind == "image", cx)
+            .next()
+            .is_some()
+}
+
+fn follow_ups(item: &Item, cx: &App) -> NativeMenu {
+    let image = item.kind == "image";
+    let mut menu = NativeMenu::new();
+    for (script, presets) in super::super::actions::groups(image, cx) {
+        if !menu.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.menu_with_disabled(script.name.text(), true, Box::new(gpui::NoAction));
+        for (index, name) in presets {
+            menu = menu.menu(
+                name,
+                Box::new(FollowUp {
+                    index,
+                    library: item.library,
+                    path: item.path.clone(),
+                    image,
+                }),
+            );
+        }
+    }
+    menu
+}
+
 pub(super) fn editable(item: &Item) -> bool {
     item.kind == "image"
         && image::ImageFormat::from_path(&item.path).is_ok_and(|f| f.reading_enabled())
@@ -80,6 +119,10 @@ impl LibraryPanel {
         let library = item.library;
         let path = item.path.clone();
         match action {
+            "follow-up" => {
+                window.focus(&self.focus, cx);
+                follow_ups(item, cx).show(window.mouse_position(), window, cx);
+            }
             "copy" => self.copy_asset(&CopyAsset { library, path }, window, cx),
             "pin" if pin_label(item).is_some() => {
                 self.pin_asset(&PinAsset { library, path }, window, cx)
@@ -89,6 +132,11 @@ impl LibraryPanel {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn follow_up(&mut self, action: &FollowUp, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.asset_path(action.library, action.path.clone(), cx);
+        super::super::actions::run_file(action.index, path, action.image, cx);
     }
 
     pub(super) fn copy_asset(&mut self, asset: &CopyAsset, _: &mut Window, cx: &mut Context<Self>) {
@@ -272,6 +320,9 @@ impl LibraryPanel {
                                 path: path.clone(),
                             }),
                         );
+                    }
+                    if supports_actions(item, cx) {
+                        menu = menu.submenu(t!("actions.title").into_owned(), follow_ups(item, cx));
                     }
                     menu.show(e.position, window, cx);
                     cx.stop_propagation();

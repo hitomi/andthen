@@ -73,6 +73,26 @@ library:
   offline: "离线"
   scanning: "正在扫描…"
 
+variables:
+  title: 全局变量
+  new: 新建变量
+  name: 名称
+  name_hint: 可用英文字母、数字和下划线，以字母或下划线开头
+  duplicate: 已有同名变量
+  type: 类型
+  text: 文本
+  secret: 密钥
+  text_hint: 所有脚本和模板都可以读取此值
+  secret_hint: 仅供你绑定的脚本使用，重启 AndThen 后需重新输入
+  value: 值
+  example: '模板用法 · {{ global.%{name} }}'
+  add: 添加
+  shared: 已添加的变量
+  missing: 请重新输入本次运行使用的密钥
+  save: 保存变量值
+  delete: 删除变量
+  confirm_delete: '删除「%{name}」？引用它的配置将失效'
+
 settings:
   interface: 界面
   on_save_as: 截图另存为时
@@ -318,3 +338,43 @@ editor:
   zoom_out: 缩小
   actual_size: 实际大小（100%）
   fit: 适应窗口
+
+actions:
+  title: 后续操作
+  loading: 正在加载脚本…
+  load_failed: 无法加载 scripts.yml，原文件未改动。请检查文件格式和访问权限，然后重启 AndThen。
+  save_failed: 无法保存 scripts.yml，本次更改未生效。%{error}
+  add: 新建操作预设
+  new_script: 新建脚本
+  import: 导入 JavaScript 文件
+  builtins: 内置脚本
+  name: 操作名称
+  preset: "%{script} 预设"
+  script_name: 脚本名称
+  more: 更多操作
+  source: 编辑源码
+  settings: 脚本设置
+  shared: 以下设置由此脚本的所有操作共用
+  script_hint: '用 meta 声明字段，presets 提供初始预设。脚本可联网，保存源码时会执行顶层代码，修改后需重新绑定密钥'
+  duplicate: 创建预设副本
+  copy_name: "%{name} 副本"
+  delete_script: 删除此脚本及其所有操作吗？
+  trial: 试运行
+  sample: 输入或粘贴文字，也可以选择图片
+  required: 请输入名称
+  delete: 删除
+  confirm_delete: 删除这个操作吗？
+  bind_variable: 绑定全局变量
+  binding_changed: 密钥绑定或操作配置已更改，请从当前预设重新运行
+  literal: 直接输入
+  refresh_options: 加载选项
+  no_options: 没有可用选项
+  choose: 选择
+  run: 运行
+  stop: 停止
+  stopped: 已停止
+  empty: 没有输出
+  keep: 窗口置顶
+  preserve_breaks: 保留单换行
+  reflow: 按标准 Markdown 合并段内换行
+  continue: 继续处理结果

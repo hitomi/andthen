@@ -1,6 +1,7 @@
 mod ocr;
 mod pin;
 mod shortcuts;
+mod variables;
 
 use super::{MainWindow, Panel, library::LibraryPanel};
 use crate::{
@@ -86,6 +87,11 @@ const PAGES: &[Page] = &[
         title: "settings.pin",
         icon: IconName::Copy,
         content: |_, width, window, cx| pin::page(width, window, cx),
+    },
+    Page {
+        title: "variables.title",
+        icon: IconName::Variable,
+        content: |_, _, window, cx| variables::page(window, cx),
     },
     Page {
         title: "settings.shortcuts",

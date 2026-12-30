@@ -73,6 +73,26 @@ library:
   offline: "Offline"
   scanning: "Scanning…"
 
+variables:
+  title: Global variables
+  new: New variable
+  name: Name
+  name_hint: Use letters, numbers and underscores. Start with a letter or underscore
+  duplicate: A variable with this name already exists
+  type: Type
+  text: Text
+  secret: Secret
+  text_hint: All scripts and templates can read this value
+  secret_hint: Only available to scripts you bind it to. Re-enter after restarting AndThen
+  value: Value
+  example: 'Template · {{ global.%{name} }}'
+  add: Add
+  shared: Shared variables
+  missing: Enter the secret for this session
+  save: Save value
+  delete: Delete variable
+  confirm_delete: 'Delete “%{name}”? Any references to it will stop working'
+
 settings:
   interface: Interface
   on_save_as: When using Save As
@@ -318,3 +338,43 @@ editor:
   zoom_out: Zoom out
   actual_size: Actual size (100%)
   fit: Fit to window
+
+actions:
+  title: Follow-up Actions
+  loading: Loading scripts…
+  load_failed: Couldn’t load scripts.yml. Your file is unchanged. Check its format and permissions, then restart AndThen.
+  save_failed: Couldn’t save scripts.yml. Your changes haven’t been applied. %{error}
+  add: Add a preset
+  new_script: New script
+  import: Import JavaScript
+  builtins: Built-in scripts
+  name: Action name
+  preset: "%{script} preset"
+  script_name: Script name
+  more: More actions
+  source: Edit source
+  settings: Script settings
+  shared: These settings apply to every action in this script
+  script_hint: 'Use meta for fields and presets for initial actions. Scripts can access the network. Saving code runs top-level statements and clears secret bindings'
+  duplicate: Duplicate preset
+  copy_name: "Copy of %{name}"
+  delete_script: Delete this script and all its actions?
+  trial: Try it
+  sample: Type or paste text, or choose an image
+  required: Enter a name
+  delete: Delete
+  confirm_delete: Delete this action?
+  bind_variable: Bind a global variable
+  binding_changed: This action’s secret binding or configuration has changed. Run the action again from its current preset
+  literal: Enter a value
+  refresh_options: Load options
+  no_options: No options available
+  choose: Choose
+  run: Run
+  stop: Stop
+  stopped: Stopped
+  empty: No output
+  keep: Keep on top
+  preserve_breaks: Preserve single line breaks
+  reflow: Reflow paragraphs using standard Markdown
+  continue: Use result as input

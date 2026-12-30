@@ -159,7 +159,7 @@ impl SettingsPage {
     }
 }
 
-fn group(id: &'static str, cx: &App) -> GroupBox {
+pub(in crate::ui) fn group(id: &'static str, cx: &App) -> GroupBox {
     GroupBox::new()
         .fill()
         .id(id)
@@ -192,7 +192,7 @@ impl SettingRow {
     }
 }
 
-fn rows(items: impl IntoIterator<Item = SettingRow>, cx: &App) -> Div {
+pub(in crate::ui) fn rows(items: impl IntoIterator<Item = SettingRow>, cx: &App) -> Div {
     let space = cx.theme().spacing_tokens();
     let mut body = v_flex().px(space.sm).py(space.xxs);
     for (index, item) in items.into_iter().enumerate() {
@@ -300,13 +300,38 @@ fn control_row(
     control: Control,
     cx: &App,
 ) -> SettingRow {
+    editor_row(title, note, control.0.flex_none(), false, cx)
+}
+
+pub(in crate::ui) fn editor_row(
+    title: impl IntoElement,
+    note: Option<String>,
+    control: Div,
+    stacked: bool,
+    cx: &App,
+) -> SettingRow {
+    let note = note.map(|text| description(text, cx));
+    if stacked {
+        return SettingRow(
+            row(cx).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .type_style(theme::BODY)
+                    .child(title)
+                    .child(control)
+                    .children(note),
+            ),
+        );
+    }
     SettingRow(
         row(cx)
             .flex_wrap()
             .justify_end()
             .gap_y_1()
-            .child(label(title, note.map(|text| description(text, cx))).flex_basis(LABEL_WIDTH))
-            .child(control.0.flex_none()),
+            .child(label(title, note).flex_basis(LABEL_WIDTH))
+            .child(control),
     )
 }
 
@@ -327,13 +352,8 @@ pub(in crate::ui) fn toggle(
     setting(title, description, Control(div().child(switch)), cx)
 }
 
-pub(in crate::ui) fn field(
-    title: String,
-    input: &Entity<InputState>,
-    note: String,
-    cx: &App,
-) -> SettingRow {
-    let control = Input::new(input)
+pub(in crate::ui) fn field(title: String, input: Input, note: String, cx: &App) -> SettingRow {
+    let control = input
         .small()
         .h(theme::CONTROL_HEIGHT)
         .aria_label(title.clone());

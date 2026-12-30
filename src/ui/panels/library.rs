@@ -1000,6 +1000,7 @@ impl Render for LibraryPanel {
             .bg(theme::library_background(cx))
             .type_style(theme::LABEL)
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::follow_up))
             .on_action(cx.listener(Self::copy_asset))
             .on_action(cx.listener(Self::pin_asset))
             .on_action(cx.listener(Self::edit_image))

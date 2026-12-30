@@ -6,7 +6,7 @@ use crate::ui::components::{
 };
 use crate::ui::theme::Typography;
 use andthen_next::library::Filing;
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 
 pub(super) struct LibraryPage {
     id: i64,
@@ -105,7 +105,7 @@ impl LibraryPage {
             })
         };
         let field = |key: &'static str, input: &Entity<InputState>, description: String| {
-            form::field(t!(key).into_owned(), input, description, cx)
+            form::field(t!(key).into_owned(), Input::new(input), description, cx)
         };
         let form = SettingsPage::new([
             section(

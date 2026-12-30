@@ -1,42 +1,49 @@
 use crate::{i18n::Language, pin, recording, viewer::VideoOptions};
 use andthen_next::ocr;
+use anyhow::{Context, Result};
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::PathBuf};
 
-fn folder() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("AndThen Next"))
+fn folder() -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .context("No configuration directory")?
+        .join("AndThen Next"))
 }
 
 pub fn legacy(name: &str) -> Option<String> {
-    fs::read_to_string(folder()?.join(name)).ok()
+    fs::read_to_string(folder().ok()?.join(name)).ok()
+}
+
+pub fn read<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
+    match fs::read_to_string(folder()?.join(name)) {
+        Ok(yaml) => Ok(Some(serde_saphyr::from_str(&yaml)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub fn load<T: DeserializeOwned + Default>(name: &str, migrate: impl FnOnce() -> T) -> T {
-    let Some(dir) = folder() else {
-        return T::default();
-    };
-    match fs::read_to_string(dir.join(name)) {
-        Ok(yaml) => match serde_saphyr::from_str(&yaml) {
-            Ok(value) => return value,
-            Err(err) => eprintln!("Could not parse {name}: {err}"),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return migrate(),
-        Err(err) => eprintln!("Could not read {name}: {err}"),
+    match read(name) {
+        Ok(value) => value.unwrap_or_else(migrate),
+        Err(err) => {
+            eprintln!("Could not load {name}: {err}");
+            T::default()
+        }
     }
-    T::default()
+}
+
+pub fn write(name: &str, value: &impl Serialize) -> Result<()> {
+    let dir = folder()?;
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(serde_saphyr::to_string(value)?.as_bytes())?;
+    file.persist(dir.join(name))?;
+    Ok(())
 }
 
 pub fn save(name: &str, value: &impl Serialize) {
-    let write = || -> anyhow::Result<()> {
-        let dir = folder().ok_or_else(|| anyhow::anyhow!("No configuration directory"))?;
-        fs::create_dir_all(&dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        file.write_all(serde_saphyr::to_string(value)?.as_bytes())?;
-        file.persist(dir.join(name))?;
-        Ok(())
-    };
-    if let Err(err) = write() {
+    if let Err(err) = write(name, value) {
         eprintln!("Could not save {name}: {err}");
     }
 }

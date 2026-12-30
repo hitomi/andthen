@@ -10,7 +10,11 @@ pub mod viewer;
 
 use crate::{hotkeys::Hotkeys, platform::TrayMenu};
 use gpui::{prelude::*, *};
-use gpui_component::{Root, Theme, WindowExt, input};
+use gpui_component::{
+    Root, Theme, WindowExt,
+    highlighter::{GrammarConfig, LanguageRegistry},
+    input,
+};
 use main_window::MainWindow;
 
 const TRAFFIC_LIGHT_INSET: f32 = 14.;
@@ -20,6 +24,21 @@ impl Global for MainView {}
 
 pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     theme::init(cx);
+    let jinja = GrammarConfig::new(
+        "jinja",
+        tree_sitter_jinja_dialects::LANGUAGE.into(),
+        vec![],
+        // Kit's default themes leave special punctuation and ordinary variables uncolored.
+        &tree_sitter_jinja_dialects::HIGHLIGHTS_QUERY
+            .replace("@punctuation.special", "@tag")
+            .replace("@variable", "@variable.special"),
+        "",
+        "",
+    );
+    for name in ["jinja", "jinja2", "minijinja"] {
+        LanguageRegistry::singleton().register(name, &jinja);
+    }
+
     #[cfg(target_os = "macos")]
     cx.on_window_closed(|cx, _| {
         if !cx

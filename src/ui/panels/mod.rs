@@ -1,3 +1,4 @@
+pub(super) mod actions;
 pub(super) mod library;
 mod settings;
 
@@ -30,6 +31,7 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
             view: library.clone().into(),
             standalone: false,
         },
+        actions::register(cx),
         settings::register(library, cx),
     ]
 }
