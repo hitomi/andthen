@@ -232,7 +232,6 @@ impl Timeline {
             .child(
                 Switch::new("clipboard-record")
                     .small()
-                    .color(cx.theme().blue)
                     .label(t!("clipboard.record").into_owned())
                     .tooltip(t!("settings.clipboard_record_hint").into_owned())
                     .checked(enabled)
@@ -355,7 +354,7 @@ impl Timeline {
     }
 
     fn pinned(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let hover = theme::sidebar_hover(cx);
+        let hover = cx.theme().list_hover;
         h_flex()
             .flex_none()
             .px_4()
@@ -369,7 +368,7 @@ impl Timeline {
                     item,
                     Icon::new(IconName::Pin)
                         .size(theme::ICON_SM)
-                        .text_color(cx.theme().blue),
+                        .text_color(cx.theme().primary),
                     window,
                     cx,
                 );
@@ -423,7 +422,7 @@ impl Timeline {
             (
                 Icon::new(symbol(moment.kind))
                     .size(theme::ICON)
-                    .text_color(cx.theme().blue)
+                    .text_color(cx.theme().primary)
                     .into_any_element(),
                 SharedString::from(preview(moment.kind, &moment.preview)),
             )
@@ -591,7 +590,7 @@ impl Timeline {
                     .h(MARKER_TOP)
                     .when(!first, |d| d.child(line().h_full())),
             )
-            .child(div().size(DOT_SIZE).rounded_full().bg(cx.theme().blue))
+            .child(div().size(DOT_SIZE).rounded_full().bg(cx.theme().primary))
             .when(!last, |d| d.child(line().flex_1()));
         let time = div()
             .flex_none()

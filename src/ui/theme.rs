@@ -2,7 +2,7 @@ pub(super) mod overlay;
 pub(super) mod settings;
 
 use gpui::*;
-use gpui_component::{ActiveTheme, Theme};
+use gpui_component::{ActiveTheme, Colorize, Theme};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -68,6 +68,10 @@ pub(super) const LIBRARY_HEADER_HEIGHT: Pixels = px(49.);
 pub(super) const SIDEBAR_SPRING: SpringConfig = SpringConfig::new(900., 60., 1.);
 
 pub(super) fn init(cx: &mut App) {
+    // Amber.svg in the app icon.
+    let amber = Hsla::from(rgb(0xff730e));
+    let tint = |opacity| Some(amber.opacity(opacity).to_hex().into());
+
     // Kit reloads the selected config when the system appearance changes.
     Theme::update(cx, |theme| {
         for (config, dark) in [
@@ -78,22 +82,39 @@ pub(super) fn init(cx: &mut App) {
             let pair = |day: &'static str, night: &'static str| {
                 Some(SharedString::from(if dark { night } else { day }))
             };
+            colors.primary = tint(1.);
+            colors.primary_foreground = Some("#23170f".into());
+            colors.primary_hover = Some("#ff852e".into());
+            colors.primary_active = Some("#ed6505".into());
+            colors.ring = colors.primary.clone();
+            colors.link = pair("#a94400", "#ffa566");
+            colors.link_hover = pair("#8c3900", "#ffbc8c");
+            colors.link_active = colors.link_hover.clone();
+            colors.list_highlight_foreground = colors.link.clone();
+            colors.list_hover = pair("black/6", "white/9");
+            colors.list_active = tint(if dark { 0.20 } else { 0.14 });
+            colors.list_active_border = colors.primary.clone();
+
+            // Clear Kit's fixed defaults so these inherit primary and list colors.
+            colors.slider_bar = None;
+            colors.progress_bar = None;
+            colors.drag_border = None;
+            colors.drop_target = None;
+            colors.selection = None;
+            colors.table_active = None;
+            colors.table_active_border = None;
+            colors.table_hover = None;
+
             colors.group_box = pair("#f7f7f7", "#2c2c2e");
             colors.sidebar = pair("#eff0f3", "#25262a");
             colors.sidebar_border = pair("#dfe1e5", "#35363a");
             colors.sidebar_foreground = pair("#45474d", "#c7c9ce");
-            colors.sidebar_accent = pair("#d4e7ff", "#a9cffa");
-            colors.sidebar_accent_foreground = Some("#000000".into());
-            colors.sidebar_primary = Some("#0066cc".into());
+            colors.sidebar_accent = colors.list_active.clone();
+            colors.sidebar_accent_foreground = colors.foreground.clone();
+            colors.sidebar_primary = pair("#c65000", "#ff9b52");
         }
     });
     Theme::sync_system_appearance(None, cx);
-}
-
-pub(super) fn sidebar_hover(cx: &App) -> Hsla {
-    cx.theme()
-        .primary
-        .opacity(if cx.theme().is_dark() { 0.14 } else { 0.07 })
 }
 
 pub(super) fn library_background(cx: &App) -> Rgba {

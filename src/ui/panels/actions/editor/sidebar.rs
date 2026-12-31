@@ -106,7 +106,7 @@ impl Actions {
                 .pl_2()
                 .pt_2()
                 .when(editing, |d| {
-                    d.child(div().text_color(cx.theme().blue).child("•"))
+                    d.child(div().text_color(cx.theme().primary).child("•"))
                 })
                 .child(
                     div()
@@ -168,7 +168,7 @@ impl Actions {
                 let modified = dirty
                     .clone()
                     .any(|d| matches!(d, Draft::Preset(id, _) if *id == (s, a)));
-                let hover = theme::sidebar_hover(cx);
+                let hover = cx.theme().list_hover;
                 list = list.child(
                     h_flex()
                         .id(format!("action-{s}-{a:?}"))
@@ -191,7 +191,7 @@ impl Actions {
                         )
                         .child(div().min_w_0().flex_1().truncate().child(name))
                         .when(modified, |d| {
-                            d.child(div().text_color(cx.theme().blue).child("•"))
+                            d.child(div().text_color(cx.theme().primary).child("•"))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.open_preset((s, a), cx))),
                 );

@@ -1,7 +1,7 @@
 use super::{Control, Section, SettingRow, description, group, hint, label, row, rows};
 use crate::ui::{
     components::{icon, keycap::keycaps},
-    theme::{self, settings},
+    theme,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -87,7 +87,7 @@ pub(in crate::ui) fn recording(
             .gap_2()
             .child(
                 div()
-                    .text_color(cx.theme().blue)
+                    .text_color(cx.theme().link)
                     .child(t!("shortcuts.record").into_owned()),
             )
             .child(cancel),
@@ -166,7 +166,7 @@ pub(in crate::ui) fn section(
                 Button::new(format!("reset-{id}"))
                     .ghost()
                     .small()
-                    .text_color(cx.theme().blue)
+                    .text_color(cx.theme().link)
                     .label(t!("shortcuts.reset_group").into_owned())
                     .on_click(click),
             )
@@ -190,14 +190,14 @@ pub(in crate::ui) fn action(
         .gap_1()
         .children(keys.into_iter().map(|key| key.0));
     let note = error.map(|text| description(text, cx).text_color(cx.theme().danger));
-    let highlight = settings::shortcut_highlight(cx);
+    let hover = cx.theme().list_hover;
     SettingRow(
         row(cx)
             .gap_2()
             .rounded(cx.theme().radius_tokens().lg)
             .group("shortcut-row")
-            .hover(move |d| d.bg(highlight))
-            .when(recording, |d| d.bg(highlight))
+            .hover(move |d| if recording { d } else { d.bg(hover) })
+            .when(recording, |d| d.bg(cx.theme().list_active))
             .child(
                 Icon::new(icon)
                     .size(theme::ICON)

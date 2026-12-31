@@ -203,7 +203,7 @@ impl LibraryPanel {
         let label = grid::title(&self.items[ix]);
         let space = cx.theme().spacing_tokens().xs;
         let border = px(2.);
-        let hover = theme::sidebar_hover(cx);
+        let hover = cx.theme().list_hover;
         div()
             .id(("film-frame", ix))
             .size(THUMB)

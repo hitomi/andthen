@@ -179,11 +179,8 @@ pub(in crate::ui) fn group(id: &'static str, cx: &App) -> GroupBox {
 }
 
 impl SettingRow {
-    pub(in crate::ui) fn with_progress(self, id: &'static str, value: f32, cx: &App) -> Self {
-        let progress = Progress::new(id)
-            .small()
-            .color(cx.theme().blue)
-            .value(value);
+    pub(in crate::ui) fn with_progress(self, id: &'static str, value: f32) -> Self {
+        let progress = Progress::new(id).small().value(value);
         Self(
             v_flex()
                 .child(self.0)
@@ -345,7 +342,6 @@ pub(in crate::ui) fn toggle(
     let title = t!(key).into_owned();
     let switch = Switch::new(key)
         .small()
-        .color(cx.theme().blue)
         .accessibility_label(title.clone())
         .checked(checked)
         .on_change(on_change);
@@ -403,9 +399,7 @@ pub(in crate::ui) fn slider(
     value: Control,
     cx: &App,
 ) -> SettingRow {
-    let control = Slider::new(slider)
-        .bg(cx.theme().blue)
-        .accessibility_label(title.clone());
+    let control = Slider::new(slider).accessibility_label(title.clone());
     SettingRow(
         row(cx)
             .child(title)

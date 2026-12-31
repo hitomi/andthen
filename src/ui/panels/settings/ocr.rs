@@ -54,7 +54,7 @@ impl Settings {
         };
         let mut row = setting(title, Some(note.into_owned()), menu, cx);
         if let Download::Loading { percent, .. } = self.ocr {
-            row = row.with_progress("ocr-download", percent.into(), cx);
+            row = row.with_progress("ocr-download", percent.into());
         }
         section("ocr", t!("settings.ocr.title").into_owned(), [row], cx)
     }

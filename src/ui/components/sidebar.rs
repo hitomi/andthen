@@ -77,22 +77,22 @@ fn icon(symbol: IconName, active: bool, cx: &App) -> Icon {
         .when(active, |i| i.text_color(cx.theme().sidebar_primary))
 }
 
-fn row(id: ElementId, active: bool, cx: &App) -> Stateful<Div> {
-    let hover = theme::sidebar_hover(cx);
-    h_flex()
-        .id(id)
+fn row(id: ElementId, active: bool, cx: &App) -> ListItem {
+    let colors = cx.theme();
+    ListItem::new(id)
+        .selected(active)
         .w_full()
         .h(ROW_HEIGHT)
+        .p_0()
         .flex_shrink_0()
-        .rounded(cx.theme().radius_tokens().lg)
+        .rounded(colors.radius_tokens().lg)
         .overflow_hidden()
         .cursor_pointer()
         .type_style(theme::LABEL)
-        .text_color(cx.theme().sidebar_foreground)
-        .when(!active, |d| d.hover(move |d| d.bg(hover)))
-        .when(active, |d| {
-            d.bg(cx.theme().sidebar_accent)
-                .text_color(cx.theme().sidebar_accent_foreground)
+        .text_color(if active {
+            colors.sidebar_accent_foreground
+        } else {
+            colors.sidebar_foreground
         })
 }
 
@@ -122,7 +122,7 @@ pub(in crate::ui) fn item(
 }
 
 pub(in crate::ui) struct PanelItem {
-    button: Stateful<Div>,
+    button: ListItem,
     icon: Icon,
     title: SharedString,
 }
@@ -137,7 +137,7 @@ pub(in crate::ui) fn panel(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> PanelItem {
     let button = row(id, active, cx)
-        .aria_label(title.clone())
+        .accessibility_label(title.clone())
         .on_click(click)
         .when(collapsed, |d| {
             let label = title.clone();
@@ -191,22 +191,17 @@ pub(in crate::ui) fn directory(
         entry.item().label.clone(),
         ICON_COLUMN,
         1.,
-    )
-    .flex_1()
-    .min_w_0();
-    let button = row(("directory", index).into(), active, cx)
+    );
+    row(("directory", index).into(), active, cx)
+        .accessibility_label(entry.item().label.clone())
+        .mb(GAP)
         .pl(cx.theme().spacing_tokens().md * entry.depth() as f32)
         .pr_2()
         .child(label)
         .when(entry.is_folder(), |d| {
-            d.child(Icon::new(arrow).size(theme::ICON_SM))
+            d.suffix(move |_, _| Icon::new(arrow).size(theme::ICON_SM))
         })
-        .when(active, |d| d.on_click(click));
-    ListItem::new(index)
-        .p_0()
-        .mb(GAP)
-        .rounded(cx.theme().radius_tokens().lg)
-        .child(button)
+        .when(active, |d| d.on_click(click))
 }
 
 pub(in crate::ui) fn collapsed(
@@ -218,9 +213,13 @@ pub(in crate::ui) fn collapsed(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement + 'static {
     row(id, active, cx)
-        .aria_label(title.clone())
-        .justify_center()
-        .child(icon(symbol, active, cx))
+        .accessibility_label(title.clone())
+        .child(
+            h_flex()
+                .w_full()
+                .justify_center()
+                .child(icon(symbol, active, cx)),
+        )
         .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
         .on_click(click)
 }

@@ -463,7 +463,6 @@ impl Settings {
             cache.with_progress(
                 "cache-usage",
                 bytes as f32 * 100. / (limit as f32 * 1048576.),
-                cx,
             )
         } else {
             cache

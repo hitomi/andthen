@@ -278,7 +278,6 @@ impl LibraryPage {
                 Button::new("save")
                     .small()
                     .primary()
-                    .bg(cx.theme().blue)
                     .label(t!("library.save").into_owned())
                     .loading(self.saving.is_some())
                     .on_click(cx.listener(move |this, _, w, cx| {

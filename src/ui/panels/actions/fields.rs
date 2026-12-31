@@ -438,7 +438,6 @@ impl Fields {
         match &row.control {
             Control::Switch(on) => Switch::new(("switch", i))
                 .small()
-                .color(cx.theme().blue)
                 .accessibility_label(label)
                 .checked(*on)
                 .on_change(cx.listener(move |this, value, _, cx| {

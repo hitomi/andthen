@@ -600,7 +600,6 @@ impl Actions {
                     Button::new("save")
                         .small()
                         .primary()
-                        .bg(cx.theme().blue)
                         .label(t!("library.save").into_owned())
                         .disabled(!modified || !can_save || updating_schema)
                         .loading(self.busy())
