@@ -158,6 +158,13 @@ pub(super) fn page(width: Pixels, window: &mut Window, cx: &mut App) -> Settings
                 cx,
             ),
             toggle(
+                "pin.toolbar",
+                Some(t!("settings.pin_toolbar_hint").into_owned()),
+                pin.toolbar,
+                |v, _, cx| Preferences::update(cx, |p| p.pin.toolbar = *v),
+                cx,
+            ),
+            toggle(
                 "settings.original_image_size",
                 Some(t!("settings.original_image_size_hint").into_owned()),
                 pin.original_image_size,

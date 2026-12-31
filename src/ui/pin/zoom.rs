@@ -3,7 +3,7 @@ use gpui::*;
 pub(super) struct Zoom {
     base: Size<Pixels>,
     pub(super) initial: Size<Pixels>,
-    // Keep the exact dimensions. A 1:1 image rarely lands on a whole zoom percent.
+    // Keep the requested size. Fitting a toolbar or a smaller display is temporary.
     pub(super) size: Size<Pixels>,
     limit: Pixels,
 }
@@ -29,8 +29,8 @@ impl Zoom {
         }
     }
 
-    pub fn percent(&self) -> i32 {
-        (100. * (self.size.width / self.base.width)).round().max(1.) as i32
+    pub fn percent(&self, visible: Size<Pixels>) -> i32 {
+        (100. * (visible.width / self.base.width)).round().max(1.) as i32
     }
 
     pub fn resize(&mut self, base: Size<Pixels>) {
@@ -39,11 +39,6 @@ impl Zoom {
         self.base = fit_size(base, size(self.limit, self.limit));
         self.initial = self.base.map(|v| v * initial_scale);
         self.size = self.base.map(|v| v * scale);
-    }
-
-    pub(super) fn fit(&mut self, limit: Size<Pixels>) -> Size<Pixels> {
-        self.size = fit_size(self.size, limit);
-        self.size
     }
 
     pub(super) fn fit_height(
@@ -74,15 +69,15 @@ impl Zoom {
 
     // Return the relative scale so the window can keep its anchor under the pointer.
     pub(super) fn zoom_to(&mut self, percent: i32, limit: Size<Pixels>) -> Option<(f32, i32)> {
-        let previous = self.size;
-        let minimum = self.minimum().min(self.percent());
-        self.size = self.base;
-        self.size *= percent.max(minimum) as f32 / 100.;
-        self.fit(limit);
-        if self.size == previous {
+        let previous = fit_size(self.size, limit);
+        let minimum = self.minimum().min(self.percent(previous));
+        let scale = percent.max(minimum) as f32 / 100.;
+        let next = fit_size(self.base.map(|v| v * scale), limit);
+        if next == previous {
             return None;
         }
-        Some((self.size.width / previous.width, self.percent()))
+        self.size = next;
+        Some((next.width / previous.width, self.percent(next)))
     }
 }
 

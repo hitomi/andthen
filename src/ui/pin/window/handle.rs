@@ -52,8 +52,8 @@ impl Handle {
             let (display, bounds) = placement(
                 Some(position),
                 &mut pin.zoom,
-                pin.folded,
-                pin.tile,
+                pin.folded.then_some(pin.tile),
+                pin.toolbar,
                 None,
                 cx,
             )?;
@@ -70,7 +70,7 @@ impl Handle {
     }
 
     pub fn zoom(&self, cx: &mut App) -> anyhow::Result<i32> {
-        self.update(cx, |pin, _, _| pin.zoom.percent())
+        self.update(cx, |pin, window, cx| pin.percent(window, cx))
     }
 
     pub fn is_folded(&self, cx: &mut App) -> anyhow::Result<bool> {
@@ -97,9 +97,8 @@ impl Handle {
     }
 
     pub fn set_shadow(&self, enabled: bool, cx: &mut App) -> anyhow::Result<()> {
-        self.update(cx, |pin, window, cx| {
+        self.update(cx, |pin, _, cx| {
             pin.shadow = enabled;
-            native::set_shadow(window, enabled);
             cx.notify();
         })
     }

@@ -168,6 +168,7 @@ settings:
   pin: 贴窗
   new_pin: 新贴窗外观
   folded: 打开时收起
+  pin_toolbar_hint: 从复制预览条打开的贴窗默认显示工具栏
   image_viewer: 图片浏览
   wheel_zoom: 缩放
   wheel_browse: 切换资源
@@ -288,6 +289,7 @@ pin:
   original_size: 原始尺寸（1:1）
   reset_size: 恢复初始大小
   shadow: 显示阴影
+  toolbar: 显示工具栏
   rounded: 圆角模式
   opacity: 不透明度
   wheel_opacity: 滚轮调整不透明度

@@ -2,29 +2,49 @@ use super::*;
 use crate::{
     clipboard,
     ui::{
-        components::{icon_button, icon_menu},
         pin,
         theme::Typography,
-        viewer::{TextDisplay, preserve_breaks},
+        viewer::{TextDisplay, ViewActions, ViewTools, Viewer, preserve_breaks},
     },
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Selectable, h_flex, label::Label, scroll::ScrollableElement,
+    ActiveTheme, Sizable, h_flex, label::Label, native_menu::NativeMenu, scroll::ScrollableElement,
     spinner::Spinner, text::TextViewState, v_flex,
 };
 use serde_json::Value;
 
+gpui::actions!(
+    result,
+    [
+        ToggleKeepOnTop,
+        ToggleReflow,
+        CopyOutput,
+        RunOutput,
+        StopOutput
+    ]
+);
+
 const ERROR_HEIGHT: Pixels = px(108.);
 
-pub(super) fn open(invocation: Arc<Invocation>, input: Content, cx: &mut App) {
-    let options = pin::Options {
+pub(super) fn options(source: Option<&Window>, cx: &App) -> pin::Options {
+    pin::Options {
         folded: false,
+        toolbar: true,
         zoom: 100,
-        initial_size: Some(size(px(460.), px(360.))),
         wheel_opacity: false,
         ..cx.global::<Preferences>().pin
-    };
-    let view = cx.new(|_| Output {
+    }
+    .panel(size(px(460.), px(240.)), source, cx)
+}
+
+pub(super) fn open(
+    invocation: Arc<Invocation>,
+    input: Content,
+    options: pin::Options,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| Output {
+        focus: cx.focus_handle(),
         preserve: invocation
             .action
             .preserve_breaks
@@ -39,7 +59,11 @@ pub(super) fn open(invocation: Arc<Invocation>, input: Content, cx: &mut App) {
         formatting: None,
         error: None,
     });
-    let open = pin::open(view, options, cx);
+    let viewer = Viewer::View {
+        view: view.clone().into(),
+        tools: Some(Box::new(view)),
+    };
+    let open = pin::open(viewer, options, cx);
     cx.spawn(async move |cx| {
         if let Err(error) = open.await {
             cx.update(|cx| crate::ui::warn(&error.to_string(), cx));
@@ -49,6 +73,7 @@ pub(super) fn open(invocation: Arc<Invocation>, input: Content, cx: &mut App) {
 }
 
 struct Output {
+    focus: FocusHandle,
     preserve: bool,
     invocation: Arc<Invocation>,
     input: Content,
@@ -97,6 +122,9 @@ impl Output {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
         self.error = None;
         self.invocation = cx.global::<Catalog>().current(&self.invocation);
         let invocation = self.invocation.clone();
@@ -154,11 +182,7 @@ impl Output {
             cx.subscribe_in(
                 &fields,
                 window,
-                |this, _, _: &fields::Submit, window, cx| {
-                    if this.job.is_none() {
-                        this.start(window, cx);
-                    }
-                },
+                |this, _, _: &fields::Submit, window, cx| this.start(window, cx),
             )
             .detach();
             fields.update(cx, |fields, cx| fields.focus(window, cx));
@@ -247,6 +271,47 @@ impl Output {
     }
 }
 
+impl ViewTools for Entity<Output> {
+    fn actions(&self, cx: &App) -> ViewActions {
+        let output = self.read(cx);
+        ViewActions {
+            focus: output.focus.clone(),
+            follow_up: Some(("actions.continue", "text/plain")),
+            content: &[("global.copy", IconName::Copy, &CopyOutput)],
+            empty: output.text.is_empty(),
+            trailing: Some(if output.job.is_some() {
+                ("actions.stop", IconName::CircleStop, &StopOutput)
+            } else {
+                let icon = if output.fields.is_some() {
+                    IconName::Play
+                } else {
+                    IconName::RotateCcw
+                };
+                ("actions.run", icon, &RunOutput)
+            }),
+        }
+    }
+
+    fn menu(&self, menu: NativeMenu, cx: &App) -> NativeMenu {
+        let output = self.read(cx);
+        let mut menu = menu.separator().menu_with_check(
+            t!("actions.keep").into_owned(),
+            output.pinned,
+            Box::new(ToggleKeepOnTop),
+        );
+        if output.invocation.meta.output.format == "markdown"
+            && !matches!(output.display, Some(TextDisplay::Code(_)))
+        {
+            menu = menu.menu_with_check(
+                t!("actions.reflow").into_owned(),
+                !output.preserve,
+                Box::new(ToggleReflow),
+            );
+        }
+        menu
+    }
+}
+
 impl Render for Output {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.job.is_none()
@@ -260,52 +325,55 @@ impl Render for Output {
         let running = self.job.is_some();
         let empty = self.text.is_empty();
 
-        let mut card = v_flex()
-            .size_full()
-            .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .type_style(theme::LABEL);
-        let header = h_flex()
+        let caption = h_flex()
             .flex_none()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .child(
-                icon(&self.invocation.meta)
-                    .size(theme::ICON)
-                    .text_color(cx.theme().sidebar_primary),
-            )
+            .gap(space.sm)
+            .pb(space.xs)
+            .text_color(cx.theme().muted_foreground)
+            .type_style(theme::CAPTION)
+            .when(running, |d| d.child(Spinner::new().xsmall()))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .type_style(theme::EMPHASIS)
                     .child(self.invocation.action.name.text()),
+            );
+        let mut body = v_flex()
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &CopyOutput, _, cx| clipboard::write(this.text.as_str(), cx)),
             )
-            .when(running, |d| d.child(Spinner::new()))
-            .child(
-                icon_button(
-                    "keep",
-                    IconName::Pin,
-                    t!("actions.keep").into_owned(),
-                    cx.listener(|this, _, window, cx| {
-                        this.pinned = !this.pinned;
-                        pin::set_on_top(window, this.pinned);
-                        cx.notify();
-                    }),
-                )
-                .selected(self.pinned),
-            )
-            .child(icon_button(
-                "close",
-                IconName::X,
-                t!("window.close").into_owned(),
-                |_, w, _| w.remove_window(),
-            ));
-        card = card.child(header);
-        let mut body = v_flex().flex_1().min_h_0().px(space.md).cursor_default();
+            .on_action(cx.listener(|this, _: &RunOutput, window, cx| this.start(window, cx)))
+            .on_action(cx.listener(|this, _: &StopOutput, _, cx| {
+                if this.job.take().is_some() {
+                    this.error = Some(t!("actions.stopped").into_owned());
+                    this.refresh_markdown(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleKeepOnTop, window, cx| {
+                this.pinned = !this.pinned;
+                pin::set_on_top(window, this.pinned);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleReflow, _, cx| {
+                this.preserve = !this.preserve;
+                this.refresh_markdown(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, action: &FollowUp, window, cx| {
+                action.run(
+                    std::future::ready(Ok(Content::from(this.text.as_str()))),
+                    Some(window),
+                    cx,
+                );
+            }))
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .cursor_default()
+            .type_style(theme::LABEL)
+            .child(caption);
         if let Some(fields) = &self.fields {
             body = body.child(
                 div()
@@ -338,88 +406,6 @@ impl Render for Output {
                     ),
             );
         }
-        let view = cx.weak_entity();
-        let footer = h_flex()
-            .flex_none()
-            .gap_2()
-            .pl_3()
-            .pr(theme::PIN_GRIP_SIZE)
-            .py_2()
-            .child(if running {
-                icon_button(
-                    "stop",
-                    IconName::CircleStop,
-                    t!("actions.stop").into_owned(),
-                    cx.listener(|this, _, _, cx| {
-                        this.job = None;
-                        this.error = Some(t!("actions.stopped").into_owned());
-                        this.refresh_markdown(cx);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element()
-            } else {
-                icon_button(
-                    "retry",
-                    if self.fields.is_some() {
-                        IconName::Play
-                    } else {
-                        IconName::RotateCcw
-                    },
-                    t!("actions.run").into_owned(),
-                    cx.listener(|this, _, window, cx| {
-                        this.start(window, cx);
-                    }),
-                )
-                .into_any_element()
-            })
-            .when(
-                self.invocation.meta.output.format == "markdown"
-                    && !matches!(self.display, Some(TextDisplay::Code(_))),
-                |row| {
-                    row.child(
-                        icon_button(
-                            "preserve-breaks",
-                            IconName::CornerDownLeft,
-                            if !self.preserve {
-                                t!("actions.preserve_breaks")
-                            } else {
-                                t!("actions.reflow")
-                            }
-                            .into_owned(),
-                            cx.listener(|this, _, _, cx| {
-                                this.preserve = !this.preserve;
-                                this.refresh_markdown(cx);
-                                cx.notify();
-                            }),
-                        )
-                        .selected(self.preserve),
-                    )
-                },
-            )
-            .child(div().flex_1())
-            .child(
-                icon_button(
-                    "copy",
-                    IconName::Copy,
-                    t!("global.copy").into_owned(),
-                    cx.listener(|this, _, _, cx| clipboard::write(this.text.as_str(), cx)),
-                )
-                .disabled(empty),
-            )
-            .when(!empty, |d| {
-                d.child(icon_menu(
-                    "continue",
-                    IconName::Zap,
-                    t!("actions.continue").into_owned(),
-                    move |popup, _, cx| {
-                        let view = view.clone();
-                        menu(popup, "text/plain", cx, move |cx| {
-                            Some(Content::from(view.upgrade()?.read(cx).text.as_str()))
-                        })
-                    },
-                ))
-            });
-        card.child(body).child(footer)
+        body
     }
 }

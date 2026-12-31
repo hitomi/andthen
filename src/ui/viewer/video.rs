@@ -278,7 +278,7 @@ impl Video {
     fn layout(
         &self,
         bounds: Bounds<DevicePixels>,
-        radius: f32,
+        corners: Corners<f32>,
         opacity: f32,
     ) -> anyhow::Result<()> {
         let Some(surface) = &self.surface else {
@@ -288,7 +288,7 @@ impl Video {
         host.set_bounds(bounds)?;
         host.set_visible(self.player.is_some() && self.size.is_some())?;
         if let Some(player) = &self.player {
-            player.layout(bounds.size, radius, opacity)?;
+            player.layout(bounds.size, corners, opacity)?;
         }
         Ok(())
     }
@@ -331,7 +331,7 @@ impl Video {
         presentation: Presentation,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
+    ) -> impl FnOnce(Corners<Pixels>, f32) -> Div + use<> {
         let folded = presentation == Presentation::Tile;
         #[cfg(target_os = "macos")]
         self.update_still(folded, cx);
@@ -367,10 +367,10 @@ impl Video {
         }
         let video = cx.entity();
         let natural = self.size.filter(|_| !folded);
-        move |radius, opacity| {
+        move |corners, opacity| {
             #[cfg(target_os = "macos")]
             if let Some(frame) = still {
-                return body.child(super::image::paint_cover(frame, None, radius));
+                return body.child(super::image::paint_cover(frame, None, corners));
             }
             // Place the video on the base plane during prepaint. Deferred controls paint above it.
             let surface = canvas(
@@ -383,7 +383,7 @@ impl Video {
                         .read(cx)
                         .layout(
                             bounds.to_device_pixels(scale),
-                            radius.as_f32() * scale,
+                            corners.map(|radius| radius.as_f32() * scale),
                             opacity,
                         )
                         .is_err()
@@ -578,7 +578,8 @@ impl Render for Video {
         if self.surface.is_none() {
             window.focus(&self.focus, cx);
         }
-        self.view(Presentation::Library, window, cx)(px(0.), 1.).track_focus(&self.focus)
+        self.view(Presentation::Library, window, cx)(Corners::default(), 1.)
+            .track_focus(&self.focus)
     }
 }
 

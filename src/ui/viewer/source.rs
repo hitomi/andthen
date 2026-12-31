@@ -70,7 +70,7 @@ impl<V: Render> From<Entity<V>> for Source {
         };
         Self::Viewer(match view.downcast::<Video>() {
             Ok(video) => Viewer::Video(video),
-            Err(view) => Viewer::View(view),
+            Err(view) => Viewer::View { view, tools: None },
         })
     }
 }

@@ -1,19 +1,22 @@
 mod animation;
 mod handle;
+mod layout;
 mod menu;
+mod toolbar;
 pub use handle::Handle;
+use layout::*;
 
 use super::{
     Options, Position, ResetSize, Viewer,
     steps::{Gesture, fine_adjustment},
     zoom::{Zoom, fit_size},
 };
+use crate::ui::components::floating_window::{dismiss_button, dismiss_width, outer_shadow};
 use crate::ui::theme::{self, Typography, overlay};
 use crate::ui::viewer::TextViewer;
 use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences};
 use gpui::{prelude::*, *};
-use gpui_component::{ActiveTheme, GlobalState, Icon, Root, WindowExt};
-use gpui_kit_assets::IconName;
+use gpui_component::{GlobalState, Root, WindowExt};
 use std::time::Duration;
 
 const MIN_OPACITY: i32 = 10;
@@ -22,6 +25,7 @@ actions!(
     pin,
     [
         ToggleFold,
+        ToggleToolbar,
         OriginalSize,
         ToggleWheel,
         ToggleShadow,
@@ -38,62 +42,8 @@ fn grip_size(viewport: Size<Pixels>) -> Pixels {
     theme::PIN_GRIP_SIZE.min(viewport.width.min(viewport.height) / 3.)
 }
 
-fn fit(area: Bounds<Pixels>, origin: Point<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
-    let size = fit_size(size, area.size);
-    let limit = area.bottom_right() - point(size.width, size.height);
-    Bounds::new(origin.clamp(&area.origin, &limit), size)
-}
-
-/// A saved position is a hint. Never strand a pin outside the usable desktop.
-fn placement(
-    position: Option<Position>,
-    zoom: &mut Zoom,
-    folded: bool,
-    tile: Pixels,
-    original: Option<Size<DevicePixels>>,
-    cx: &App,
-) -> anyhow::Result<(std::rc::Rc<dyn PlatformDisplay>, Bounds<Pixels>)> {
-    let mut size = if folded { size(tile, tile) } else { zoom.size };
-    let target = position.and_then(|pos| {
-        let display = cx
-            .displays()
-            .into_iter()
-            .find(|d| d.uuid().ok() == Some(pos.display))?;
-        let origin = display.bounds().origin + pos.origin;
-        display
-            .bounds()
-            .intersects(&Bounds::new(origin, size))
-            .then_some((display, origin))
-    });
-    let (display, origin) = match target {
-        Some((display, origin)) => (display, Some(origin)),
-        None => {
-            let active = if position.is_none() {
-                cx.active_display()
-            } else {
-                None
-            };
-            let display = active
-                .or_else(|| cx.primary_display())
-                .or_else(|| cx.displays().into_iter().next())
-                .ok_or_else(|| anyhow::anyhow!("No display available"))?;
-            (display, None)
-        }
-    };
-    let area = display.visible_bounds();
-    let scale = original.and_then(|_| native::display_scale(display.as_ref()));
-    if let (Some(pixels), Some(scale)) = (original, scale) {
-        zoom.size = pixels.to_pixels(scale);
-    }
-    if !folded {
-        size = zoom.fit(area.size);
-    }
-    let origin = origin.unwrap_or_else(|| area.center() - size.center());
-    let origin = match scale {
-        Some(scale) if !folded => origin.map(|v| (v * scale).round() / scale),
-        _ => origin,
-    };
-    Ok((display, fit(area, origin, size)))
+fn viewport(window: &Window) -> Bounds<Pixels> {
+    Bounds::new(Point::default(), window.viewport_size())
 }
 
 pub(super) async fn open(
@@ -127,13 +77,13 @@ pub(super) async fn open(
         placement(
             settings.position,
             &mut zoom,
-            settings.folded,
-            tile,
+            settings.folded.then_some(tile),
+            settings.toolbar,
             original,
             cx,
         )
     })?;
-    zoom.initial = fit_size(zoom.size, display.visible_bounds().size);
+    zoom.initial = zoom.size;
     let options = WindowOptions {
         show: settings.visible,
         focus: settings.visible,
@@ -149,7 +99,7 @@ pub(super) async fn open(
     };
     let handle = cx
         .open_window(options, move |window, cx| {
-            native::configure(window, settings.shadow);
+            native::configure(window, false);
             let view = cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
@@ -163,6 +113,7 @@ pub(super) async fn open(
                     viewer,
                     focus,
                     folded: settings.folded,
+                    toolbar: settings.toolbar,
                     tile_offset: Point::default(),
                     settle_size: None,
                     clicked_tile: false,
@@ -197,6 +148,7 @@ struct Pin {
     anchored: bool,
     focus: FocusHandle,
     folded: bool,
+    toolbar: bool,
     tile_offset: Point<Pixels>,
     settle_size: Option<Size<Pixels>>,
     clicked_tile: bool,
@@ -236,7 +188,7 @@ impl Pin {
             let percent =
                 cx.global::<Preferences>()
                     .zoom_step
-                    .advance(self.zoom.percent(), ticks, fine);
+                    .advance(self.percent(window, cx), ticks, fine);
             self.zoom_to(percent, anchor, window, cx);
         }
     }
@@ -251,8 +203,11 @@ impl Pin {
         let Some(display) = window.display(cx) else {
             return;
         };
-        let area = display.visible_bounds();
-        let Some((factor, zoom)) = self.zoom.zoom_to(percent, area.size) else {
+        let area = expanded_area(display.as_ref(), self.toolbar);
+        let Some((factor, zoom)) = self
+            .zoom
+            .zoom_to(percent, content_size(area.size, self.toolbar))
+        else {
             return;
         };
         if self.folded {
@@ -266,36 +221,24 @@ impl Pin {
     fn dimensions(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) {
         self.zoom.resize(size);
         if !self.folded {
-            self.layout(self.anchored.then(|| window.bounds().origin), window, cx);
+            let origin = self.anchored.then(|| window.bounds().origin);
+            self.layout(origin, window, cx);
             cx.notify();
         }
     }
 
-    fn layout(&mut self, origin: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
-        let Some(display) = window.display(cx) else {
-            return;
-        };
-        let area = display.visible_bounds();
-        let size = self.zoom.fit(area.size);
-        let origin = origin.unwrap_or_else(|| {
-            let scale = window.scale_factor();
-            (window.bounds().center() - size.center()).map(|v| (v * scale).round() / scale)
-        });
-        let bounds = fit(area, origin, size);
-        self.tile_offset = Point::default();
-        self.settle_size = None;
-        native::set_bounds(window, display.as_ref(), bounds, cx);
-    }
-
     fn press(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let card = viewport(window);
+        if !card.contains(&e.position) {
+            return;
+        }
         if e.button == MouseButton::Right || (cfg!(target_os = "macos") && e.modifiers.control) {
-            self.menu(cx).show(e.position, window, cx);
+            self.show_menu(e.position, window, cx);
             cx.stop_propagation();
             return;
         }
-        let corner = window.viewport_size();
-        let offset = point(corner.width, corner.height) - e.position;
-        let grip = grip_size(corner);
+        let offset = card.bottom_right() - e.position;
+        let grip = grip_size(card.size);
         let resize = !self.folded && offset.x <= grip && offset.y <= grip;
         // Text selection starts on the bubble phase in the Kit root.
         if !self.folded && !resize && !self.viewer.can_drag(e.position) {
@@ -325,7 +268,10 @@ impl Pin {
         match self.drag {
             Some(Drag::Press(start)) if (e.position - start).magnitude() < 3. => {}
             Some(Drag::Resize(offset)) => {
-                let corner = e.position + offset;
+                let mut corner = e.position + offset;
+                if self.toolbar {
+                    corner.y -= toolbar::HEIGHT;
+                }
                 if !self.viewer.free_resize() {
                     let step = cx
                         .global::<Preferences>()
@@ -338,7 +284,8 @@ impl Pin {
                         Viewer::Text(_) => TextViewer::min_pin_height(),
                         _ => px(110.),
                     };
-                    self.zoom = Zoom::free(size(corner.x.max(px(190.)), corner.y.max(min_height)));
+                    self.zoom =
+                        Zoom::free(size(corner.x.max(MIN_FREE_WIDTH), corner.y.max(min_height)));
                     self.layout(Some(window.bounds().origin), window, cx);
                 }
             }
@@ -365,7 +312,7 @@ impl Pin {
     }
 
     fn scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folded {
+        if self.folded || !viewport(window).contains(&e.position) {
             return;
         }
         let opacity = self.wheel_opacity != e.modifiers.alt;
@@ -415,19 +362,21 @@ impl Render for Pin {
             && let Viewer::Text(text) = &self.viewer
             && let Some(display) = window.display(cx)
         {
-            let area = display.visible_bounds();
-            let width = self.zoom.size.width.min(area.size.width);
+            let area = expanded_area(display.as_ref(), self.toolbar);
+            let limit = content_size(area.size, self.toolbar);
+            let width = self.zoom.size.width.min(limit.width);
             let height = text.pin_height(width, window, cx);
-            self.zoom.fit_height(width, height, area.size.height);
-            if !self.folded && self.zoom.size != window.bounds().size {
-                self.layout(self.anchored.then(|| window.bounds().origin), window, cx);
+            self.zoom.fit_height(width, height, limit.height);
+            let card = window.bounds();
+            if !self.folded && frame_size(self.zoom.size, self.toolbar) != card.size {
+                self.layout(self.anchored.then_some(card.origin), window, cx);
             }
         }
         let press = cx.listener(Self::press);
         let release = cx.listener(|pin, e: &MouseUpEvent, window, cx| {
             if matches!(pin.drag.take(), Some(Drag::Press(_)))
                 && pin.folded
-                && Bounds::new(Point::default(), window.viewport_size()).contains(&e.position)
+                && viewport(window).contains(&e.position)
             {
                 pin.toggle(window, cx);
             }
@@ -465,7 +414,6 @@ impl Render for Pin {
         );
         div()
             .map(crate::ui::track_input_copies)
-            .group("pin")
             .size_full()
             .overflow_hidden()
             .cursor(if self.folded {
@@ -475,6 +423,9 @@ impl Render for Pin {
             })
             .child(input.absolute())
             .on_pinch(cx.listener(|pin, e: &PinchEvent, window, cx| {
+                if !viewport(window).contains(&e.position) {
+                    return;
+                }
                 let ticks = pin.gesture.ticks(
                     e.delta * 100. / cx.global::<Preferences>().zoom_step.step(false) as f32,
                     e.phase,
@@ -482,6 +433,9 @@ impl Render for Pin {
                 pin.zoom_by(ticks, fine_adjustment(e.modifiers), e.position, window, cx);
             }))
             .on_key_down(cx.listener(|pin, e: &KeyDownEvent, window, cx| {
+                if window.default_prevented() {
+                    return;
+                }
                 let action: Box<dyn Action> = match Keymap::action("pin", &e.keystroke, cx) {
                     Some("close") => Box::new(ClosePin),
                     _ if window.focused_input(cx).is_some() => return,
@@ -500,6 +454,14 @@ impl Render for Pin {
                 }
             }))
             .on_action(cx.listener(|pin, _: &ToggleFold, window, cx| pin.toggle(window, cx)))
+            .on_action(cx.listener(|pin, _: &ToggleToolbar, window, cx| {
+                let origin = window.bounds().origin;
+                pin.toolbar = !pin.toolbar;
+                if !pin.folded {
+                    pin.layout(Some(origin), window, cx);
+                }
+                cx.notify();
+            }))
             .on_action(cx.listener(|pin, _: &OriginalSize, window, cx| {
                 if let Viewer::Image(image) = &pin.viewer {
                     pin.zoom.size = image.read(cx).pixel_size().to_pixels(window.scale_factor());
@@ -509,11 +471,10 @@ impl Render for Pin {
             .on_action(cx.listener(|pin, _: &ResetSize, window, cx| {
                 pin.zoom.size = pin.zoom.initial;
                 pin.layout(None, window, cx);
-                pin.show_percent(pin.zoom.percent(), cx);
+                pin.show_percent(pin.percent(window, cx), cx);
             }))
-            .on_action(cx.listener(|pin, _: &ToggleShadow, window, cx| {
+            .on_action(cx.listener(|pin, _: &ToggleShadow, _, cx| {
                 pin.shadow = !pin.shadow;
-                native::set_shadow(window, pin.shadow);
                 cx.notify();
             }))
             .on_action(cx.listener(|pin, _: &ToggleRounded, _, cx| {
@@ -529,26 +490,23 @@ impl Render for Pin {
             )
             .on_action(|_: &ClosePin, window, _| window.remove_window())
             .child(self.card(window, cx))
+            .when(
+                self.toolbar && !self.folded && self.settle_size.is_none(),
+                |d| {
+                    d.child(
+                        dismiss_button(rust_i18n::t!("pin.close").into_owned(), false, window, cx)
+                            .0,
+                    )
+                },
+            )
             .when(!self.folded, |d| {
-                let grip = grip_size(window.viewport_size());
                 d.child(deferred(
                     div()
-                        .id("resize")
                         .absolute()
                         .right_0()
                         .bottom_0()
-                        .size(grip)
-                        .cursor(CursorStyle::ResizeUpLeftDownRight)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_tl(cx.theme().radius_tokens().md)
-                        .when(self.rounded, |d| d.rounded_br(theme::PIN_RADIUS))
-                        .bg(overlay::PIN_GRIP)
-                        .text_color(overlay::FOREGROUND)
-                        .opacity(0.)
-                        .hover(|s| s.opacity(1.))
-                        .child(Icon::new(IconName::MoveDiagonal2).size(theme::ICON.min(grip))),
+                        .size(grip_size(window.viewport_size()))
+                        .cursor(CursorStyle::ResizeUpLeftDownRight),
                 ))
             })
             .when_some(self.feedback.as_ref(), |d, (value, _)| {

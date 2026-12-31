@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use block2::RcBlock;
-use gpui::{Pixels, Size, WindowCompositionSurface, px, size};
+use gpui::{Corners, Pixels, Size, WindowCompositionSurface, px, size};
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use objc2_av_foundation::{AVAssetImageGenerator, AVPlayer, AVPlayerItemStatus, AVPlayerLayer};
 use objc2_core_graphics::CGImage;
 use objc2_core_media::{CMTime, kCMTimeZero};
 use objc2_foundation::{MainThreadMarker, NSError, NSSize, NSURL};
-use objc2_quartz_core::CATransaction;
+use objc2_quartz_core::{CACornerMask, CATransaction};
 
 use std::path::Path;
 
@@ -63,13 +63,26 @@ impl Player {
         Ok(())
     }
 
-    pub fn layout(&self, _: Size<gpui::DevicePixels>, radius: f32, opacity: f32) -> Result<()> {
+    pub fn layout(
+        &self,
+        _: Size<gpui::DevicePixels>,
+        corners: Corners<f32>,
+        opacity: f32,
+    ) -> Result<()> {
         let parent = self.layer.superlayer().context("Video view detached")?;
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         self.layer.setFrame(parent.bounds());
+        let mask = if corners.bottom_left == corners.top_left {
+            CACornerMask::all()
+        } else if self.layer.contentsAreFlipped() {
+            CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner
+        } else {
+            CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner
+        };
+        self.layer.setMaskedCorners(mask);
         self.layer
-            .setCornerRadius(radius as f64 / parent.contentsScale().max(1.));
+            .setCornerRadius(corners.top_left as f64 / parent.contentsScale().max(1.));
         self.layer.setOpacity(opacity);
         CATransaction::commit();
         Ok(())

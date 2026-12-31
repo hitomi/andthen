@@ -18,7 +18,6 @@ pub(in crate::ui) const CARET_HALO: Hsla = opaque_grey(1., 2. / 3.);
 pub(in crate::ui) const CROP_SHADE: Hsla = opaque_grey(0., 0.46);
 pub(in crate::ui) const CHECKER: u32 = 0xdedede;
 
-pub(in crate::ui) const PIN_GRIP: Hsla = opaque_grey(0., 0.58);
 pub(in crate::ui) const PIN_FEEDBACK: Hsla = opaque_grey(0., 0.72);
 
 pub(in crate::ui) fn video_bar(cx: &App) -> Hsla {

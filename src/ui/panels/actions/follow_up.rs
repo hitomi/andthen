@@ -59,18 +59,12 @@ pub(in crate::ui) fn native_menu(
     menu
 }
 
-pub(in crate::ui) fn menu(
-    mut menu: PopupMenu,
-    mime: &str,
-    cx: &App,
-    input: impl Fn(&App) -> Option<Content> + Clone + 'static,
-) -> PopupMenu {
+pub(in crate::ui) fn menu(mut menu: PopupMenu, input: &Content, cx: &App) -> PopupMenu {
+    let mime = input.mime();
     let click = |action: FollowUp| {
         let input = input.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            if let Some(content) = input(cx) {
-                action.run(content, cx);
-            }
+            action.run(std::future::ready(Ok(input.clone())), None, cx)
         }
     };
     menu = menu.scrollable(true).max_h(MENU_HEIGHT);
@@ -94,30 +88,20 @@ pub(in crate::ui) fn menu(
     menu
 }
 
+pub(in crate::ui) async fn image_input(
+    pixels: impl Future<Output = Option<image::RgbaImage>>,
+) -> anyhow::Result<Content> {
+    let pixels = pixels
+        .await
+        .with_context(|| t!("editor.render_failed").into_owned())?;
+    Content::png(&pixels)
+}
+
 impl FollowUp {
-    pub(in crate::ui) fn run(self, input: Content, cx: &mut App) {
-        self.run_with(async move { Ok(input) }, cx);
-    }
-
-    pub(in crate::ui) fn run_image(
-        self,
-        pixels: impl Future<Output = Option<image::RgbaImage>> + Send + 'static,
-        cx: &mut App,
-    ) {
-        self.run_with(
-            async move {
-                let pixels = pixels
-                    .await
-                    .with_context(|| t!("editor.render_failed").into_owned())?;
-                Content::png(&pixels)
-            },
-            cx,
-        );
-    }
-
-    pub(in crate::ui) fn run_with(
+    pub(in crate::ui) fn run(
         self,
         input: impl Future<Output = anyhow::Result<Content>> + Send + 'static,
+        source_pin: Option<&Window>,
         cx: &mut App,
     ) {
         match self {
@@ -129,9 +113,10 @@ impl FollowUp {
                     return;
                 }
                 let invocation = script.invocation(a, None);
+                let options = result::options(source_pin, cx);
                 let read = cx.background_spawn(async move { input.await?.read() });
                 cx.spawn(async move |cx| match read.await {
-                    Ok(input) => cx.update(|cx| result::open(invocation, input, cx)),
+                    Ok(input) => cx.update(|cx| result::open(invocation, input, options, cx)),
                     Err(error) => cx.update(|cx| crate::ui::warn(&error.to_string(), cx)),
                 })
                 .detach();

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use gpui::{DevicePixels, Pixels, Size, WindowCompositionSurface, px, size};
+use gpui::{Corners, DevicePixels, Pixels, Size, WindowCompositionSurface, px, size};
 use std::{cell::Cell, rc::Rc};
 use std::{
     path::Path,
@@ -148,9 +148,14 @@ impl Player {
         )))
     }
 
-    pub fn layout(&self, bounds: Size<DevicePixels>, radius: f32, opacity: f32) -> Result<()> {
+    pub fn layout(
+        &self,
+        bounds: Size<DevicePixels>,
+        corners: Corners<f32>,
+        opacity: f32,
+    ) -> Result<()> {
         if let Some(surface) = &self.surface {
-            surface.present(bounds, radius, opacity)?;
+            surface.present(bounds, corners, opacity)?;
         }
         Ok(())
     }
@@ -197,6 +202,8 @@ impl Drop for Player {
     }
 }
 
+type FrameLayout = (Size<DevicePixels>, Corners<f32>, f32);
+
 // MediaPlayer and Direct2D share a GPU texture. The swap chain is composed below GPUI.
 struct FrameSurface {
     surface: IDirect3DSurface,
@@ -205,7 +212,7 @@ struct FrameSurface {
     chain: IDXGISwapChain2,
     width: u32,
     height: u32,
-    last: Cell<Option<(Size<DevicePixels>, f32, f32)>>,
+    last: Cell<Option<FrameLayout>>,
 }
 
 impl FrameSurface {
@@ -318,8 +325,13 @@ impl FrameSurface {
         }
     }
 
-    fn present(&self, bounds: Size<DevicePixels>, radius: f32, opacity: f32) -> Result<()> {
-        let state = Some((bounds, radius, opacity));
+    fn present(
+        &self,
+        bounds: Size<DevicePixels>,
+        corners: Corners<f32>,
+        opacity: f32,
+    ) -> Result<()> {
+        let state = Some((bounds, corners, opacity));
         if self.last.get() == state || bounds.width.0 <= 0 || bounds.height.0 <= 0 {
             return Ok(());
         }
@@ -329,6 +341,13 @@ impl FrameSurface {
         let scale = (w / self.width as f32).max(h / self.height as f32);
         let left = (self.width as f32 - w / scale) * 0.5;
         let top = (self.height as f32 - h / scale) * 0.5;
+        let radius = corners.top_left / scale;
+        // Direct2D rounds all corners. Extend the mask past the viewport for a square bottom.
+        let extra = if corners.bottom_left == 0. {
+            radius
+        } else {
+            0.
+        };
         unsafe {
             self.chain.SetMatrixTransform(&DXGI_MATRIX_3X2_F {
                 _11: scale,
@@ -346,10 +365,10 @@ impl FrameSurface {
                         left,
                         top,
                         right: self.width as f32 - left,
-                        bottom: self.height as f32 - top,
+                        bottom: self.height as f32 - top + extra,
                     },
-                    radiusX: radius / scale,
-                    radiusY: radius / scale,
+                    radiusX: radius,
+                    radiusY: radius,
                 },
                 &self.brush,
             );

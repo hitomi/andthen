@@ -16,7 +16,7 @@ use andthen::actions::{
 use anyhow::Context as _;
 pub(super) use credentials::{delete_variable, save_variable};
 use fields::Fields;
-pub(in crate::ui) use follow_up::{FollowUp, available, menu, native_menu};
+pub(in crate::ui) use follow_up::{FollowUp, available, image_input, menu, native_menu};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Icon, highlighter::LanguageRegistry, input::EditorState, menu::PopupMenuItem,

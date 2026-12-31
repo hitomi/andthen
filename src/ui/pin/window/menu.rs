@@ -1,16 +1,22 @@
 use super::*;
+use crate::ui::actions;
 use gpui_component::native_menu::NativeMenu;
 use rust_i18n::t;
 
 impl Pin {
-    pub(super) fn menu(&self, cx: &App) -> NativeMenu {
+    pub(super) fn show_menu(&self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let label = if self.folded {
             t!("pin.expand")
         } else {
             t!("pin.fold")
         };
-        let mut menu = NativeMenu::new()
+        let menu = NativeMenu::new()
             .menu(label.into_owned(), Box::new(ToggleFold))
+            .menu_with_check(
+                t!("pin.toolbar").into_owned(),
+                self.toolbar,
+                Box::new(ToggleToolbar),
+            )
             .menu_with_check(
                 t!("pin.shadow").into_owned(),
                 self.shadow,
@@ -21,7 +27,29 @@ impl Pin {
                 self.rounded,
                 Box::new(ToggleRounded),
             );
-        menu = self.viewer.menu(menu, self.folded, cx);
+        let tools = self.viewer.actions(&self.focus, self.folded, cx);
+        let mut menu = self.viewer.menu(menu, self.folded, cx);
+        if !tools.content.is_empty() {
+            menu = menu.separator();
+        }
+        for &(label, _, action) in tools.content {
+            menu =
+                menu.menu_with_disabled(t!(label).into_owned(), tools.empty, action.boxed_clone());
+        }
+        if let Some((label, mime)) = tools.follow_up {
+            let title = t!(label).into_owned();
+            menu = if tools.empty {
+                menu.menu_with_disabled(title, true, Box::new(NoAction))
+            } else {
+                menu.submenu(
+                    title,
+                    actions::native_menu(mime, cx, |action| Box::new(action)),
+                )
+            };
+        }
+        if let Some((label, _, action)) = tools.trailing {
+            menu = menu.menu(t!(label).into_owned(), action.boxed_clone());
+        }
         if !self.folded {
             let mut opacity = NativeMenu::new();
             for percent in (MIN_OPACITY..=100).rev().step_by(10) {
@@ -46,7 +74,9 @@ impl Pin {
                     Box::new(ToggleWheel),
                 );
         }
+        window.focus(&tools.focus, cx);
         menu.separator()
             .menu(t!("pin.close").into_owned(), Box::new(ClosePin))
+            .show(position, window, cx);
     }
 }

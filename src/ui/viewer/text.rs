@@ -6,16 +6,14 @@ use gpui_component::{
     ActiveTheme, Icon,
     input::{Editor, EditorState},
     label::Label,
-    native_menu::NativeMenu,
     scroll::ScrollableElement,
     text::{TextView, TextViewState},
 };
 use gpui_kit_assets::IconName;
-use rust_i18n::t;
 
 actions!(viewer, [CopyText]);
 
-const HEADER: Pixels = px(26.);
+pub(super) const HEADER: Pixels = px(26.);
 
 fn markdown(document: &Entity<TextViewState>) -> TextView {
     TextView::new(document)
@@ -105,32 +103,22 @@ impl TextViewer {
         Some((HEADER + content.height.ceil() + theme::PIN_GRIP_SIZE).max(Self::min_pin_height()))
     }
 
-    pub fn can_drag(&self, position: Point<Pixels>) -> bool {
-        position.y <= HEADER
-    }
-
-    pub fn menu(&self, menu: NativeMenu) -> NativeMenu {
-        menu.menu(t!("viewer.copy_source").into_owned(), Box::new(CopyText))
-    }
-
     pub fn view(&self, folded: bool, floating: bool, cx: &App) -> Div {
         let theme = cx.theme();
         let space = theme.spacing_tokens();
         let source = self.source.clone();
         let input = self.source.clone();
-        let card = div()
-            .on_action(move |action: &FollowUp, _, cx| {
-                action.run(andthen::Content::Text(input.clone().into()), cx);
+        let card = card(floating && !folded, cx)
+            .on_action(move |action: &FollowUp, window, cx| {
+                action.run(
+                    std::future::ready(Ok(andthen::Content::Text(input.clone().into()))),
+                    floating.then_some(&*window),
+                    cx,
+                );
             })
             .on_action(move |_: &CopyText, _, cx| {
                 crate::clipboard::write(source.as_ref(), cx);
-            })
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(theme.background)
-            .text_color(theme.foreground);
+            });
         if folded {
             return card.items_center().justify_center().child(
                 Icon::new(IconName::FileText)
@@ -138,9 +126,32 @@ impl TextViewer {
                     .text_color(theme.primary),
             );
         }
+        card.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .cursor_text()
+                .when(floating, |d| d.pb(theme::PIN_GRIP_SIZE))
+                .when(!floating, |d| d.p(space.lg))
+                .child(markdown(&self.document)),
+        )
+    }
+}
+
+pub(super) fn card(floating: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    let space = theme.spacing_tokens();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(theme.background)
+        .text_color(theme.foreground)
         // Keep selection and scrolling in the document. The top grip moves the window.
-        card.when(floating, |d| {
-            d.child(
+        .when(floating, |d| {
+            d.px(space.lg).child(
                 div()
                     .h(HEADER)
                     .flex_shrink_0()
@@ -156,16 +167,4 @@ impl TextViewer {
                     ),
             )
         })
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .cursor_text()
-                .px(space.lg)
-                .when(floating, |d| d.pb(theme::PIN_GRIP_SIZE))
-                .when(!floating, |d| d.py(space.lg))
-                .child(markdown(&self.document)),
-        )
-    }
 }

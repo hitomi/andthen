@@ -11,10 +11,7 @@ pub(super) fn buttons(part: &Content, cx: &App) -> Vec<AnyElement> {
             button("follow-up", t!("actions.title").into_owned())
                 .ghost()
                 .icon(IconName::Zap)
-                .dropdown_menu(move |menu, _, cx| {
-                    let input = input.clone();
-                    actions::menu(menu, mime, cx, move |_| Some(input.clone()))
-                })
+                .dropdown_menu(move |menu, _, cx| actions::menu(menu, &input, cx))
                 .into_any_element(),
         );
     }

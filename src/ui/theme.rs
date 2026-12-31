@@ -56,6 +56,12 @@ pub(super) const DISABLED_OPACITY: f32 = 0.65;
 
 pub(super) const PIN_GRIP_SIZE: Pixels = px(22.);
 pub(super) const PIN_RADIUS: Pixels = px(12.);
+pub(super) const FLOATING_INSET: Pixels = px(12.);
+
+pub(super) fn pin_shadow() -> BoxShadow {
+    BoxShadow::new(px(0.), px(2.), black().opacity(0.22)).blur_radius(px(3.5))
+}
+
 pub(super) const FOLDED_PIN_RADIUS: Pixels = px(10.);
 pub(super) const PIN_SPRING: SpringConfig = SpringConfig::new(1225., 70., 1.);
 pub(super) const LIBRARY_HEADER_HEIGHT: Pixels = px(49.);

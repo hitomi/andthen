@@ -168,6 +168,7 @@ settings:
   pin: Pins
   new_pin: New pin appearance
   folded: Start collapsed
+  pin_toolbar_hint: Pins opened from the copy preview show the toolbar by default
   image_viewer: Image viewer
   wheel_zoom: Zoom
   wheel_browse: Browse
@@ -288,6 +289,7 @@ pin:
   original_size: Original size (1:1)
   reset_size: Reset size
   shadow: Show shadow
+  toolbar: Show toolbar
   rounded: Rounded corners
   opacity: Opacity
   wheel_opacity: Adjust opacity with scroll wheel

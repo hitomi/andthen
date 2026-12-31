@@ -110,7 +110,7 @@ impl LibraryPanel {
         let path = self.asset_path(asset.library, asset.path.clone(), cx);
         asset
             .action
-            .run_with(async move { path.await.map(Content::Path) }, cx);
+            .run(async move { path.await.map(Content::Path) }, None, cx);
     }
 
     pub(super) fn copy_asset(&mut self, asset: &CopyAsset, _: &mut Window, cx: &mut Context<Self>) {

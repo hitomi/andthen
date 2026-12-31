@@ -132,7 +132,12 @@ impl Actions {
                     .cloned()
             })
             .unwrap_or_default();
-        result::open(script.invocation(index, Some(action)), input, cx);
+        result::open(
+            script.invocation(index, Some(action)),
+            input,
+            result::options(None, cx),
+            cx,
+        );
     }
 
     pub(super) fn with_trial(

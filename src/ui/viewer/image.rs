@@ -2,7 +2,7 @@ use super::ViewerSize;
 use crate::{
     clipboard,
     ui::{
-        actions::FollowUp,
+        actions::{FollowUp, image_input},
         components::toolbar_icon,
         editor,
         theme::{self, Typography},
@@ -12,9 +12,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Placement, Sizable,
     button::{Button, ButtonVariants},
-    h_flex,
-    native_menu::NativeMenu,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
 use image::RgbaImage;
@@ -23,15 +21,9 @@ use std::sync::Arc;
 
 #[derive(Action, Clone, Copy, PartialEq)]
 #[action(namespace = viewer, no_json)]
-enum ImageAction {
+pub(super) enum ImageAction {
     Copy,
     Edit,
-}
-
-pub(super) fn menu(menu: NativeMenu) -> NativeMenu {
-    menu.separator()
-        .menu(t!("global.copy").into_owned(), Box::new(ImageAction::Copy))
-        .menu(t!("image.edit").into_owned(), Box::new(ImageAction::Edit))
 }
 
 fn pixels(image: &RenderImage) -> Option<RgbaImage> {
@@ -48,7 +40,7 @@ fn pixels(image: &RenderImage) -> Option<RgbaImage> {
 pub(super) fn paint_cover(
     image: Arc<RenderImage>,
     preview: Option<Arc<RenderImage>>,
-    radius: Pixels,
+    corners: Corners<Pixels>,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -57,9 +49,7 @@ pub(super) fn paint_cover(
             let target = bounds.size.to_device_pixels(window.scale_factor());
             let image = preview.filter(|p| p.size(0) == target).unwrap_or(image);
             let scaled = ObjectFit::Cover.get_bounds(bounds, image.size(0));
-            if let Err(error) =
-                window.paint_image(bounds, scaled, Corners::all(radius), image, 0, false)
-            {
+            if let Err(error) = window.paint_image(bounds, scaled, corners, image, 0, false) {
                 eprintln!("Could not draw pin image: {error}");
             }
         },
@@ -101,17 +91,17 @@ impl ImageViewer {
         folded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
+    ) -> impl FnOnce(Corners<Pixels>, f32) -> Div + use<> {
         let image = self.image.clone();
         let preview = resample(&image, content, folded, window, cx);
         let body = div()
             .size_full()
             .on_action(cx.listener(Self::action))
-            .on_action(cx.listener(|this, action: &FollowUp, _, cx| {
+            .on_action(cx.listener(|this, action: &FollowUp, window, cx| {
                 let image = this.image.clone();
-                action.run_image(async move { pixels(&image) }, cx);
+                action.run(image_input(async move { pixels(&image) }), Some(window), cx);
             }));
-        move |radius, _| body.child(paint_cover(image, preview, radius))
+        move |corners, _| body.child(paint_cover(image, preview, corners))
     }
 
     fn action(&mut self, action: &ImageAction, _: &mut Window, cx: &mut Context<Self>) {

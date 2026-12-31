@@ -83,7 +83,7 @@ fn screenshot((output, image): capture::Submission, cx: &mut App) {
     let prefs = cx.global::<Preferences>();
     let settings = prefs.screenshots;
     let result = match output {
-        Output::FollowUp(action) => return action.run_image(image, cx),
+        Output::FollowUp(action) => return action.run(actions::image_input(image), None, cx),
         Output::Confirm => ImageOutput {
             archive: true,
             ..ImageOutput::copy()
