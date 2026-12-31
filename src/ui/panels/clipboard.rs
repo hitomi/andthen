@@ -103,7 +103,7 @@ pub(super) fn register(cx: &mut Context<MainWindow>) -> Panel {
                 Clipboard::default()
             })
             .into(),
-        standalone: false,
+        id: super::PanelId::Clipboard,
     }
 }
 

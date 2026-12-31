@@ -1,6 +1,6 @@
 use super::{
     components::sidebar,
-    panels::{self, Panel},
+    panels::{self, LibraryPanel, Panel, PanelId, library::LibraryChange},
 };
 use crate::preferences::Layout;
 
@@ -14,15 +14,15 @@ use rust_i18n::t;
 
 pub(super) struct MainWindow {
     panels: Vec<Panel>,
-    libraries: panels::LibraryViews,
-    active: usize,
+    library: Entity<LibraryPanel>,
+    active: PanelId,
 }
 
 impl MainWindow {
-    pub(super) fn new(libraries: panels::LibraryViews, cx: &mut Context<Self>) -> Self {
-        let panels = panels::register(libraries.view.clone(), cx);
+    pub(super) fn new(library: Entity<LibraryPanel>, cx: &mut Context<Self>) -> Self {
+        let panels = panels::register(library.clone(), cx);
         let mut immersive = false;
-        cx.observe(&libraries.view, move |_, panel, cx| {
+        cx.observe(&library, move |_, panel, cx| {
             let next = panel.read(cx).immersive;
             if next != immersive {
                 immersive = next;
@@ -30,66 +30,49 @@ impl MainWindow {
             }
         })
         .detach();
-        cx.observe(&libraries.tree, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&library, |this, _, event, cx| match event {
+            LibraryChange::Show => this.back_to_library(cx),
+            LibraryChange::Settings => cx.notify(),
+        })
+        .detach();
         Self {
             panels,
-            libraries,
-            active: 0,
+            library,
+            active: PanelId::Library,
         }
     }
 
     pub(super) fn back_to_library(&mut self, cx: &mut Context<Self>) {
-        self.active = 0;
-        cx.notify();
+        self.select_panel(PanelId::Library, cx);
     }
 
     pub(super) fn close_preview(&self, cx: &mut App) {
-        self.libraries
-            .view
-            .update(cx, |panel, cx| panel.close_preview(cx));
+        self.library.update(cx, |panel, cx| panel.close_preview(cx));
     }
 
     pub(super) fn show_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .panels
-            .iter()
-            .position(|panel| panel.title == "clipboard.title")
-        {
-            self.select_panel(index, cx);
-        }
+        self.select_panel(PanelId::Clipboard, cx);
     }
 
-    fn select_panel(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.libraries.view.update(cx, |panel, cx| {
-            panel.close_preview(cx);
-            if !self.panels[index].standalone {
-                panel.leave_settings(cx);
-            }
-        });
-        self.active = index;
-        if !self.panels[index].standalone && self.libraries.tree.read(cx).selected_index().is_some()
-        {
-            self.libraries
-                .tree
-                .update(cx, |tree, cx| tree.set_selected_index(None, cx));
+    fn select_panel(&mut self, id: PanelId, cx: &mut Context<Self>) {
+        if id != self.active {
+            self.library
+                .update(cx, |panel, cx| panel.panel_changed(id, cx));
         }
+        self.active = id;
         cx.notify();
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let collapsed = cx.global::<Layout>().sidebar_collapsed;
-        let navigation = if collapsed {
-            self.libraries.collapsed.clone()
-        } else {
-            self.libraries.expanded.clone()
-        };
-        let in_library = self.libraries.tree.read(cx).selected_index().is_some();
+        let navigation = LibraryPanel::sidebar(&self.library, collapsed, cx);
+        let in_folder = self.library.read(cx).in_folder();
         let mut main = Vec::new();
         let mut footer = Vec::new();
         for (index, panel) in self.panels.iter().enumerate() {
             let title: SharedString = t!(panel.title).into_owned().into();
-            let active = index == self.active && !in_library;
-            let standalone = panel.standalone;
+            let id = panel.id;
+            let active = id == self.active && !(id == PanelId::Library && in_folder);
             let button = sidebar::panel(
                 ("panel", index).into(),
                 panel.icon,
@@ -97,9 +80,19 @@ impl MainWindow {
                 active,
                 collapsed,
                 cx,
-                cx.listener(move |this, _, _, cx| this.select_panel(index, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    if id == PanelId::Library {
+                        this.library.update(cx, LibraryPanel::show_all);
+                    } else {
+                        this.select_panel(id, cx);
+                    }
+                }),
             );
-            let rows = if standalone { &mut footer } else { &mut main };
+            let rows = if id == PanelId::Settings {
+                &mut footer
+            } else {
+                &mut main
+            };
             rows.push(button);
         }
 
@@ -126,28 +119,28 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = &self.panels[self.active];
-        let view = if !active.standalone && self.libraries.tree.read(cx).selected_index().is_some()
-        {
-            self.libraries.view.clone().into()
-        } else {
-            active.view.clone()
-        };
+        let active = self
+            .panels
+            .iter()
+            .find(|p| p.id == self.active)
+            .expect("registered panel");
+        let library_visible = self.active == PanelId::Library;
         let columns = div()
             .map(super::track_input_copies)
             .flex()
             .size_full()
-            .when(view.entity_id() == self.libraries.view.entity_id(), |d| {
-                let library = self.libraries.view.clone();
+            .when(library_visible, |d| {
+                let library = self.library.clone();
                 d.on_key_down(move |e, window, cx| {
                     library.update(cx, |panel, cx| panel.key_down(e, window, cx))
                 })
             })
             .when(
-                !active.standalone && !self.libraries.view.read(cx).immersive,
+                self.active != PanelId::Settings
+                    && !(library_visible && self.library.read(cx).immersive),
                 |d| d.child(self.sidebar(cx)),
             )
-            .child(div().flex_1().min_w_0().h_full().child(view));
+            .child(div().flex_1().min_w_0().h_full().child(active.view.clone()));
         #[cfg(windows)]
         let columns = div()
             .flex()

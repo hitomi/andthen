@@ -2,21 +2,20 @@ use super::*;
 use crate::ui::components::sidebar as nav;
 use gpui_component::{
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
-    tree::tree,
+    tree::{TreeEvent, tree},
 };
-
-#[derive(Clone, Copy)]
-pub(super) enum Add {
-    Create,
-    Mount,
-}
-
-pub(super) struct Sidebar(pub(super) Entity<LibraryPanel>);
+use std::path::Path;
 
 // Tree keys encode the library id and its relative directory, including on Windows.
-pub(super) fn location(key: &str) -> (i64, PathBuf) {
+fn location(key: &str) -> (i64, &Path) {
     let (id, path) = key.split_once('/').unwrap();
-    (id.parse().unwrap(), path.into())
+    (id.parse().unwrap(), Path::new(path))
+}
+
+impl Folder {
+    fn tree_key(&self) -> SharedString {
+        format!("{}/{}", self.library, self.path.display()).into()
+    }
 }
 
 fn find<'a>(node: &'a mut TreeItem, key: &str) -> Option<&'a mut TreeItem> {
@@ -36,10 +35,51 @@ fn directory(previous: &[TreeItem], key: String, label: String, expandable: bool
 }
 
 impl LibraryPanel {
+    pub(super) fn new_tree(cx: &mut Context<Self>) -> Entity<TreeState> {
+        cx.observe_global::<crate::i18n::LocaleChanged>(|this, cx| {
+            for root in this.roots.values_mut().filter(|root| root.offline) {
+                root.update_label();
+            }
+            this.sync_tree(cx);
+            cx.emit(LibraryChange::Settings);
+            cx.notify();
+        })
+        .detach();
+        let tree = cx.new(|cx| TreeState::new(cx));
+        cx.subscribe(&tree, |this, _, event, cx| {
+            if let TreeEvent::Expanded(id) = event {
+                this.expand(id.clone(), cx);
+            }
+        })
+        .detach();
+        // Tree notifications include redraws, right clicks and programmatic tree updates.
+        let mut last = None;
+        cx.observe(&tree, move |this, tree, cx| {
+            let selected = tree.read(cx).selected_item().map(|item| item.id.clone());
+            if last == selected {
+                return;
+            }
+            last = selected;
+            let Some(key) = &last else { return };
+            let (library, path) = location(key);
+            let folder = Folder {
+                library,
+                path: path.to_owned(),
+            };
+            if this.current_folder() != Some(&folder) {
+                this.navigate(Some(folder), cx);
+            } else {
+                cx.emit(LibraryChange::Show);
+            }
+        })
+        .detach();
+        tree
+    }
+
     fn library_icon(&self, id: i64) -> IconName {
-        if self.destinations.get(&Destination::Screenshots) == Some(&id) {
+        if self.destination(Destination::Screenshots) == Some(id) {
             IconName::Camera
-        } else if self.destinations.get(&Destination::Clipboard) == Some(&id) {
+        } else if self.destination(Destination::Clipboard) == Some(id) {
             IconName::Clipboard
         } else {
             IconName::Database
@@ -58,7 +98,31 @@ impl LibraryPanel {
         }
     }
 
-    pub(super) fn sync_tree(&self, cx: &mut Context<Self>) {
+    pub(super) fn highlight_folder(&self, active: bool, cx: &mut Context<Self>) {
+        self.tree.update(cx, |tree, cx| {
+            let ix = self
+                .current_folder()
+                .filter(|_| active)
+                .and_then(|folder| tree.index_of(&folder.tree_key()));
+            if tree.selected_index() != ix {
+                tree.set_selected_index(ix, cx);
+            }
+        });
+    }
+
+    pub(super) fn sync_tree(&mut self, cx: &mut Context<Self>) {
+        // A rescan can remove the current directory even while another panel is open.
+        if let Some(folder) = self.current_folder() {
+            let id = folder.library;
+            let key = folder.tree_key();
+            if let Some(root) = self.roots.get_mut(&id)
+                && find(&mut root.node, &key).is_none()
+            {
+                self.close_preview(cx);
+                self.browse(Some(Folder::root(id)), cx);
+            }
+        }
+        let active = self.tree.read(cx).selected_index().is_some();
         self.tree.update(cx, |tree, cx| {
             tree.set_items(
                 self.roots
@@ -67,13 +131,16 @@ impl LibraryPanel {
                     .collect::<Vec<_>>(),
                 cx,
             );
-            tree.set_selected_index(self.scope.as_ref().and_then(|id| tree.index_of(id)), cx);
         });
+        if active {
+            self.highlight_folder(true, cx);
+        }
     }
 
-    pub(super) fn expand(&mut self, key: SharedString, cx: &mut Context<Self>) {
-        let (id, path) = location(&key);
+    fn expand(&mut self, key: SharedString, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let (id, path) = location(&key);
+            let path = path.to_owned();
             let result = cx
                 .background_spawn(async move {
                     let libraries = Libraries::local()?;
@@ -112,7 +179,7 @@ impl LibraryPanel {
                         }
                         this.sync_tree(cx);
                     }
-                    Err(e) => this.error = Some(e.to_string()),
+                    Err(e) => crate::ui::warn(&e.to_string(), cx),
                 }
                 cx.notify()
             })
@@ -122,12 +189,7 @@ impl LibraryPanel {
     }
 
     // Refresh only the first visible node missing part of a newly created date path.
-    pub(super) fn refresh_folders(
-        &mut self,
-        id: i64,
-        folder: &std::path::Path,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn refresh_folders(&mut self, id: i64, folder: &Path, cx: &mut Context<Self>) {
         let Some(mut node) = self.roots.get(&id).map(|r| &r.node) else {
             return;
         };
@@ -151,76 +213,16 @@ impl LibraryPanel {
         }
     }
 
-    pub(super) fn pick(action: Add, destination: Option<Destination>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let result: Result<Option<(i64, PathBuf, Options)>> = async {
-                let path = match action {
-                    Add::Create => {
-                        let (dir, name) = match destination {
-                            Some(Destination::Screenshots) => {
-                                (dirs::picture_dir(), t!("library.screenshots"))
-                            }
-                            Some(Destination::Clipboard) => {
-                                (dirs::document_dir(), t!("library.clipboard"))
-                            }
-                            None => (dirs::document_dir(), t!("library.create")),
-                        };
-                        let dir = dir.or_else(dirs::home_dir).unwrap_or_default();
-                        cx.update(|cx| cx.prompt_for_new_path(&dir, Some(&name)))
-                            .await??
-                    }
-                    Add::Mount => cx
-                        .update(|cx| {
-                            cx.prompt_for_paths(PathPromptOptions {
-                                files: false,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some(t!("library.mount").into_owned().into()),
-                            })
-                        })
-                        .await??
-                        .and_then(|mut paths| paths.pop()),
-                };
-                let Some(path) = path else { return Ok(None) };
-                cx.background_spawn(async move {
-                    let libraries = Libraries::local()?;
-                    let library = match action {
-                        Add::Create => libraries.create(&path, Options::default())?,
-                        Add::Mount => libraries.mount(&path, Options::default())?,
-                    };
-                    if let Some(destination) = destination {
-                        libraries.set_destination(destination, Some(library.id()))?;
-                    }
-                    Ok(Some((
-                        library.id(),
-                        library.root().to_owned(),
-                        library.options().clone(),
-                    )))
-                })
-                .await
-            }
-            .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Some((id, path, options))) => {
-                    this.roots.insert(id, LibraryRoot::new(id, path, options));
-                    if let Some(destination) = destination {
-                        this.destinations.insert(destination, id);
-                    } else {
-                        this.scope = Some(format!("{id}/").into());
-                        this.browse(cx);
-                    }
-                    this.sync_tree(cx);
-                    this.scan(id, true, cx);
-                    cx.refresh_windows();
-                }
-                Ok(None) => {}
-                Err(e) => crate::ui::warn(&e.to_string(), cx),
-            });
-        })
-        .detach();
+    fn library_menu(view: &Entity<Self>, id: i64, menu: PopupMenu) -> PopupMenu {
+        let view = view.clone();
+        menu.item(
+            PopupMenuItem::new(t!("library.settings").into_owned())
+                .icon(IconName::Settings)
+                .on_click(move |_, _, cx| view.update(cx, |panel, cx| panel.open_settings(id, cx))),
+        )
     }
 
-    pub(super) fn add_button(view: WeakEntity<Self>) -> impl IntoElement {
+    fn add_button(view: WeakEntity<Self>) -> impl IntoElement {
         icon_menu(
             "add-library",
             IconName::Plus,
@@ -241,26 +243,27 @@ impl LibraryPanel {
             let view = view.clone();
             menu = menu.item(
                 PopupMenuItem::new(label.into_owned()).on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |_, cx| Self::pick(action, destination, cx));
+                    let _ = view.update(cx, |panel, cx| panel.pick(action, destination, cx));
                 }),
             );
         }
         menu
     }
-}
 
-impl Render for Sidebar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.0.read(cx);
+    pub(in crate::ui) fn sidebar(view: &Entity<Self>, collapsed: bool, cx: &App) -> AnyElement {
+        let panel = view.read(cx);
+        if collapsed {
+            return Self::icons(view, cx);
+        }
         let tree_state = panel.tree.clone();
-        let view = self.0.clone();
-        let library = self.0.clone();
+        let view = view.clone();
+        let library = view.clone();
         v_flex()
             .size_full()
             .gap(nav::GAP)
             .child(nav::group(
                 t!("library.title").into_owned(),
-                Some(LibraryPanel::add_button(self.0.downgrade()).into_any_element()),
+                Some(Self::add_button(view.downgrade()).into_any_element()),
                 cx,
             ))
             .child(
@@ -283,14 +286,11 @@ impl Render for Sidebar {
                     .size_full(),
                 ),
             )
+            .into_any_element()
     }
-}
 
-pub(super) struct Icons(pub(super) Entity<LibraryPanel>);
-
-impl Render for Icons {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.0.read(cx);
+    fn icons(view: &Entity<Self>, cx: &App) -> AnyElement {
+        let panel = view.read(cx);
         let tree = panel.tree.read(cx);
         let selected = tree.selected_item().map(|item| location(&item.id).0);
         v_flex()
@@ -301,12 +301,10 @@ impl Render for Icons {
             .children(panel.roots.iter().map(|(&id, library)| {
                 let root = &library.node;
                 let active = selected == Some(id);
-                let view = self.0.clone();
+                let view = view.clone();
                 let icon = panel.library_icon(id);
                 let label = root.label.clone();
-                let key = root.id.clone();
-                let tree = panel.tree.clone();
-                let library = self.0.clone();
+                let library = view.clone();
                 div()
                     .flex_none()
                     .child(nav::collapsed(
@@ -316,13 +314,12 @@ impl Render for Icons {
                         active,
                         cx,
                         move |_, _, cx| {
-                            library.update(cx, |panel, cx| panel.leave_settings(cx));
-                            tree.update(cx, |tree, cx| {
-                                tree.set_selected_index(tree.index_of(&key), cx)
-                            })
+                            library
+                                .update(cx, |panel, cx| panel.navigate(Some(Folder::root(id)), cx));
                         },
                     ))
                     .context_menu(move |menu, _, _| LibraryPanel::library_menu(&view, id, menu))
             }))
+            .into_any_element()
     }
 }

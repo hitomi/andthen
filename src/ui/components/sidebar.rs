@@ -152,7 +152,7 @@ pub(in crate::ui) fn panel(
 
 pub(in crate::ui) fn navigation(
     main: Vec<PanelItem>,
-    libraries: AnyView,
+    libraries: AnyElement,
     footer: Vec<PanelItem>,
     collapsed: bool,
     cx: &App,

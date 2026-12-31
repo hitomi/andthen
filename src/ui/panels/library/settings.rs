@@ -15,8 +15,9 @@ pub(super) struct LibraryPage {
 }
 
 impl LibraryPanel {
-    pub(in crate::ui) fn leave_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn leave_settings(&mut self, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
+            self.navigation += 1;
             cx.notify();
         }
     }
@@ -30,21 +31,12 @@ impl LibraryPanel {
             saving: None,
             error: None,
         });
-        // A context click doesn't select the library in the tree.
-        if self
-            .scope
-            .as_deref()
-            .is_none_or(|key| sidebar::location(key).0 != id)
-        {
-            let key = root.node.id.clone();
-            self.tree.update(cx, |tree, cx| {
-                tree.set_selected_index(tree.index_of(&key), cx)
-            });
-            self.scope = Some(key);
-            self.browse(cx);
-        } else {
-            self.close_preview(cx);
-        }
+        let folder = self
+            .current_folder()
+            .filter(|f| f.library == id)
+            .cloned()
+            .unwrap_or_else(|| Folder::root(id));
+        self.navigate(Some(folder), cx);
         self.editing = Some(id);
         cx.notify();
     }
@@ -82,7 +74,7 @@ impl LibraryPage {
                         root.update_label();
                     }
                     panel.sync_tree(cx);
-                    cx.refresh_windows();
+                    cx.emit(LibraryChange::Settings);
                 });
                 let Some(root) = panel.roots.get_mut(&id) else {
                     return;

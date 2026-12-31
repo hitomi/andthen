@@ -1,5 +1,11 @@
 use super::*;
-use gpui_component::{Disableable, h_virtual_list, tooltip::Tooltip};
+use crate::ui::viewer::Source;
+use gpui_component::{
+    Disableable,
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
+    h_virtual_list,
+    tooltip::Tooltip,
+};
 use std::rc::Rc;
 
 const THUMB: Pixels = px(50.);
@@ -11,37 +17,33 @@ pub(super) enum Preview {
 }
 
 impl LibraryPanel {
+    pub(in crate::ui) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.immersive = false;
+        if self.preview.take().is_some() {
+            self.navigation += 1;
+            self.reveal_selection = true;
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_preview(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.switching || ix >= self.items.len() {
+        if !self.select(ix) {
             return;
         }
-        self.selected = Some(ix);
-        if ix + 2 >= self.items.len() {
-            self.next_page(cx);
-        }
         window.focus(&self.focus, cx);
-        self.strip.scroll_to_item(ix, ScrollStrategy::Center);
+        self.reveal_frame(ix, ScrollStrategy::Center, cx);
         self.load_preview(ix, cx);
     }
 
-    pub(super) fn reselect(&mut self, previous: Option<ThumbnailKey>, cx: &mut Context<Self>) {
-        let Some(previous) = previous else { return };
-        self.selected = self
-            .items
-            .iter()
-            .position(|item| item.library == previous.library && item.path == previous.path);
-        self.sync_preview();
-        if self.preview.is_some()
-            && let Some(ix) = self.selected
-            && (previous != ThumbnailKey::from(&self.items[ix])
-                || matches!(self.preview, Some(Preview::Unavailable)))
-        {
-            self.load_preview(ix, cx);
+    fn reveal_frame(&mut self, ix: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
+        self.strip.scroll_to_item(ix, strategy);
+        if ix + 2 >= self.items().len() {
+            self.next_page(cx);
         }
     }
 
     fn load_preview(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let item = &self.items[ix];
+        let item = &self.items()[ix];
         let path = self.asset_path(item.library, item.path.clone(), cx);
         // Replacing the task cancels the previous load, even during rapid navigation.
         let task = cx.spawn(async move |this, cx| {
@@ -65,7 +67,7 @@ impl LibraryPanel {
         cx: &mut Context<Self>,
     ) {
         if let Some(ix) = self
-            .selected
+            .selected()
             .and_then(|ix| ix.checked_add_signed(if forward { 1 } else { -1 }))
         {
             self.open_preview(ix, window, cx);
@@ -74,18 +76,23 @@ impl LibraryPanel {
 
     pub(super) fn toggle_focus(&mut self, cx: &mut Context<Self>) {
         self.immersive = !self.immersive;
-        self.sync_preview();
+        if let Some(ix) = self.selected() {
+            self.strip.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 
-    pub(super) fn sync_preview(&mut self) {
-        if self.preview.is_some() {
-            if let Some(ix) = self.selected {
-                self.strip.scroll_to_item(ix, ScrollStrategy::Nearest);
-            } else {
-                self.preview = None;
-                self.immersive = false;
-            }
+    pub(super) fn sync_preview(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if self.preview.is_none() {
+            return;
+        }
+        let Some(ix) = self.selected() else {
+            self.close_preview(cx);
+            return;
+        };
+        self.reveal_frame(ix, ScrollStrategy::Nearest, cx);
+        if changed || matches!(self.preview, Some(Preview::Unavailable)) {
+            self.load_preview(ix, cx);
         }
     }
 
@@ -94,8 +101,7 @@ impl LibraryPanel {
             Preview::Ready(viewer) => viewer.embedded(cx),
             Preview::Loading { .. } => {
                 let mut stage = h_flex().size_full().justify_center();
-                if let Some(Some(image)) = self.thumbnails.get(&ThumbnailKey::from(&self.items[ix]))
-                {
+                if let Some(image) = self.thumbnails.get(&self.items()[ix]) {
                     stage = stage
                         .p(cx.theme().spacing_tokens().lg)
                         .pb(theme::CONTROL_HEIGHT + cx.theme().spacing_tokens().lg)
@@ -148,18 +154,15 @@ impl LibraryPanel {
             return page;
         }
         let gap = cx.theme().spacing_tokens().sm;
-        let count = self.items.len();
+        let count = self.items().len();
         let list = h_virtual_list(
             cx.entity(),
             "filmstrip",
             Rc::new(vec![size(THUMB, THUMB); count]),
             |this, range, _, cx| {
                 // Kit also requests a single item to measure the cross axis.
-                if range.len() > 1 || this.items.len() == 1 {
-                    if range.end >= this.items.len() {
-                        this.next_page(cx);
-                    }
-                    this.load_visible(range.clone(), cx);
+                if range.len() > 1 || this.items().len() == 1 {
+                    this.load_visible(range.clone(), 0, cx);
                 }
                 range.map(|i| this.film_frame(i, cx)).collect()
             },
@@ -199,8 +202,8 @@ impl LibraryPanel {
     }
 
     fn film_frame(&self, ix: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let selected = self.selected == Some(ix);
-        let label = grid::title(&self.items[ix]);
+        let selected = self.selected() == Some(ix);
+        let label = asset::title(&self.items()[ix]);
         let space = cx.theme().spacing_tokens().xs;
         let border = px(2.);
         let hover = cx.theme().list_hover;
@@ -220,68 +223,17 @@ impl LibraryPanel {
             .when(!selected, |d| {
                 d.cursor_pointer().hover(move |s| s.bg(hover))
             })
-            .child(self.thumbnail(ix, THUMB - (space + border) * 2., px(0.), cx))
+            .child(self.thumbnails.render(
+                &self.items()[ix],
+                THUMB - (space + border) * 2.,
+                px(0.),
+                cx,
+            ))
             .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !selected {
                     this.open_preview(ix, window, cx);
                 }
             }))
-    }
-
-    fn reveal(&self, cx: &Context<Self>) {
-        if let Some(item) = self.selected.and_then(|ix| self.items.get(ix))
-            && let Some(root) = self.roots.get(&item.library)
-        {
-            cx.reveal_path(&root.path.join(&item.path));
-        }
-    }
-
-    pub(super) fn asset_buttons(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(item) = self.selected.and_then(|ix| self.items.get(ix)) else {
-            return vec![];
-        };
-        let action = |id, icon, hint| {
-            icon_button(
-                id,
-                icon,
-                shortcut_hint(hint, "library", id, cx),
-                cx.listener(move |this, _, window, cx| this.selected_action(id, window, cx)),
-            )
-            .into_any_element()
-        };
-        let mut buttons = vec![action(
-            "copy",
-            IconName::Copy,
-            t!("global.copy").into_owned(),
-        )];
-        let mime = Content::path_mime(&item.path);
-        if let Some(label) = pin::label(mime) {
-            buttons.push(action("pin", IconName::Pin, t!(label).into_owned()));
-        }
-        if grid::editable(item) {
-            buttons.push(action(
-                "edit-image",
-                IconName::Pencil,
-                t!("image.edit").into_owned(),
-            ));
-        }
-        if actions::available(mime, cx) {
-            buttons.push(action(
-                "follow-up",
-                IconName::Zap,
-                t!("actions.title").into_owned(),
-            ));
-        }
-        buttons.push(
-            icon_button(
-                "reveal",
-                IconName::FolderOpen,
-                t!("library.reveal").into_owned(),
-                cx.listener(|this, _, _, cx| this.reveal(cx)),
-            )
-            .into_any_element(),
-        );
-        buttons
     }
 }

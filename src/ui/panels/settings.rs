@@ -113,7 +113,12 @@ const PAGES: &[Page] = &[
 
 pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindow>) -> Panel {
     let settings = cx.new(|cx| {
-        cx.observe(&library, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&library, |_, _, event, cx| {
+            if matches!(event, super::library::LibraryChange::Settings) {
+                cx.notify();
+            }
+        })
+        .detach();
         Settings {
             page: &PAGES[0],
             library,
@@ -127,7 +132,7 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
         title: "settings.title",
         icon: IconName::Settings,
         view: settings.into(),
-        standalone: true,
+        id: super::PanelId::Settings,
     }
 }
 

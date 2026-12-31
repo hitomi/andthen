@@ -239,7 +239,7 @@ pub(super) fn register(cx: &mut Context<MainWindow>) -> Panel {
         title: "actions.title",
         icon: IconName::Zap,
         view: view.into(),
-        standalone: false,
+        id: super::PanelId::Actions,
     }
 }
 

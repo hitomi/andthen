@@ -1,5 +1,6 @@
 use super::*;
 use crate::ui::panels::file_size;
+use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_component::{label::Label, separator::Separator, tag::Tag, tooltip::Tooltip};
 
 const POSTER: Pixels = px(176.);
@@ -16,6 +17,93 @@ fn image_dimensions(path: PathBuf) -> Option<(u32, u32)> {
 }
 
 impl LibraryPanel {
+    pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        Layout::update(cx, |s| s.details = !s.details);
+        cx.notify();
+    }
+
+    pub(super) fn with_inspector(
+        &self,
+        body: Div,
+        actions_inset: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let surface = div().size_full().relative();
+        if self.immersive {
+            return surface.child(body);
+        }
+        let details_width = px(220.)..px(420.);
+        let split = window.use_keyed_state("details-size", cx, |_, _| ResizableState::default());
+        let width = split.read(cx).sizes().get(1).copied().unwrap_or_else(|| {
+            px(cx.global::<Layout>().details_width).clamp(details_width.start, details_width.end)
+        });
+        let content = v_flex()
+            .size_full()
+            .type_style(theme::LABEL)
+            .child(
+                h_flex()
+                    .h(theme::LIBRARY_HEADER_HEIGHT)
+                    .flex_shrink_0()
+                    .pl_4()
+                    .pr(actions_inset)
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .type_style(theme::EMPHASIS)
+                            .child(t!("library.details").into_owned()),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(container_query(
+                cx.processor(|this, _, window, cx| this.info(window, cx)),
+            )));
+        let sidebar = crate::ui::components::sidebar::inspector(cx);
+        let motion = SpringAnimation::new(theme::SIDEBAR_SPRING).to(cx.global::<Layout>().details);
+        let layout =
+            h_flex()
+                .size_full()
+                .with_spring("library-details", motion, move |row, phase| {
+                    let visible = phase.interpolate_clamped(px(0.), width);
+                    if visible == width {
+                        return row.child(
+                            h_resizable("library-split")
+                                .with_state(&split)
+                                .on_resize(|split, _, cx| {
+                                    if let Some(width) = split.read(cx).sizes().get(1).copied() {
+                                        Layout::update(cx, |s| s.details_width = width.as_f32());
+                                    }
+                                })
+                                .child(
+                                    resizable_panel()
+                                        .size_range(px(200.)..px(5000.))
+                                        .child(body),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .size(width)
+                                        .size_range(details_width)
+                                        .child(sidebar.child(content)),
+                                ),
+                        );
+                    }
+                    // Clip a full-width inspector so labels and the preview don't reflow mid-slide.
+                    row.child(body.flex_1().min_w_0())
+                        .when(visible > px(0.), |row| {
+                            row.child(div().w(visible).h_full().flex_shrink_0().child(
+                                sidebar.child(
+                                    content.w(width).opacity(phase.interpolate_between_clamped(
+                                        0.35..=1.,
+                                        0.,
+                                        1.,
+                                    )),
+                                ),
+                            ))
+                        })
+                });
+        surface.child(layout)
+    }
+
     fn dimensions(
         &self,
         item: &Item,
@@ -55,8 +143,8 @@ impl LibraryPanel {
         }
     }
 
-    pub(super) fn info(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(ix) = self.selected else {
+    fn info(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some((ix, item)) = self.selected().zip(self.selected_item()) else {
             return v_flex()
                 .size_full()
                 .items_center()
@@ -73,7 +161,6 @@ impl LibraryPanel {
                 )
                 .into_any_element();
         };
-        let item = &self.items[ix];
         let Some(root) = self.roots.get(&item.library) else {
             return div().into_any_element();
         };
@@ -137,7 +224,7 @@ impl LibraryPanel {
                     div()
                         .id("open-preview")
                         .cursor_pointer()
-                        .child(self.thumbnail(ix, POSTER, px(0.), cx))
+                        .child(self.thumbnails.render(item, POSTER, px(0.), cx))
                         .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
                         .on_click(cx.listener(move |this, _, w, cx| this.open_preview(ix, w, cx))),
                 )
@@ -156,7 +243,7 @@ impl LibraryPanel {
                 v_flex()
                     .gap_1()
                     .child(
-                        Label::new(grid::title(item))
+                        Label::new(asset::title(item))
                             .selectable(true)
                             .type_style(theme::SECTION_TITLE),
                     )
