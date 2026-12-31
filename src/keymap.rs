@@ -38,7 +38,7 @@ impl Global for Keymap {}
 
 impl Keymap {
     pub fn init(presets: impl Iterator<Item = (&'static str, bool)>, cx: &mut App) {
-        let saved: File = preferences::load("keymap.yml", || {
+        let saved: File = preferences::load("keymap.yml", cx, || {
             let mut saved = File::new();
             for id in DEFAULTS["global"].keys() {
                 if let Some(key) = preferences::legacy(id) {
@@ -160,13 +160,19 @@ impl Keymap {
     }
 
     pub fn apply(changes: Vec<(usize, Vec<Key>)>, cx: &mut App) {
-        let os = cx.platform_info().os;
         let map = cx.global_mut::<Self>();
         for (index, keys) in changes {
             map.0[index].keys = keys;
         }
+        preferences::save("keymap.yml", cx, Self::persist);
+        Hotkeys::sync(cx);
+        cx.refresh_windows();
+    }
+
+    fn persist(name: &str, cx: &App) -> anyhow::Result<()> {
+        let os = cx.platform_info().os;
         let mut saved = File::new();
-        for s in &map.0 {
+        for s in &cx.global::<Self>().0 {
             if s.keys != s.defaults {
                 saved
                     .entry(s.scope.into())
@@ -174,8 +180,6 @@ impl Keymap {
                     .insert(s.id.into(), s.keys.iter().map(|k| k.unparse(os)).collect());
             }
         }
-        preferences::save("keymap.yml", &saved);
-        Hotkeys::sync(cx);
-        cx.refresh_windows();
+        preferences::write(name, &saved)
     }
 }

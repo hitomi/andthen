@@ -2,10 +2,12 @@ use crate::{i18n::Language, pin, recording, viewer::VideoOptions};
 use andthen_next::ocr;
 use anyhow::{Context, Result};
 use gpui::{App, Global};
+use gpui_component::notification::Notification;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::PathBuf};
 
-fn folder() -> Result<PathBuf> {
+pub(crate) fn folder() -> Result<PathBuf> {
     Ok(dirs::config_dir()
         .context("No configuration directory")?
         .join("AndThen Next"))
@@ -23,11 +25,30 @@ pub fn read<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
     }
 }
 
-pub fn load<T: DeserializeOwned + Default>(name: &str, migrate: impl FnOnce() -> T) -> T {
+#[derive(Default)]
+struct FailedReads(Vec<&'static str>);
+impl Global for FailedReads {}
+
+pub fn load<T: DeserializeOwned + Default>(
+    name: &'static str,
+    cx: &mut App,
+    migrate: impl FnOnce() -> T,
+) -> T {
     match read(name) {
         Ok(value) => value.unwrap_or_else(migrate),
-        Err(err) => {
-            eprintln!("Could not load {name}: {err}");
+        Err(_) => {
+            cx.default_global::<FailedReads>().0.push(name);
+            cx.defer(move |cx| {
+                crate::ui::notify(
+                    Notification::warning(t!("settings.load_failed", file = name).into_owned())
+                        .on_click(move |_, _, cx| {
+                            if let Ok(dir) = folder() {
+                                cx.reveal_path(&dir.join(name));
+                            }
+                        }),
+                    cx,
+                );
+            });
             T::default()
         }
     }
@@ -42,9 +63,36 @@ pub fn write(name: &str, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub fn save(name: &str, value: &impl Serialize) {
-    if let Err(err) = write(name, value) {
-        eprintln!("Could not save {name}: {err}");
+// Only back up an unreadable file when the user actually changes its settings.
+fn backup_unreadable(name: &str, cx: &mut App) -> Result<()> {
+    if let Some(index) = cx
+        .try_global::<FailedReads>()
+        .and_then(|files| files.0.iter().position(|file| *file == name))
+    {
+        let dir = folder()?;
+        let path = dir.join(name);
+        if path.try_exists()? {
+            let backup = tempfile::Builder::new()
+                .prefix(name)
+                .suffix(".bak")
+                .tempfile_in(dir)?;
+            fs::copy(path, backup.path())?;
+            backup.keep()?;
+        }
+        cx.global_mut::<FailedReads>().0.swap_remove(index);
+    }
+    Ok(())
+}
+
+pub fn save(name: &'static str, cx: &mut App, persist: fn(&str, &App) -> Result<()>) {
+    if backup_unreadable(name, cx)
+        .and_then(|_| persist(name, cx))
+        .is_err()
+    {
+        // Retry the latest values, even if the user has edited another field since.
+        let notice = Notification::warning(t!("settings.save_failed", file = name).into_owned())
+            .on_click(move |_, _, cx| save(name, cx, persist));
+        crate::ui::notify(notice, cx);
     }
 }
 
@@ -108,7 +156,7 @@ impl Global for Preferences {}
 
 impl Preferences {
     pub fn init(cx: &mut App) {
-        let mut prefs: Self = load("preferences.yml", || {
+        let mut prefs: Self = load("preferences.yml", cx, || {
             let mut prefs = Self::default();
             prefs.language.0 = legacy("language");
             if let Some(mib) = legacy("thumbnail-cache-mib").and_then(|v| v.trim().parse().ok()) {
@@ -118,13 +166,15 @@ impl Preferences {
         });
         prefs.language.apply(cx);
         cx.set_global(prefs);
-        cx.set_global(load("state.yml", Layout::default));
+        let layout = load("state.yml", cx, Layout::default);
+        cx.set_global(layout);
     }
 
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
-        let prefs = cx.global_mut::<Self>();
-        change(prefs);
-        save("preferences.yml", prefs);
+        change(cx.global_mut::<Self>());
+        save("preferences.yml", cx, |name, cx| {
+            write(name, cx.global::<Self>())
+        });
         cx.refresh_windows();
     }
 }
@@ -153,8 +203,7 @@ impl Global for Layout {}
 
 impl Layout {
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
-        let layout = cx.global_mut::<Self>();
-        change(layout);
-        save("state.yml", layout);
+        change(cx.global_mut::<Self>());
+        save("state.yml", cx, |name, cx| write(name, cx.global::<Self>()));
     }
 }

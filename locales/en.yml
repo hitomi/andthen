@@ -95,6 +95,8 @@ variables:
   confirm_delete: 'Delete “%{name}”? Any references to it will stop working'
 
 settings:
+  load_failed: Couldn’t read %{file}. Using defaults for now. Click to locate the file
+  save_failed: Couldn’t save %{file}. Changes apply only to this session. Click to retry
   interface: Interface
   on_save_as: When using Save As
   copy_on_save_as: Copy to clipboard

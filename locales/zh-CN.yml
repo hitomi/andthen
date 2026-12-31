@@ -95,6 +95,8 @@ variables:
   confirm_delete: '删除「%{name}」？引用它的配置将失效'
 
 settings:
+  load_failed: 无法读取 %{file}，暂时使用默认设置，点击查看原文件
+  save_failed: 无法保存 %{file}，修改仅在本次运行中生效，点击重试
   interface: 界面
   on_save_as: 截图另存为时
   copy_on_save_as: 同时复制到剪贴板
