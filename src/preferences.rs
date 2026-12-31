@@ -176,7 +176,6 @@ impl Preferences {
         save("preferences.yml", cx, |name, cx| {
             write(name, cx.global::<Self>())
         });
-        cx.refresh_windows();
     }
 }
 

@@ -119,6 +119,8 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
             }
         })
         .detach();
+        cx.observe_global::<Preferences>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<super::actions::Catalog>(|_, cx| cx.notify())
             .detach();
         Settings {

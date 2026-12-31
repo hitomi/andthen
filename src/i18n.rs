@@ -54,5 +54,6 @@ impl Language {
     pub fn select(mut self, cx: &mut App) {
         self.apply(cx);
         Preferences::update(cx, |prefs| prefs.language = self);
+        cx.refresh_windows();
     }
 }
