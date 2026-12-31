@@ -116,6 +116,8 @@ settings:
   clipboard_record_hint: 在本机保存复制内容和时间，跳过标为敏感的内容。关闭后保留已有历史
   clipboard_pin_hint: 复制后显示预览条
   clipboard_pin_hint_details: 点击鼠标附近的预览即可贴窗，关闭历史记录后仍可使用。跳过敏感内容和已排除的应用
+  clipboard_pin_hint_duration: 预览条停留时间
+  seconds: "%{value} 秒"
   clipboard_excluded_apps: 排除应用
   clipboard_excluded_hint: 跳过从这些应用复制的内容。可选择一个或多个 .app 应用
   clipboard_excluded_windows_hint: 跳过从这些应用复制的内容。选择 .exe 文件会一并排除所有同名程序

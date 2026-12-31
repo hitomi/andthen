@@ -116,6 +116,8 @@ settings:
   clipboard_record_hint: Save new copies and their timestamps locally. Sensitive items are skipped. Turning this off keeps your history
   clipboard_pin_hint: Show a preview after copying
   clipboard_pin_hint_details: Click a preview near the pointer to pin it, even with history off. Sensitive items and excluded apps are skipped
+  clipboard_pin_hint_duration: Preview duration
+  seconds: "%{value} s"
   clipboard_excluded_apps: Excluded apps
   clipboard_excluded_hint: Skip copies from these apps. Select one or more .app bundles
   clipboard_excluded_windows_hint: Skip copies from these apps. Selecting an .exe file excludes all apps with the same executable name

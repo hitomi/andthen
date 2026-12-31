@@ -1,12 +1,9 @@
 use super::*;
 use crate::{
     hotkeys::Hotkeys,
-    platform::{TrayMenu, clipboard as native, floating},
+    platform::{TrayMenu, clipboard as native},
     ui::{
-        components::{
-            floating_window::{FloatingWindow, near_pointer},
-            toolbar::{divider, surface},
-        },
+        components::floating_window::{FloatingWindow, dismiss_button, near_pointer, outer_shadow},
         pin, shows, warn,
     },
 };
@@ -34,6 +31,11 @@ pub(in crate::ui) fn init(cx: &mut App, tray: &mut TrayMenu) {
         close_hint(cx);
     })
     .detach();
+    // The listener outlives patches. Resolve the current hint function on every copy.
+    #[cfg(feature = "hot-reload")]
+    let hint = |sequence, parts: &[Content], cx: &mut App| {
+        subsecond::HotFn::current(hint).call((sequence, parts, cx))
+    };
     crate::clipboard::init(hint, cx);
 }
 
@@ -49,6 +51,7 @@ pub(super) fn pin_content(content: Content, hint: Option<&Window>, cx: &mut App)
     let mut options = cx.global::<Preferences>().pin;
     let hint = hint.map(|window| {
         options.position = pin::Position::from_window(window, cx).ok();
+        options.toolbar = true;
         window.window_handle()
     });
     let task = pin::open(content, options, cx);
@@ -165,8 +168,10 @@ async fn send_copy(cx: &mut AsyncApp) -> Result<u64, &'static str> {
 }
 
 struct Hint {
-    _panel: FloatingWindow,
+    panel: FloatingWindow,
     content: Content,
+    title: Option<SharedString>,
+    hovered: bool,
     dismiss: Option<Task<()>>,
 }
 
@@ -198,39 +203,57 @@ fn hint(sequence: u64, parts: &[Content], cx: &mut App) {
     else {
         return;
     };
-    let Some(frame) = near_pointer(size(px(320.), px(52.)), cx) else {
-        return;
+    let title = match &content {
+        Content::Text(text) => {
+            let sample: String = text.chars().take(160).collect();
+            Some(SharedString::from(timeline::preview(Kind::Text, &sample)))
+        }
+        Content::Path(path) if !content.mime().starts_with("image/") => {
+            Some(timeline::preview(Kind::Files, &path.to_string_lossy()).into())
+        }
+        _ => None,
     };
     cx.spawn(async move |cx| {
         let _ = FloatingWindow::open(
             false,
             move |window, cx| {
-                let mut panel = FloatingWindow::default();
-                if eligible(sequence, cx) {
-                    panel.place(Some(frame), window, cx);
-                }
+                crate::platform::set_popup_shadow(window, false);
+                let mut hint = Hint {
+                    panel: FloatingWindow::default(),
+                    content,
+                    title,
+                    hovered: false,
+                    dismiss: None,
+                };
+                let Some(frame) =
+                    near_pointer(hint.size(window, cx), cx).filter(|_| eligible(sequence, cx))
+                else {
+                    window.remove_window();
+                    return hint;
+                };
+                hint.panel.place(Some(frame), window, cx);
                 let handle = window.window_handle();
-                let dismiss = cx.spawn(async move |_, cx| {
-                    let mut deadline = Instant::now() + Duration::from_secs(6);
+                let duration = Duration::from_millis(
+                    cx.global::<Preferences>().clipboard.pin_hint_duration_ms,
+                );
+                hint.dismiss = Some(cx.spawn(async move |hint, cx| {
+                    let mut deadline = Instant::now() + duration;
                     loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
                         cx.background_executor()
-                            .timer(Duration::from_millis(120))
+                            .timer(remaining.min(Duration::from_millis(120)))
                             .await;
                         let now = Instant::now();
-                        if frame.contains(&floating::pointer()) {
-                            deadline = deadline.max(now + Duration::from_secs(2));
+                        if hint.read_with(cx, |hint, _| hint.hovered).unwrap_or(false) {
+                            deadline = deadline.max(now + duration.min(Duration::from_secs(2)));
                         }
                         if now >= deadline || !cx.update(|cx| eligible(sequence, cx)) {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
                             break;
                         }
                     }
-                });
-                Hint {
-                    _panel: panel,
-                    content,
-                    dismiss: Some(dismiss),
-                }
+                }));
+                hint
             },
             cx,
         )
@@ -239,64 +262,87 @@ fn hint(sequence: u64, parts: &[Content], cx: &mut App) {
     .detach();
 }
 
+impl Hint {
+    fn size(&self, window: &Window, cx: &App) -> Size<Pixels> {
+        let space = cx.theme().spacing_tokens();
+        let height = px(36.);
+        let Some(title) = &self.title else {
+            return size(px(160.), height);
+        };
+        let mut run = window.text_style().to_run(title.len());
+        run.font.family = cx.theme().font_family.clone();
+        let line = window.text_system().layout_line(
+            title.clone(),
+            theme::CAPTION.metrics().0,
+            &[run],
+            None,
+        );
+        let mut width = line.width.ceil() + space.md * 2. + space.xs;
+        if matches!(self.content, Content::Path(_)) {
+            width += theme::ICON_SM + space.sm;
+        }
+        size(width.clamp(height + space.md, px(224.)), height)
+    }
+}
+
 impl Render for Hint {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = surface(cx).size_full().items_center();
-        let part = &self.content;
-        let kind = Kind::of(std::slice::from_ref(part));
-        let (leading, title) = if kind == Kind::Image {
+        let space = cx.theme().spacing_tokens();
+        let mut preview = h_flex().size_full().gap(space.sm).px(space.md);
+        let title = if let Some(title) = &self.title {
+            if matches!(self.content, Content::Path(_)) {
+                let kind = Kind::of(std::slice::from_ref(&self.content));
+                preview = preview.child(
+                    Icon::new(timeline::symbol(kind))
+                        .size(theme::ICON_SM)
+                        .text_color(cx.theme().muted_foreground),
+                );
+            }
+            title.clone()
+        } else {
             let view = window.use_keyed_state("hint-content", cx, |_, cx| {
-                let image = part.clone();
+                let image = self.content.clone();
                 Detail::load(move || Some(vec![image]), cx)
             });
-            view.read(cx).image_preview(size(px(64.), px(36.)), cx)
-        } else {
-            let text = match part {
-                Content::Text(text) => text.chars().take(160).collect(),
-                Content::Path(path) => path.to_string_lossy().into_owned(),
-                Content::Image { .. } => t!("clipboard.image").into_owned(),
-            };
-            (
-                Icon::new(timeline::symbol(kind))
-                    .size(theme::ICON)
-                    .text_color(cx.theme().muted_foreground)
-                    .into_any_element(),
-                SharedString::from(timeline::preview(kind, &text)),
-            )
+            let (image, title) = view.read(cx).image_preview(size(px(44.), px(24.)), cx);
+            preview = preview.child(image);
+            title
         };
-        let preview = h_flex().size_full().gap_2().px_1().child(leading).child(
+        let preview = preview.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .type_style(theme::LABEL)
+                .type_style(theme::CAPTION)
+                .text_color(cx.theme().popover_foreground)
                 .child(title),
         );
-        if pin::label(part.mime()).is_none() {
-            return bar.child(preview);
-        }
-        bar.child(
-            Button::new("pin")
-                .ghost()
-                .size_full()
-                .px_0()
-                .accessibility_label(t!("shortcuts.pin_clipboard").into_owned())
-                .child(
-                    preview.child(divider()).child(
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .type_style(theme::EMPHASIS)
-                            .text_color(cx.theme().blue)
-                            .child(Icon::new(IconName::Pin).size(theme::ICON))
-                            .child(t!("clipboard.pin_preview").into_owned()),
-                    ),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.dismiss.take().is_some() {
-                        pin_content(this.content.clone(), Some(window), cx);
-                    }
-                })),
-        )
+        let (dismiss, hovered) =
+            dismiss_button(t!("global.dismiss").into_owned(), true, window, cx);
+        self.hovered = hovered;
+        let bar = div()
+            .size_full()
+            .rounded_full()
+            .child(outer_shadow(window.viewport_size().height / 2., 1.))
+            .bg(theme::overlay::floating_surface(cx));
+        let bar = if pin::label(self.content.mime()).is_none() {
+            bar.child(preview)
+        } else {
+            bar.child(
+                Button::new("pin")
+                    .ghost()
+                    .rounded_full()
+                    .size_full()
+                    .px_0()
+                    .accessibility_label(t!("clipboard.pin_preview").into_owned())
+                    .child(preview)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.dismiss.take().is_some() {
+                            pin_content(this.content.clone(), Some(window), cx);
+                        }
+                    })),
+            )
+        };
+        bar.child(dismiss)
     }
 }

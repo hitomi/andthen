@@ -239,12 +239,13 @@ pub(in crate::ui) fn bottom_right(
 pub(in crate::ui) fn near_pointer(extent: Size<Pixels>, cx: &App) -> Option<Bounds<Pixels>> {
     pointer_frame(extent, cx, |area, mouse| {
         let gap = px(28.);
-        let y = if mouse.y + gap + extent.height <= area.bottom() {
-            mouse.y + gap
+        let width = extent.width + dismiss_width();
+        let x = if mouse.x + gap + width <= area.right() {
+            mouse.x + gap
         } else {
-            mouse.y - gap - extent.height
+            mouse.x - gap - width
         };
-        point(mouse.x - extent.width / 2., y)
+        point(x, mouse.y - extent.height / 2.)
     })
 }
 

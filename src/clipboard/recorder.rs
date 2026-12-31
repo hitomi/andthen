@@ -29,6 +29,7 @@ pub(crate) struct Settings {
     pub enabled: bool,
     pub poll_interval_ms: u64,
     pub pin_hint: bool,
+    pub pin_hint_duration_ms: u64,
     // Native application identifier -> display name. Never match on the label.
     pub excluded_apps: BTreeMap<String, String>,
 }
@@ -39,6 +40,7 @@ impl Default for Settings {
             enabled: false,
             poll_interval_ms: 100,
             pin_hint: false,
+            pin_hint_duration_ms: 2000,
             excluded_apps: BTreeMap::new(),
         }
     }

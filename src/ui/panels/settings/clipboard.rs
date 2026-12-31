@@ -35,6 +35,15 @@ pub(super) fn page(
         |ms| format!("{ms} ms"),
         |ms, cx| Preferences::update(cx, |p| p.clipboard.poll_interval_ms = ms),
     );
+    let duration_title = t!("settings.clipboard_pin_hint_duration").into_owned();
+    let duration = dropdown(
+        "clipboard-preview-duration",
+        duration_title.clone(),
+        settings.pin_hint_duration_ms,
+        [500, 1000, 1500, 2000, 3000, 4000, 6000, 10000],
+        |ms| t!("settings.seconds", value = *ms as f64 / 1000.).into_owned(),
+        |ms, cx| Preferences::update(cx, |p| p.clipboard.pin_hint_duration_ms = ms),
+    );
     let title = t!("settings.clipboard_excluded_apps");
     let hint = if cfg!(windows) {
         t!("settings.clipboard_excluded_windows_hint")
@@ -75,6 +84,7 @@ pub(super) fn page(
                 |enabled, _, cx| Preferences::update(cx, |p| p.clipboard.pin_hint = *enabled),
                 cx,
             ),
+            setting(duration_title, None, duration, cx),
             setting(title.into_owned(), Some(hint.into_owned()), apps, cx),
             LibraryPanel::destination_setting(library, Destination::Clipboard, cx),
             storage(usage, cx),

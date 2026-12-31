@@ -17,7 +17,9 @@ pub use macos::install_app_menu;
 use windows as native;
 
 pub use native::{capture, copy_files, floating, pin, video};
-pub(crate) use native::{clipboard, pin::configure as configure_popup};
+pub(crate) use native::{
+    clipboard, pin::configure as configure_popup, pin::set_shadow as set_popup_shadow,
+};
 
 pub fn precise_scroll(delta: gpui::ScrollDelta) -> bool {
     #[cfg(target_os = "macos")]

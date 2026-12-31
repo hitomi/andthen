@@ -24,6 +24,10 @@ pub(in crate::ui) fn video_bar(cx: &App) -> Hsla {
     cx.theme().background.opacity(0.95)
 }
 
+pub(in crate::ui) fn floating_surface(cx: &App) -> Hsla {
+    cx.theme().popover.opacity(0.9)
+}
+
 pub(in crate::ui) fn text_grip(cx: &App) -> Hsla {
     cx.theme().muted_foreground.opacity(0.42)
 }
