@@ -190,6 +190,7 @@ impl Picker {
             state.focus(window, cx);
             state
         });
+        observe_recording(cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.update_cycle(window.modifiers(), window, cx);
@@ -538,9 +539,30 @@ struct Results {
     page: Page,
     next: Option<Task<()>>,
     chosen: bool,
+    details: HashMap<i64, WeakEntity<Detail>>,
 }
 
 impl Results {
+    // A row and the preview live in separate GPUI elements. Only visible elements
+    // keep a strong reference, so scrolling away releases the decoded image.
+    fn detail(&mut self, item: i64, window: &mut Window, cx: &mut App) -> Entity<Detail> {
+        let slot = window.use_keyed_state(("clipboard-detail", item as u64), cx, |_, cx| {
+            self.details.retain(|_, d| d.upgrade().is_some());
+            let detail = self
+                .details
+                .get(&item)
+                .and_then(WeakEntity::upgrade)
+                .unwrap_or_else(|| {
+                    let detail = cx.new(|cx| Detail::new(item, cx));
+                    self.details.insert(item, detail.downgrade());
+                    detail
+                });
+            cx.observe(&detail, |_, _, cx| cx.notify()).detach();
+            detail
+        });
+        slot.read(cx).clone()
+    }
+
     fn load(
         &mut self,
         first: bool,
@@ -703,13 +725,17 @@ impl ListDelegate for Results {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
         let item = self.items.get(ix.row)?;
+        let image = (item.kind == Kind::Image)
+            .then_some(item.id)
+            .map(|id| self.detail(id, window, cx));
+        let item = &self.items[ix.row];
         let muted = cx.theme().muted_foreground;
         let (leading, preview) = timeline::compact(
             item,
             Icon::new(timeline::symbol(item.kind))
                 .size(theme::ICON)
                 .text_color(muted),
-            window,
+            image,
             cx,
         );
         let time = Timestamp::from_millisecond(item.copied_ms).ok().map(|ts| {

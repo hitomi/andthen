@@ -18,10 +18,9 @@ impl Picker {
                 ),
             )
             .when_some(selected, |body, item| {
-                let content =
-                    window.use_keyed_state(("quick-preview", item as u64), cx, |_, cx| {
-                        Detail::new(item, cx)
-                    });
+                let content = self
+                    .list
+                    .update(cx, |list, cx| list.delegate_mut().detail(item, window, cx));
                 body.child(
                     div()
                         .id(("preview-scroll", item as u64))

@@ -23,12 +23,19 @@ pub(in crate::ui) fn init(cx: &mut App, tray: &mut TrayMenu) {
     Hotkeys::register(cx, "special-copy", |cx| read_and_pin(true, cx));
     tray.register("shortcuts.pin_clipboard", pin_current);
     tray.register("clipboard.title", |cx| crate::ui::show_clipboard(None, cx));
-    let index = tray.register(record_label(cx), |cx| {
+    let mut label = record_label(cx);
+    let index = tray.register(label, |cx| {
         Preferences::update(cx, |p| p.clipboard.enabled = !p.clipboard.enabled)
     });
     cx.observe_global::<Preferences>(move |cx| {
-        TrayMenu::set_label(index, record_label(cx), cx);
-        close_hint(cx);
+        let next = record_label(cx);
+        if next != label {
+            label = next;
+            TrayMenu::set_label(index, label, cx);
+        }
+        if !cx.global::<Preferences>().clipboard.pin_hint {
+            close_hint(cx);
+        }
     })
     .detach();
     // The listener outlives patches. Resolve the current hint function on every copy.

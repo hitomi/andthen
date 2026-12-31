@@ -66,15 +66,12 @@ pub(super) fn preview(kind: Kind, text: &str) -> String {
 pub(super) fn compact(
     item: &Item,
     icon: Icon,
-    window: &mut Window,
-    cx: &mut App,
+    image: Option<Entity<Detail>>,
+    cx: &App,
 ) -> (AnyElement, SharedString) {
-    if item.kind == Kind::Image {
-        detail::picture(
-            ("compact-image", item.id as u64),
-            item.id,
+    if let Some(image) = image {
+        image.read(cx).image_preview(
             size(theme::CONTROL_COMPACT * 2., theme::CONTROL_COMPACT),
-            window,
             cx,
         )
     } else {
@@ -369,7 +366,11 @@ impl Timeline {
                     Icon::new(IconName::Pin)
                         .size(theme::ICON_SM)
                         .text_color(cx.theme().primary),
-                    window,
+                    (item.kind == Kind::Image).then(|| {
+                        window.use_keyed_state(("compact-image", id as u64), cx, |_, cx| {
+                            Detail::new(id, cx)
+                        })
+                    }),
                     cx,
                 );
                 h_flex()

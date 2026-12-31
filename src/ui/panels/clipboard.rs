@@ -40,6 +40,18 @@ use std::{collections::HashMap, sync::LazyLock, time::Duration};
 const PAGE: usize = 80;
 const PINNED_PREVIEWS: usize = 3;
 
+fn observe_recording<T: 'static>(cx: &mut Context<T>) {
+    let mut enabled = cx.global::<Preferences>().clipboard.enabled;
+    cx.observe_global::<Preferences>(move |_, cx| {
+        let next = cx.global::<Preferences>().clipboard.enabled;
+        if next != enabled {
+            enabled = next;
+            cx.notify();
+        }
+    })
+    .detach();
+}
+
 fn local_window(cx: &mut App) -> Option<AnyWindowHandle> {
     cx.active_window().filter(|handle| {
         handle
@@ -200,6 +212,7 @@ impl Timeline {
             }
         })
         .detach();
+        observe_recording(cx);
         cx.observe_global::<RecordedCopy>(|this, cx| {
             if this.inspecting.is_none()
                 && this.expanded.is_none()
