@@ -1,4 +1,4 @@
-use crate::{i18n::Language, pin, recording, viewer::VideoOptions};
+use crate::{clipboard, i18n::Language, pin, recording, viewer::VideoOptions};
 use andthen_next::ocr;
 use anyhow::{Context, Result};
 use gpui::{App, Global};
@@ -102,6 +102,7 @@ pub struct Preferences {
     pub language: Language,
     pub ocr: ocr::Backend,
     pub library: Library,
+    pub clipboard: clipboard::Settings,
     pub screenshots: Screenshots,
     pub recording: recording::Options,
     pub pin: pin::Options,

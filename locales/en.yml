@@ -110,6 +110,28 @@ settings:
   fine: Fine
   title: Settings
   general: General
+  clipboard: Clipboard
+  clipboard_record: Save clipboard history
+  clipboard_interval: Clipboard polling interval
+  clipboard_record_hint: Save new copies and their timestamps locally. Sensitive items are skipped. Turning this off keeps your history
+  clipboard_pin_hint: Show a preview after copying
+  clipboard_pin_hint_details: Click a preview near the pointer to pin it, even with history off. Sensitive items and excluded apps are skipped
+  clipboard_excluded_apps: Excluded apps
+  clipboard_excluded_hint: Skip copies from these apps. Select one or more .app bundles
+  clipboard_excluded_windows_hint: Skip copies from these apps. Selecting an .exe file excludes all apps with the same executable name
+  clipboard_manage_apps: Manage (%{count})
+  clipboard_add_apps: Add apps…
+  clipboard_exclude: Exclude
+  clipboard_remove_app: Remove from exclusions
+  clipboard_add_failed: Could not add the selected apps. Select valid applications and try again.
+  clipboard_apps_skipped: "Skipped %{count} unrecognized selections"
+  clipboard_storage: Local clipboard images
+  clipboard_storage_hint: "%{size} in use. Cleanup moves unused copies to the Trash or Recycle Bin and leaves library files untouched"
+  clipboard_storage_loading: Checking local storage
+  clipboard_storage_failed: Could not check local copies or finish cleanup
+  clipboard_cleanup: Clean up unused copies
+  clipboard_cleaned: Cleanup complete
+  clipboard_record_failed: Could not save this clipboard item.
   clipboard_hint: Save images and other files that have no path. Files are saved locally if no library is selected or available
   read_only_destination: This library is read-only. New files will be saved locally
   back: Back to Library
@@ -245,6 +267,10 @@ shortcuts:
   replace: Replace
   cancel_record: Cancel recording
   toggle_library: Show or hide Library
+  quick_paste: Quick Paste
+  cycle_paste: Cycle and Paste
+  special_copy: Copy and Pin
+  pin_clipboard: Pin Current Clipboard
   hint: Click a shortcut to change it or press Esc to cancel
   record: Press a shortcut…
   invalid: Use Ctrl, Alt or the system key with another key
@@ -403,3 +429,114 @@ actions:
   preserve_breaks: Preserve single line breaks
   reflow: Reflow paragraphs using standard Markdown
   continue: Use result as input
+
+clipboard_detail:
+  no_preview: Image preview unavailable
+  unavailable: Could not load this clipboard item
+  missing: Path unavailable
+  finder: Show in Finder
+  explorer: Show in File Explorer
+
+clipboard:
+  title: Clipboard
+  navigate: Select
+  quick_paste: Paste
+  paste_access: Copy & authorize
+  paste_permission: To paste automatically, allow AndThen Next in System Settings → Privacy & Security → Accessibility, then choose the item again.
+  paste_unavailable: Copied. You can paste manually in the original window
+  record: Save history
+  pause: Pause clipboard history
+  resume: Start clipboard history
+  pin_empty: Couldn’t read pinnable content from the clipboard
+  pin_preview: Pin
+  copy_permission: Allow AndThen Next in System Settings → Privacy & Security → Accessibility, then try Copy and Pin again
+  copy_not_sent: Could not send the copy shortcut to the current window
+  copy_unchanged: The clipboard didn't change. Select content and try again
+  search: Search content, paths or apps
+  refresh: Refresh history
+  latest: Show latest
+  actions: Manage history
+  all_types: All types
+  text: Text
+  image: Image
+  video: Video
+  audio: Audio
+  files: Files
+  mixed: Mixed
+  whitespace: Whitespace
+  today: Today
+  yesterday: Yesterday
+  date: "%b %-d, %Y"
+  expand: Show content
+  collapse: Hide content
+  favorites: Favorites only
+  favorite: Add to favorites
+  unfavorite: Remove from favorites
+  pinned: Pinned only
+  pin: Pin
+  unpin: Unpin
+  copy_pin: Copy pinned item
+  copy_options: Copy options
+  copy_original: Copy in original format
+  copy_plain_text: Copy as plain text
+  copy_image: Copy image
+  copy_files: Copy files
+  copy_paths: Copy file paths only
+  original_unavailable: The original format is unavailable. Try copying as plain text.
+  file_unavailable: The original file is missing or unreadable. You can still copy its path.
+  item_unavailable: This item was deleted or is no longer available.
+  delete: Delete
+  clear: Clear all history…
+  clear_filtered: Delete all matching copies…
+  clear_item: Delete all copies of this item…
+  delete_copy: Delete this copy
+  delete_confirm: "Delete all %{count} copies of this item?"
+  item_note: Original files are kept
+  clear_confirm: "Delete all %{count} records in clipboard history?"
+  filtered_confirm: "Delete all %{count} matching copies across all pages?"
+  delete_note: Only these records will be removed, including any favorites or pinned copies. Original files are kept
+  empty: No clipboard history yet
+  empty_hint: Copy text, images or files in another app to see them here in chronological order.
+  no_matches: No matching entries
+  change_filter: Try another search or adjust the filters.
+  load_failed: Could not load clipboard history. Try again.
+  change_failed: Could not apply the change. Refresh history and try again.
+  deleted: Copy deleted · Click to undo
+
+clipboard_queue:
+  failed: Could not open the paste queue.
+  interrupted: Paste interrupted
+  next: Paste next
+  skip: Skip
+
+clipboard_manage:
+  source: Source app
+  all_sources: All source apps
+  dates: Copy date range
+  filter: Filter by source app and copy date
+  reset: Reset filters
+  grouped: Group by content
+  copy_history: Copy history
+  back: Back to results
+  newer: Newer image
+  older: Older image
+  select: Select multiple items
+  selected: "%{count} selected"
+  remove: Remove from selection
+  queue: Paste in order
+  delete: Delete selected items
+  delete_confirm: "Delete the %{count} selected copies?"
+  separator: 'Separator (\n for a new line, \t for a tab)'
+  merge: Merge and copy
+  invalid_separator: Remove null characters from the separator
+
+clipboard_picker:
+  original: Original
+  plain: Plain text
+  history: Show in history
+  copy_only: Copy only
+  paste_plain: Paste as plain text
+  release_paste: Press again to cycle. Release modifiers to paste.
+  release_copy: Press again to cycle. Release modifiers to copy.
+  preview: Preview content
+  paused: Clipboard history is off

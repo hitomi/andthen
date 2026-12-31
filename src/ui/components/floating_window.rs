@@ -103,6 +103,18 @@ pub(in crate::ui) fn bottom_right(
     })
 }
 
+pub(in crate::ui) fn near_pointer(extent: Size<Pixels>, cx: &App) -> Option<Bounds<Pixels>> {
+    pointer_frame(extent, cx, |area, mouse| {
+        let gap = px(28.);
+        let y = if mouse.y + gap + extent.height <= area.bottom() {
+            mouse.y + gap
+        } else {
+            mouse.y - gap - extent.height
+        };
+        point(mouse.x - extent.width / 2., y)
+    })
+}
+
 // Global shortcuts also run while our regular windows are closed.
 struct Notice {
     panel: FloatingWindow,

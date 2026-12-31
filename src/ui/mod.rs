@@ -56,7 +56,9 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     let libraries = panels::library::register(cx);
     let view = cx.new(|cx| MainWindow::new(libraries, cx));
     cx.set_global(MainView(view));
-    tray.register("library.title", show);
+    tray.register("library.title", show_library);
+    panels::clipboard::quick::init(cx, tray);
+    panels::clipboard::current::init(cx, tray);
     capture::init(
         cx,
         tray,
@@ -68,7 +70,7 @@ pub fn init(cx: &mut App, tray: &mut TrayMenu) {
     editor::init(tray);
     Hotkeys::register(cx, "toggle-library", |cx| {
         if !hide_active(cx) {
-            show(cx);
+            show_library(cx);
         }
     });
 }
@@ -131,8 +133,7 @@ fn track_input_copies(view: Div) -> Div {
         if copies {
             crate::clipboard::begin_write(cx);
         } else if !cut {
-            let selection = gpui_base::TextSelection::selected_text(window, cx);
-            let text = selection.trim();
+            let text = gpui_base::TextSelection::selected_text(window, cx);
             if !text.is_empty() {
                 crate::clipboard::write(text, cx);
                 cx.stop_propagation();
@@ -168,6 +169,19 @@ fn hide_active(cx: &mut App) -> bool {
 pub fn show(cx: &mut App) {
     let view = cx.global::<MainView>().0.clone();
     cx.spawn(async move |cx| open(cx, view).await).detach();
+}
+
+fn show_library(cx: &mut App) {
+    let view = cx.global::<MainView>().0.clone();
+    view.update(cx, MainWindow::back_to_library);
+    show(cx);
+}
+
+fn show_clipboard(item: Option<i64>, cx: &mut App) {
+    let view = cx.global::<MainView>().0.clone();
+    view.update(cx, MainWindow::show_clipboard);
+    panels::clipboard::focus_history(item, cx);
+    show(cx);
 }
 
 fn preferred_or_main(preferred: Option<AnyWindowHandle>, cx: &App) -> Option<AnyWindowHandle> {

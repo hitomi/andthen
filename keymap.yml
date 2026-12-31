@@ -5,6 +5,10 @@ app:
 
 global:
   toggle-library: [secondary-alt-l]
+  quick-paste: [secondary-alt-v]
+  cycle-paste: []
+  pin-clipboard: [alt-shift-v]
+  special-copy: [secondary-alt-c]
   capture: [secondary-alt-a]
 
 capture:

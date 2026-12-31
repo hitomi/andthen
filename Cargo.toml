@@ -32,6 +32,7 @@ sha2 = "0.11"
 tempfile = "3"
 trash = "5.4"
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+url = "2"
 walkdir = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde-saphyr = "1"
@@ -64,7 +65,7 @@ dispatch2 = "0.3"
 core-foundation = "0.10"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
-    "CFData", "CFDate", "CFString", "CFURL", "CFUserNotification",
+    "CFData", "CFDate", "CFString", "CFURL",
 ] }
 objc2-core-graphics = "0.3"
 objc2-vision = { version = "0.3.2", default-features = false, features = [
@@ -82,16 +83,18 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = [
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
-    "NSData",
+    "NSBundle", "NSAttributedString", "NSData",
     "std", "NSArray", "FoundationErrors", "NSURLError", "NSNotification", "NSOperation", "block2", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSPasteboardItem", "NSAttributedString",
     "NSPasteboard", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSCursor", "NSEvent", "NSScreen", "NSGraphics", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder",
     "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-quartz-core",
     "NSWindow", "block2",
 ] }
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp"] }
 windows-capture = "1.5"
 # Match the D3D types exposed by windows-capture.
 windows-capture-d3d = { package = "windows", version = "0.61.3", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
@@ -99,11 +102,12 @@ windows = { version = "0.62.2", features = [
     "Foundation", "Graphics_DirectX_Direct3D11", "Graphics_Imaging", "Media_Core", "Media_Ocr", "Media_Playback", "Storage_Streams",
     "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectComposition",
     "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_MediaFoundation", "Win32_System_WinRT_Direct3D11", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell",
+    "Win32_Media_MediaFoundation", "Win32_System_WinRT_Direct3D11", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Shell_Common",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader",
-    "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Threading",
+    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

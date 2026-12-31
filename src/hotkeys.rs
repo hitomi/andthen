@@ -104,6 +104,34 @@ impl Hotkeys {
             .any(|b| b.id == id && b.active.is_none())
     }
 
+    /// A hold gesture must end on the same shortcut that started it.
+    pub fn active<'a>(id: &str, cx: &'a App) -> Option<&'a Keystroke> {
+        let key = Keymap::keys("global", id, cx).first()?.inner();
+        let registered = cx
+            .global::<Self>()
+            .bindings
+            .iter()
+            .find(|b| b.id == id)?
+            .active?;
+        (native_key(key)? == registered).then_some(key)
+    }
+
+    #[cfg(windows)]
+    pub fn intercepts_paste(&self) -> bool {
+        self.intercepts_control(global_hotkey::hotkey::Code::KeyV)
+    }
+
+    #[cfg(windows)]
+    pub fn intercepts_copy(&self) -> bool {
+        self.intercepts_control(global_hotkey::hotkey::Code::KeyC)
+    }
+
+    #[cfg(windows)]
+    fn intercepts_control(&self, code: global_hotkey::hotkey::Code) -> bool {
+        let key = HotKey::new(Some(Modifiers::CONTROL), code);
+        self.bindings.iter().any(|b| b.active == Some(key))
+    }
+
     // Let the recorder receive even a combination the OS would normally intercept.
     pub fn pause(&mut self) {
         let Some(manager) = &self.manager else { return };

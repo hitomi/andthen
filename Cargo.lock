@@ -198,6 +198,7 @@ dependencies = [
  "tree-sitter-jinja-dialects",
  "unicode-segmentation",
  "ureq",
+ "url",
  "uuid",
  "walkdir",
  "windows 0.61.3",

@@ -43,6 +43,10 @@ fn action_icon(s: &Shortcut) -> IconName {
     match s.id {
         "capture" => Camera,
         "toggle-library" => Layers,
+        "quick-paste" => Clipboard,
+        "cycle-paste" => Repeat,
+        "special-copy" => Copy,
+        "pin-clipboard" => Pin,
         "toggle-display" => Monitor,
         "toggle-loupe" => ZoomIn,
         "cycle-color-format" => Hash,

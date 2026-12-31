@@ -15,21 +15,25 @@ pub(in crate::ui) fn keycaps(key: &KeybindingKeystroke, cx: &App) -> impl IntoEl
         (m.platform, "cmd"),
         (true, key.key()),
     ];
-    h_flex()
-        .gap(GAP)
-        .children(keys.into_iter().filter(|(show, _)| *show).map(|(_, name)| {
-            Kbd::new(Keystroke {
-                key: name.into(),
-                ..Default::default()
-            })
-            .outline()
-            .min_w(KEY_MIN)
-            .px_1p5()
-            .py_1()
-            .border_b_2()
-            .rounded(cx.theme().radius_tokens().md)
-            .whitespace_nowrap()
-            .type_style(theme::KEYCAP)
-            .text_color(cx.theme().foreground)
-        }))
+    h_flex().gap(GAP).children(
+        keys.into_iter()
+            .filter(|(show, _)| *show)
+            .map(|(_, name)| keycap(name, cx)),
+    )
+}
+
+pub(in crate::ui) fn keycap(name: &str, cx: &App) -> Kbd {
+    Kbd::new(Keystroke {
+        key: name.into(),
+        ..Default::default()
+    })
+    .outline()
+    .min_w(KEY_MIN)
+    .px_1p5()
+    .py_1()
+    .border_b_2()
+    .rounded(cx.theme().radius_tokens().md)
+    .whitespace_nowrap()
+    .type_style(theme::KEYCAP)
+    .text_color(cx.theme().foreground)
 }

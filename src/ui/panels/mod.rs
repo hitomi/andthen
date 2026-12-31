@@ -1,4 +1,5 @@
 pub(super) mod actions;
+pub(super) mod clipboard;
 pub(super) mod library;
 mod settings;
 
@@ -31,7 +32,23 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
             view: library.clone().into(),
             standalone: false,
         },
+        clipboard::register(cx),
         actions::register(cx),
         settings::register(library, cx),
     ]
+}
+
+fn file_size(bytes: u64) -> String {
+    let mut size = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if size < 1024. {
+            return if unit == "B" {
+                format!("{bytes} B")
+            } else {
+                format!("{size:.1} {unit}")
+            };
+        }
+        size /= 1024.;
+    }
+    format!("{size:.1} PB")
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::panels::file_size;
 use gpui_component::{label::Label, separator::Separator, tag::Tag, tooltip::Tooltip};
 
 const POSTER: Pixels = px(176.);
@@ -248,19 +249,4 @@ impl LibraryPanel {
             .child(content)
             .into_any_element()
     }
-}
-
-fn file_size(bytes: u64) -> String {
-    let mut size = bytes as f64;
-    for unit in ["B", "KB", "MB", "GB", "TB"] {
-        if size < 1024. {
-            return if unit == "B" {
-                format!("{bytes} B")
-            } else {
-                format!("{size:.1} {unit}")
-            };
-        }
-        size /= 1024.;
-    }
-    format!("{size:.1} PB")
 }

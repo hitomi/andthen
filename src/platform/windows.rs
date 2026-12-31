@@ -1,4 +1,5 @@
 pub mod capture;
+pub(crate) mod clipboard;
 pub mod floating;
 pub mod pin;
 pub mod video;
@@ -24,39 +25,49 @@ use windows_sys::{
 const CALLBACK: u32 = WM_APP + 1;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 
-pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
+pub fn copy_files(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
     use windows::{
         Win32::{
             System::{
-                Com::IDataObject,
+                Com::{CoTaskMemFree, IDataObject},
                 Ole::{OleFlushClipboard, OleSetClipboard},
             },
-            UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
+            UI::Shell::{
+                BHID_DataObject, Common::ITEMIDLIST, SHCreateShellItemArrayFromIDLists,
+                SHParseDisplayName,
+            },
         },
         core::HSTRING,
     };
 
+    struct IdLists(Vec<*const ITEMIDLIST>);
+    impl Drop for IdLists {
+        fn drop(&mut self) {
+            for &id in &self.0 {
+                // SHParseDisplayName allocates each absolute ID list with the COM allocator.
+                unsafe { CoTaskMemFree(Some(id.cast())) };
+            }
+        }
+    }
+
     // GPUI initializes OLE on the UI thread. Flush so the file survives app exit.
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        let mut ids = IdLists(Vec::with_capacity(paths.len()));
+        for path in paths {
+            let mut id = null_mut();
+            SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut id, 0, None)?;
+            ids.0.push(id);
+        }
+        let items = SHCreateShellItemArrayFromIDLists(&ids.0)?;
+        anyhow::ensure!(
+            items.GetCount()? as usize == paths.len(),
+            "Incomplete shell selection"
+        );
+        let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
         OleSetClipboard(&data)?;
         OleFlushClipboard()?;
     }
     Ok(())
-}
-
-pub fn show_warning(message: &str) {
-    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
-    // Keep the tray responsive while the ownerless message box is open.
-    std::thread::spawn(move || unsafe {
-        MessageBoxW(
-            null_mut(),
-            text.as_ptr(),
-            w!("AndThen Next"),
-            MB_ICONWARNING | MB_SETFOREGROUND,
-        );
-    });
 }
 
 fn monitor(id: DisplayId) -> Option<RECT> {
@@ -78,7 +89,7 @@ pub fn native_window(window: &Window) -> Option<HWND> {
 
 struct Menu {
     sender: Sender<usize>,
-    labels: Vec<&'static str>,
+    labels: Vec<std::cell::Cell<&'static str>>,
 }
 
 pub struct Tray {
@@ -114,13 +125,24 @@ pub fn install(sender: Sender<usize>, labels: Vec<&'static str>) -> io::Result<T
         let tray = Tray {
             hwnd,
             restart,
-            menu: Rc::new(Menu { sender, labels }),
+            menu: Rc::new(Menu {
+                sender,
+                labels: labels.into_iter().map(std::cell::Cell::new).collect(),
+            }),
         };
         let data = Rc::as_ptr(&tray.menu) as usize;
         if SetWindowSubclass(hwnd, Some(dispatch), restart, data) == 0 || !register(hwnd) {
             return Err(io::Error::other("Could not install the AndThen tray icon"));
         }
         Ok(tray)
+    }
+}
+
+impl Tray {
+    pub fn set_label(&mut self, index: usize, label: &'static str) {
+        if let Some(entry) = self.menu.labels.get(index) {
+            entry.set(label);
+        }
     }
 }
 
@@ -191,13 +213,14 @@ unsafe extern "system" fn dispatch(
     0
 }
 
-fn menu(hwnd: HWND, point: WPARAM, labels: &[&str]) -> Option<usize> {
+fn menu(hwnd: HWND, point: WPARAM, labels: &[std::cell::Cell<&str>]) -> Option<usize> {
     unsafe {
         let popup = CreatePopupMenu();
         if popup.is_null() {
             return None;
         }
-        for (index, &label) in labels.iter().enumerate() {
+        for (index, label) in labels.iter().enumerate() {
+            let label = label.get();
             let title: Vec<_> = t!(label).encode_utf16().chain([0]).collect();
             AppendMenuW(popup, MF_STRING, index + 1, title.as_ptr());
         }

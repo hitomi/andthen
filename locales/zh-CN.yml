@@ -110,6 +110,28 @@ settings:
   fine: 精细
   title: 设置
   general: 通用
+  clipboard: 剪贴板
+  clipboard_record: 自动记录剪贴板
+  clipboard_interval: 剪贴板检查间隔
+  clipboard_record_hint: 在本机保存复制内容和时间，跳过标为敏感的内容。关闭后保留已有历史
+  clipboard_pin_hint: 复制后显示预览条
+  clipboard_pin_hint_details: 点击鼠标附近的预览即可贴窗，关闭历史记录后仍可使用。跳过敏感内容和已排除的应用
+  clipboard_excluded_apps: 排除应用
+  clipboard_excluded_hint: 跳过从这些应用复制的内容。可选择一个或多个 .app 应用
+  clipboard_excluded_windows_hint: 跳过从这些应用复制的内容。选择 .exe 文件会一并排除所有同名程序
+  clipboard_manage_apps: 管理（%{count}）
+  clipboard_add_apps: 添加应用…
+  clipboard_exclude: 排除
+  clipboard_remove_app: 移出排除列表
+  clipboard_add_failed: 无法添加所选应用。请选择有效的应用后重试。
+  clipboard_apps_skipped: "已跳过 %{count} 个无法识别的应用"
+  clipboard_storage: 剪贴板本地图片
+  clipboard_storage_hint: "已使用 %{size}。仅将历史记录不再使用的本地副本移到废纸篓或回收站，保留资料库文件"
+  clipboard_storage_loading: 正在检查本地占用
+  clipboard_storage_failed: 未能检查或清理本地副本
+  clipboard_cleanup: 清理未使用的副本
+  clipboard_cleaned: 清理完成
+  clipboard_record_failed: 未能保存本次剪贴板内容。
   clipboard_hint: 保存剪贴板中没有路径的图片等文件。未选择资料库或资料库不可用时，文件会保存在本机
   read_only_destination: 此资料库为只读，新文件会暂存到本机
   back: 返回资料库
@@ -245,6 +267,10 @@ shortcuts:
   replace: 替换
   cancel_record: 取消录入
   toggle_library: 显示或隐藏资料库
+  quick_paste: 快速粘贴
+  cycle_paste: 循环选择并粘贴
+  special_copy: 复制并贴窗
+  pin_clipboard: 贴出当前剪贴板
   hint: 点击快捷键即可修改，按 Esc 取消录入
   record: 请按下快捷键…
   invalid: 请使用 Ctrl、Alt 或系统键搭配其他按键
@@ -403,3 +429,114 @@ actions:
   preserve_breaks: 保留单换行
   reflow: 按标准 Markdown 合并段内换行
   continue: 继续处理结果
+
+clipboard_detail:
+  no_preview: 无法预览图片
+  unavailable: 无法读取这条剪贴板记录
+  missing: 路径不可用
+  finder: 在访达中显示
+  explorer: 在文件资源管理器中显示
+
+clipboard:
+  title: 剪贴板
+  navigate: 选择
+  quick_paste: 粘贴
+  paste_access: 复制并请求授权
+  paste_permission: 自动粘贴需要辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen Next，再次选择内容。
+  paste_unavailable: 已复制，可在原窗口手动粘贴
+  record: 自动记录
+  pause: 暂停记录剪贴板
+  resume: 开启剪贴板记录
+  pin_empty: 暂时无法从剪贴板读取可贴窗的内容
+  pin_preview: 贴窗
+  copy_permission: 请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen Next，再试一次复制并贴窗
+  copy_not_sent: 无法向当前窗口发送复制快捷键
+  copy_unchanged: 剪贴板没有更新，请选中内容后重试
+  search: 搜索内容、路径或应用
+  refresh: 刷新历史
+  latest: 查看最新
+  actions: 历史管理
+  all_types: 全部类型
+  text: 文本
+  image: 图片
+  video: 视频
+  audio: 音频
+  files: 文件
+  mixed: 混合内容
+  whitespace: 空白文本
+  today: 今天
+  yesterday: 昨天
+  date: "%Y年%-m月%-d日"
+  expand: 展开内容
+  collapse: 收起内容
+  favorites: 仅看收藏
+  favorite: 收藏
+  unfavorite: 取消收藏
+  pinned: 仅看置顶
+  pin: 置顶
+  unpin: 取消置顶
+  copy_pin: 复制置顶内容
+  copy_options: 复制选项
+  copy_original: 按原格式复制
+  copy_plain_text: 复制为纯文本
+  copy_image: 复制图片
+  copy_files: 复制文件
+  copy_paths: 仅复制文件路径
+  original_unavailable: 原格式不可用，请尝试复制为纯文本。
+  file_unavailable: 原文件已丢失或无法读取，仍可复制文件路径。
+  item_unavailable: 这条记录已删除或不再可用。
+  delete: 删除
+  clear: 清空全部历史…
+  clear_filtered: 删除全部筛选结果…
+  clear_item: 删除此内容的全部复制记录…
+  delete_copy: 删除本次复制记录
+  delete_confirm: "删除此内容的全部 %{count} 条复制记录？"
+  item_note: 原文件会保留
+  clear_confirm: "清空剪贴板历史中的全部 %{count} 条记录？"
+  filtered_confirm: "删除所有页面中符合当前筛选的 %{count} 条复制记录？"
+  delete_note: 只删除这些复制记录，包括其中已收藏或置顶的记录。原文件会保留
+  empty: 暂无剪贴板历史
+  empty_hint: 在其他应用中复制文字、图片或文件，记录会按时间显示在这里。
+  no_matches: 没有匹配的记录
+  change_filter: 试试其他关键词，或调整筛选条件。
+  load_failed: 无法读取剪贴板历史，请重试。
+  change_failed: 未能完成操作，请刷新历史后重试。
+  deleted: 已删除这条记录，点击撤销
+
+clipboard_queue:
+  failed: 无法打开粘贴队列。
+  interrupted: 粘贴已中断
+  next: 粘贴下一条
+  skip: 跳过
+
+clipboard_manage:
+  source: 来源应用
+  all_sources: 全部来源应用
+  dates: 复制日期范围
+  filter: 按来源应用和复制日期筛选
+  reset: 重置筛选
+  grouped: 按内容聚合
+  copy_history: 复制记录
+  back: 返回筛选结果
+  newer: 上一张图片
+  older: 下一张图片
+  select: 多选内容
+  selected: "已选 %{count} 项"
+  remove: 移出所选项
+  queue: 逐条粘贴
+  delete: 删除所选项
+  delete_confirm: "删除所选的 %{count} 条复制记录？"
+  separator: '分隔符（\n 换行，\t 制表符）'
+  merge: 合并复制
+  invalid_separator: 请去除分隔符中的空字符
+
+clipboard_picker:
+  original: 原格式
+  plain: 纯文本
+  history: 在历史中查看
+  copy_only: 仅复制
+  paste_plain: 粘贴纯文本
+  release_paste: 再按快捷键切换，松开修饰键粘贴
+  release_copy: 再按快捷键切换，松开修饰键复制
+  preview: 预览内容
+  paused: 剪贴板自动记录已关闭

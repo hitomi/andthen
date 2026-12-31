@@ -1,3 +1,4 @@
+mod clipboard;
 mod ocr;
 mod pin;
 mod shortcuts;
@@ -78,6 +79,11 @@ const PAGES: &[Page] = &[
         title: "settings.recording",
         icon: IconName::Video,
         content: |settings, _, _, cx| settings.recording(cx),
+    },
+    Page {
+        title: "settings.clipboard",
+        icon: IconName::Clipboard,
+        content: |settings, _, window, cx| clipboard::page(&settings.library, window, cx),
     },
     Page {
         title: "library.title",

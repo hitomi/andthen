@@ -16,7 +16,8 @@ pub use macos::install_app_menu;
 #[cfg(windows)]
 use windows as native;
 
-pub use native::{capture, copy_file, floating, pin, show_warning, video};
+pub use native::{capture, copy_files, floating, pin, video};
+pub(crate) use native::{clipboard, pin::configure as configure_popup};
 
 pub fn precise_scroll(delta: gpui::ScrollDelta) -> bool {
     #[cfg(target_os = "macos")]
@@ -24,6 +25,16 @@ pub fn precise_scroll(delta: gpui::ScrollDelta) -> bool {
         return false;
     }
     delta.precise()
+}
+
+impl gpui::Global for native::Tray {}
+
+pub(crate) enum PasteAttempt {
+    Wait,
+    Unavailable,
+    #[cfg(target_os = "macos")]
+    Permission,
+    Sent,
 }
 
 struct Item {
@@ -38,13 +49,20 @@ pub struct TrayMenu {
 
 impl TrayMenu {
     // Register in display order. The first item is the Windows left-click action.
-    pub fn register(&mut self, label: &'static str, run: impl Fn(&mut App) + 'static) {
+    pub fn register(&mut self, label: &'static str, run: impl Fn(&mut App) + 'static) -> usize {
         #[cfg(feature = "hot-reload")]
         let run = crate::hot_reload::callback(run);
         self.items.push(Item {
             label,
             run: Box::new(run),
         });
+        self.items.len() - 1
+    }
+
+    pub fn set_label(index: usize, label: &'static str, cx: &mut App) {
+        if cx.has_global::<native::Tray>() {
+            cx.global_mut::<native::Tray>().set_label(index, label);
+        }
     }
 
     pub fn install(self, cx: &mut App) {
@@ -53,10 +71,10 @@ impl TrayMenu {
         let tray = native::install(sender, labels).expect("Could not create the tray menu");
         #[cfg(target_os = "macos")]
         tray.observe_language(cx);
+        cx.set_global(tray);
 
         // Return from the native menu callback before borrowing the GPUI app.
         cx.spawn(async move |cx| {
-            let _tray = tray;
             while let Ok(index) = selections.recv().await {
                 let item = &self.items[index];
                 cx.update(|cx| (item.run)(cx));

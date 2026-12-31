@@ -49,6 +49,16 @@ impl MainWindow {
             .update(cx, |panel, cx| panel.close_preview(cx));
     }
 
+    pub(super) fn show_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .panels
+            .iter()
+            .position(|panel| panel.title == "clipboard.title")
+        {
+            self.select_panel(index, cx);
+        }
+    }
+
     fn select_panel(&mut self, index: usize, cx: &mut Context<Self>) {
         self.libraries.view.update(cx, |panel, cx| {
             panel.close_preview(cx);

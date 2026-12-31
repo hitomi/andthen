@@ -1,4 +1,5 @@
 pub mod capture;
+pub(crate) mod clipboard;
 pub mod floating;
 pub mod pin;
 pub mod video;
@@ -45,37 +46,21 @@ pub(crate) fn heic_tiff(bytes: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
+pub fn copy_files(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSURL};
 
-    let url = NSURL::from_file_path(path).ok_or_else(|| anyhow::anyhow!("Invalid file URL"))?;
-    let files = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_retained_slice(&[
-        ProtocolObject::from_retained(url),
-    ]);
+    let urls = paths
+        .iter()
+        .map(|path| NSURL::from_file_path(path).map(ProtocolObject::from_retained))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::anyhow!("Invalid file URL"))?;
+    let files = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_retained_slice(&urls);
     let board = NSPasteboard::generalPasteboard();
     board.clearContents();
     anyhow::ensure!(board.writeObjects(&files), "Pasteboard write failed");
     Ok(())
-}
-
-pub fn show_warning(message: &str) {
-    use objc2_core_foundation::{
-        CFString, CFUserNotification, kCFUserNotificationCautionAlertLevel,
-    };
-
-    // A one-way notice needs no host window or app-modal event loop.
-    CFUserNotification::display_notice(
-        0.,
-        kCFUserNotificationCautionAlertLevel,
-        None,
-        None,
-        None,
-        Some(&CFString::from_str("AndThen Next")),
-        Some(&CFString::from_str(message)),
-        None,
-    );
 }
 
 fn bitmap(image: &CGImage) -> Option<image::RgbaImage> {
@@ -214,14 +199,22 @@ pub fn install(sender: Sender<usize>, labels: Vec<&'static str>) -> std::io::Res
 
 impl Tray {
     pub fn observe_language(&self, cx: &mut App) {
-        let entries = self.entries.clone();
         cx.observe_global::<crate::i18n::LocaleChanged>(move |cx| {
             update_menu(cx);
-            for &(label, ref entry) in &entries {
+            for &(label, ref entry) in &cx.global::<Self>().entries {
                 entry.setTitle(&NSString::from_str(&t!(label)));
             }
         })
         .detach();
+    }
+
+    pub fn set_label(&mut self, index: usize, label: &'static str) {
+        if let Some((current, entry)) = self.entries.get_mut(index)
+            && *current != label
+        {
+            *current = label;
+            entry.setTitle(&NSString::from_str(&t!(label)));
+        }
     }
 }
 
