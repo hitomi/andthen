@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::{actions, components::toolbar::button, pin};
-use andthen_next::Content;
+use andthen::Content;
 
 pub(super) fn buttons(part: &Content, cx: &App) -> Vec<AnyElement> {
     let mime = part.mime();

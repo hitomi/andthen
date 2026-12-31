@@ -1,5 +1,5 @@
 use crate::ui::theme::{self, Typography};
-use andthen_next::{Content, clipboard_history::History};
+use andthen::{Content, clipboard_history::History};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Icon, Sizable, h_flex,

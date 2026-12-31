@@ -1,5 +1,5 @@
 use super::*;
-use andthen_next::ocr::{Backend, PaddleModel};
+use andthen::ocr::{Backend, PaddleModel};
 
 pub(super) enum Download {
     Idle,

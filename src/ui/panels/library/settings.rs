@@ -5,7 +5,7 @@ use crate::ui::components::{
     icon_button,
 };
 use crate::ui::theme::Typography;
-use andthen_next::library::Filing;
+use andthen::library::Filing;
 use gpui_component::input::{Input, InputEvent, InputState};
 
 pub(super) struct LibraryPage {

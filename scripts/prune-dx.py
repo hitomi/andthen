@@ -23,7 +23,7 @@ def prune(session):
     args = link.read_text().splitlines()
     libs = [arg for arg in args if arg.endswith(".rlib")]
     live = {Path(arg).parent.parent for arg in args if arg.endswith((".rlib", ".o", ".obj"))}
-    app = [unit for unit in live if unit.parent.name == "andthen-next"]
+    app = [unit for unit in live if unit.parent.name == "andthen"]
     if len(app) != 2 or app[0].parent != app[1].parent:
         return
     build = app[0].parent.parent
@@ -52,12 +52,12 @@ def prune(session):
         if not archive.is_file() or archive.stat().st_mtime_ns >= cutoff:
             continue
         units = {Path(line).parent.parent for line in manifest.read_text().splitlines()}
-        if any(unit.parent == build / "andthen-next" for unit in units):
+        if any(unit.parent == build / "andthen" for unit in units):
             old.update(units)
             pairs.append((archive, manifest))
 
     # Only touch previously linked libraries and this app's old binary fingerprints.
-    old.update(f.parents[1] for f in build.glob("andthen-next/*/fingerprint/bin-andthen-next.json"))
+    old.update(f.parents[1] for f in build.glob("andthen/*/fingerprint/bin-andthen.json"))
     stale_units = []
     obsolete = set()
     for unit in old - live:

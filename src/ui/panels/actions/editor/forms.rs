@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::components::form;
-use andthen_next::actions::Credentials;
+use andthen::actions::Credentials;
 use gpui_component::{group_box::GroupBox, scroll::ScrollableElement, separator::Separator};
 
 fn panel(id: EntityId, group: Option<GroupBox>) -> AnyElement {

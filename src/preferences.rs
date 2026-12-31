@@ -1,5 +1,5 @@
 use crate::{clipboard, i18n::Language, pin, recording, viewer::VideoOptions};
-use andthen_next::ocr;
+use andthen::ocr;
 use anyhow::{Context, Result};
 use gpui::{App, Global};
 use gpui_component::notification::Notification;
@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::Write, path::PathBuf};
 
 pub(crate) fn folder() -> Result<PathBuf> {
-    Ok(dirs::config_dir()
-        .context("No configuration directory")?
-        .join("AndThen Next"))
+    dirs::config_dir()
+        .map(andthen::app_dir)
+        .context("No configuration directory")
 }
 
 pub fn legacy(name: &str) -> Option<String> {

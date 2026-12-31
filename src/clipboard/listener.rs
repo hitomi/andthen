@@ -1,5 +1,5 @@
 use crate::{platform::clipboard as native, preferences::Preferences};
-use andthen_next::{Content, clipboard_history::CopyRecord};
+use andthen::{Content, clipboard_history::CopyRecord};
 use async_channel::{Receiver, Sender};
 use gpui::{App, AppContext, FutureExt, Task};
 use jiff::Timestamp;

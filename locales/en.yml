@@ -5,7 +5,7 @@ global:
   copy_failed: Could not copy this item
   cancel: Cancel
   dismiss: Dismiss
-  quit: Quit AndThen Next
+  quit: Quit AndThen
 
 window:
   close: Close Window
@@ -442,14 +442,14 @@ clipboard:
   navigate: Select
   quick_paste: Paste
   paste_access: Copy & authorize
-  paste_permission: To paste automatically, allow AndThen Next in System Settings → Privacy & Security → Accessibility, then choose the item again.
+  paste_permission: To paste automatically, allow AndThen in System Settings → Privacy & Security → Accessibility, then choose the item again.
   paste_unavailable: Copied. You can paste manually in the original window
   record: Save history
   pause: Pause clipboard history
   resume: Start clipboard history
   pin_empty: Couldn’t read pinnable content from the clipboard
   pin_preview: Pin
-  copy_permission: Allow AndThen Next in System Settings → Privacy & Security → Accessibility, then try Copy and Pin again
+  copy_permission: Allow AndThen in System Settings → Privacy & Security → Accessibility, then try Copy and Pin again
   copy_not_sent: Could not send the copy shortcut to the current window
   copy_unchanged: The clipboard didn't change. Select content and try again
   search: Search content, paths or apps

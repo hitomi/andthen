@@ -102,9 +102,9 @@ fn relative(path: &Path) -> Result<()> {
 }
 
 pub fn local_dir() -> Result<PathBuf> {
-    Ok(dirs::data_local_dir()
-        .context("Missing local data folder")?
-        .join("AndThen Next"))
+    dirs::data_local_dir()
+        .map(crate::app_dir)
+        .context("Missing local data folder")
 }
 
 impl Libraries {

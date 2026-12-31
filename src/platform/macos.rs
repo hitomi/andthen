@@ -129,7 +129,7 @@ pub fn install_app_menu(cx: &mut App) {
 }
 
 fn update_menu(cx: &App) {
-    cx.set_menus([Menu::new("AndThen Next").items([
+    cx.set_menus([Menu::new("AndThen").items([
         MenuItem::action(t!("window.close").into_owned(), CloseWindow),
         MenuItem::action(t!("global.quit").into_owned(), Quit),
     ])]);
@@ -229,7 +229,7 @@ pub fn init_hot_reload() {
     use std::{env, fs, os::unix::process::CommandExt, process::Command, sync::Arc};
 
     // dx starts the executable directly. Launch the bundle via Launch Services
-    // so macOS attributes screen capture to AndThen Next. Only the dx child
+    // so macOS attributes screen capture to AndThen. Only the dx child
     // receives ANDTHEN_DEV_APP, not the app opened by Launch Services.
     if let Some(app) = env::var_os("ANDTHEN_DEV_APP") {
         let mut open = Command::new("/usr/bin/open");
@@ -256,7 +256,7 @@ pub fn init_hot_reload() {
         let Some(dir) = table.lib.parent() else {
             return;
         };
-        if !dir.ends_with("AndthenNext.app/Contents/MacOS") {
+        if !dir.ends_with("Andthen.app/Contents/MacOS") {
             return;
         }
         for path in [

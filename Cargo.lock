@@ -120,23 +120,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "andthen-javascript"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "encoding_rs",
- "futures-util",
- "quickjs-jit",
- "quickjs-jit-stdlib",
- "reqwest",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "andthen-next"
+name = "andthen"
 version = "0.1.0"
 dependencies = [
  "andthen-javascript",
@@ -205,6 +189,22 @@ dependencies = [
  "windows 0.62.2",
  "windows-capture",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "andthen-javascript"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "encoding_rs",
+ "futures-util",
+ "quickjs-jit",
+ "quickjs-jit-stdlib",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

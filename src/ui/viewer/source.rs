@@ -1,5 +1,5 @@
 use super::{ImageViewer, TextViewer, Video, VideoOptions, Viewer};
-use andthen_next::Content;
+use andthen::Content;
 use gpui::{prelude::*, *};
 use rust_i18n::t;
 use std::{path::PathBuf, sync::Arc};

@@ -4,15 +4,16 @@ cd "$(dirname "$0")/.."
 # Only dx's launch after a full build gets this flag.
 export ANDTHEN_PRUNE_DX=1
 if [[ "$(uname -s)" == Darwin ]]; then
+    app="${CARGO_TARGET_DIR:-target}/dx/andthen/debug/macos/Andthen.app"
+    scripts/macos-resources.sh "$app/Contents/Resources"
     identity="${ANDTHEN_SIGN_IDENTITY:-}"
     if [[ -z "$identity" && -f .andthen-signing-identity ]]; then
         identity="$(<.andthen-signing-identity)"
     fi
     if [[ -n "$identity" ]]; then
         # Remove dx 0.7.10 patch leftovers before sealing the development bundle.
-        app="${CARGO_TARGET_DIR:-target}/dx/andthen-next/debug/macos/AndthenNext.app"
         rm -f "$app/index.html" "$app/Contents/MacOS/stub.o" \
-            "$app/Contents/MacOS"/libandthen-next-patch-[0-9]*.dylib
+            "$app/Contents/MacOS"/libandthen-patch-[0-9]*.dylib
         mkdir -p .build/hot
         export ANDTHEN_DEV_LOG="$PWD/.build/hot/app.log"
         export ANDTHEN_DEV_APP="$app"

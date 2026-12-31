@@ -1,11 +1,12 @@
 //! Read keys only for the request that needs them. Editors can replace or clear a saved key without reading it.
 use super::*;
 use crate::ui::warn;
-use andthen_next::actions::{Credentials, Definitions, FieldType};
+use andthen::actions::{Credentials, Definitions, FieldType};
 use gpui_component::{WindowExt, notification::Notification};
 use serde_json::Value;
 
 fn target(id: Uuid) -> String {
+    // This is a persistent credential key, independent of the app's bundle ID.
     format!("app.hitomi.AndThen.Next.actions.{id}")
 }
 

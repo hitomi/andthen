@@ -1,5 +1,6 @@
 [application]
-name = "AndThen Next"
+name = "AndThen"
+macos_info_plist = "platform/macos/Resources/Info.plist"
 
 [bundle]
-identifier = "app.hitomi.AndThen.Next"
+identifier = "app.hitomi.AndThen"

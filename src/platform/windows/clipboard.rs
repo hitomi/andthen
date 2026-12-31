@@ -1,6 +1,6 @@
 use crate::clipboard::{MAX_BYTES, MAX_ITEMS, MAX_TEXT, PIN_BYTES};
 use crate::platform::PasteAttempt;
-use andthen_next::{
+use andthen::{
     Content,
     clipboard_history::{CopyRecord, RichText},
 };

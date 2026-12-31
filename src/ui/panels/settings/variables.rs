@@ -1,7 +1,7 @@
 use super::super::actions::{delete_variable, load_warning, save_variable, unavailable, variables};
 use super::*;
 use crate::ui::components::icon_button;
-use andthen_next::actions::Variable;
+use andthen::actions::Variable;
 use gpui_component::{
     Disableable,
     input::{Input, InputEvent, InputState},

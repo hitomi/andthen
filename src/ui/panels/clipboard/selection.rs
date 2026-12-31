@@ -1,6 +1,6 @@
 use super::*;
 use crate::clipboard::begin_write;
-use andthen_next::Content;
+use andthen::Content;
 use gpui_component::{Disableable, checkbox::Checkbox, tooltip::Tooltip};
 
 const CHIP_WIDTH: Pixels = px(152.);

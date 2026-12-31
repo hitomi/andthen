@@ -1,5 +1,5 @@
 use super::*;
-use andthen_next::library::Libraries;
+use andthen::library::Libraries;
 use gpui_component::{menu::PopupMenu, native_menu::NativeMenu};
 
 #[derive(gpui::Action, Clone, Copy, PartialEq)]

@@ -17,7 +17,7 @@ use crate::{
         theme,
     },
 };
-use andthen_next::library::Destination;
+use andthen::library::Destination;
 use gpui::{prelude::*, *};
 use gpui_component::{Icon, Sizable, h_flex, progress::Progress};
 use gpui_kit_assets::IconName;

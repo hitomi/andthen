@@ -2,7 +2,7 @@ mod accessibility;
 
 use crate::clipboard::{MAX_BYTES, MAX_ITEMS, MAX_TEXT, PIN_BYTES};
 pub(crate) use accessibility::{Destination, caret, destination};
-use andthen_next::{
+use andthen::{
     Content,
     clipboard_history::{CopyRecord, RichText, Source},
 };

@@ -5,7 +5,7 @@ pub(crate) use recorder::{RecordedCopy, Settings, init, local_image_bytes, refre
 pub(crate) use replay::{CopyMode, copy_history, try_copy_history};
 
 use crate::platform;
-use andthen_next::{Content, clipboard_history::CopyRecord};
+use andthen::{Content, clipboard_history::CopyRecord};
 use anyhow::Result;
 use gpui::{App, AppContext, Global, Image, ImageFormat, Task};
 use image::RgbaImage;

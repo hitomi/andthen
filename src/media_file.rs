@@ -1,4 +1,4 @@
-use andthen_next::library::{Destination, Item, Libraries, Library, local_dir};
+use andthen::library::{Destination, Item, Libraries, Library, local_dir};
 use anyhow::{Context, Result};
 use std::{
     fs,

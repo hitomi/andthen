@@ -28,7 +28,7 @@ fn main() {
     #[cfg(feature = "hot-reload")]
     env_logger::Builder::new()
         .filter_module("gpui::hot_reload", log::LevelFilter::Info)
-        .filter_module("andthen_next", log::LevelFilter::Info)
+        .filter_module("andthen", log::LevelFilter::Info)
         .init();
 
     let app = gpui_platform::application()

@@ -16,7 +16,7 @@ use crate::{
     preferences::{Layout, Preferences},
     ui::components::{ICON_BUTTON_SIZE, icon_button, icon_menu, inactive_icon, shortcut_hint},
 };
-use andthen_next::{
+use andthen::{
     Content,
     library::{Destination, Item, Libraries, Options, Query},
 };
@@ -369,7 +369,7 @@ impl LibraryPanel {
             return Task::ready(Err(anyhow::anyhow!("Library not mounted")));
         };
         let root = root.path.clone();
-        cx.background_spawn(async move { andthen_next::library::resolve(&root, &path) })
+        cx.background_spawn(async move { andthen::library::resolve(&root, &path) })
     }
 
     fn browse(&mut self, cx: &mut Context<Self>) {

@@ -207,7 +207,7 @@ async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
         #[cfg(target_os = "macos")]
         window_background: WindowBackgroundAppearance::Blurred,
         titlebar: Some(TitlebarOptions {
-            title: Some("AndThen Next".into()),
+            title: Some("AndThen".into()),
             appears_transparent: true,
             traffic_light_position: cfg!(target_os = "macos").then(|| {
                 // AppKit's button bounds extend 1 pt beyond GPUI's origin.

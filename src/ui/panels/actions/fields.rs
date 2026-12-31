@@ -3,7 +3,7 @@ use crate::ui::{
     components::{dropdown::dropdown_menu, form, icon_button, icon_menu},
     theme::{self, Typography},
 };
-use andthen_next::actions::{Credentials, Definitions, Field, FieldType, Values};
+use andthen::actions::{Credentials, Definitions, Field, FieldType, Values};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Sizable,

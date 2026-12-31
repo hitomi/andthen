@@ -1,6 +1,6 @@
 use super::listener::{Activity, Preview, listen};
 use crate::{platform::clipboard as native, preferences::Preferences, ui::warn};
-use andthen_next::{
+use andthen::{
     Content,
     clipboard_history::{CopyRecord, History},
     library::Libraries,

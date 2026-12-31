@@ -69,8 +69,9 @@ impl PaddleModel {
             Self::Medium => MEDIUM,
         };
         let dir = dirs::cache_dir()
+            .map(crate::app_dir)
             .context("Missing cache directory")?
-            .join("AndThen Next/ocr");
+            .join("ocr");
         fs::create_dir_all(&dir)?;
         let total = det.size + rec.size;
         let mut done = 0;

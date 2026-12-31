@@ -10,7 +10,7 @@ use crate::{
         pin, shows, warn,
     },
 };
-use andthen_next::Content;
+use andthen::Content;
 use std::time::Instant;
 
 #[derive(Default)]

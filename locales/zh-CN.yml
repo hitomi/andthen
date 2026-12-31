@@ -5,7 +5,7 @@ global:
   copy_failed: 无法复制此资源
   cancel: 取消
   dismiss: 关闭
-  quit: 退出 AndThen Next
+  quit: 退出 AndThen
 
 window:
   close: 关闭窗口
@@ -442,14 +442,14 @@ clipboard:
   navigate: 选择
   quick_paste: 粘贴
   paste_access: 复制并请求授权
-  paste_permission: 自动粘贴需要辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen Next，再次选择内容。
+  paste_permission: 自动粘贴需要辅助功能权限。请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen，再次选择内容。
   paste_unavailable: 已复制，可在原窗口手动粘贴
   record: 自动记录
   pause: 暂停记录剪贴板
   resume: 开启剪贴板记录
   pin_empty: 暂时无法从剪贴板读取可贴窗的内容
   pin_preview: 贴窗
-  copy_permission: 请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen Next，再试一次复制并贴窗
+  copy_permission: 请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 AndThen，再试一次复制并贴窗
   copy_not_sent: 无法向当前窗口发送复制快捷键
   copy_unchanged: 剪贴板没有更新，请选中内容后重试
   search: 搜索内容、路径或应用

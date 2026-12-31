@@ -120,7 +120,7 @@ impl TextViewer {
         let input = self.source.clone();
         let card = div()
             .on_action(move |action: &FollowUp, _, cx| {
-                action.run(andthen_next::Content::Text(input.clone().into()), cx);
+                action.run(andthen::Content::Text(input.clone().into()), cx);
             })
             .on_action(move |_: &CopyText, _, cx| {
                 crate::clipboard::write(source.as_ref(), cx);

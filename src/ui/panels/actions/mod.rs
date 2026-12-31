@@ -9,8 +9,8 @@ use crate::{
     preferences::{self, Preferences},
     ui::theme,
 };
-use andthen_next::Content;
-use andthen_next::actions::{
+use andthen::Content;
+use andthen::actions::{
     Action, BUILTINS, Invocation, Localized, Meta, Request, Script, Values, Variable, Variables,
 };
 use anyhow::Context as _;

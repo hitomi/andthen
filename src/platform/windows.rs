@@ -170,7 +170,7 @@ fn register(hwnd: HWND) -> bool {
     let mut icon = icon_data(hwnd);
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = CALLBACK;
-    for (dest, ch) in icon.szTip.iter_mut().zip("AndThen Next".encode_utf16()) {
+    for (dest, ch) in icon.szTip.iter_mut().zip("AndThen".encode_utf16()) {
         *dest = ch;
     }
     // LoadIconW shares resource #1 with the GPUI window.

@@ -156,7 +156,7 @@ impl Render for MainWindow {
             .child(
                 gpui_component::TitleBar::new()
                     .bg(cx.theme().sidebar)
-                    .child(div().type_style(theme::EMPHASIS).child("AndThen Next")),
+                    .child(div().type_style(theme::EMPHASIS).child("AndThen")),
             )
             .child(columns.flex_1().min_h_0());
         columns

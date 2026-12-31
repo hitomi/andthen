@@ -15,7 +15,7 @@ use crate::{
         theme::{self, Typography},
     },
 };
-use andthen_next::clipboard_history::{DeletedCopy, Filter, History, Item, Kind, Moment, Query};
+use andthen::clipboard_history::{DeletedCopy, Filter, History, Item, Kind, Moment, Query};
 use detail::Detail;
 use gpui::{prelude::*, *};
 use gpui_component::{

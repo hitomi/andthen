@@ -1,5 +1,5 @@
 use super::{MAX_BYTES, MAX_ITEMS, MAX_TEXT, begin_write};
-use andthen_next::{
+use andthen::{
     Content,
     clipboard_history::{CopyRecord, History},
 };
