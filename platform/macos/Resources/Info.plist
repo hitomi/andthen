@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>andthen</string>
-    <key>CFBundleIdentifier</key><string>app.hitomi.AndThen</string>
+    <key>CFBundleIdentifier</key><string>tech.hitomi.andthen</string>
     <key>CFBundleName</key><string>AndThen</string>
     <key>CFBundleDisplayName</key><string>AndThen</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>

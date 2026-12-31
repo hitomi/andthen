@@ -3,4 +3,4 @@ name = "AndThen"
 macos_info_plist = "platform/macos/Resources/Info.plist"
 
 [bundle]
-identifier = "app.hitomi.AndThen"
+identifier = "tech.hitomi.andthen"

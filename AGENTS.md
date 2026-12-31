@@ -50,7 +50,7 @@
 
 - 用 `scripts/dev.sh` 启动。开发版也使用本地 Apple Development 证书，脚本依次读取 `ANDTHEN_SIGN_IDENTITY` 和未跟踪的 `.andthen-signing-identity`。缺少配置时脚本会回退到未配置开发者签名的模式，验证系统权限前先确认签名。
 - 保留 `dx` 完整构建时的自动签名和 Launch Services 启动流程。开发入口通过 `open -W` 打开整个 `Andthen.app`，传递 `DIOXUS_*` 环境变量以连接热重载服务。直接运行包内二进制或单独执行 `dx serve` 可能导致系统权限列表不显示 AndThen。
-- 普通修改复用现有进程。保留补丁加载后对 `dx` 临时文件的清理，避免破坏签名。排查权限时检查 `app.hitomi.AndThen` 的应用身份、`codesign --verify --strict` 和热重载连接。权限弹窗与界面由用户验收。
+- 普通修改复用现有进程。保留补丁加载后对 `dx` 临时文件的清理，避免破坏签名。排查权限时检查 `tech.hitomi.andthen` 的应用身份、`codesign --verify --strict` 和热重载连接。权限弹窗与界面由用户验收。
 
 ## 热更新与完整重编的边界
 
