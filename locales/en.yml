@@ -16,6 +16,7 @@ sidebar:
 
 library:
   screenshots: Screenshot library
+  clipboard: Clipboard Assets
   screenshot_hint: Choose a library for screenshots and recordings. A local drive is recommended for recording. Until then, files are saved locally
   pending: View pending files
   staged: File saved locally. Click to reveal it
@@ -71,6 +72,7 @@ library:
   add: "Add library"
   offline: "Offline"
   scanning: "Scanning…"
+  options_failed: Couldn’t save library settings · %{error}
 
 variables:
   title: Global variables
@@ -108,6 +110,8 @@ settings:
   fine: Fine
   title: Settings
   general: General
+  clipboard_hint: Save images and other files that have no path. Files are saved locally if no library is selected or available
+  read_only_destination: This library is read-only. New files will be saved locally
   back: Back to Library
   scrolling_screenshots: Scrolling screenshots
   scroll_interval: Capture interval
@@ -116,7 +120,7 @@ settings:
   frame_rate: Target frame rate
   record_cursor: Include mouse pointer
   screenshot_hint: Screenshots and recordings share this library. Use a local drive for recording. Files are saved locally if the library is unavailable at start
-  local_screenshots: Local folder
+  local_folder: Local folder
   thumbnail_cache: Thumbnail cache
   cache_usage: "Using %{size} of memory"
   visible_only: "Visible only"

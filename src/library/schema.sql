@@ -8,6 +8,17 @@ CREATE TABLE IF NOT EXISTS screenshot_library (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
     library INTEGER NOT NULL REFERENCES libraries(id)
 );
+CREATE TABLE IF NOT EXISTS clipboard_library (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    library INTEGER NOT NULL REFERENCES libraries(id)
+);
+-- Older builds can unmount a library without knowing about clipboard_library.
+CREATE TRIGGER IF NOT EXISTS clear_destinations AFTER UPDATE OF mounted ON libraries
+WHEN new.mounted=0
+BEGIN
+    DELETE FROM screenshot_library WHERE library=new.id;
+    DELETE FROM clipboard_library WHERE library=new.id;
+END;
 CREATE TABLE IF NOT EXISTS reindex_needed (library INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS idx.items (
     id INTEGER PRIMARY KEY,

@@ -1,6 +1,10 @@
 use super::*;
 use metadata::{Location, existing, sidecar};
-use std::io::{self, Read, Write};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    io::{self, BufRead, BufReader, Read, Write},
+};
 
 pub(super) fn temporary(file: &Path) -> io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
@@ -45,6 +49,157 @@ fn rename_new(from: &Path, to: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+impl Libraries {
+    /// Measure local clipboard images. Given live references, trash only untouched copies
+    /// whose names still match their contents. Never scan a library or follow a symlink.
+    pub fn local_clipboard_images(keep: Option<&HashSet<String>>) -> Result<u64> {
+        let dir = local_dir()?.join("Clipboard Assets");
+        if !dir.try_exists()? {
+            return Ok(0);
+        }
+        ensure!(
+            dir.canonicalize()? == dir && !dir.is_symlink(),
+            "Invalid clipboard directory"
+        );
+        let mut bytes = 0;
+        let mut unused = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("Clipboard "))
+            else {
+                continue;
+            };
+            let key = match stem.split_once(" (") {
+                Some((key, suffix))
+                    if suffix
+                        .strip_suffix(')')
+                        .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n >= 2)) =>
+                {
+                    key
+                }
+                Some(_) => continue,
+                None => stem,
+            };
+            if key.len() != 16
+                || !key.bytes().all(|c| c.is_ascii_hexdigit())
+                || !crate::Content::path_mime(&path).starts_with("image/")
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            if let Some(keep) = keep
+                && !keep.contains(&text(&path)?.to_ascii_lowercase())
+                && !sidecar(&path)?.try_exists()?
+                && key == clipboard_key(BufReader::new(fs::File::open(&path)?))?
+            {
+                unused.push(path);
+                continue;
+            }
+            bytes += entry.metadata()?.len();
+        }
+        if !unused.is_empty() {
+            move_to_trash(unused)?;
+        }
+        Ok(bytes)
+    }
+
+    /// A missing or inaccessible library index still allows local file storage.
+    pub fn clipboard_destination() -> Option<Library> {
+        Self::local()
+            .ok()?
+            .destination(Destination::Clipboard)
+            .ok()
+            .flatten()
+    }
+
+    pub fn save_clipboard_asset(
+        destination: Option<&Library>,
+        extension: &str,
+        bytes: &[u8],
+        current: impl Fn() -> bool,
+    ) -> Result<PathBuf> {
+        ensure!(
+            !extension.is_empty() && extension.bytes().all(|c| c.is_ascii_alphanumeric()),
+            "Invalid clipboard file extension"
+        );
+        ensure!(!bytes.is_empty(), "Empty clipboard file");
+        let key = clipboard_key(bytes)?;
+        let name = PathBuf::from(format!("Clipboard {key}.{extension}"));
+        if let Some(library) = destination {
+            return library.save_clipboard_file(&name, bytes, &current);
+        }
+        ensure!(current(), "Clipboard write cancelled");
+        let dir = local_dir()?.join("Clipboard Assets");
+        fs::create_dir_all(&dir)?;
+        loop {
+            let (path, exists) = clipboard_path(&dir, &name, bytes)?;
+            if exists {
+                return Ok(path);
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(bytes)?;
+            ensure!(current(), "Clipboard write cancelled");
+            match file.persist_noclobber(&path) {
+                Ok(_) => return Ok(path),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+fn clipboard_key(mut source: impl BufRead) -> Result<String> {
+    let mut hash = Sha256::new();
+    loop {
+        let chunk = source.fill_buf()?;
+        let size = chunk.len();
+        if size == 0 {
+            break;
+        }
+        hash.update(chunk);
+        source.consume(size);
+    }
+    let key = u64::from_be_bytes(hash.finalize()[..8].try_into()?);
+    Ok(format!("{key:016x}"))
+}
+
+// A user can edit a saved file without changing its name. Try numbered
+// alternatives until we find an unchanged copy or a free slot.
+fn clipboard_path(dir: &Path, name: &Path, bytes: &[u8]) -> Result<(PathBuf, bool)> {
+    let mut path = dir.join(name);
+    let mut n = 2;
+    loop {
+        match fs::symlink_metadata(&path) {
+            Ok(info) => {
+                if info.is_file() && info.len() == bytes.len() as u64 && fs::read(&path)? == bytes {
+                    return Ok((path, true));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !sidecar(&path)?.try_exists()? {
+                    return Ok((path, false));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        path.set_file_name(numbered(name, n));
+        n += 1;
+    }
+}
+
+fn numbered(name: &Path, n: usize) -> String {
+    let stem = name.file_stem().unwrap().to_string_lossy();
+    let ext = name
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{stem} ({n}){ext}")
 }
 
 impl Options {
@@ -137,19 +292,33 @@ impl Library {
                     .prepare_cached("SELECT 1 FROM personal WHERE path=?")?
                     .exists([path_key(&dest)?])?)
         {
-            let stem = name.file_stem().unwrap().to_string_lossy();
-            let ext = name
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy()))
-                .unwrap_or_default();
-            dest.set_file_name(format!("{stem} ({n}){ext}"));
+            dest.set_file_name(numbered(name, n));
             n += 1;
         }
         Ok(dest)
     }
 
+    fn save_clipboard_file(
+        &self,
+        name: &Path,
+        bytes: &[u8],
+        current: &dyn Fn() -> bool,
+    ) -> Result<PathBuf> {
+        ensure!(current(), "Clipboard write cancelled");
+        let folder = self.options.filing_folder(name);
+        self.create_directory(&folder)?;
+        let (path, exists) = clipboard_path(&self.root.join(&folder), name, bytes)?;
+        if exists {
+            return Ok(path);
+        }
+        let name = Path::new(path.file_name().unwrap());
+        let (saved, _) = self.write_new(name, bytes, Some(&folder), None, current)?;
+        Ok(self.root.join(saved))
+    }
+
     pub fn save(&self, name: &Path, data: impl Read, dir: Option<&Path>) -> Result<PathBuf> {
-        self.write_new(name, data, dir, None).map(|(path, _)| path)
+        self.write_new(name, data, dir, None, || true)
+            .map(|(path, _)| path)
     }
 
     fn write_new(
@@ -158,6 +327,7 @@ impl Library {
         mut data: impl Read,
         dir: Option<&Path>,
         meta: Option<(Metadata, Location)>,
+        current: impl FnOnce() -> bool,
     ) -> Result<(PathBuf, Option<anyhow::Error>)> {
         let dest = self.destination(name, dir, false)?;
         let key = path_key(&dest)?;
@@ -169,6 +339,7 @@ impl Library {
             let mut db = self.personal()?;
             let tx = db.transaction()?;
             tx.execute("DELETE FROM personal WHERE path=?", [&key])?;
+            ensure!(current(), "File write cancelled");
             let file = tmp.persist_noclobber(&full)?;
             tx.commit()?;
             file
@@ -251,6 +422,7 @@ impl Library {
             fs::File::open(&file)?,
             Some(dir),
             meta.map(|m| (m, location)),
+            || true,
         )
     }
 
@@ -318,15 +490,7 @@ impl Library {
         if info.is_file() && existing(&side)?.is_some() {
             files.push(side);
         }
-        let trash = trash::TrashContext::new();
-        #[cfg(target_os = "macos")]
-        let trash = {
-            use trash::macos::{DeleteMethod, TrashContextExtMacos};
-            let mut ctx = trash;
-            ctx.set_delete_method(DeleteMethod::NsFileManager);
-            ctx
-        };
-        trash.delete_all(files)?;
+        move_to_trash(files)?;
         self.personal()?.execute(
             "DELETE FROM personal WHERE path=? OR instr(path,?)=1",
             params![key, format!("{}{}", key, std::path::MAIN_SEPARATOR)],
@@ -334,4 +498,17 @@ impl Library {
         self.cache(self.remove_index(&key));
         Ok(())
     }
+}
+
+fn move_to_trash(files: Vec<PathBuf>) -> Result<()> {
+    let trash = trash::TrashContext::new();
+    #[cfg(target_os = "macos")]
+    let trash = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash;
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx
+    };
+    trash.delete_all(files)?;
+    Ok(())
 }

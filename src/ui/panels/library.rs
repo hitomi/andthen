@@ -15,7 +15,7 @@ use crate::{
     preferences::{Layout, Preferences},
     ui::components::{ICON_BUTTON_SIZE, icon_button, icon_menu, inactive_icon, shortcut_hint},
 };
-use andthen_next::library::{Item, Libraries, Options, Query};
+use andthen_next::library::{Destination, Item, Libraries, Options, Query};
 use anyhow::Result;
 use details::Preview;
 use gpui::{prelude::*, *};
@@ -34,7 +34,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use hashlink::LinkedHashMap;
 use rust_i18n::t;
-use sidebar::{Add, Purpose};
+use sidebar::Add;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -89,6 +89,7 @@ struct LibraryRoot {
     node: TreeItem,
     path: PathBuf,
     options: Options,
+    draft: Option<settings::LibraryPage>,
     offline: bool,
     scanning: bool,
     importing: bool,
@@ -108,6 +109,7 @@ impl LibraryRoot {
             path,
             node: TreeItem::new(format!("{id}/"), options.name.clone()),
             options,
+            draft: None,
             offline: false,
             scanning: false,
             importing: false,
@@ -118,13 +120,14 @@ impl LibraryRoot {
 pub(in crate::ui) struct LibraryPanel {
     roots: BTreeMap<i64, LibraryRoot>,
     libraries_loaded: bool,
-    screenshots: Option<i64>,
+    destinations: HashMap<Destination, i64>,
     pending_folder: Option<PathBuf>,
     tree: Entity<TreeState>,
     scope: Option<SharedString>,
+    loaded_scope: Option<SharedString>,
     items: Vec<Item>,
     selected: Option<usize>,
-    editing: Option<settings::LibraryPage>,
+    editing: Option<i64>,
     preview: Option<Preview>,
     pub(in crate::ui) immersive: bool,
     strip: VirtualListScrollHandle,
@@ -195,10 +198,11 @@ impl LibraryPanel {
         let mut panel = Self {
             roots: BTreeMap::new(),
             libraries_loaded: false,
-            screenshots: None,
+            destinations: HashMap::new(),
             pending_folder: None,
             tree,
             scope: None,
+            loaded_scope: None,
             items: vec![],
             selected: None,
             editing: None,
@@ -228,20 +232,25 @@ impl LibraryPanel {
             let result = cx
                 .background_spawn(async {
                     let libraries = Libraries::local()?;
-                    let screenshots = libraries.screenshot_library()?.map(|lib| lib.id());
+                    let mut destinations = HashMap::new();
+                    for destination in [Destination::Screenshots, Destination::Clipboard] {
+                        if let Some(library) = libraries.destination(destination)? {
+                            destinations.insert(destination, library.id());
+                        }
+                    }
                     let roots = libraries
                         .list()?
                         .into_iter()
                         .map(|lib| (lib.id(), lib.root().to_owned(), lib.options().clone()))
                         .collect::<Vec<_>>();
-                    Ok::<_, anyhow::Error>((roots, screenshots))
+                    Ok::<_, anyhow::Error>((roots, destinations))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((roots, screenshots)) => {
+                    Ok((roots, destinations)) => {
                         this.libraries_loaded = true;
-                        this.screenshots = screenshots;
+                        this.destinations = destinations;
                         for (id, path, options) in roots {
                             this.roots
                                 .entry(id)
@@ -344,7 +353,6 @@ impl LibraryPanel {
     }
 
     pub(in crate::ui) fn close_preview(&mut self, cx: &mut Context<Self>) {
-        self.editing = None;
         self.immersive = false;
         if self.preview.take().is_some() {
             self.reveal_selection = true;
@@ -361,6 +369,7 @@ impl LibraryPanel {
     }
 
     fn browse(&mut self, cx: &mut Context<Self>) {
+        self.leave_settings(cx);
         self.close_preview(cx);
         self.selected = None;
         self.reveal_selection = false;
@@ -437,29 +446,31 @@ impl LibraryPanel {
                 .await;
             this.update(cx, |this, cx| {
                 this.page = None;
-                if this.switching {
-                    this.switching = false;
-                    let selected = this.selected.and_then(|ix| this.items.get(ix));
-                    this.selected =
-                        selected.and_then(|old| {
-                            result.as_ref().ok()?.0.iter().position(|item| {
-                                item.library == old.library && item.path == old.path
-                            })
-                        });
-                    this.sync_preview();
-                    this.items.clear();
-                    this.pending.clear();
-                    if result.as_ref().is_ok_and(|(items, _)| items.is_empty()) {
-                        this.trim(0, cx);
-                    }
-                }
+                let replacing = std::mem::take(&mut this.switching);
                 match result {
                     Ok((items, previews)) => {
                         this.thumbnails.extend(previews);
                         this.more = items.len() == limit;
-                        this.items.extend(items);
+                        if replacing {
+                            this.loaded_scope = this.scope.clone();
+                            this.pending.clear();
+                            let previous =
+                                this.selected.map(|ix| ThumbnailKey::from(&this.items[ix]));
+                            this.items = items;
+                            this.reselect(previous, cx);
+                            if this.items.is_empty() {
+                                this.trim(0, cx);
+                            }
+                        } else {
+                            this.items.extend(items);
+                        }
                     }
                     Err(e) => {
+                        // A failed refresh must not hide the assets the user is viewing.
+                        if this.loaded_scope != this.scope {
+                            this.items.clear();
+                            this.pending.clear();
+                        }
                         this.more = false;
                         this.error = Some(e.to_string());
                     }
@@ -706,10 +717,7 @@ impl LibraryPanel {
         // A pending page may contain an older version of the same recording.
         let paging = self.page.take().is_some();
         if !self.switching {
-            let selected = self.selected.map(|ix| {
-                let item = &self.items[ix];
-                (item.library, item.path.clone())
-            });
+            let selected = self.selected.map(|ix| ThumbnailKey::from(&self.items[ix]));
             let end = self.items.last().filter(|_| self.more).map(Item::sort_key);
             self.items.retain(|item| {
                 !updates
@@ -723,13 +731,8 @@ impl LibraryPanel {
                     .filter(|item| end.is_none_or(|key| item.sort_key() <= key)),
             );
             self.items.sort_by_key(Item::sort_key);
-            self.selected = selected.and_then(|(library, path)| {
-                self.items
-                    .iter()
-                    .position(|item| item.library == library && item.path == path)
-            });
+            self.reselect(selected, cx);
         }
-        self.sync_preview();
         if self.switching || paging || self.items.is_empty() {
             self.next_page(cx);
         }
@@ -929,14 +932,22 @@ impl LibraryPanel {
                                         .primary()
                                         .label(t!("library.create").into_owned())
                                         .on_click(cx.listener(|_, _, _, cx| {
-                                            Self::pick(Add::Create, Purpose::Screenshots, cx)
+                                            Self::pick(
+                                                Add::Create,
+                                                Some(Destination::Screenshots),
+                                                cx,
+                                            )
                                         })),
                                 )
                                 .child(
                                     Button::new("mount")
                                         .label(t!("library.mount").into_owned())
                                         .on_click(cx.listener(|_, _, _, cx| {
-                                            Self::pick(Add::Mount, Purpose::Screenshots, cx)
+                                            Self::pick(
+                                                Add::Mount,
+                                                Some(Destination::Screenshots),
+                                                cx,
+                                            )
                                         })),
                                 ),
                         ),
@@ -987,8 +998,11 @@ impl Render for LibraryPanel {
                 }
             })
         });
-        if let Some(page) = &self.editing {
-            return page.render(window, cx);
+        if let Some(id) = self.editing
+            && let Some(root) = self.roots.get(&id)
+            && let Some(page) = &root.draft
+        {
+            return page.render(id, root, window, cx);
         }
         let actions = self.actions(cx);
         let space = cx.theme().spacing_tokens();

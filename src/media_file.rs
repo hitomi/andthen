@@ -1,4 +1,4 @@
-use andthen_next::library::{Item, Libraries, Library, local_dir};
+use andthen_next::library::{Destination, Item, Libraries, Library, local_dir};
 use anyhow::{Context, Result};
 use std::{
     fs,
@@ -55,7 +55,7 @@ impl RecordingPath {
 
 fn screenshot_library() -> Result<Library> {
     Libraries::local()?
-        .screenshot_library()?
+        .destination(Destination::Screenshots)?
         .context("No screenshot library")
 }
 

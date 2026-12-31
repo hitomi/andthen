@@ -21,6 +21,26 @@ impl LibraryPanel {
         }
         window.focus(&self.focus, cx);
         self.strip.scroll_to_item(ix, ScrollStrategy::Center);
+        self.load_preview(ix, cx);
+    }
+
+    pub(super) fn reselect(&mut self, previous: Option<ThumbnailKey>, cx: &mut Context<Self>) {
+        let Some(previous) = previous else { return };
+        self.selected = self
+            .items
+            .iter()
+            .position(|item| item.library == previous.library && item.path == previous.path);
+        self.sync_preview();
+        if self.preview.is_some()
+            && let Some(ix) = self.selected
+            && (previous != ThumbnailKey::from(&self.items[ix])
+                || matches!(self.preview, Some(Preview::Unavailable)))
+        {
+            self.load_preview(ix, cx);
+        }
+    }
+
+    fn load_preview(&mut self, ix: usize, cx: &mut Context<Self>) {
         let item = &self.items[ix];
         let path = self.asset_path(item.library, item.path.clone(), cx);
         // Replacing the task cancels the previous load, even during rapid navigation.

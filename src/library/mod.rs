@@ -26,6 +26,21 @@ pub use query::{Item, Query};
 
 const THUMBNAIL_VERSION: i64 = 3;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Destination {
+    Screenshots,
+    Clipboard,
+}
+
+impl Destination {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Screenshots => "screenshot_library",
+            Self::Clipboard => "clipboard_library",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Filing {
     #[default]
@@ -37,7 +52,7 @@ pub enum Filing {
     TypeYearMonth,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub name: String,
@@ -149,20 +164,32 @@ impl Libraries {
         self.read_library(rows.next()?.context("Library not mounted")?)
     }
 
-    pub fn screenshot_library(&self) -> Result<Option<Library>> {
+    pub fn destination(&self, destination: Destination) -> Result<Option<Library>> {
         let db = self.pool.get()?;
-        let mut stmt = db.prepare(
-            "SELECT id,root,options FROM libraries JOIN screenshot_library ON library=id WHERE mounted=1"
-        )?;
+        let table = destination.table();
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT id,root,options FROM libraries JOIN {table} ON library=id WHERE mounted=1"
+        ))?;
         let mut rows = stmt.query([])?;
         rows.next()?.map(|row| self.read_library(row)).transpose()
     }
 
-    pub fn set_screenshot_library(&self, id: i64) -> Result<()> {
-        ensure!(self.pool.get()?.execute(
-            "INSERT OR REPLACE INTO screenshot_library SELECT 1,id FROM libraries WHERE mounted=1 AND id=?",
+    pub fn set_destination(&self, destination: Destination, id: Option<i64>) -> Result<()> {
+        let table = destination.table();
+        let db = self.pool.get()?;
+        let Some(id) = id else {
+            db.execute(&format!("DELETE FROM {table} WHERE slot=1"), [])?;
+            return Ok(());
+        };
+        let changed = db.execute(
+            &format!(
+                "INSERT OR REPLACE INTO {table}(slot,library)
+                 SELECT 1,id FROM libraries WHERE mounted=1 AND id=?
+                 AND coalesce(json_extract(options,'$.read_only'),0)=0"
+            ),
             [id],
-        )? == 1, "Library not mounted");
+        )?;
+        ensure!(changed == 1, "Library is not mounted or is read-only");
         Ok(())
     }
 
@@ -213,7 +240,6 @@ impl Libraries {
         let mut db = self.pool.get()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM idx.items WHERE library=?", [id])?;
-        tx.execute("DELETE FROM screenshot_library WHERE library=?", [id])?;
         tx.execute("UPDATE libraries SET mounted=0 WHERE id=?", [id])?;
         tx.commit()?;
         self.personal.lock().remove(&id);

@@ -9,30 +9,48 @@ use andthen_next::library::Filing;
 use gpui_component::input::{Input, InputEvent, InputState};
 
 pub(super) struct LibraryPage {
-    id: i64,
-    path: String,
     options: Options,
+    saving: Option<EntityId>,
+    error: Option<String>,
 }
 
 impl LibraryPanel {
-    pub(super) fn leave_settings(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn leave_settings(&mut self, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
             cx.notify();
         }
     }
 
     pub(super) fn open_settings(&mut self, id: i64, cx: &mut Context<Self>) {
-        let Some(root) = self.roots.get(&id) else {
+        let Some(root) = self.roots.get_mut(&id) else {
             return;
         };
-        self.immersive = false;
-        self.editing = Some(LibraryPage {
-            id,
-            path: root.path.display().to_string(),
+        root.draft.get_or_insert_with(|| LibraryPage {
             options: root.options.clone(),
+            saving: None,
+            error: None,
         });
-        self.preview = None;
+        // A context click doesn't select the library in the tree.
+        if self
+            .scope
+            .as_deref()
+            .is_none_or(|key| sidebar::location(key).0 != id)
+        {
+            let key = root.node.id.clone();
+            self.tree.update(cx, |tree, cx| {
+                tree.set_selected_index(tree.index_of(&key), cx)
+            });
+            self.scope = Some(key);
+            self.browse(cx);
+        } else {
+            self.close_preview(cx);
+        }
+        self.editing = Some(id);
         cx.notify();
+    }
+
+    fn draft(&mut self, id: i64) -> Option<&mut LibraryPage> {
+        self.roots.get_mut(&id)?.draft.as_mut()
     }
 
     fn finish_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -42,24 +60,105 @@ impl LibraryPanel {
 }
 
 impl LibraryPage {
-    pub(super) fn render(&self, window: &mut Window, cx: &mut Context<LibraryPanel>) -> Div {
-        let id = self.id as usize;
-        let name = window.use_keyed_state(("library-name", id), cx, |w, cx| {
-            InputState::new(w, cx).default_value(self.options.name.clone())
+    fn save(&mut self, id: i64, editor: EntityId, window: &Window, cx: &mut Context<LibraryPanel>) {
+        self.saving = Some(editor);
+        self.error = None;
+        cx.notify();
+        let options = self.options.clone();
+        let mut configured = options.clone();
+        configured.name = configured.name.trim().to_owned();
+        configured.inbox = configured.inbox.to_string_lossy().trim().into();
+        let write = cx.background_spawn(async move {
+            Libraries::local()?.configure(id, configured.clone())?;
+            Ok::<_, anyhow::Error>(configured)
         });
-        let inbox = window.use_keyed_state(("library-inbox", id), cx, |w, cx| {
-            cx.subscribe(&cx.entity(), |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |panel, cx| {
+                let result = result.map(|configured| {
+                    if let Some(root) = panel.roots.get_mut(&id) {
+                        root.options = configured;
+                        root.update_label();
+                    }
+                    panel.sync_tree(cx);
+                    cx.refresh_windows();
+                });
+                let Some(root) = panel.roots.get_mut(&id) else {
+                    return;
+                };
+                let Some(page) = root
+                    .draft
+                    .as_mut()
+                    .filter(|page| page.saving == Some(editor))
+                else {
+                    return;
+                };
+                page.saving = None;
+                if let Err(err) = result {
+                    page.error =
+                        Some(t!("library.options_failed", error = err.to_string()).into_owned());
+                } else if page.options == options {
+                    root.draft = None;
+                    if panel.editing == Some(id) {
+                        panel.leave_settings(cx);
+                        let _ = handle.update(cx, |_, window, cx| window.focus(&panel.focus, cx));
+                    }
                 }
-            })
-            .detach();
-            InputState::new(w, cx)
-                .default_value(self.options.inbox.to_string_lossy().into_owned())
-                .placeholder(t!("library.root").into_owned())
-        });
-        let mut options = self.options.clone();
-        options.inbox = inbox.read(cx).value().trim().into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render(
+        &self,
+        id: i64,
+        root: &LibraryRoot,
+        window: &mut Window,
+        cx: &mut Context<LibraryPanel>,
+    ) -> Div {
+        let options = &self.options;
+        // Kit binds focus and text input to a window. Only the draft outlives it.
+        let mut input = |key: &'static str,
+                         value: String,
+                         placeholder: String,
+                         set: fn(&mut Options, String)| {
+            let view = cx.weak_entity();
+            window.use_keyed_state(
+                (key, id as usize),
+                cx,
+                |window, cx: &mut Context<InputState>| {
+                    cx.subscribe_self(move |input, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let _ = view.update(cx, |panel, cx| {
+                                if let Some(page) = panel.draft(id) {
+                                    set(&mut page.options, input.value().to_string());
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                    InputState::new(window, cx)
+                        .default_value(value)
+                        .placeholder(placeholder)
+                },
+            )
+        };
+        let name = input(
+            "library-name",
+            options.name.clone(),
+            root.options.name.clone(),
+            |o, v| o.name = v,
+        );
+        let inbox = input(
+            "library-inbox",
+            options.inbox.to_string_lossy().into_owned(),
+            t!("library.root").into_owned(),
+            |o, v| o.inbox = v.into(),
+        );
+        let editor = name.entity_id();
         let example = options
             .filing_folder("image.png".as_ref())
             .join("image.png");
@@ -89,7 +188,7 @@ impl LibraryPage {
             },
             move |mode, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(page) = &mut this.editing {
+                    if let Some(page) = this.draft(id) {
                         page.options.filing = mode;
                         cx.notify();
                     }
@@ -98,7 +197,7 @@ impl LibraryPage {
         );
         let change = |set: fn(&mut Options, bool)| {
             cx.listener(move |this, value: &bool, _, cx| {
-                if let Some(page) = &mut this.editing {
+                if let Some(page) = this.draft(id) {
                     set(&mut page.options, *value);
                     cx.notify();
                 }
@@ -112,7 +211,7 @@ impl LibraryPage {
                 "library-info",
                 t!("library.title").into_owned(),
                 [
-                    field("library.name", &name, self.path.clone()),
+                    field("library.name", &name, root.path.display().to_string()),
                     toggle(
                         "library.read_only",
                         None,
@@ -161,14 +260,19 @@ impl LibraryPage {
                     .min_w_0()
                     .truncate()
                     .type_style(theme::EMPHASIS)
-                    .child(self.options.name.clone()),
+                    .child(root.options.name.clone()),
             )
             .child(
                 Button::new("cancel")
                     .small()
                     .ghost()
                     .label(t!("global.cancel").into_owned())
-                    .on_click(cx.listener(|this, _, w, cx| this.finish_settings(w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(root) = this.roots.get_mut(&id) {
+                            root.draft = None;
+                        }
+                        this.finish_settings(w, cx);
+                    })),
             )
             .child(
                 Button::new("save")
@@ -176,16 +280,16 @@ impl LibraryPage {
                     .primary()
                     .bg(cx.theme().blue)
                     .label(t!("library.save").into_owned())
+                    .loading(self.saving.is_some())
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        let Some(page) = &this.editing else { return };
-                        let mut options = page.options.clone();
-                        let value = name.read(cx).value();
-                        if !value.trim().is_empty() {
-                            options.name = value.trim().to_owned();
+                        if let Some(root) = this.roots.get_mut(&id)
+                            && let Some(page) = &mut root.draft
+                        {
+                            if page.options.name.trim().is_empty() {
+                                page.options.name.clone_from(&root.options.name);
+                            }
+                            page.save(id, editor, w, cx);
                         }
-                        options.inbox = inbox.read(cx).value().trim().into();
-                        LibraryPanel::save_options(page.id, options, cx);
-                        this.finish_settings(w, cx);
                     })),
             );
         v_flex()
@@ -195,6 +299,19 @@ impl LibraryPage {
                     .type_style(theme::LABEL)
                     .bg(theme::settings::background(cx)),
             )
-            .child(form.render(("library-options", id).into(), "library.settings", cx))
+            .when_some(self.error.clone(), |page, error| {
+                page.child(
+                    div()
+                        .px_4()
+                        .type_style(theme::DESCRIPTION)
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+            .child(form.render(
+                ("library-options", id as usize).into(),
+                "library.settings",
+                cx,
+            ))
     }
 }

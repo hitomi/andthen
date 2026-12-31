@@ -11,12 +11,6 @@ pub(super) enum Add {
     Mount,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Purpose {
-    Assets,
-    Screenshots,
-}
-
 pub(super) struct Sidebar(pub(super) Entity<LibraryPanel>);
 
 // Tree keys encode the library id and its relative directory, including on Windows.
@@ -42,6 +36,16 @@ fn directory(previous: &[TreeItem], key: String, label: String, expandable: bool
 }
 
 impl LibraryPanel {
+    fn library_icon(&self, id: i64) -> IconName {
+        if self.destinations.get(&Destination::Screenshots) == Some(&id) {
+            IconName::Camera
+        } else if self.destinations.get(&Destination::Clipboard) == Some(&id) {
+            IconName::Clipboard
+        } else {
+            IconName::Database
+        }
+    }
+
     pub(super) fn refresh_expanded(&mut self, library: i64, cx: &mut Context<Self>) {
         let tree = self.tree.read(cx);
         let expanded: Vec<_> = (0..)
@@ -147,16 +151,19 @@ impl LibraryPanel {
         }
     }
 
-    pub(super) fn pick(action: Add, purpose: Purpose, cx: &mut Context<Self>) {
-        let screenshots = matches!(purpose, Purpose::Screenshots);
+    pub(super) fn pick(action: Add, destination: Option<Destination>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result: Result<Option<(i64, PathBuf, Options)>> = async {
                 let path = match action {
                     Add::Create => {
-                        let (dir, name) = if screenshots {
-                            (dirs::picture_dir(), t!("library.screenshots"))
-                        } else {
-                            (dirs::document_dir(), t!("library.create"))
+                        let (dir, name) = match destination {
+                            Some(Destination::Screenshots) => {
+                                (dirs::picture_dir(), t!("library.screenshots"))
+                            }
+                            Some(Destination::Clipboard) => {
+                                (dirs::document_dir(), t!("library.clipboard"))
+                            }
+                            None => (dirs::document_dir(), t!("library.create")),
                         };
                         let dir = dir.or_else(dirs::home_dir).unwrap_or_default();
                         cx.update(|cx| cx.prompt_for_new_path(&dir, Some(&name)))
@@ -181,8 +188,8 @@ impl LibraryPanel {
                         Add::Create => libraries.create(&path, Options::default())?,
                         Add::Mount => libraries.mount(&path, Options::default())?,
                     };
-                    if screenshots {
-                        libraries.set_screenshot_library(library.id())?;
+                    if let Some(destination) = destination {
+                        libraries.set_destination(destination, Some(library.id()))?;
                     }
                     Ok(Some((
                         library.id(),
@@ -196,8 +203,8 @@ impl LibraryPanel {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some((id, path, options))) => {
                     this.roots.insert(id, LibraryRoot::new(id, path, options));
-                    if screenshots {
-                        this.screenshots = Some(id);
+                    if let Some(destination) = destination {
+                        this.destinations.insert(destination, id);
                     } else {
                         this.scope = Some(format!("{id}/").into());
                         this.browse(cx);
@@ -207,7 +214,7 @@ impl LibraryPanel {
                     cx.refresh_windows();
                 }
                 Ok(None) => {}
-                Err(e) => crate::platform::show_warning(&e.to_string()),
+                Err(e) => crate::ui::warn(&e.to_string(), cx),
             });
         })
         .detach();
@@ -218,13 +225,13 @@ impl LibraryPanel {
             "add-library",
             IconName::Plus,
             t!("library.add").into_owned(),
-            move |menu, _, _| Self::add_menu(view.clone(), Purpose::Assets, menu),
+            move |menu, _, _| Self::add_menu(view.clone(), None, menu),
         )
     }
 
     pub(super) fn add_menu(
         view: WeakEntity<Self>,
-        purpose: Purpose,
+        destination: Option<Destination>,
         mut menu: PopupMenu,
     ) -> PopupMenu {
         for (action, label) in [
@@ -234,7 +241,7 @@ impl LibraryPanel {
             let view = view.clone();
             menu = menu.item(
                 PopupMenuItem::new(label.into_owned()).on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |_, cx| Self::pick(action, purpose, cx));
+                    let _ = view.update(cx, |_, cx| Self::pick(action, destination, cx));
                 }),
             );
         }
@@ -246,7 +253,6 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.0.read(cx);
         let tree_state = panel.tree.clone();
-        let screenshots = panel.screenshots;
         let view = self.0.clone();
         let library = self.0.clone();
         v_flex()
@@ -260,12 +266,8 @@ impl Render for Sidebar {
             .child(
                 div().flex_1().min_h_0().child(
                     tree(&tree_state, move |ix, entry, active, _, cx| {
-                        let icon = if entry.is_root()
-                            && screenshots == Some(location(&entry.item().id).0)
-                        {
-                            IconName::Camera
-                        } else if entry.is_root() {
-                            IconName::Database
+                        let icon = if entry.is_root() {
+                            library.read(cx).library_icon(location(&entry.item().id).0)
                         } else {
                             IconName::Folder
                         };
@@ -300,11 +302,7 @@ impl Render for Icons {
                 let root = &library.node;
                 let active = selected == Some(id);
                 let view = self.0.clone();
-                let icon = if panel.screenshots == Some(id) {
-                    IconName::Camera
-                } else {
-                    IconName::Database
-                };
+                let icon = panel.library_icon(id);
                 let label = root.label.clone();
                 let key = root.id.clone();
                 let tree = panel.tree.clone();

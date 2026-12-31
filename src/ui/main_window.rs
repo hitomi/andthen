@@ -49,6 +49,23 @@ impl MainWindow {
             .update(cx, |panel, cx| panel.close_preview(cx));
     }
 
+    fn select_panel(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.libraries.view.update(cx, |panel, cx| {
+            panel.close_preview(cx);
+            if !self.panels[index].standalone {
+                panel.leave_settings(cx);
+            }
+        });
+        self.active = index;
+        if !self.panels[index].standalone && self.libraries.tree.read(cx).selected_index().is_some()
+        {
+            self.libraries
+                .tree
+                .update(cx, |tree, cx| tree.set_selected_index(None, cx));
+        }
+        cx.notify();
+    }
+
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
         let collapsed = cx.global::<Layout>().sidebar_collapsed;
         let navigation = if collapsed {
@@ -70,16 +87,7 @@ impl MainWindow {
                 active,
                 collapsed,
                 cx,
-                cx.listener(move |this, _, _, cx| {
-                    this.close_preview(cx);
-                    this.active = index;
-                    if in_library && !standalone {
-                        this.libraries
-                            .tree
-                            .update(cx, |tree, cx| tree.set_selected_index(None, cx));
-                    }
-                    cx.notify();
-                }),
+                cx.listener(move |this, _, _, cx| this.select_panel(index, cx)),
             );
             let rows = if standalone { &mut footer } else { &mut main };
             rows.push(button);

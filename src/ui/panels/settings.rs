@@ -16,6 +16,7 @@ use crate::{
         theme,
     },
 };
+use andthen_next::library::Destination;
 use gpui::{prelude::*, *};
 use gpui_component::{Icon, Sizable, h_flex, progress::Progress};
 use gpui_kit_assets::IconName;
@@ -298,15 +299,6 @@ impl Settings {
         ])
     }
 
-    fn capture_destination(&self, cx: &App) -> form::SettingRow {
-        setting(
-            t!("library.screenshots").into_owned(),
-            Some(t!("settings.screenshot_hint").into_owned()),
-            LibraryPanel::screenshot_selector(&self.library, cx),
-            cx,
-        )
-    }
-
     fn screenshots(&self, cx: &App) -> SettingsPage {
         let screenshots = cx.global::<Preferences>().screenshots;
         let double_click = form::segmented(
@@ -335,7 +327,7 @@ impl Settings {
                 "screenshots",
                 t!("settings.general").into_owned(),
                 [
-                    self.capture_destination(cx),
+                    LibraryPanel::destination_setting(&self.library, Destination::Screenshots, cx),
                     setting(
                         t!("settings.double_click").into_owned(),
                         None,
@@ -418,7 +410,7 @@ impl Settings {
             "recording",
             t!("settings.general").into_owned(),
             [
-                self.capture_destination(cx),
+                LibraryPanel::destination_setting(&self.library, Destination::Screenshots, cx),
                 setting(title, None, rate, cx),
                 toggle(
                     "settings.record_cursor",
