@@ -125,12 +125,7 @@ impl Preset {
                 window,
                 cx,
             ),
-            preserve: action.preserve_breaks.unwrap_or(
-                cx.global::<Catalog>().scripts[s]
-                    .meta
-                    .output
-                    .preserve_breaks,
-            ),
+            preserve: action.preserve_breaks(&cx.global::<Catalog>().scripts[s].meta.output),
         }
     }
 

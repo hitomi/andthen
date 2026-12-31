@@ -199,7 +199,7 @@ impl WriteId {
 fn read_asset(path: PathBuf) -> Result<Content> {
     let file = Content::Path(path);
     let mime = file.mime();
-    if matches!(mime, "text/plain" | "text/markdown" | "text/x-markdown") {
+    if Content::is_plain_or_markdown(mime) {
         return file.read();
     }
     let Some(format) = ImageFormat::from_mime_type(mime) else {

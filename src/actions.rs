@@ -231,6 +231,10 @@ fn reconcile(
 }
 
 impl Action {
+    pub fn preserve_breaks(&self, output: &Output) -> bool {
+        self.preserve_breaks.unwrap_or(output.preserve_breaks)
+    }
+
     pub fn update_fields(&mut self, before: &Definitions, after: &Definitions) {
         if before != after {
             reconcile(

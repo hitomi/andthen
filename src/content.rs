@@ -51,9 +51,19 @@ impl Content {
             .unwrap_or("application/octet-stream")
     }
 
+    pub const PLAIN_TEXT_MIME: &str = "text/plain";
+
+    pub fn is_markdown(mime: &str) -> bool {
+        matches!(mime, "text/markdown" | "text/x-markdown")
+    }
+
+    pub fn is_plain_or_markdown(mime: &str) -> bool {
+        mime == Self::PLAIN_TEXT_MIME || Self::is_markdown(mime)
+    }
+
     pub fn mime(&self) -> &'static str {
         match self {
-            Self::Text(_) => "text/plain",
+            Self::Text(_) => Self::PLAIN_TEXT_MIME,
             Self::Image { mime, .. } => mime,
             Self::Path(path) => Self::path_mime(path),
         }

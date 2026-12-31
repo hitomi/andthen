@@ -5,6 +5,7 @@ mod zoom;
 use super::viewer::Viewer;
 pub use super::viewer::{Source, VideoOptions};
 pub(super) use crate::platform::pin::set_on_top;
+use andthen::Content;
 use gpui::*;
 pub use steps::Steps;
 use uuid::Uuid;
@@ -77,8 +78,8 @@ impl Default for Options {
 
 pub(super) fn label(mime: &str) -> Option<&'static str> {
     match mime {
-        "text/markdown" | "text/x-markdown" => Some("pin.note"),
-        "text/plain" => Some("pin.text"),
+        Content::PLAIN_TEXT_MIME => Some("pin.text"),
+        _ if Content::is_markdown(mime) => Some("pin.note"),
         _ if mime.starts_with("image/") => Some("image.pin"),
         _ if mime.starts_with("video/") => Some("pin.video"),
         _ => None,

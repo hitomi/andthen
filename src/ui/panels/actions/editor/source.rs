@@ -61,7 +61,7 @@ impl Source {
 
 impl Actions {
     pub(super) fn import_script(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let path = Self::pick_file(t!("actions.import").into_owned(), cx);
+        let path = pick_file("actions.import", cx);
         let read = cx.background_spawn(async move {
             let path = path.await?;
             let name = path

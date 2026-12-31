@@ -4,7 +4,7 @@ use super::{
     text,
     tools::{Gesture, corners},
 };
-use crate::ui::theme::overlay;
+use crate::ui::{components::shade_outside, theme::overlay};
 use gpui::{prelude::*, *};
 use skia_safe::Point as Pos;
 
@@ -272,20 +272,12 @@ pub(in crate::ui) fn surface(
         }
         Interaction::Crop(crop) => {
             let r = view.rect(crop.rect);
-            let shade = overlay::CROP_SHADE;
             canvas
                 .child(
                     gpui::canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            for (a, b) in [
-                                (content.origin, point(content.right(), r.top())),
-                                (point(content.left(), r.bottom()), content.bottom_right()),
-                                (point(content.left(), r.top()), r.bottom_left()),
-                                (r.top_right(), point(content.right(), r.bottom())),
-                            ] {
-                                window.paint_quad(fill(Bounds::from_corners(a, b), shade));
-                            }
+                            shade_outside(content, r, overlay::CROP_SHADE, window)
                         },
                     )
                     .absolute()

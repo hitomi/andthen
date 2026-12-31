@@ -18,6 +18,7 @@ use gpui_component::{
 };
 use main_window::MainWindow;
 use panels::actions;
+use std::path::PathBuf;
 
 const TRAFFIC_LIGHT_INSET: f32 = 14.;
 
@@ -113,6 +114,21 @@ fn screenshot((output, image): capture::Submission, cx: &mut App) {
         }
     };
     result.submit(image, "Screenshot", None, cx);
+}
+
+fn pick_file(prompt_key: &'static str, cx: &App) -> impl Future<Output = Option<PathBuf>> + use<> {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(rust_i18n::t!(prompt_key).into_owned().into()),
+    });
+    async move {
+        let Ok(Ok(Some(mut paths))) = paths.await else {
+            return None;
+        };
+        paths.pop()
+    }
 }
 
 // AltGr and IME input can produce text even with modifiers held.

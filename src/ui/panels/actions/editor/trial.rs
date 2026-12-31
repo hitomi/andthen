@@ -11,7 +11,7 @@ const EDIT_MIN: Pixels = px(164.);
 
 impl Actions {
     fn pick_image(&mut self, cx: &mut Context<Self>) {
-        let path = Self::pick_file(t!("editor.pick").into_owned(), cx);
+        let path = pick_file("editor.pick", cx);
         self.load_image(
             async move {
                 let Some(path) = path.await else {

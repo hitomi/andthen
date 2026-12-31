@@ -4,6 +4,7 @@ mod source;
 mod text;
 mod video;
 use super::actions;
+use andthen::Content;
 use gpui::{prelude::*, *};
 use gpui_component::native_menu::NativeMenu;
 use gpui_kit_assets::IconName;
@@ -116,7 +117,7 @@ impl Viewer {
                 ],
             ),
             Self::Text(_) => (
-                Some("text/plain"),
+                Some(Content::PLAIN_TEXT_MIME),
                 &[("viewer.copy_source", IconName::Copy, &text::CopyText)],
             ),
             Self::View {

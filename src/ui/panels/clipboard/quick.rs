@@ -8,7 +8,10 @@ use crate::{
     clipboard::{CopyMode, refresh_history, try_copy_history},
     hotkeys::Hotkeys,
     platform::{self, TrayMenu},
-    ui::{components::keycap::keycap, shows, track_input_copies},
+    ui::{
+        components::{floating_window, keycap::keycap},
+        shows, track_input_copies,
+    },
 };
 use cycle::Cycle;
 use gpui_component::{
@@ -21,22 +24,7 @@ use paste::Target;
 
 fn popup(caret: Option<Bounds<Pixels>>, cx: &App) -> Option<WindowOptions> {
     let displays = cx.displays();
-    let locate = |rect: Bounds<Pixels>| {
-        displays.iter().find_map(|display| {
-            let desktop = platform::capture::desktop(display.id());
-            if desktop.is_empty() || !desktop.contains(&rect.center()) {
-                return None;
-            }
-            // GPUI uses display-local points on macOS and scaled global points on Windows.
-            let logical = display.bounds();
-            let scale = desktop.size.width / logical.size.width;
-            let local = Bounds::new(
-                logical.origin + (rect.origin - desktop.origin) / scale,
-                rect.size / scale,
-            );
-            Some((display, local))
-        })
-    };
+    let locate = |rect| floating_window::locate(&displays, rect);
     let (display, anchor) = caret
         .and_then(locate)
         .or_else(|| locate(Bounds::new(platform::floating::pointer(), Size::default())))

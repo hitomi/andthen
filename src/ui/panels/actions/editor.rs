@@ -6,6 +6,7 @@ mod trial;
 use super::*;
 use crate::ui::{
     components::{icon_button, icon_menu},
+    pick_file,
     theme::Typography,
 };
 use futures_util::future::Either;
@@ -17,7 +18,6 @@ use gpui_component::{
     notification::Notification,
     v_flex,
 };
-use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Actions {
@@ -141,10 +141,7 @@ impl Draft {
                 let empty = Action::default();
                 let saved = script.actions.iter().find(|a| a.id == *i).unwrap_or(&empty);
                 p.name.read(cx).value().trim() != p.original
-                    || p.preserve
-                        != saved
-                            .preserve_breaks
-                            .unwrap_or(script.meta.output.preserve_breaks)
+                    || p.preserve != saved.preserve_breaks(&script.meta.output)
                     || p.params.read(cx).changed_from(&saved.params, cx)
             }
             Self::Preset(_, None) => false,
@@ -468,21 +465,6 @@ impl Actions {
             {
                 cx.notify();
             }
-        }
-    }
-
-    fn pick_file(prompt: String, cx: &App) -> impl Future<Output = Option<PathBuf>> + use<> {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        async move {
-            let Ok(Ok(Some(mut paths))) = paths.await else {
-                return None;
-            };
-            paths.pop()
         }
     }
 

@@ -11,7 +11,7 @@ use crate::{
     hotkeys::Hotkeys,
     platform::{TrayMenu, capture},
     recording::{Recording, Region},
-    ui::{actions::FollowUp, editor, theme::overlay},
+    ui::{actions::FollowUp, components::shade_outside, editor, theme::overlay},
 };
 use futures_util::future::LocalBoxFuture;
 use gpui::{prelude::*, *};
@@ -386,18 +386,7 @@ impl Render for Viewport {
                         window.paint_quad(fill(bounds, shade));
                         return;
                     };
-                    let visible = r.intersect(&bounds);
-                    for (from, to) in [
-                        (bounds.origin, point(bounds.right(), visible.top())),
-                        (
-                            point(bounds.left(), visible.bottom()),
-                            bounds.bottom_right(),
-                        ),
-                        (point(bounds.left(), visible.top()), visible.bottom_left()),
-                        (visible.top_right(), point(bounds.right(), visible.bottom())),
-                    ] {
-                        window.paint_quad(fill(Bounds::from_corners(from, to), shade));
-                    }
+                    shade_outside(bounds, r.intersect(&bounds), shade, window);
                     window.paint_quad(outline(r, overlay::FOREGROUND, BorderStyle::Solid));
                 },
             )

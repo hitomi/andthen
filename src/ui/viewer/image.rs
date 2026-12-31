@@ -3,18 +3,13 @@ use crate::{
     clipboard,
     ui::{
         actions::{FollowUp, image_input},
-        components::toolbar_icon,
+        components::toolbar,
         editor,
         theme::{self, Typography},
     },
 };
 use gpui::{prelude::*, *};
-use gpui_component::{
-    ActiveTheme, Placement, Sizable,
-    button::{Button, ButtonVariants},
-    h_flex, v_flex,
-};
-use gpui_kit_assets::IconName;
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 use image::RgbaImage;
 use rust_i18n::t;
 use std::sync::Arc;
@@ -267,15 +262,6 @@ impl ImageViewer {
                 .on_mouse_up(MouseButton::Left, cx.listener(release))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(release))
             });
-        let button = |id, icon, label: &'static str, value| {
-            toolbar_icon(
-                id,
-                icon,
-                t!(label).into_owned(),
-                Placement::Top,
-                cx.listener(move |this, _, _, cx| zoom_to(this, value, None, cx)),
-            )
-        };
         let controls = h_flex()
             .w_full()
             .h(theme::CONTROL_HEIGHT)
@@ -295,28 +281,9 @@ impl ImageViewer {
                         )),
                 )
             })
-            .child(button(
-                "zoom-out",
-                IconName::ZoomOut,
-                "editor.zoom_out",
-                Some(zoom / 1.25),
-            ))
-            .child(
-                Button::new("actual-size")
-                    .ghost()
-                    .small()
-                    .label(format!("{}%", (zoom * 1000.).round() / 10.))
-                    .tooltip_placement(Placement::Top)
-                    .tooltip(t!("editor.actual_size").into_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| zoom_to(this, Some(1.), None, cx))),
-            )
-            .child(button(
-                "zoom-in",
-                IconName::ZoomIn,
-                "editor.zoom_in",
-                Some(zoom * 1.25),
-            ))
-            .child(button("fit", IconName::Maximize, "editor.fit", None));
+            .children(toolbar::zoom_buttons(zoom, cx, move |this, value, cx| {
+                zoom_to(this, value, None, cx)
+            }));
         v_flex().size_full().child(canvas).child(controls)
     }
 }

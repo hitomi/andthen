@@ -117,7 +117,7 @@ impl Source {
                         cx.update(|cx| cx.global::<crate::preferences::Preferences>().video);
                     video(path.clone(), options, cx)
                 } else if mime.starts_with("text/") {
-                    let markdown = matches!(mime, "text/markdown" | "text/x-markdown");
+                    let markdown = Content::is_markdown(mime);
                     let Content::Text(text) =
                         cx.background_spawn(async move { content.read() }).await?
                     else {

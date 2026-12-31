@@ -1,8 +1,14 @@
+use super::toolbar_icon;
 use crate::ui::theme::{self, Typography};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Placement, Sizable, button::Button, h_flex, separator::Separator,
+    ActiveTheme, Placement, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    separator::Separator,
 };
+use gpui_kit_assets::IconName;
+use rust_i18n::t;
 
 const TOOL_ICON: Pixels = px(22.);
 pub(in crate::ui) const TOOL_GAP: Pixels = px(2.);
@@ -60,4 +66,47 @@ pub(in crate::ui) fn button(id: &'static str, title: String) -> Button {
         .accessibility_label(title.clone())
         .tooltip(title)
         .tooltip_placement(Placement::Top)
+}
+
+/// Requests an absolute zoom factor, or `None` to fit the viewport.
+pub(in crate::ui) fn zoom_buttons<V: 'static>(
+    zoom: f32,
+    cx: &Context<V>,
+    on_zoom: impl Fn(&mut V, Option<f32>, &mut Context<V>) + Copy + 'static,
+) -> [AnyElement; 4] {
+    const STEP: f32 = 1.25;
+    let click = |value| cx.listener(move |this, _: &ClickEvent, _, cx| on_zoom(this, value, cx));
+    let icon = |id, symbol, label: &'static str, value| {
+        toolbar_icon(
+            id,
+            symbol,
+            t!(label).into_owned(),
+            Placement::Top,
+            click(value),
+        )
+        .into_any_element()
+    };
+    [
+        icon(
+            "zoom-out",
+            IconName::ZoomOut,
+            "editor.zoom_out",
+            Some(zoom / STEP),
+        ),
+        Button::new("actual-size")
+            .ghost()
+            .small()
+            .label(format!("{}%", (zoom * 1000.).round() / 10.))
+            .tooltip_placement(Placement::Top)
+            .tooltip(t!("editor.actual_size").into_owned())
+            .on_click(click(Some(1.)))
+            .into_any_element(),
+        icon(
+            "zoom-in",
+            IconName::ZoomIn,
+            "editor.zoom_in",
+            Some(zoom * STEP),
+        ),
+        icon("fit", IconName::Maximize, "editor.fit", None),
+    ]
 }

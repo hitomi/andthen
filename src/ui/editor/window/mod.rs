@@ -5,12 +5,12 @@ use crate::platform::TrayMenu;
 use crate::ui::{
     components::{toolbar, toolbar_icon},
     media_output::ImageOutput,
+    pick_file,
     theme::{self, Typography, overlay},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Placement, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Placement, Selectable,
     scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_kit_assets::IconName;
@@ -19,7 +19,7 @@ use skia_safe::Image;
 
 pub(in crate::ui) fn init(tray: &mut TrayMenu) {
     tray.register("editor.open", |cx| {
-        let path = pick_path(cx);
+        let path = pick_file("editor.pick", cx);
         cx.spawn(async move |cx| {
             if let Some(path) = path.await
                 && let Some(image) = load_image(path, cx).await
@@ -31,18 +31,8 @@ pub(in crate::ui) fn init(tray: &mut TrayMenu) {
     });
 }
 
-fn pick_path(cx: &mut App) -> impl Future<Output = Option<std::path::PathBuf>> + use<> {
-    let paths = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: false,
-        prompt: Some(t!("editor.pick").into_owned().into()),
-    });
-    async move { paths.await.ok()?.ok()??.pop() }
-}
-
 pub(super) fn pick_watermark(cx: &mut App) -> Task<Option<Image>> {
-    let path = pick_path(cx);
+    let path = pick_file("editor.pick", cx);
     cx.spawn(async move |cx| {
         let image = decode(path.await?, cx).await;
         if image.is_none() {
@@ -367,28 +357,16 @@ impl Render for EditorWindow {
         ));
         // Scroll offsets start at the top left. Keep the same image point under
         // the viewport centre even when only one dimension needs scrolling.
-        let zoom_to = move |this: &mut Self, value: f32, cx: &mut Context<Self>| {
-            let current = this.zoom.unwrap_or(fit);
-            let next = value.clamp(fit.min(0.01), fit.max(32.));
-            let centred = this.scroll.offset() + overflow(current) * 0.5;
-            this.scroll
-                .set_offset(centred * (next / current) - overflow(next) * 0.5);
-            this.zoom = Some(next);
+        let zoom_to = move |this: &mut Self, value: Option<f32>, cx: &mut Context<Self>| {
+            let next = value.map(|z| z.clamp(fit.min(0.01), fit.max(32.)));
+            if let Some(next) = next {
+                let current = this.zoom.unwrap_or(fit);
+                let centred = this.scroll.offset() + overflow(current) * 0.5;
+                this.scroll
+                    .set_offset(centred * (next / current) - overflow(next) * 0.5);
+            }
+            this.zoom = next;
             cx.notify();
-        };
-        let zoom_button = |id, icon, factor| {
-            toolbar_icon(
-                id,
-                icon,
-                t!(if factor > 1. {
-                    "editor.zoom_in"
-                } else {
-                    "editor.zoom_out"
-                })
-                .into_owned(),
-                Placement::Top,
-                cx.listener(move |this, _, _, cx| zoom_to(this, zoom * factor, cx)),
-            )
         };
         let header = div()
             .absolute()
@@ -460,32 +438,12 @@ impl Render for EditorWindow {
                 )
             })
             .child(div().flex_1())
-            .child(zoom_button("zoom-out", IconName::ZoomOut, 0.8))
-            .child(
-                Button::new("actual-size")
-                    .ghost()
-                    .small()
-                    .label(format!("{}%", (zoom * 1000.).round() / 10.))
-                    .tooltip_placement(Placement::Top)
-                    .tooltip(t!("editor.actual_size").into_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| zoom_to(this, 1., cx))),
-            )
-            .child(zoom_button("zoom-in", IconName::ZoomIn, 1.25))
-            .child(toolbar_icon(
-                "fit",
-                IconName::Maximize,
-                t!("editor.fit").into_owned(),
-                Placement::Top,
-                cx.listener(|this, _, _, cx| {
-                    this.zoom = None;
-                    cx.notify();
-                }),
-            ));
+            .children(toolbar::zoom_buttons(zoom, cx, zoom_to));
         let viewport = self
             .viewport(content, stage, limit, cx)
             .on_pinch(cx.listener(move |this, event: &PinchEvent, _, cx| {
                 let current = this.zoom.unwrap_or(fit);
-                zoom_to(this, current * (1. + event.delta), cx)
+                zoom_to(this, Some(current * (1. + event.delta)), cx)
             }));
         body.capture_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
             if this.pan_key.as_ref() == Some(&e.keystroke.key) {

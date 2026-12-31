@@ -45,10 +45,7 @@ pub(super) fn open(
 ) {
     let view = cx.new(|cx| Output {
         focus: cx.focus_handle(),
-        preserve: invocation
-            .action
-            .preserve_breaks
-            .unwrap_or(invocation.meta.output.preserve_breaks),
+        preserve: invocation.action.preserve_breaks(&invocation.meta.output),
         invocation,
         input,
         fields: None,
@@ -276,7 +273,7 @@ impl ViewTools for Entity<Output> {
         let output = self.read(cx);
         ViewActions {
             focus: output.focus.clone(),
-            follow_up: Some(("actions.continue", "text/plain")),
+            follow_up: Some(("actions.continue", Content::PLAIN_TEXT_MIME)),
             content: &[("global.copy", IconName::Copy, &CopyOutput)],
             empty: output.text.is_empty(),
             trailing: Some(if output.job.is_some() {

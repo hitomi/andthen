@@ -1,7 +1,8 @@
 use super::Pending;
 use crate::{
     clipboard::{self, Published},
-    platform::{self, PasteAttempt, clipboard as native},
+    platform::{PasteAttempt, clipboard as native},
+    ui::components::floating_window,
 };
 use futures_util::future::{Either, select};
 use gpui::{prelude::*, *};
@@ -21,14 +22,8 @@ fn local_caret(window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
         AnyInputState::Otp(_) => None,
     }?;
     let display = window.display(cx)?;
-    let logical = display.bounds();
-    let desktop = platform::capture::desktop(display.id());
-    let scale = desktop.size.width / logical.size.width;
-    let origin = window.bounds().origin - logical.origin + rect.origin;
-    Some(Bounds::new(
-        desktop.origin + origin * scale,
-        rect.size.map(|v| v * scale),
-    ))
+    let caret = Bounds::new(window.bounds().origin + rect.origin, rect.size);
+    floating_window::desktop_bounds(display.as_ref(), caret)
 }
 
 impl Target {

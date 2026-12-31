@@ -9,16 +9,12 @@ pub(in crate::ui) enum FollowUp {
     SaveNote,
 }
 
-fn is_text(mime: &str) -> bool {
-    matches!(mime, "text/plain" | "text/markdown" | "text/x-markdown")
-}
-
 fn groups<'a>(
     mime: &str,
     cx: &'a App,
 ) -> impl Iterator<Item = (&'a Meta, impl Iterator<Item = (FollowUp, String)>)> {
     let image = mime.starts_with("image/");
-    let supported = image || is_text(mime);
+    let supported = image || Content::is_plain_or_markdown(mime);
     cx.global::<Catalog>()
         .scripts
         .iter()
@@ -35,7 +31,7 @@ fn groups<'a>(
 }
 
 pub(in crate::ui) fn available(mime: &str, cx: &App) -> bool {
-    is_text(mime) || groups(mime, cx).next().is_some()
+    Content::is_plain_or_markdown(mime) || groups(mime, cx).next().is_some()
 }
 
 pub(in crate::ui) fn native_menu(
@@ -44,7 +40,7 @@ pub(in crate::ui) fn native_menu(
     bind: impl Fn(FollowUp) -> Box<dyn gpui::Action>,
 ) -> NativeMenu {
     let mut menu = NativeMenu::new();
-    if is_text(mime) {
+    if Content::is_plain_or_markdown(mime) {
         menu = menu.menu(t!("actions.note").into_owned(), bind(FollowUp::SaveNote));
     }
     for (script, presets) in groups(mime, cx) {
@@ -68,7 +64,7 @@ pub(in crate::ui) fn menu(mut menu: PopupMenu, input: &Content, cx: &App) -> Pop
         }
     };
     menu = menu.scrollable(true).max_h(MENU_HEIGHT);
-    if is_text(mime) {
+    if Content::is_plain_or_markdown(mime) {
         menu = menu.item(
             PopupMenuItem::new(t!("actions.note").into_owned())
                 .icon(IconName::NotebookPen)

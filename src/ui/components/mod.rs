@@ -6,7 +6,10 @@ pub(super) mod loupe;
 pub(super) mod sidebar;
 pub(super) mod toolbar;
 
-use gpui::{App, ClickEvent, Context, ElementId, IntoElement, Rems, Styled, Window, rems};
+use gpui::{
+    App, Bounds, ClickEvent, Context, ElementId, Hsla, IntoElement, Pixels, Rems, Styled, Window,
+    fill, point, rems,
+};
 use gpui_component::{
     Disableable, Placement, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -84,4 +87,17 @@ pub(super) fn shortcut_hint(mut title: String, scope: &str, id: &str, cx: &App) 
         title.push_str(&gpui_component::kbd::Kbd::format(key.inner()));
     }
     title
+}
+
+pub(super) fn shade_outside(
+    area: Bounds<Pixels>,
+    rect: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut paint = |from, to| window.paint_quad(fill(Bounds::from_corners(from, to), color));
+    paint(area.origin, point(area.right(), rect.top()));
+    paint(point(area.left(), rect.bottom()), area.bottom_right());
+    paint(point(area.left(), rect.top()), rect.bottom_left());
+    paint(rect.top_right(), point(area.right(), rect.bottom()));
 }

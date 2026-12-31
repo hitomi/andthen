@@ -6,7 +6,7 @@ use gpui_component::{
     notification::{Notification, NotificationDelivery},
 };
 use gpui_kit_assets::IconName;
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 const DISMISS_ICON: Pixels = px(14.);
 
@@ -193,19 +193,46 @@ impl FloatingWindow {
 }
 
 /// GPUI uses display-local points on macOS and scaled desktop coordinates on Windows.
-pub(in crate::ui) fn pointer_display(
-    cx: &App,
-) -> Option<(std::rc::Rc<dyn PlatformDisplay>, Point<Pixels>)> {
-    let mouse = floating::pointer();
-    cx.displays().into_iter().find_map(|display| {
-        let desktop = crate::platform::capture::desktop(display.id());
-        if desktop.is_empty() || !desktop.contains(&mouse) {
+fn display_geometry(display: &dyn PlatformDisplay) -> Option<(Bounds<Pixels>, Point<Pixels>, f32)> {
+    let desktop = crate::platform::capture::desktop(display.id());
+    let logical = display.bounds();
+    if desktop.is_empty() || logical.is_empty() {
+        return None;
+    }
+    let scale = desktop.size.width / logical.size.width;
+    Some((desktop, logical.origin, scale))
+}
+
+pub(in crate::ui) fn locate(
+    displays: &[Rc<dyn PlatformDisplay>],
+    rect: Bounds<Pixels>,
+) -> Option<(&Rc<dyn PlatformDisplay>, Bounds<Pixels>)> {
+    displays.iter().find_map(|display| {
+        let (desktop, origin, scale) = display_geometry(display.as_ref())?;
+        if !desktop.contains(&rect.center()) {
             return None;
         }
-        let logical = display.bounds();
-        let scale = desktop.size.width / logical.size.width;
-        Some((display, logical.origin + (mouse - desktop.origin) / scale))
+        let local = origin + (rect.origin - desktop.origin) / scale;
+        Some((display, Bounds::new(local, rect.size / scale)))
     })
+}
+
+pub(in crate::ui) fn desktop_bounds(
+    display: &dyn PlatformDisplay,
+    rect: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    let (desktop, origin, scale) = display_geometry(display)?;
+    Some(Bounds::new(
+        desktop.origin + (rect.origin - origin) * scale,
+        rect.size.map(|v| v * scale),
+    ))
+}
+
+pub(in crate::ui) fn pointer_display(cx: &App) -> Option<(Rc<dyn PlatformDisplay>, Point<Pixels>)> {
+    let mouse = Bounds::new(floating::pointer(), Size::default());
+    let displays = cx.displays();
+    let (display, rect) = locate(&displays, mouse)?;
+    Some((display.clone(), rect.origin))
 }
 
 fn pointer_frame(
@@ -217,13 +244,7 @@ fn pointer_frame(
     let area = display.visible_bounds();
     let limit = area.bottom_right() - point(extent.width, extent.height);
     let origin = place(area, mouse).min(&limit).max(&area.origin);
-    let desktop = crate::platform::capture::desktop(display.id());
-    let logical = display.bounds();
-    let scale = desktop.size.width / logical.size.width;
-    Some(Bounds::new(
-        desktop.origin + (origin - logical.origin) * scale,
-        extent.map(|v| v * scale),
-    ))
+    desktop_bounds(display.as_ref(), Bounds::new(origin, extent))
 }
 
 pub(in crate::ui) fn bottom_right(
