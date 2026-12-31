@@ -1,5 +1,8 @@
 use super::{Content, Mode, Panel, Viewfinder};
-use crate::{platform, recording::Region, ui::components::toolbar};
+use crate::{
+    recording::Region,
+    ui::{components::toolbar, warn},
+};
 use gpui::{prelude::*, *};
 use gpui_component::button::ButtonVariants;
 use gpui_kit_assets::IconName;
@@ -32,7 +35,7 @@ impl Viewfinder {
             return;
         }
         let Some((display, region)) = self.recording_region() else {
-            cx.defer(|_| platform::show_warning(&t!("capture.recording_region")));
+            warn(&t!("capture.recording_region"), cx);
             return;
         };
         let start = (self.callbacks.video)(display, region, cx);
@@ -41,10 +44,12 @@ impl Viewfinder {
                 Ok(recording) => recording,
                 Err(error) => {
                     let _ = this.update(cx, Self::idle);
-                    return platform::show_warning(&t!(
-                        "capture.recording_failed",
-                        error = format!("{error:#}")
-                    ));
+                    return cx.update(|cx| {
+                        warn(
+                            &t!("capture.recording_failed", error = format!("{error:#}")),
+                            cx,
+                        )
+                    });
                 }
             };
 
@@ -104,7 +109,7 @@ impl Panel {
                 .rounded_full()
                 .icon(IconName::Square)
                 .loading(matches!(self.content, Content::Stopping(_)))
-                .on_click(move |_, _, cx| finder.update(cx, Viewfinder::stop)),
+                .on_click(move |_, _, cx| finder.update(cx, |finder, cx| finder.stop(None, cx))),
         )
     }
 }

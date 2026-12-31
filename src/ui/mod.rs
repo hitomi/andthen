@@ -9,6 +9,7 @@ mod theme;
 pub mod viewer;
 
 use crate::{hotkeys::Hotkeys, platform::TrayMenu};
+pub(crate) use components::floating_window::{notify, warn};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, WindowExt,

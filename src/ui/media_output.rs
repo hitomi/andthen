@@ -1,8 +1,7 @@
-use super::{pin, preferred_or_main};
+use super::{editor, notify, pin, preferred_or_main, warn};
 use crate::{
     clipboard,
     media_file::{self, Saved},
-    platform,
     preferences::Preferences,
     recording,
 };
@@ -70,21 +69,31 @@ impl ImageOutput {
         let copy = self.copy.then(|| clipboard::begin_write(cx));
         cx.spawn(async move |cx| {
             let Some(image) = image.await else {
-                return platform::show_warning(&t!("editor.render_failed"));
+                return cx.update(|cx| warn(&t!("editor.render_failed"), cx));
             };
             let image = Arc::new(image);
+            let needs_png = self.copy || self.archive || self.save_as;
             if let Some(options) = self.pin {
+                let recovery = (window.is_none() && !needs_png).then(|| image.clone());
                 let pin = cx.update(|cx| pin::open(image.clone(), options, cx));
-                cx.spawn(async move |_| {
+                cx.spawn(async move |cx| {
                     if let Err(err) = pin.await {
-                        platform::show_warning(&t!("image.pin_failed", error = err.to_string()));
+                        cx.update(|cx| warn(&t!("image.pin_failed", error = err.to_string()), cx));
+                        recover(recovery, cx).await;
                     }
                 })
                 .detach();
             }
-            if copy.is_none() && !self.archive && !self.save_as {
+            if !needs_png {
                 return;
             }
+            // A capture has no editor to return to if Save As was its only destination.
+            let recovery = (window.is_none()
+                && self.save_as
+                && !self.copy
+                && !self.archive
+                && self.pin.is_none())
+            .then(|| image.clone());
             let encoded = cx.background_spawn(async move { image_processing::encode_png(&image) });
             let name = (self.archive || self.save_as).then(|| {
                 let time = jiff::Zoned::now().strftime("%Y-%m-%d %H-%M-%S-%3f");
@@ -102,60 +111,74 @@ impl ImageOutput {
             let png = match encoded.await {
                 Ok(bytes) => Arc::new(bytes),
                 Err(err) => {
-                    return platform::show_warning(&t!(
-                        "image.encode_failed",
-                        error = err.to_string()
-                    ));
+                    if let Some(dialog) = dialog {
+                        let _ = dialog.await;
+                    }
+                    cx.update(|cx| warn(&t!("image.encode_failed", error = err.to_string()), cx));
+                    return recover(recovery, cx).await;
                 }
             };
             let save_as = dialog.map(|dialog| {
                 let png = png.clone();
                 cx.background_spawn(async move {
-                    if let Some(path) = dialog.await?? {
-                        media_file::save_as(path, &png)?;
-                    }
-                    Ok::<_, anyhow::Error>(())
+                    dialog
+                        .await??
+                        .map(|path| media_file::save_as(path, &png))
+                        .transpose()
                 })
             });
             cx.update(|cx| {
                 if let Some(name) = name.filter(|_| self.archive) {
-                    let png = png.clone();
-                    archive(
-                        move || media_file::save(&name, &png),
-                        self.notify_saved,
-                        window,
-                        cx,
-                    );
+                    archive(name, png.clone(), self.notify_saved, window, cx);
                 }
                 if let Some(copy) = copy {
                     copy.write_png(png, cx);
                 }
             });
-            if let Some(save) = save_as
-                && let Err(err) = save.await
-            {
-                platform::show_warning(&t!("image.save_as_failed", error = err.to_string()));
+            if let Some(save) = save_as {
+                match save.await {
+                    Ok(Some(())) => return,
+                    Ok(None) => {}
+                    Err(err) => cx.update(|cx| {
+                        warn(&t!("image.save_as_failed", error = err.to_string()), cx)
+                    }),
+                }
+                recover(recovery, cx).await;
             }
         })
         .detach();
     }
 }
 
+async fn recover(image: Option<Arc<RgbaImage>>, cx: &mut AsyncApp) {
+    let Some(image) = image else { return };
+    let image = cx
+        .background_spawn(async move { editor::from_image(Arc::unwrap_or_clone(image)) })
+        .await;
+    if let Some(image) = image {
+        editor::open(image, cx).await;
+    } else {
+        cx.update(|cx| warn(&t!("editor.open_failed"), cx));
+    }
+}
+
 fn archive(
-    save: impl FnOnce() -> anyhow::Result<Saved> + Send + 'static,
+    name: String,
+    png: Arc<Vec<u8>>,
     notify_saved: bool,
     window: Option<AnyWindowHandle>,
     cx: &mut App,
 ) {
-    let save = cx.background_spawn(async move { save() });
+    let save = cx.background_spawn(async move { media_file::save(&name, &png) });
     cx.spawn(async move |cx| {
         let saved = match save.await {
             Ok(saved) => saved,
             Err(err) => {
-                return platform::show_warning(&t!("image.save_failed", error = err.to_string()));
+                return cx.update(|cx| warn(&t!("image.save_failed", error = err.to_string()), cx));
             }
         };
-        cx.update(|cx| saved_notice(saved, notify_saved, window, cx));
+        let show = notify_saved || !matches!(saved, Saved::Indexed(_));
+        cx.update(|cx| saved_notice(saved, show, window, cx));
     })
     .detach();
 }
@@ -174,24 +197,35 @@ pub(super) fn recording(
         let on_quit = recording.clone();
         let quit = cx.update(|cx| {
             cx.on_app_quit(move |_| {
-                on_quit.stop();
+                on_quit.stop(None);
                 on_quit.finished().map(|_| ())
             })
         });
         // Keep processing stream events and finalize the file independently of the window.
         cx.spawn(async move |cx| {
-            let _quit = quit;
-            match finished.await {
-                Ok(warning) => {
-                    let save = move || Ok(media_file::save_recording(target));
-                    cx.update(|cx| archive(save, true, None, cx));
-                    if let Some(error) = warning {
-                        platform::show_warning(&t!("capture.recording_interrupted", error = error));
-                    }
+            let result = finished.await;
+            drop(quit);
+            let path = target.path.clone();
+            let notice = match &result {
+                Err(error) => Notification::warning(error.clone())
+                    .title(t!("capture.recording_incomplete").into_owned())
+                    .autohide(false),
+                Ok(Some(error)) => Notification::warning(
+                    t!("capture.recording_interrupted", error = error).into_owned(),
+                ),
+                Ok(None) if target.is_local_fallback() => {
+                    Notification::info(t!("library.staged").into_owned())
                 }
-                Err(error) => {
-                    platform::show_warning(&t!("capture.recording_failed", error = error))
-                }
+                Ok(None) => Notification::success(t!("capture.recording_saved").into_owned()),
+            }
+            .on_click(move |_, _, cx| cx.reveal_path(&path));
+            cx.update(|cx| notify(notice, cx));
+            if result.is_ok() {
+                let saved = cx
+                    .background_spawn(async move { media_file::save_recording(target) })
+                    .await;
+                let show = matches!(saved, Saved::Unindexed(_));
+                cx.update(|cx| saved_notice(saved, show, None, cx));
             }
         })
         .detach();
@@ -227,7 +261,7 @@ async fn start_recording(
 }
 
 fn saved_notice(saved: Saved, notify_saved: bool, window: Option<AnyWindowHandle>, cx: &mut App) {
-    if notify_saved || !matches!(saved, Saved::Indexed(_)) {
+    if notify_saved {
         show_saved(&saved, window, cx);
     }
     if let Some(callback) = cx.try_global::<OnSaved>().map(|handler| handler.0.clone()) {
@@ -236,26 +270,24 @@ fn saved_notice(saved: Saved, notify_saved: bool, window: Option<AnyWindowHandle
 }
 
 fn show_saved(saved: &Saved, window: Option<AnyWindowHandle>, cx: &mut App) {
-    let target = preferred_or_main(window, cx);
     let notice = match saved {
         Saved::Indexed(_) => Notification::success(t!("image.saved").into_owned()),
         Saved::Local(path) => {
-            if target.is_none() {
-                return platform::show_warning(&t!("library.staged_path", path = path.display()));
-            }
             let path = path.clone();
             Notification::info(t!("library.staged").into_owned())
                 .on_click(move |_, _, cx| cx.reveal_path(&path))
         }
         Saved::Unindexed(path) => {
-            let message = t!("library.unindexed", path = path.display()).into_owned();
-            if target.is_none() {
-                return platform::show_warning(&message);
-            }
-            Notification::warning(message)
+            let path = path.clone();
+            Notification::warning(t!("library.unindexed", path = path.display()).into_owned())
+                .on_click(move |_, _, cx| cx.reveal_path(&path))
         }
     };
-    if let Some(target) = target {
-        let _ = target.update(cx, |_, window, cx| window.push_notification(notice, cx));
+    if let Some(target) = preferred_or_main(window, cx).filter(|w| Some(*w) == cx.active_window()) {
+        let _ = target.update(cx, |_, window, cx| {
+            window.push_notification(notice.id::<Saved>(), cx)
+        });
+    } else {
+        notify(notice, cx);
     }
 }

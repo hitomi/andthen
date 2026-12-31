@@ -10,11 +10,13 @@ use crate::{
     platform::floating as native,
     ui::{
         components::{floating_window::FloatingWindow, toolbar},
+        editor::{self, Editor},
         theme::overlay,
+        warn,
     },
 };
 use gpui::{prelude::*, *};
-use gpui_component::{Selectable, button::ButtonVariants};
+use gpui_component::{Disableable, Selectable, button::ButtonVariants};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use scroll::{Progress, Scroll};
@@ -22,7 +24,7 @@ use std::time::Instant;
 
 type Rect = Bounds<Pixels>;
 
-const TOOL_COUNT: usize = 6;
+const TOOL_COUNT: usize = 7;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -38,6 +40,7 @@ struct Viewfinder {
     fullscreen: bool,
     locked: bool,
     screens: Vec<Screen<()>>,
+    original: Option<Entity<Editor>>,
     callbacks: Callbacks,
     mode: Mode,
 }
@@ -71,9 +74,16 @@ struct Panel {
 }
 
 // Four narrow panels leave the desktop inside the frame completely interactive.
-pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
+pub(super) fn open(
+    rect: Rect,
+    original: Option<Entity<Editor>>,
+    callbacks: Callbacks,
+    cx: &mut App,
+) {
     let screens = Screen::displays(cx);
     if screens.is_empty() {
+        cx.spawn(async move |cx| recover(original, cx).await)
+            .detach();
         return;
     }
     let finder = cx.new(|_| Viewfinder {
@@ -81,6 +91,7 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
         fullscreen: false,
         locked: false,
         screens,
+        original: original.clone(),
         callbacks,
         mode: Mode::Idle,
     });
@@ -123,19 +134,28 @@ pub(super) fn open(rect: Rect, callbacks: Callbacks, cx: &mut App) {
                 Ok(handle) => panels.push(handle),
                 Err(error) => {
                     eprintln!("Could not open viewfinder: {error}");
-                    crate::platform::show_warning(&t!("capture.viewfinder_failed"));
+                    recover(original, cx).await;
                     close.close();
                     break;
                 }
             }
         }
         let _ = closed.recv().await;
-        finder.update(cx, Viewfinder::stop);
+        finder.update(cx, |finder, cx| finder.stop(None, cx));
         for handle in panels {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     })
     .detach();
+}
+
+async fn recover(original: Option<Entity<Editor>>, cx: &mut AsyncApp) {
+    cx.update(|cx| warn(&t!("capture.viewfinder_failed"), cx));
+    if let Some(editor) = original
+        && editor::open_existing(editor, cx).await.is_err()
+    {
+        cx.update(|cx| warn(&t!("editor.open_failed"), cx));
+    }
 }
 
 impl Viewfinder {
@@ -170,10 +190,13 @@ impl Viewfinder {
                 .iter()
                 .any(|s| s.bounds.intersects(&area) && !screens.contains(s))
             {
-                scroll.display_changed();
+                scroll.display_changed(cx);
             }
         } else if target != old {
-            self.stop(cx);
+            self.stop(
+                Some(t!("capture.recording_display_changed").into_owned()),
+                cx,
+            );
         }
         let mut region = self.rect;
         region.origin += delta;
@@ -198,11 +221,16 @@ impl Viewfinder {
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    fn stop(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
         match &self.mode {
-            Mode::Starting { .. } | Mode::Scrolling(_) => self.idle(cx),
+            Mode::Starting { .. } | Mode::Scrolling(_) => {
+                if let Some(reason) = reason {
+                    warn(&reason, cx);
+                }
+                self.idle(cx);
+            }
             Mode::Recording(recording, start) => {
-                recording.stop();
+                recording.stop(reason);
                 self.mode = Mode::Stopping(start.elapsed().as_secs());
                 cx.notify();
             }
@@ -312,7 +340,7 @@ impl Panel {
                 .on_click(|_, window, _| window.remove_window()),
         );
         let bar = match self.content {
-            Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked),
+            Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked, cx),
             _ => self.recording_controls(bar),
         };
         bar.child(
@@ -324,7 +352,7 @@ impl Panel {
         )
     }
 
-    fn controls(&self, bar: Div, fullscreen: bool, locked: bool) -> Div {
+    fn controls(&self, bar: Div, fullscreen: bool, locked: bool, cx: &App) -> Div {
         let (icon, title) = if fullscreen {
             (IconName::Minimize, t!("capture.restore_region"))
         } else {
@@ -335,11 +363,32 @@ impl Panel {
         } else {
             (IconName::LockOpen, t!("capture.lock_position"))
         };
+        let original = self.finder.read(cx).original.clone();
         let lock = self.finder.clone();
         let finder = self.finder.clone();
         let scroll = self.finder.clone();
         let video = self.finder.clone();
         bar.child(
+            toolbar::button("edit-original", t!("capture.edit_original").into_owned())
+                .ghost()
+                .icon(IconName::Pencil)
+                .disabled(original.is_none())
+                .on_click(move |_, window, cx| {
+                    let Some(editor) = original.clone() else {
+                        return;
+                    };
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        if editor::open_existing(editor, cx).await.is_ok() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        } else {
+                            cx.update(|cx| warn(&t!("editor.open_failed"), cx));
+                        }
+                    })
+                    .detach();
+                }),
+        )
+        .child(
             toolbar::button("lock-position", lock_title.into_owned())
                 .ghost()
                 .icon(lock_icon)

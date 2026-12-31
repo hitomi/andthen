@@ -33,9 +33,13 @@ unsafe extern "C" {
 }
 
 extern_protocol!(
+    /// # Safety
+    /// Stream callbacks must use the Objective-C signatures of SCStreamDelegate.
     unsafe trait SCStreamDelegate: NSObjectProtocol {}
 );
 extern_protocol!(
+    /// # Safety
+    /// Outputs must match the SCStreamOutput ABI and retain samples used after the callback.
     unsafe trait SCStreamOutput: NSObjectProtocol {}
 );
 

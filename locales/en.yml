@@ -18,7 +18,6 @@ library:
   screenshots: Screenshot library
   screenshot_hint: Choose a library for screenshots and recordings. A local drive is recommended for recording. Until then, files are saved locally
   pending: View pending files
-  staged_path: "File saved locally at %{path}"
   staged: File saved locally. Click to reveal it
   settings: Library settings
   storage: Storage
@@ -174,6 +173,7 @@ image:
 
 capture:
   viewfinder: Create viewfinder
+  edit_original: Continue editing the original screenshot
   photo: Take photo
   scroll: Start scrolling screenshot
   scroll_back: Scroll back
@@ -186,8 +186,11 @@ capture:
   record: Start recording
   stop_recording: Stop and save recording
   recording_region: Choose a region of at least 2 × 2 pixels on a single display to record
-  recording_interrupted: "Recording interrupted. The video was finalized. %{error}"
+  recording_display_changed: The recording display changed
+  recording_interrupted: "Recording stopped · %{error} · Click to show the video"
+  recording_saved: Recording saved · Click to show the video
   recording_failed: "Screen recording failed. %{error}"
+  recording_incomplete: Recording incomplete · Click to locate the file
   lock_position: Lock position and size
   unlock_position: Unlock position and size
   full_display: Use full display
@@ -199,6 +202,8 @@ capture:
   copied_color: Copied %{color}
   refresh_failed: Could not refresh the screenshot. The previous image is still shown.
   confirm: Confirm
+  start_failed: Couldn’t start a screenshot. Try capturing again
+  window_failed: Couldn’t capture this window. Try another window or select a region
 
 shortcuts:
   capture: Take screenshot

@@ -100,8 +100,7 @@ pub async fn start(
     ensure!(options.fps > 0, "Recording frame rate must be positive");
     let (events, rx) = async_channel::unbounded();
     let start = async {
-        let recorder =
-            Recorder::start(display, region, path.clone(), options, events.clone()).await?;
+        let recorder = Recorder::start(display, region, path, options, events.clone()).await?;
         match rx.recv().await? {
             Event::Started => Ok(Rc::new(recorder)),
             Event::Stopping(Some(error)) => bail!(error),
@@ -114,7 +113,7 @@ pub async fn start(
         _ = Timer::after(START_TIMEOUT).fuse() => bail!("Timed out waiting for the first recording frame"),
     };
     let completion = finish(recorder.clone(), rx)
-        .map(move |r| r.map_err(|e| format!("{e:#} ({})", path.display())))
+        .map(|r| r.map_err(|e| format!("{e:#}")))
         .boxed_local()
         .shared();
     Ok(Recording {
@@ -125,9 +124,9 @@ pub async fn start(
 }
 
 impl Recording {
-    pub fn stop(&self) {
+    pub fn stop(&self, reason: Option<String>) {
+        let _ = self.events.try_send(Event::Stopping(reason));
         self.recorder.stop();
-        let _ = self.events.try_send(Event::Stopping(None));
     }
 
     /// A stream interruption is a warning if the encoder still finalized the file.
@@ -152,7 +151,7 @@ async fn finish(recorder: Rc<Recorder>, events: Receiver<Event>) -> Result<Optio
                     if !deadline.will_fire() {
                         deadline.set_after(STOP_TIMEOUT);
                     }
-                    if reason.is_some() {
+                    if reason.is_some() && warning.is_none() {
                         recorder.stop();
                         warning = reason;
                     }

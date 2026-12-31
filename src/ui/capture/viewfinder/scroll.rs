@@ -1,5 +1,8 @@
 use super::{Mode, Output, Panel, Viewfinder, image::Area};
-use crate::{platform, preferences::Preferences, ui::components::toolbar};
+use crate::{
+    preferences::Preferences,
+    ui::{components::toolbar, warn},
+};
 use ::image::RgbaImage;
 use async_io::Timer;
 use futures_util::{FutureExt, select_biased};
@@ -60,10 +63,10 @@ fn append(
 }
 
 impl Scroll {
-    pub(super) fn display_changed(&self) {
+    pub(super) fn display_changed(&self, cx: &App) {
         if self.progress.status != Status::Stopped {
             let _ = self.action.try_send(Action::DisplayChanged);
-            platform::show_warning(&t!("capture.scroll_display_changed"));
+            warn(&t!("capture.scroll_display_changed"), cx);
         }
     }
 }
@@ -144,12 +147,12 @@ impl Viewfinder {
                 stitch = next;
                 if stitch.is_none() {
                     let _ = this.update(cx, Self::idle);
-                    platform::show_warning(&t!("capture.scroll_failed"));
+                    cx.update(|cx| warn(&t!("capture.scroll_failed"), cx));
                     return None;
                 }
                 if finish {
                     if !matches!(step, Ok(Step::Extended | Step::Unchanged)) {
-                        platform::show_warning(&t!("capture.scroll_partial"));
+                        cx.update(|cx| warn(&t!("capture.scroll_partial"), cx));
                     }
                     break;
                 }
@@ -157,7 +160,7 @@ impl Viewfinder {
                     Ok(Step::Extended | Step::Unchanged) => Status::Active,
                     Ok(Step::NoMatch) => Status::Missed,
                     Err((status, reason)) => {
-                        platform::show_warning(&t!(reason));
+                        cx.update(|cx| warn(&t!(reason), cx));
                         status
                     }
                 };

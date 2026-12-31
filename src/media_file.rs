@@ -47,6 +47,12 @@ pub struct RecordingPath {
     archive: Option<(Library, PathBuf)>,
 }
 
+impl RecordingPath {
+    pub fn is_local_fallback(&self) -> bool {
+        self.archive.is_none()
+    }
+}
+
 fn screenshot_library() -> Result<Library> {
     Libraries::local()?
         .screenshot_library()?

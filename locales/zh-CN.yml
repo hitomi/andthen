@@ -18,8 +18,7 @@ library:
   screenshots: 截图资料库
   screenshot_hint: 选择或新建资料库来保存截图和录屏。录屏建议使用本地磁盘，避免网络中断。暂未设置时，文件会保存在本机
   pending: 查看暂存文件
-  staged_path: "文件已暂存到本机 %{path}"
-  staged: 文件已暂存到本机，点击查看文件
+  staged: 文件已保存到本机，点击查看文件
   settings: 资料库设置
   storage: 存储
   filing: 新资源的保存方式
@@ -174,6 +173,7 @@ image:
 
 capture:
   viewfinder: 创建取景框
+  edit_original: 继续编辑原截图
   photo: 拍照
   scroll: 开始长截图
   scroll_back: 请往回滚动
@@ -186,8 +186,11 @@ capture:
   record: 开始录屏
   stop_recording: 停止并保存录屏
   recording_region: 请在同一台显示器内选择至少 2 × 2 像素的区域后录屏
-  recording_interrupted: "录屏中断，已生成视频文件。%{error}"
+  recording_display_changed: 录制所在的显示器发生变化
+  recording_interrupted: "录屏已停止 · %{error} · 点击查看视频"
+  recording_saved: 录屏已保存，点击查看视频
   recording_failed: "录屏失败，%{error}"
+  recording_incomplete: 录屏未完整保存，点击定位文件
   lock_position: 锁定位置和尺寸
   unlock_position: 解锁位置和尺寸
   full_display: 切换到全屏
@@ -199,6 +202,8 @@ capture:
   copied_color: 已复制 %{color}
   refresh_failed: 截图刷新失败，仍显示上一次的画面。
   confirm: 确认
+  start_failed: 无法开始截图，请重试
+  window_failed: 无法截取此窗口，请重新选择窗口或框选区域
 
 shortcuts:
   capture: 截图

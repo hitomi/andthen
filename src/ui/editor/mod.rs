@@ -452,11 +452,7 @@ impl Editor {
                 return;
             }
             Interaction::Transform { .. } | Interaction::Crop(_) => return,
-            Interaction::Text { .. } => {
-                // A new text layer has never been committed. Remove it as a draft.
-                self.interaction = Interaction::Idle;
-                self.editing = None;
-            }
+            Interaction::Text { .. } => self.finish(cx),
             Interaction::Idle => {}
         }
         if let Some(i) = self.selected.take() {

@@ -27,7 +27,7 @@ type Pos = Point<Pixels>;
 enum Completion {
     Image(Submission),
     EditorOpened,
-    Viewfinder(Rect),
+    Viewfinder(Selected),
 }
 
 enum State {
@@ -73,7 +73,7 @@ impl CaptureSession {
             let _ = self
                 .context
                 .result
-                .try_send(Completion::Viewfinder(selection.rect));
+                .try_send(Completion::Viewfinder(selection.clone()));
         }
     }
 
@@ -93,20 +93,31 @@ impl CaptureSession {
         });
         cx.spawn(async move |cx| {
             let result = overlay::select(receiver, cx).await;
-            cx.update(|cx| {
+            let screens = cx.update(|cx| {
                 cx.set_cursor_hide_mode(cursor_mode);
-                let session = cx.remove_global::<Self>();
-                for screen in session.context.screens {
-                    cx.drop_image(screen.frame, None);
+                let screens = cx.remove_global::<Self>().context.screens;
+                for screen in &screens {
+                    cx.drop_image(screen.frame.clone(), None);
                 }
-                match result {
-                    Some(Completion::Image(submission)) => (callbacks.image)(submission, cx),
-                    Some(Completion::Viewfinder(rect)) => {
-                        super::viewfinder::open(rect, callbacks, cx)
-                    }
-                    _ => {}
-                }
+                screens
             });
+            match result {
+                Some(Completion::Image(submission)) => {
+                    cx.update(|cx| (callbacks.image)(submission, cx))
+                }
+                Some(Completion::Viewfinder(selection)) => {
+                    // Keep the original crop and its edits, not the entire frozen desktop.
+                    let rect = selection.rect;
+                    let original = match selection.editor {
+                        Some(editor) => Some(editor),
+                        None => image::edit(&screens, rect, cx)
+                            .await
+                            .map(|image| cx.update(|cx| Editor::new(image, cx))),
+                    };
+                    cx.update(|cx| super::viewfinder::open(rect, original, callbacks, cx));
+                }
+                _ => {}
+            }
         })
         .detach();
     }

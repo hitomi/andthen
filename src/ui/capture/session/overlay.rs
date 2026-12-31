@@ -48,7 +48,10 @@ pub(super) async fn select(
     let displays = cx.update(|cx| cx.displays());
     let ids = displays.iter().map(|d| d.id()).collect::<Vec<_>>();
     let frozen = capture::targets();
-    let screens = super::super::freeze(&ids, &[], cx).await?;
+    let Some(screens) = super::super::freeze(&ids, &[], cx).await else {
+        cx.update(|cx| crate::ui::warn(&rust_i18n::t!("capture.start_failed"), cx));
+        return None;
+    };
     cx.update(|cx| {
         let context = &mut cx.global_mut::<CaptureSession>().context;
         context.screens = screens;
@@ -161,6 +164,7 @@ pub(super) async fn select(
         }
         receiver.recv().await.ok()
     } else {
+        cx.update(|cx| crate::ui::warn(&rust_i18n::t!("capture.start_failed"), cx));
         None
     };
     for handle in windows.into_iter().rev() {

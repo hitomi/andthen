@@ -52,12 +52,12 @@ impl Live {
                     log::info!("Live window snapshot submitted");
                 }
             } else {
-                eprintln!("Could not capture selected window");
                 cx.update(|cx| {
                     let next = cx.update_global::<CaptureSession, _>(|s, cx| {
                         Refreshing::begin(&s.context, None, true, cx)
                     });
                     CaptureSession::transition(next, cx);
+                    overlay::warn(rust_i18n::t!("capture.window_failed").into_owned(), cx);
                 });
             }
         }));

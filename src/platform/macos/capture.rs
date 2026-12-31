@@ -2,7 +2,7 @@ mod target;
 use super::{bitmap, native_view, native_window, screen};
 use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
-use gpui::{Bounds, DisplayId, Pixels, Window};
+use gpui::{Bounds, DisplayId, FutureExt, Pixels, Window};
 use objc2::{
     class, msg_send,
     rc::{Allocated, Retained},
@@ -184,7 +184,19 @@ pub(crate) async fn display_filters(
 pub async fn freeze(
     regions: &[(DisplayId, Bounds<Pixels>)],
     excluded: &[u32],
-    _cx: &gpui::AsyncApp,
+    cx: &gpui::AsyncApp,
+) -> Option<Vec<image::RgbaImage>> {
+    // A missing ScreenCaptureKit callback must not keep the capture session alive.
+    capture_displays(regions, excluded)
+        .with_timeout(std::time::Duration::from_secs(5), cx.background_executor())
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn capture_displays(
+    regions: &[(DisplayId, Bounds<Pixels>)],
+    excluded: &[u32],
 ) -> Option<Vec<image::RgbaImage>> {
     // Read NSScreen on the main thread. Each receiver keeps its display's
     // position in the result even when captures finish out of order.
@@ -221,6 +233,9 @@ pub async fn freeze(
             let _: () = msg_send![&*config, setIgnoreShadowsDisplay: false];
             let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: false];
             let done = RcBlock::new(move |image: *const CGImage, error: *const AnyObject| {
+                if result.is_closed() {
+                    return;
+                }
                 let frame = if error.is_null() {
                     image.as_ref().and_then(bitmap)
                 } else {
