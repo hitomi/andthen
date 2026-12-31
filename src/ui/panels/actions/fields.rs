@@ -1,4 +1,4 @@
-use super::{MENU_HEIGHT, code_language, inline_editor, variables};
+use super::{MENU_HEIGHT, code_language, inline_editor, placeholder, variables};
 use crate::ui::{
     components::{dropdown::dropdown_menu, form, icon_button, icon_menu},
     theme::{self, Typography},
@@ -70,16 +70,6 @@ fn suggestions(field: &Field) -> Option<&str> {
 }
 
 impl Row {
-    fn replace_key(&mut self, window: &mut Window, cx: &mut App) {
-        if self.stored.take().is_some()
-            && let Control::Text(AnyInputState::Input(input)) = &self.control
-        {
-            input.update(cx, |input, cx| {
-                input.set_placeholder(self.field.placeholder.text(), window, cx)
-            });
-        }
-    }
-
     fn value(&self, cx: &App) -> (String, Value) {
         let value = match &self.control {
             _ if let Some(binding) = &self.binding => binding.clone(),
@@ -118,7 +108,7 @@ impl Row {
 
 impl Fields {
     pub(super) fn new(
-        defs: &Definitions,
+        defs: Definitions,
         values: &Values,
         credentials: Option<&Credentials>,
         window: &mut Window,
@@ -130,7 +120,7 @@ impl Fields {
         let dynamic = defs.values().any(|field| suggestions(field).is_some());
         let mut rows = Vec::with_capacity(defs.len());
         for (name, field) in defs {
-            let value = values.get(name).unwrap_or(&field.default);
+            let value = values.get(&name).unwrap_or(&field.default);
             let binding = value
                 .get("ref")
                 .and_then(Value::as_str)
@@ -141,7 +131,7 @@ impl Fields {
                 value
             };
             let stored = credentials
-                .and_then(|keys| keys.get(name))
+                .and_then(|keys| keys.get(&name))
                 .copied()
                 .filter(|_| field.kind == FieldType::Secret && value.is_null());
             let text = field_text(literal);
@@ -154,12 +144,8 @@ impl Fields {
                 FieldType::Switch => Control::Switch(literal.as_bool().unwrap_or(false)),
                 FieldType::Select => Control::Select(text),
                 _ if let Some(language) = language => Control::Text(
-                    cx.new(|cx| {
-                        inline_editor(language, window, cx)
-                            .placeholder(field.placeholder.text())
-                            .default_value(text)
-                    })
-                    .into(),
+                    cx.new(|cx| inline_editor(language, window, cx).default_value(text))
+                        .into(),
                 ),
                 FieldType::Textarea => Control::Text(
                     cx.new(|cx| {
@@ -170,7 +156,6 @@ impl Fields {
                             input.auto_grow(3, 4)
                         }
                         .soft_wrap(true)
-                        .placeholder(field.placeholder.text())
                         .default_value(text)
                     })
                     .into(),
@@ -179,26 +164,16 @@ impl Fields {
                     let input = cx.new(|cx| {
                         InputState::new(window, cx)
                             .masked(field.kind == FieldType::Secret)
-                            .placeholder(if stored.is_some() {
-                                t!("actions.saved_key").into_owned()
-                            } else {
-                                field.placeholder.text()
-                            })
                             .default_value(text)
                     });
-                    let i = rows.len();
-                    cx.subscribe_in(
-                        &input,
-                        window,
-                        move |this, _, event: &InputEvent, window, cx| {
+                    if runtime {
+                        cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
                             if matches!(event, InputEvent::PressEnter { .. }) {
                                 cx.emit(Submit);
-                            } else if matches!(event, InputEvent::Change) {
-                                this.rows[i].replace_key(window, cx);
                             }
-                        },
-                    )
-                    .detach();
+                        })
+                        .detach();
+                    }
                     Control::Text(input.into())
                 }
             };
@@ -214,9 +189,9 @@ impl Fields {
                 .detach();
             }
             rows.push(Row {
-                name: name.clone(),
+                name,
                 stored,
-                field: field.clone(),
+                field,
                 control,
                 binding,
                 choices: None,
@@ -269,6 +244,15 @@ impl Fields {
         self.rows.iter().any(|row| row.changed(saved, cx))
     }
 
+    // The old key remains a fallback until a replacement actually commits.
+    pub(super) fn saved(&mut self, keys: &Credentials) {
+        for row in &mut self.rows {
+            if row.stored != keys.get(&row.name).copied() {
+                row.stored = None;
+            }
+        }
+    }
+
     pub(super) fn would_lose_edits(&self, saved: &Values, next: &Definitions, cx: &App) -> bool {
         self.rows
             .iter()
@@ -293,15 +277,7 @@ impl Fields {
 
     fn edited<T: 'static>(&mut self, _: Entity<T>, event: &InputEvent, cx: &mut Context<Self>) {
         if matches!(event, InputEvent::Change) {
-            cx.emit(InputEvent::Change);
-            if self
-                .rows
-                .iter()
-                .any(|row| row.loading.is_some() || row.error.is_some() || row.choices.is_some())
-            {
-                self.clear_suggestions(None);
-                cx.notify();
-            }
+            self.changed(None, cx);
         }
     }
 
@@ -383,11 +359,8 @@ impl Fields {
                 for (title, binding) in std::iter::once(literal).chain(bindings) {
                     let view = view.clone();
                     let item = PopupMenuItem::new(title).checked(binding == row.binding);
-                    menu = menu.item(item.on_click(move |_, window, cx| {
+                    menu = menu.item(item.on_click(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            if binding.is_some() {
-                                this.rows[i].replace_key(window, cx);
-                            }
                             this.rows[i].binding = binding.clone();
                             this.changed(None, cx);
                         });
@@ -507,8 +480,8 @@ impl Fields {
                 ("clear-key", i),
                 IconName::X,
                 t!("actions.clear_key").into_owned(),
-                cx.listener(move |this, _, w, cx| {
-                    this.rows[i].replace_key(w, cx);
+                cx.listener(move |this, _, _, cx| {
+                    this.rows[i].stored = None;
                     this.changed(None, cx);
                 }),
             ));
@@ -540,11 +513,27 @@ impl Fields {
 }
 
 impl Render for Fields {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let revision = super::variable_revision(cx);
         if revision != self.variable_revision {
             self.variable_revision = revision;
             self.clear_suggestions(None);
+        }
+        for row in &self.rows {
+            let Control::Text(input) = &row.control else {
+                continue;
+            };
+            let hint = if row.stored.is_some() {
+                t!("actions.saved_key").into_owned()
+            } else {
+                row.field.placeholder.text()
+            };
+            match input {
+                AnyInputState::Input(input) => placeholder(input, hint, window, cx),
+                AnyInputState::Textarea(input) => placeholder(input, hint, window, cx),
+                AnyInputState::Editor(input) => placeholder(input, hint, window, cx),
+                _ => {}
+            }
         }
         let rows = self.rows.iter().enumerate().map(|(i, row)| {
             let mut label = row.field.label.text();

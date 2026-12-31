@@ -169,14 +169,9 @@ impl Actions {
     fn trial(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let sample = self
             .sample
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .soft_wrap(true)
-                        .placeholder(t!("actions.sample").into_owned())
-                })
-            })
+            .get_or_insert_with(|| cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true)))
             .clone();
+        placeholder(&sample, t!("actions.sample").into_owned(), window, cx);
         let input = if let Some((_, preview)) = &self.image {
             img(preview.clone())
                 .size_full()

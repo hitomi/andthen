@@ -1,10 +1,30 @@
 use super::*;
+use crate::ui::components::sidebar::row;
 use gpui_component::scroll::ScrollableElement;
 
 const LIST_WIDTH: Pixels = px(220.);
 
+struct Sidebar(Entity<Actions>);
+
+impl Render for Sidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx.global::<crate::i18n::LocaleChanged>();
+        self.0.update(cx, |editor, cx| editor.sidebar(cx))
+    }
+}
+
+pub(super) fn view(window: &mut Window, cx: &mut Context<Actions>) -> impl IntoElement + use<> {
+    let editor = cx.entity();
+    window.use_state(cx, |_, _| Sidebar(editor)).cached(
+        StyleRefinement::default()
+            .flex_none()
+            .w(LIST_WIDTH)
+            .h_full(),
+    )
+}
+
 impl Actions {
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         let add = icon_menu(
             "add-script",
             IconName::Plus,
@@ -45,9 +65,7 @@ impl Actions {
             },
         );
         v_flex()
-            .flex_none()
-            .w(LIST_WIDTH)
-            .h_full()
+            .size_full()
             .bg(cx.theme().group_box)
             .child(
                 h_flex()
@@ -71,8 +89,15 @@ impl Actions {
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut list = v_flex().id("action-list").size_full().p_2().gap_1();
-        let active = self.draft.as_ref().filter(|d| d.modified(cx));
+        let active = self.draft.as_ref().filter(|_| self.displayed_modified);
         let dirty = self.pending.iter().chain(active);
+        let modified: HashSet<_> = dirty
+            .clone()
+            .filter_map(|d| match d {
+                Draft::Preset(id, _) => Some(*id),
+                _ => None,
+            })
+            .collect();
         for draft in dirty.clone() {
             let Draft::Source(source) = draft else {
                 continue;
@@ -165,34 +190,27 @@ impl Actions {
             });
             for (a, name) in names {
                 let selected = self.selected_preset((s, a));
-                let modified = dirty
-                    .clone()
-                    .any(|d| matches!(d, Draft::Preset(id, _) if *id == (s, a)));
-                let hover = cx.theme().list_hover;
+                let modified = modified.contains(&(s, a));
                 list = list.child(
-                    h_flex()
-                        .id(format!("action-{s}-{a:?}"))
-                        .flex_none()
-                        .rounded(cx.theme().radius_tokens().md)
-                        .px_2()
-                        .py_2()
-                        .gap_2()
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(cx.theme().sidebar_accent))
-                        .when(!selected, |d| d.hover(move |d| d.bg(hover)))
+                    row(format!("action-{s}-{a:?}").into(), selected, cx)
+                        .accessibility_label(name.clone())
                         .child(
-                            icon(&script.meta)
-                                .size(theme::ICON)
-                                .text_color(if selected {
-                                    cx.theme().sidebar_primary
-                                } else {
-                                    cx.theme().muted_foreground
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .gap_2()
+                                .child(icon(&script.meta).size(theme::ICON).text_color(
+                                    if selected {
+                                        cx.theme().sidebar_primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                ))
+                                .child(div().min_w_0().flex_1().truncate().child(name))
+                                .when(modified, |d| {
+                                    d.child(div().text_color(cx.theme().primary).child("•"))
                                 }),
                         )
-                        .child(div().min_w_0().flex_1().truncate().child(name))
-                        .when(modified, |d| {
-                            d.child(div().text_color(cx.theme().primary).child("•"))
-                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.open_preset((s, a), cx))),
                 );
             }

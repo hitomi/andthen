@@ -25,10 +25,9 @@ pub(super) fn editor(body: &Entity<EditorState>, cx: &App) -> Div {
 }
 
 impl Source {
-    pub(super) fn unchanged(&self, cx: &App) -> Option<usize> {
-        self.script.filter(|&s| {
-            cx.global::<Catalog>().scripts[s].source.as_ref() == self.body.read(cx).value().as_ref()
-        })
+    pub(super) fn unchanged(&self, scripts: &[Script], cx: &App) -> Option<usize> {
+        self.script
+            .filter(|&s| self.body.read(cx).text() == scripts[s].source.as_ref())
     }
 
     fn load(
@@ -122,11 +121,7 @@ impl Actions {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("actions.script_name").into_owned())
-                .default_value(original.clone())
-        });
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
         let body = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("javascript")
@@ -155,7 +150,7 @@ impl Actions {
             self.error = Some(t!("actions.required").into_owned());
             return;
         }
-        if let Some(s) = draft.unchanged(cx) {
+        if let Some(s) = draft.unchanged(&cx.global::<Catalog>().scripts, cx) {
             let mut catalog = cx.global::<Catalog>().clone();
             catalog.scripts[s].meta.name = Localized::Text(name.clone());
             if catalog.commit(cx) {
@@ -233,7 +228,7 @@ impl Actions {
             .and_then(|s| self.selected.get(&cx.global::<Catalog>().scripts[s].id))
             .copied()
             .unwrap_or(Slot::Saved(Uuid::nil()));
-        if let Some(s) = draft.unchanged(cx) {
+        if let Some(s) = draft.unchanged(&cx.global::<Catalog>().scripts, cx) {
             let script = cx.global::<Catalog>().scripts[s].clone();
             return self.run_trial(s, slot, script, input, cx);
         }

@@ -54,14 +54,23 @@ fn inline_editor(
         .soft_wrap(true)
 }
 
+pub(super) fn placeholder<M: gpui_base::input::InputModeKind>(
+    input: &Entity<gpui_base::input::InputBaseState<M>>,
+    text: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if input.read(cx).presentation().placeholder() != text.as_str() {
+        input.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Catalog {
+pub(super) struct Catalog {
     scripts: Vec<Script>,
     variables: Variables,
     #[serde(skip)]
     variable_revision: u64,
-    #[serde(skip)]
-    retry: Option<WeakEntity<editor::Actions>>,
     #[serde(skip)]
     stored_keys: HashSet<Uuid>,
     #[serde(skip)]
@@ -73,6 +82,21 @@ struct Catalog {
 impl Global for Catalog {}
 
 impl Catalog {
+    fn install(self, cx: &mut App) {
+        let has_image_actions = |catalog: &Self| {
+            catalog
+                .scripts
+                .iter()
+                .any(|s| !s.actions.is_empty() && s.accepts(true))
+        };
+        let changed = has_image_actions(cx.global::<Self>()) != has_image_actions(&self);
+        cx.set_global(self);
+        // Menus read the catalog on demand. Only image toolbar visibility is shared across windows.
+        if changed {
+            cx.refresh_windows();
+        }
+    }
+
     fn current(&self, invocation: &Arc<Invocation>) -> Arc<Invocation> {
         // Rebind the whole saved preset, never a new key into a stale script.
         if (!invocation.trial
@@ -153,7 +177,7 @@ pub(super) fn load_warning(cx: &App) -> Div {
                 .flex_1()
                 .child(t!(catalog.unavailable.unwrap_or("actions.loading")).into_owned()),
         );
-    if let Some(view) = catalog.retry.clone() {
+    if catalog.unavailable == Some("actions.load_failed") {
         row = row
             .child(
                 Button::new("reveal-scripts")
@@ -169,11 +193,7 @@ pub(super) fn load_warning(cx: &App) -> Div {
                 Button::new("retry-scripts")
                     .small()
                     .label(t!("actions.retry_load").into_owned())
-                    .on_click(move |_, _, cx| {
-                        if let Some(view) = view.upgrade() {
-                            load(view, cx);
-                        }
-                    }),
+                    .on_click(|_, _, cx| init(cx)),
             );
     }
     row
@@ -199,42 +219,41 @@ fn icon(meta: &Meta) -> Icon {
     }
 }
 
-fn load(view: Entity<editor::Actions>, cx: &mut App) {
-    let current = cx.default_global::<Catalog>();
-    let retry = current.retry.take().is_some();
-    current.unavailable = Some("actions.loading");
-    cx.refresh_windows();
+pub(in crate::ui) fn init(cx: &mut App) {
+    let retry = cx.has_global::<Catalog>();
+    cx.default_global::<Catalog>().unavailable = Some("actions.loading");
     let load = cx.background_spawn(Catalog::load());
     cx.spawn(async move |cx| {
-        let mut catalog = load.await;
+        let catalog = load.await;
         cx.update(|cx| {
-            if catalog.unavailable.is_some() {
-                if retry {
-                    let current = cx.global_mut::<Catalog>();
-                    current.retry = Some(view.downgrade());
-                    current.unavailable = catalog.unavailable;
-                    cx.refresh_windows();
-                    return;
-                }
-                catalog.retry = Some(view.downgrade());
-            } else if retry {
-                view.update(cx, |this, cx| this.reloaded(&mut catalog, cx));
+            if retry && catalog.unavailable.is_some() {
+                cx.global_mut::<Catalog>().unavailable = catalog.unavailable;
+                return;
             }
-            cx.set_global(catalog);
-            view.update(cx, |this, cx| this.first_preset(0, cx));
-            cx.refresh_windows();
+            catalog.install(cx);
         });
     })
     .detach();
 }
 
 pub(super) fn register(cx: &mut Context<MainWindow>) -> Panel {
-    let view = cx.new(|_| editor::Actions::default());
-    if !cx.has_global::<Catalog>() {
-        load(view.clone(), cx);
-    } else {
-        view.update(cx, |this, cx| this.first_preset(0, cx));
-    }
+    let view = cx.new(|cx| {
+        let mut temporary = Vec::new();
+        cx.observe_global::<Catalog>(move |this: &mut editor::Actions, cx| {
+            let catalog = cx.global::<Catalog>();
+            if catalog.unavailable == Some("actions.loading") {
+                temporary.clone_from(&catalog.scripts);
+            } else if catalog.unavailable.is_none() && !temporary.is_empty() {
+                this.reloaded(std::mem::take(&mut temporary), cx);
+            }
+            this.first_preset(0, cx);
+            cx.notify();
+        })
+        .detach();
+        let mut editor = editor::Actions::default();
+        editor.first_preset(0, cx);
+        editor
+    });
     Panel {
         title: "actions.title",
         icon: IconName::Zap,

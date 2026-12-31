@@ -77,7 +77,7 @@ fn icon(symbol: IconName, active: bool, cx: &App) -> Icon {
         .when(active, |i| i.text_color(cx.theme().sidebar_primary))
 }
 
-fn row(id: ElementId, active: bool, cx: &App) -> ListItem {
+pub(in crate::ui) fn row(id: ElementId, active: bool, cx: &App) -> ListItem {
     let colors = cx.theme();
     ListItem::new(id)
         .selected(active)

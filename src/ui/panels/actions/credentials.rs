@@ -102,7 +102,12 @@ pub(in crate::ui::panels) fn save_variable(
     })
 }
 
-pub(in crate::ui::panels) fn delete_variable(name: String, window: &mut Window, cx: &mut App) {
+pub(in crate::ui::panels) fn delete_variable(
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+    restore: impl Fn(&str, &mut App) + 'static,
+) {
     let mut catalog = cx.global::<Catalog>().clone();
     let Some(previous) = catalog.variables.remove(&name) else {
         return;
@@ -118,7 +123,9 @@ pub(in crate::ui::panels) fn delete_variable(name: String, window: &mut Window, 
             }
             catalog.variables.insert(name.clone(), previous.clone());
             catalog.variable_revision += 1;
-            catalog.commit(cx);
+            if catalog.commit(cx) {
+                restore(&name, cx);
+            }
         },
     );
     catalog.commit_with_undo(notice, window, cx);
@@ -316,8 +323,7 @@ impl Catalog {
         let current = self.keys();
         let removed = self.stored_keys.difference(&current).copied().collect();
         self.stored_keys = current;
-        cx.set_global(self);
-        cx.refresh_windows();
+        self.install(cx);
         Some(removed)
     }
 }

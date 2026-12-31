@@ -22,6 +22,7 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(super) struct Actions {
     draft: Option<Draft>,
+    displayed_modified: bool,
     pending: Vec<Draft>,
     selected: HashMap<Uuid, Slot>,
     sample: Option<Entity<TextareaState>>,
@@ -45,7 +46,7 @@ enum Draft {
 }
 
 // Keep the preset identity as other presets are added, removed or restored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Saved(Uuid),
     New(EntityId),
@@ -77,6 +78,36 @@ struct Preset {
 }
 
 impl Draft {
+    fn localize_title(&mut self, window: &mut Window, cx: &mut App) {
+        let scripts = &cx.global::<Catalog>().scripts;
+        let (input, original, saved, hint) = match self {
+            Self::Source(d) => (
+                &d.name,
+                &mut d.original,
+                d.script.map(|s| &scripts[s].meta.name),
+                "actions.script_name",
+            ),
+            Self::Preset((s, slot), Some(p)) => {
+                let script = &scripts[*s];
+                (
+                    &p.name,
+                    &mut p.original,
+                    slot.index(script).map(|i| &script.actions[i].name),
+                    "actions.name",
+                )
+            }
+            _ => return,
+        };
+        if let Some(name @ Localized::Translations(_)) = saved {
+            let title = name.text();
+            if title != *original && input.read(cx).text() == original.as_str() {
+                input.update(cx, |state, cx| state.set_value(title.clone(), window, cx));
+                *original = title;
+            }
+        }
+        placeholder(input, t!(hint).into_owned(), window, cx);
+    }
+
     fn editor(&self) -> Option<EntityId> {
         match self {
             Self::Source(d) => Some(d.body.entity_id()),
@@ -93,10 +124,13 @@ impl Draft {
     }
 
     fn modified(&self, cx: &App) -> bool {
-        let scripts = &cx.global::<Catalog>().scripts;
+        self.modified_in(&cx.global::<Catalog>().scripts, cx)
+    }
+
+    fn modified_in(&self, scripts: &[Script], cx: &App) -> bool {
         match self {
             Self::Source(d) => {
-                d.name.read(cx).value().trim() != d.original || d.unchanged(cx).is_none()
+                d.name.read(cx).value().trim() != d.original || d.unchanged(scripts, cx).is_none()
             }
             Self::Settings { script, fields } => {
                 fields.read(cx).changed_from(&scripts[*script].settings, cx)
@@ -164,10 +198,17 @@ impl Actions {
         true
     }
 
-    pub(super) fn reloaded(&mut self, catalog: &mut Catalog, cx: &mut Context<Self>) {
+    pub(super) fn reloaded(&mut self, old: Vec<Script>, cx: &mut Context<Self>) {
         // Keep edits to temporary built-ins separate from the recovered user's credentials.
-        self.select(None, cx);
-        let old = &cx.global::<Catalog>().scripts;
+        if let Some(draft) = self.draft.take()
+            && draft.modified_in(&old, cx)
+        {
+            self.pending.push(draft);
+        }
+        self.trial = None;
+        self.importing = None;
+        self.error = None;
+        let catalog = cx.global_mut::<Catalog>();
         let mut copies = HashMap::new();
         for draft in &mut self.pending {
             let Some(script) = draft.script_mut() else {
@@ -250,24 +291,33 @@ impl Actions {
 
     // A save can finish after switching tabs or making more edits.
     fn saved(&mut self, editor: EntityId, saved: Option<(usize, String)>, cx: &mut Context<Self>) {
-        if let Some((index, name)) = saved {
-            for draft in self.pending.iter_mut().chain(&mut self.draft) {
-                match draft {
-                    Draft::Source(d) if d.body.entity_id() == editor => {
-                        d.script = Some(index);
-                        d.original.clone_from(&name);
-                    }
-                    Draft::Preset((s, slot), Some(p)) if p.name.entity_id() == editor => {
-                        let script = &cx.global::<Catalog>().scripts[*s];
-                        *slot = Slot::Saved(script.actions[index].id);
-                        if self.selected.get(&script.id) == Some(&Slot::New(editor)) {
-                            self.selected.insert(script.id, *slot);
-                        }
-                        p.original.clone_from(&name);
-                    }
-                    _ => {}
-                }
+        let draft = self
+            .pending
+            .iter_mut()
+            .chain(&mut self.draft)
+            .find(|d| d.editor() == Some(editor));
+        match (draft, saved) {
+            (Some(Draft::Source(d)), Some((index, name))) => {
+                d.script = Some(index);
+                d.original = name;
             }
+            (Some(Draft::Preset((s, slot), Some(p))), Some((index, name))) => {
+                let script = &cx.global::<Catalog>().scripts[*s];
+                *slot = Slot::Saved(script.actions[index].id);
+                if self.selected.get(&script.id) == Some(&Slot::New(editor)) {
+                    self.selected.insert(script.id, *slot);
+                }
+                p.original = name;
+                p.params.update(cx, |fields, cx| {
+                    fields.saved(&cx.global::<Catalog>().scripts[*s].actions[index].credentials)
+                });
+            }
+            (Some(Draft::Settings { script, fields }), _) => {
+                fields.update(cx, |fields, cx| {
+                    fields.saved(&cx.global::<Catalog>().scripts[*script].credentials)
+                });
+            }
+            _ => {}
         }
         self.pending
             .retain(|d| d.editor() != Some(editor) || d.modified(cx));
@@ -398,11 +448,26 @@ impl Actions {
         .detach();
     }
 
-    fn edited<T: 'static>(&mut self, _: Entity<T>, event: &InputEvent, cx: &mut Context<Self>) {
+    fn edited<T: 'static>(&mut self, input: Entity<T>, event: &InputEvent, cx: &mut Context<Self>) {
         if matches!(event, InputEvent::Change) {
             self.importing = None;
-            self.trial = None;
-            cx.notify();
+            let cancelled = self.trial.take().is_some();
+            // The input paints its own text. Only changes visible outside it need the whole page.
+            let title = match &self.draft {
+                Some(Draft::Source(s)) => {
+                    s.script.is_none() && input.entity_id() == s.name.entity_id()
+                }
+                Some(Draft::Preset((_, Slot::New(_)), Some(p))) => {
+                    input.entity_id() == p.name.entity_id()
+                }
+                _ => false,
+            };
+            if cancelled
+                || title
+                || self.displayed_modified != self.draft.as_ref().is_some_and(|d| d.modified(cx))
+            {
+                cx.notify();
+            }
         }
     }
 
@@ -493,7 +558,7 @@ impl Actions {
         };
         let mut buttons = h_flex().flex_none().gap_2();
         let script = draft.script();
-        let modified = draft.modified(cx);
+        let modified = self.displayed_modified;
         // Saving source can replace both field definitions. Other presets can save independently.
         let updating_schema = script.is_some()
             && self.pending.iter().any(|d| {
@@ -638,10 +703,14 @@ impl Render for Actions {
         let mut page = v_flex().size_full();
         if catalog.unavailable.is_some() {
             page = page.child(load_warning(cx));
-            if catalog.scripts.is_empty() && catalog.retry.is_none() {
+            if catalog.scripts.is_empty() && catalog.unavailable == Some("actions.loading") {
                 return page.into_any_element();
             }
         }
+        if let Some(draft) = &mut self.draft {
+            draft.localize_title(window, cx);
+        }
+        self.displayed_modified = self.draft.as_ref().is_some_and(|d| d.modified(cx));
         page.child(
             h_flex()
                 .flex_1()
@@ -650,7 +719,7 @@ impl Render for Actions {
                 .bg(theme::settings::background(cx))
                 .text_color(cx.theme().foreground)
                 .type_style(theme::LABEL)
-                .child(self.sidebar(cx))
+                .child(sidebar::view(window, cx))
                 .child(
                     div()
                         .flex_1()

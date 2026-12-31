@@ -35,52 +35,57 @@ pub(super) fn script_fields(
     cx: &mut Context<Actions>,
 ) -> Entity<Fields> {
     let editor = cx.weak_entity();
-    let fields = cx.update_global::<Catalog, _>(|catalog, cx| {
-        let script = &catalog.scripts[s];
-        let id = script.id;
-        let defs = if preset {
-            &script.meta.params
-        } else {
-            &script.meta.settings
-        };
-        let (saved, credentials) = draft.unwrap_or((&script.settings, &script.credentials));
-        cx.new(|cx| {
-            Fields::new(
-                defs,
-                saved,
-                Some(credentials),
-                window,
-                cx,
-                move |export, values, keys, cx| {
-                    let catalog = cx.global::<Catalog>();
-                    let Some((index, script)) = catalog
-                        .scripts
-                        .iter()
-                        .enumerate()
-                        .find(|(_, item)| item.id == id)
-                    else {
-                        return Task::ready(Ok(Vec::new()));
-                    };
-                    let mut script = script.clone();
-                    let mut action = Action::default();
-                    if preset {
-                        if let Some(editor) = editor.upgrade() {
-                            editor.read(cx).apply_settings(index, &mut script, cx);
-                        }
-                        action.params = Arc::new(values.clone());
-                        action.credentials = keys;
-                    } else {
-                        script.settings = values.clone();
-                        script.credentials = keys;
+    let script = &cx.global::<Catalog>().scripts[s];
+    let id = script.id;
+    let defs = if preset {
+        script.meta.params.clone()
+    } else {
+        script.meta.settings.clone()
+    };
+    let fallback;
+    let (saved, credentials) = match draft {
+        Some(fields) => fields,
+        None => {
+            fallback = (script.settings.clone(), script.credentials.clone());
+            (&fallback.0, &fallback.1)
+        }
+    };
+    let fields = cx.new(|cx| {
+        Fields::new(
+            defs,
+            saved,
+            Some(credentials),
+            window,
+            cx,
+            move |export, values, keys, cx| {
+                let catalog = cx.global::<Catalog>();
+                let Some((index, script)) = catalog
+                    .scripts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.id == id)
+                else {
+                    return Task::ready(Ok(Vec::new()));
+                };
+                let mut script = script.clone();
+                let mut action = Action::default();
+                if preset {
+                    if let Some(editor) = editor.upgrade() {
+                        editor.read(cx).apply_settings(index, &mut script, cx);
                     }
-                    let invocation = script.invocation(0, Some(action));
-                    let call = Catalog::resolve(invocation.clone(), cx);
-                    cx.background_spawn(
-                        async move { invocation.suggestions(export, call.await?).await },
-                    )
-                },
-            )
-        })
+                    action.params = Arc::new(values.clone());
+                    action.credentials = keys;
+                } else {
+                    script.settings = values.clone();
+                    script.credentials = keys;
+                }
+                let invocation = script.invocation(0, Some(action));
+                let call = Catalog::resolve(invocation.clone(), cx);
+                cx.background_spawn(
+                    async move { invocation.suggestions(export, call.await?).await },
+                )
+            },
+        )
     });
     cx.subscribe(&fields, Actions::edited).detach();
     fields
@@ -108,11 +113,7 @@ impl Preset {
         cx: &mut Context<Actions>,
     ) -> Self {
         let original = action.name.text();
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("actions.name").into_owned())
-                .default_value(original.clone())
-        });
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
         cx.subscribe(&name, Actions::edited).detach();
         Self {
             original,

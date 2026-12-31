@@ -163,7 +163,7 @@ impl Output {
             let invocation = self.invocation.clone();
             let fields = cx.new(|cx| {
                 Fields::new(
-                    defs,
+                    defs.clone(),
                     &inputs,
                     None,
                     window,

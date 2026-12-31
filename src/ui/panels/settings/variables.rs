@@ -1,4 +1,6 @@
-use super::super::actions::{delete_variable, load_warning, save_variable, unavailable, variables};
+use super::super::actions::{
+    delete_variable, load_warning, placeholder, save_variable, unavailable, variables,
+};
 use super::*;
 use crate::ui::components::icon_button;
 use andthen::actions::Variable;
@@ -142,17 +144,17 @@ pub(super) fn page(
         let value = inputs
             .existing
             .entry(name.clone())
-            .or_insert_with(|| {
-                let saved = variables(cx)[&name].value.clone();
-                let value = input(&saved, secret, window, cx);
-                if secret && saved.is_empty() && variables(cx)[&name].credential.is_some() {
-                    value.update(cx, |input, cx| {
-                        input.set_placeholder(t!("actions.saved_key").into_owned(), window, cx)
-                    });
-                }
-                value
-            })
+            .or_insert_with(|| input(&variables(cx)[&name].value.clone(), secret, window, cx))
             .clone();
+        let stored = secret
+            && variables(cx)[&name].credential.is_some()
+            && variables(cx)[&name].value.is_empty();
+        let tip = if stored {
+            t!("actions.saved_key").into_owned()
+        } else {
+            String::new()
+        };
+        placeholder(&value, tip, window, cx);
         let var = &variables(cx)[&name];
         let hint = match (secret, var.credential.is_none()) {
             (false, _) => t!("variables.example", name = &name),
@@ -161,8 +163,9 @@ pub(super) fn page(
         };
         let field = Input::new(&value);
         let changed = value.read(cx).value().as_ref() != var.value;
-        let clear = !changed && secret && var.value.is_empty() && var.credential.is_some();
+        let clear = !changed && stored;
         let key = name.clone();
+        let draft = value.clone();
         let save = icon_button(
             format!("save-{name}"),
             if clear { IconName::X } else { IconName::Check },
@@ -172,23 +175,30 @@ pub(super) fn page(
                 t!("variables.save")
             }
             .into_owned(),
-            move |_, window, cx| {
+            move |_, _, cx| {
                 let mut var = variables(cx)[&key].clone();
                 var.value = value.read(cx).value().to_string();
                 save_variable(&key, var, cx).detach();
-                // Empty values commit synchronously, without a keychain write.
-                if variables(cx)[&key].credential.is_none() {
-                    value.update(cx, |input, cx| input.set_placeholder("", window, cx));
-                }
             },
         )
         .disabled(!changed && !clear);
         let key = name.clone();
+        let view = cx.weak_entity();
         let delete = icon_button(
             format!("delete-{name}"),
             IconName::Trash,
             t!("variables.delete").into_owned(),
-            move |_, w, cx| delete_variable(key.clone(), w, cx),
+            move |_, w, cx| {
+                let draft = draft.clone();
+                let view = view.clone();
+                delete_variable(key.clone(), w, cx, move |name, cx| {
+                    let _ = view.update(cx, |settings, _| {
+                        if let Some(inputs) = &mut settings.variables {
+                            inputs.existing.insert(name.to_owned(), draft.clone());
+                        }
+                    });
+                });
+            },
         );
         rows.push(form::field(
             name,
