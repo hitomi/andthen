@@ -12,7 +12,7 @@ use crate::{hotkeys::Hotkeys, platform::TrayMenu};
 pub(crate) use components::floating_window::{notify, warn};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Root, Theme, WindowExt,
+    Root, WindowExt,
     highlighter::{GrammarConfig, LanguageRegistry},
     input,
 };
@@ -233,12 +233,6 @@ async fn open(cx: &mut AsyncApp, view: Entity<MainWindow>) {
     cx.open_window(options, move |window, cx| {
         #[cfg(target_os = "macos")]
         cx.set_activation_policy(ActivationPolicy::Regular);
-        Theme::sync_system_appearance(Some(window), cx);
-        window
-            .observe_window_appearance(|window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-            })
-            .detach();
         cx.new(|cx| {
             let main = view.clone();
             cx.on_release(move |_, cx| main.update(cx, |main, cx| main.close_preview(cx)))

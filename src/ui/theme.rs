@@ -2,7 +2,7 @@ pub(super) mod overlay;
 pub(super) mod settings;
 
 use gpui::*;
-use gpui_component::{ActiveTheme, Colorize, Theme};
+use gpui_component::{ActiveTheme, Colorize, Root, Theme, ThemeMode};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -115,6 +115,21 @@ pub(super) fn init(cx: &mut App) {
         }
     });
     Theme::sync_system_appearance(None, cx);
+
+    // Pins and editors can outlive the main window. Kit refreshes every window on change.
+    fn sync(window: &mut Window, cx: &mut App) {
+        let mode = ThemeMode::from(window.appearance());
+        if cx.theme().mode != mode {
+            Theme::change(mode, Some(window), cx);
+        }
+    }
+    cx.observe_new::<Root>(|_, window, cx| {
+        if let Some(window) = window {
+            sync(window, cx);
+            window.observe_window_appearance(sync).detach();
+        }
+    })
+    .detach();
 }
 
 pub(super) fn library_background(cx: &App) -> Rgba {
