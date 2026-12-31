@@ -1,4 +1,5 @@
 use super::{ImageViewer, TextViewer, Video, VideoOptions, Viewer};
+use andthen_next::Content;
 use gpui::{prelude::*, *};
 use rust_i18n::t;
 use std::{path::PathBuf, sync::Arc};
@@ -11,8 +12,7 @@ pub enum Source {
     },
     Image(Arc<RenderImage>),
     Pixels(Arc<::image::RgbaImage>),
-    Text(SharedString),
-    File(PathBuf),
+    Content(Content),
 }
 
 impl From<Arc<RenderImage>> for Source {
@@ -30,29 +30,34 @@ impl From<Arc<::image::RgbaImage>> for Source {
         Self::Pixels(image)
     }
 }
+impl From<Content> for Source {
+    fn from(content: Content) -> Self {
+        Self::Content(content)
+    }
+}
 impl From<SharedString> for Source {
     fn from(text: SharedString) -> Self {
-        Self::Text(text)
+        Self::Content(Content::Text(text.into()))
     }
 }
 impl From<String> for Source {
     fn from(text: String) -> Self {
-        Self::Text(text.into())
+        Self::Content(text.into())
     }
 }
 impl From<&str> for Source {
     fn from(text: &str) -> Self {
-        Self::Text(text.to_owned().into())
+        Self::Content(text.into())
     }
 }
 impl From<&std::path::Path> for Source {
     fn from(path: &std::path::Path) -> Self {
-        Self::File(path.to_owned())
+        path.to_owned().into()
     }
 }
 impl From<PathBuf> for Source {
     fn from(path: PathBuf) -> Self {
-        Self::File(path)
+        Self::Content(Content::Path(path))
     }
 }
 impl<V: Render> From<Entity<V>> for Source {
@@ -100,39 +105,52 @@ impl Source {
                     .await;
                 image_viewer(Arc::new(frame), cx)
             }
-            Source::Text(text) => Viewer::Text(TextViewer::new(text, false, cx).await),
-
-            Source::File(path) => {
-                let mime = mime_guess::from_path(&path).first_or_octet_stream();
-                if mime.type_().as_str() == "video" {
+            Source::Content(Content::Text(text)) => {
+                Viewer::Text(TextViewer::new(text.into(), false, cx).await)
+            }
+            Source::Content(content) => {
+                let mime = content.mime();
+                if let Content::Path(path) = &content
+                    && mime.starts_with("video/")
+                {
                     let options =
                         cx.update(|cx| cx.global::<crate::preferences::Preferences>().video);
-                    video(path, options, cx)
-                } else if let Some(format) = ImageFormat::from_mime_type(mime.essence_str()) {
-                    let renderer = cx.update(|cx| cx.svg_renderer());
-                    let image = cx
-                        .background_spawn(async move {
-                            let data = std::fs::read(path)?;
-                            let image = Image::from_bytes(format, data);
-                            let frame = image.to_image_data(renderer)?;
-                            Ok::<_, anyhow::Error>(frame)
-                        })
-                        .await?;
-                    image_viewer(image, cx)
-                } else if mime.type_().as_str() == "text" {
-                    let markdown =
-                        matches!(mime.essence_str(), "text/markdown" | "text/x-markdown");
-                    let text = cx
-                        .background_executor()
-                        .spawn(async move { std::fs::read_to_string(path) })
-                        .await?;
+                    video(path.clone(), options, cx)
+                } else if mime.starts_with("text/") {
+                    let markdown = matches!(mime, "text/markdown" | "text/x-markdown");
+                    let Content::Text(text) =
+                        cx.background_spawn(async move { content.read() }).await?
+                    else {
+                        anyhow::bail!("{}", t!("viewer.unreadable"));
+                    };
                     Viewer::Text(TextViewer::new(text.into(), markdown, cx).await)
                 } else {
-                    anyhow::bail!("{}", t!("viewer.unreadable"));
+                    let renderer = cx.update(|cx| cx.svg_renderer());
+                    let frame = cx
+                        .background_spawn(async move {
+                            let image = load_image(content)?;
+                            image.to_image_data(renderer)
+                        })
+                        .await?;
+                    image_viewer(frame, cx)
                 }
             }
         })
     }
+}
+
+fn load_image(content: Content) -> anyhow::Result<Image> {
+    let unreadable = || anyhow::anyhow!("{}", t!("viewer.unreadable"));
+    let Content::Image { bytes, mime } = content.read()? else {
+        return Err(unreadable());
+    };
+    #[cfg(target_os = "macos")]
+    if matches!(mime, "image/heic" | "image/heif") {
+        let bytes = crate::platform::heic_tiff(&bytes).ok_or_else(unreadable)?;
+        return Ok(Image::from_bytes(ImageFormat::Tiff, bytes));
+    }
+    let format = ImageFormat::from_mime_type(mime).ok_or_else(unreadable)?;
+    Ok(Image::from_bytes(format, Arc::unwrap_or_clone(bytes)))
 }
 
 fn image_viewer(image: Arc<RenderImage>, cx: &mut AsyncApp) -> Viewer {

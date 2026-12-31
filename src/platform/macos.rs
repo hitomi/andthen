@@ -30,6 +30,21 @@ pub fn is_mouse_wheel() -> bool {
         })
 }
 
+// AppKit can decode HEIC, GPUI and the image crate can consume the resulting TIFF.
+pub(crate) fn heic_tiff(bytes: &[u8]) -> Option<Vec<u8>> {
+    use objc2::{AnyThread, rc::autoreleasepool};
+    use objc2_foundation::NSData;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() > MAX_BYTES || bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    autoreleasepool(|_| {
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
+        let data = image.TIFFRepresentation()?;
+        (1..=MAX_BYTES).contains(&data.len()).then(|| data.to_vec())
+    })
+}
+
 pub fn copy_file(path: &std::path::Path) -> anyhow::Result<()> {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};

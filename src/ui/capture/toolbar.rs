@@ -1,5 +1,6 @@
 use super::{CaptureSession, Event, Output, shortcuts::Shortcut};
 use crate::ui::{
+    actions::{self, FollowUp},
     components::{floating_window::FloatingWindow, shortcut_hint, toolbar::button},
     editor::floating,
 };
@@ -12,7 +13,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 
-const OUTPUT_COUNT: usize = 5;
+const FIXED_OUTPUTS: usize = 5;
 
 pub(super) fn placement(
     r: Bounds<Pixels>,
@@ -45,10 +46,11 @@ pub(super) fn placement(
     )
 }
 
-fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
-    let submit = |output, cx: &mut App| {
-        CaptureSession::dispatch(Event::Action(Shortcut::Submit(output)), cx)
-    };
+fn submit(output: Output, cx: &mut App) {
+    CaptureSession::dispatch(Event::Action(Shortcut::Submit(output)), cx)
+}
+
+fn outputs(cx: &App) -> [Button; FIXED_OUTPUTS] {
     let confirm = t!("capture.confirm").into_owned();
     [
         button("viewfinder", t!("capture.viewfinder").into_owned())
@@ -63,11 +65,11 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
         button("save-as", t!("image.save_as").into_owned())
             .ghost()
             .icon(IconName::Save)
-            .on_click(move |_, _, cx| submit(Output::SaveAs, cx)),
+            .on_click(|_, _, cx| submit(Output::SaveAs, cx)),
         button("pin", t!("capture.pin").into_owned())
             .ghost()
             .icon(IconName::Pin)
-            .on_click(move |_, _, cx| {
+            .on_click(|_, _, cx| {
                 let session = cx.global::<CaptureSession>();
                 if let Some(selection) = session.selected() {
                     submit(selection.pin_output(&session.context), cx);
@@ -82,7 +84,7 @@ fn outputs(cx: &App) -> [Button; OUTPUT_COUNT] {
                 |b| b.icon(IconName::Check),
             )
             .tooltip(shortcut_hint(confirm, "capture", "confirm", cx))
-            .on_click(move |_, _, cx| submit(Output::Confirm, cx)),
+            .on_click(|_, _, cx| submit(Output::Confirm, cx)),
     ]
 }
 
@@ -90,6 +92,7 @@ struct Layout {
     extent: Size<Pixels>,
     desktop: Bounds<Pixels>,
     above: bool,
+    has_actions: bool,
 }
 
 fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
@@ -100,7 +103,9 @@ fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
     let screen = selected.toolbar_screen(&session.context)?;
     let size = screen.viewport();
     let rect = screen.local_rect(selected.rect);
-    let extent = floating::size(selected.active_editor(), size.width, OUTPUT_COUNT, cx);
+    let has_actions = actions::available("image/png", cx);
+    let count = FIXED_OUTPUTS + usize::from(has_actions);
+    let extent = floating::size(selected.active_editor(), size.width, count, cx);
     // Reserve both rows so opening the editor options never flips the toolbar.
     let (origin, above) = placement(rect, size, extent, floating::max_height());
     let bounds = Bounds::new(origin, extent);
@@ -108,11 +113,13 @@ fn layout(session: &CaptureSession, cx: &App) -> Option<Layout> {
         extent,
         desktop: screen.desktop_rect(bounds),
         above,
+        has_actions,
     })
 }
 
 pub(super) struct Toolbar {
     panel: Entity<FloatingWindow>,
+    focus: FocusHandle,
 }
 
 impl Toolbar {
@@ -149,6 +156,7 @@ impl Toolbar {
         .detach();
         Self {
             panel: cx.global::<CaptureSession>().toolbar.clone(),
+            focus: cx.focus_handle(),
         }
     }
 }
@@ -166,14 +174,28 @@ impl Render for Toolbar {
             .ghost()
             .icon(IconName::X)
             .on_click(|_, _, cx| cx.global::<CaptureSession>().context.cancel());
+        let follow_up = layout.has_actions.then(|| {
+            let focus = self.focus.clone();
+            button("follow-up", t!("actions.title").into_owned())
+                .ghost()
+                .icon(IconName::Zap)
+                .on_click(move |event, window, cx| {
+                    // Native menus dispatch to the focused node in this nonactivating panel.
+                    window.focus(&focus, cx);
+                    let menu = actions::native_menu("image/png", cx, |action| Box::new(action));
+                    menu.show(event.position(), window, cx);
+                })
+        });
         floating::bar(
             editor.as_ref(),
             layout.extent,
             close,
-            outputs(cx),
+            follow_up.into_iter().chain(outputs(cx)),
             |tool, cx| CaptureSession::dispatch(Event::Tool(tool), cx),
             cx,
         )
+        .track_focus(&self.focus)
+        .on_action(|action: &FollowUp, _, cx| submit(Output::FollowUp(*action), cx))
         .when(layout.above, |panel| panel.flex_col_reverse())
         .child(super::track_pointer(layout.desktop))
     }

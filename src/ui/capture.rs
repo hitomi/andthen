@@ -11,7 +11,7 @@ use crate::{
     hotkeys::Hotkeys,
     platform::{TrayMenu, capture},
     recording::{Recording, Region},
-    ui::{editor, theme::overlay},
+    ui::{actions::FollowUp, editor, theme::overlay},
 };
 use futures_util::future::LocalBoxFuture;
 use gpui::{prelude::*, *};
@@ -35,6 +35,7 @@ pub(super) enum Output {
     Confirm,
     SaveAs,
     Pin(Option<(uuid::Uuid, Bounds<Pixels>)>),
+    FollowUp(FollowUp),
 }
 
 pub(super) type Submission = (Output, Task<Option<::image::RgbaImage>>);

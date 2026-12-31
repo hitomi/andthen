@@ -37,8 +37,6 @@ library:
   local_meta: Keep new metadata on this device
   local_meta_hint: Existing sidecar files still take priority
   save: Save
-  pin_video: Pin this video
-  pin_note: Pin this note
   focus: Focus mode
   exit_focus: Exit focus mode
   preview: Toggle preview
@@ -84,15 +82,15 @@ variables:
   text: Text
   secret: Secret
   text_hint: All scripts and templates can read this value
-  secret_hint: Only available to scripts you bind it to. Re-enter after restarting AndThen
+  secret_hint: Stored in your system credential store and available only to scripts you bind it to
   value: Value
   example: 'Template · {{ global.%{name} }}'
   add: Add
   shared: Shared variables
-  missing: Enter the secret for this session
+  missing: Enter the secret and save it on this device
   save: Save value
   delete: Delete variable
-  confirm_delete: 'Delete “%{name}”? Any references to it will stop working'
+  deleted: Deleted “%{name}” · Click to undo
 
 settings:
   load_failed: Couldn’t read %{file}. Using defaults for now. Click to locate the file
@@ -256,6 +254,9 @@ shortcuts:
   clear: Clear
 
 pin:
+  note: Pin this note
+  video: Pin this video
+  text: Pin this text
   fold: Collapse pin
   expand: Expand pin
   original_size: Original size (1:1)
@@ -352,13 +353,19 @@ editor:
 
 actions:
   title: Follow-up Actions
+  note: Save as a Markdown note in Clipboard Assets
+  note_failed: Could not save the note to Clipboard Assets.
   loading: Loading scripts…
-  load_failed: Couldn’t load scripts.yml. Your file is unchanged. Check its format and permissions, then restart AndThen.
+  load_failed: Can’t read scripts.yml. You can still try the built-in scripts. Your file is unchanged
+  reveal_file: Show file
+  retry_load: Reload
   save_failed: Couldn’t save scripts.yml. Your changes haven’t been applied. %{error}
   add: Add a preset
   new_script: New script
   import: Import JavaScript
   builtins: Built-in scripts
+  discard: Discard changes
+  unsaved_fields: This change removes or changes the type of a field with unsaved edits. Save or discard those edits first
   name: Action name
   preset: "%{script} preset"
   script_name: Script name
@@ -366,17 +373,24 @@ actions:
   source: Edit source
   settings: Script settings
   shared: These settings apply to every action in this script
-  script_hint: 'Use meta for fields and presets for initial actions. Scripts can access the network. Saving code runs top-level statements and clears secret bindings'
+  script_hint: Use meta for fields and presets for initial actions. Scripts can access the network. Running or saving code reuses settings and keys with the same name and type
   duplicate: Duplicate preset
+  duplicate_key_failed: Couldn’t copy a saved key. Save to retry, or replace or clear it
   copy_name: "Copy of %{name}"
   delete_script: Delete this script and all its actions?
   trial: Try it
   sample: Type or paste text, or choose an image
   required: Enter a name
   delete: Delete
-  confirm_delete: Delete this action?
+  deleted: Preset deleted · Click to undo
+  discarded: Changes discarded · Click to undo
+  saved_key: Saved in the system credential store
+  clear_key: Clear saved key
   bind_variable: Bind a global variable
-  binding_changed: This action’s secret binding or configuration has changed. Run the action again from its current preset
+  binding_changed: A key used here was removed or replaced. Run the preset with its current key
+  secret_read_failed: Couldn’t read a saved key. Run again to retry
+  secret_write_failed: Could not save the secret to the system credential store. Your previous settings are unchanged
+  secret_delete_failed: Could not remove an old secret from the system credential store
   literal: Enter a value
   refresh_options: Load options
   no_options: No options available

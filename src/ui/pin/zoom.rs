@@ -2,6 +2,7 @@ use gpui::*;
 
 pub(super) struct Zoom {
     base: Size<Pixels>,
+    pub(super) initial: Size<Pixels>,
     // Keep the exact dimensions. A 1:1 image rarely lands on a whole zoom percent.
     pub(super) size: Size<Pixels>,
     limit: Pixels,
@@ -9,19 +10,20 @@ pub(super) struct Zoom {
 
 impl Zoom {
     pub fn new(base: Size<Pixels>, percent: i32, limit: Pixels) -> Self {
+        let base = fit_size(base, size(limit, limit));
         let mut value = Self {
-            base,
-            size: base,
             limit,
+            ..Self::free(base)
         };
-        value.resize(base);
         value.size *= percent.max(value.minimum()) as f32 / 100.;
+        value.initial = value.size;
         value
     }
 
     pub fn free(base: Size<Pixels>) -> Self {
         Self {
             base,
+            initial: base,
             size: base,
             limit: base.width.max(base.height),
         }
@@ -33,14 +35,27 @@ impl Zoom {
 
     pub fn resize(&mut self, base: Size<Pixels>) {
         let scale = self.size.width / self.base.width;
+        let initial_scale = self.initial.width / self.base.width;
         self.base = fit_size(base, size(self.limit, self.limit));
-        self.size = self.base;
-        self.size *= scale;
+        self.initial = self.base.map(|v| v * initial_scale);
+        self.size = self.base.map(|v| v * scale);
     }
 
     pub(super) fn fit(&mut self, limit: Size<Pixels>) -> Size<Pixels> {
         self.size = fit_size(self.size, limit);
         self.size
+    }
+
+    pub(super) fn fit_height(
+        &mut self,
+        width: Pixels,
+        measured: Option<Pixels>,
+        available: Pixels,
+    ) {
+        let scale = width / self.base.width;
+        let limit = (self.limit * scale).max(self.size.height).min(available);
+        self.size = size(width, measured.unwrap_or(limit).min(limit));
+        self.base.height = self.size.height / scale;
     }
 
     pub(super) fn drag_percent(&self, corner: Point<Pixels>, step: i32) -> i32 {

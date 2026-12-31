@@ -15,7 +15,7 @@ minijinja = { version = "3.1", features = ["serde"] }
 markdown = "1"
 image-processing = { path = "crates/image-processing" }
 anyhow = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 hashlink = "0.12"
 hex = "0.4"
 jiff = "0.2"
@@ -40,7 +40,7 @@ log = { version = "0.4", optional = true }
 async-channel = "2.5"
 async-io = "2"
 futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff"] }
 skia-safe = { version = "=0.159.0", features = ["ganesh", "textlayout"] }
 unicode-segmentation = "1"
 raw-window-handle = "0.6"
@@ -82,6 +82,7 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = [
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CATransaction"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSData",
     "std", "NSArray", "FoundationErrors", "NSURLError", "NSNotification", "NSOperation", "block2", "NSObject", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [

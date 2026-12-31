@@ -3,7 +3,7 @@ mod sidebar;
 use super::{Editor, Interaction, components, surface};
 use crate::platform::TrayMenu;
 use crate::ui::{
-    components::toolbar_icon,
+    components::{toolbar, toolbar_icon},
     media_output::ImageOutput,
     theme::{self, Typography, overlay},
 };
@@ -19,11 +19,10 @@ use skia_safe::Image;
 
 pub(in crate::ui) fn init(tray: &mut TrayMenu) {
     tray.register("editor.open", |cx| {
-        let owner = cx.active_window();
         let path = pick_path(cx);
         cx.spawn(async move |cx| {
             if let Some(path) = path.await
-                && let Some(image) = load_image(path, owner, cx).await
+                && let Some(image) = load_image(path, cx).await
             {
                 open(image, cx).await;
             }
@@ -47,7 +46,7 @@ pub(super) fn pick_watermark(cx: &mut App) -> Task<Option<Image>> {
     cx.spawn(async move |cx| {
         let image = decode(path.await?, cx).await;
         if image.is_none() {
-            crate::platform::show_warning(&t!("editor.watermark_failed"));
+            cx.update(|cx| crate::ui::warn(&t!("editor.watermark_failed"), cx));
         }
         image
     })
@@ -63,25 +62,13 @@ fn decode(path: std::path::PathBuf, cx: &AsyncApp) -> Task<Option<Image>> {
 
 pub(in crate::ui) async fn load_image(
     path: std::path::PathBuf,
-    owner: Option<AnyWindowHandle>,
     cx: &mut AsyncApp,
 ) -> Option<Image> {
     let image = decode(path, cx).await;
-    if image.is_some() {
-        return image;
+    if image.is_none() {
+        cx.update(|cx| crate::ui::warn(&t!("editor.invalid"), cx));
     }
-    let message = t!("editor.invalid");
-    if let Some(handle) = owner
-        && let Ok(alert) = handle.update(cx, |_, window, cx| {
-            window.prompt(PromptLevel::Warning, &message, None, &["OK"], cx)
-        })
-    {
-        // On Windows dropping the receiver dismisses the native prompt.
-        let _ = alert.await;
-    } else {
-        crate::platform::show_warning(&message);
-    }
-    None
+    image
 }
 
 pub(in crate::ui) struct EditorWindow {
@@ -98,7 +85,7 @@ pub(in crate::ui) struct EditorWindow {
 pub(in crate::ui) async fn open(image: Image, cx: &mut AsyncApp) {
     let editor = cx.update(|cx| Editor::new(image, cx));
     if open_existing(editor, cx).await.is_err() {
-        crate::platform::show_warning(&t!("editor.open_failed"));
+        cx.update(|cx| crate::ui::warn(&t!("editor.open_failed"), cx));
     }
 }
 
@@ -251,7 +238,7 @@ impl EditorWindow {
             )
         };
         let pin = cx.global::<crate::preferences::Preferences>().pin;
-        components::row()
+        toolbar::row()
             .child(button("global.copy", IconName::Copy, ImageOutput::copy()))
             .child(button(
                 "image.save_as",
@@ -349,7 +336,7 @@ impl Render for EditorWindow {
             |_| {},
             move |action, event, window, cx| {
                 match action {
-                    Some("cancel") => window.remove_window(),
+                    Some("cancel") => {}
                     Some(action @ ("lower" | "raise")) => {
                         target_editor.update(cx, |e, cx| e.reorder(action == "raise", cx))
                     }
@@ -446,7 +433,7 @@ impl Render for EditorWindow {
                 )
                 .selected(self.inspector),
             )
-            .child(components::divider())
+            .child(toolbar::divider())
             .child(self.output_buttons(cx));
         let footer = div()
             .absolute()

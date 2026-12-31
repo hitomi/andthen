@@ -16,7 +16,7 @@ use serde_json::Value;
 
 const ERROR_HEIGHT: Pixels = px(108.);
 
-pub(super) fn open(invocation: Arc<Invocation>, input: Input, cx: &mut App) {
+pub(super) fn open(invocation: Arc<Invocation>, input: Content, cx: &mut App) {
     let options = pin::Options {
         folded: false,
         zoom: 100,
@@ -40,9 +40,9 @@ pub(super) fn open(invocation: Arc<Invocation>, input: Input, cx: &mut App) {
         error: None,
     });
     let open = pin::open(view, options, cx);
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Err(error) = open.await {
-            crate::platform::show_warning(&error.to_string());
+            cx.update(|cx| crate::ui::warn(&error.to_string(), cx));
         }
     })
     .detach();
@@ -51,7 +51,7 @@ pub(super) fn open(invocation: Arc<Invocation>, input: Input, cx: &mut App) {
 struct Output {
     preserve: bool,
     invocation: Arc<Invocation>,
-    input: Input,
+    input: Content,
     fields: Option<Entity<Fields>>,
     pinned: bool,
     text: String,
@@ -62,6 +62,16 @@ struct Output {
 }
 
 impl Output {
+    fn reset_output(&mut self, cx: &mut Context<Self>) {
+        self.formatting = None;
+        self.text.clear();
+        self.display = Some(if self.invocation.meta.output.format == "markdown" {
+            TextDisplay::Markdown(cx.new(|cx| TextViewState::markdown("", cx)))
+        } else {
+            TextDisplay::Plain(ScrollHandle::new())
+        });
+    }
+
     fn refresh_markdown(&mut self, cx: &mut Context<Self>) {
         self.formatting = None;
         let Some(TextDisplay::Markdown(doc)) = &self.display else {
@@ -87,37 +97,59 @@ impl Output {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.invocation = cx.global::<Catalog>().current(&self.invocation);
+        let invocation = self.invocation.clone();
+        let call = Catalog::resolve(invocation.clone(), cx);
+        self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = call.await.and_then(|call| invocation.prepare(call));
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.job = None;
+                match result {
+                    Ok(request) => view.submit(request, window, cx),
+                    Err(error) => {
+                        view.error = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn submit(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        // Only rebuild changed controls, keeping compatible user input.
+        let defs = &request.inputs;
         let inputs = self
             .fields
             .as_ref()
-            .map(|fields| fields.read(cx).values(cx))
+            .map(|fields| fields.read(cx).values_for(defs, cx))
             .unwrap_or_default();
-        self.error = None;
-        let mut request = match cx.global::<Catalog>().prepare(&self.invocation) {
-            Ok(request) => request,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return cx.notify();
-            }
-        };
-        // A template bound to a variable can change which inputs are required.
-        let defs = &mut request.inputs;
         if defs.is_empty() {
             self.fields = None;
-        } else if !defs.keys().eq(inputs.keys()) {
-            for (name, value) in inputs {
-                if let Some(field) = defs.get_mut(&name) {
-                    field.default = value;
-                }
-            }
+        } else if self
+            .fields
+            .as_ref()
+            .is_none_or(|fields| fields.read(cx).schema_changed(defs))
+        {
             let invocation = self.invocation.clone();
             let fields = cx.new(|cx| {
-                Fields::new(defs, None, window, cx, move |export, values, cx| {
-                    match cx.global::<Catalog>().prepare(&invocation) {
-                        Ok(request) => cx.background_spawn(request.suggestions(export, values)),
-                        Err(error) => Task::ready(Err(error)),
-                    }
-                })
+                Fields::new(
+                    defs,
+                    &inputs,
+                    None,
+                    window,
+                    cx,
+                    move |export, values, _, cx| {
+                        let invocation = cx.global::<Catalog>().current(&invocation);
+                        let call = Catalog::resolve(invocation.clone(), cx);
+                        let values = values.clone();
+                        cx.background_spawn(async move {
+                            let request = invocation.prepare(call.await?)?;
+                            request.suggestions(export, &values).await
+                        })
+                    },
+                )
             });
             cx.subscribe_in(
                 &fields,
@@ -133,13 +165,6 @@ impl Output {
             self.fields = Some(fields);
             return cx.notify();
         }
-        self.formatting = None;
-        self.text.clear();
-        self.display = Some(if self.invocation.meta.output.format == "markdown" {
-            TextDisplay::Markdown(cx.new(|cx| TextViewState::markdown("", cx)))
-        } else {
-            TextDisplay::Plain(ScrollHandle::new())
-        });
         let format = self.invocation.meta.output.format.clone();
         let backend = cx.global::<Preferences>().ocr;
         // Backpressure a fast script without ever blocking the UI thread.
@@ -156,13 +181,21 @@ impl Output {
         });
         // Dropping the window's task also cancels the in-flight JS future.
         self.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut streamed = false;
             while let Ok(mut chunk) = rx.recv().await {
                 for _ in 1..BATCH {
                     let Ok(next) = rx.try_recv() else { break };
                     chunk.push_str(&next);
                 }
+                if chunk.is_empty() {
+                    continue;
+                }
                 if this
                     .update(cx, |view, cx| {
+                        if !streamed {
+                            view.reset_output(cx);
+                            streamed = true;
+                        }
                         view.text.push_str(&chunk);
                         if let Some(display) = &view.display {
                             display.append(&chunk, cx);
@@ -184,6 +217,9 @@ impl Output {
                 view.job = None;
                 match result {
                     Ok((text, format)) => {
+                        if !streamed {
+                            view.reset_output(cx);
+                        }
                         if let Some(text) = text
                             && text != view.text
                         {
@@ -213,7 +249,11 @@ impl Output {
 
 impl Render for Output {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.fields.is_none() && self.display.is_none() && self.error.is_none() {
+        if self.job.is_none()
+            && self.fields.is_none()
+            && self.display.is_none()
+            && self.error.is_none()
+        {
             self.start(window, cx);
         }
         let space = cx.theme().spacing_tokens();
@@ -367,23 +407,15 @@ impl Render for Output {
                 )
                 .disabled(empty),
             )
-            .when(!empty && groups(false, cx).next().is_some(), |d| {
+            .when(!empty, |d| {
                 d.child(icon_menu(
                     "continue",
                     IconName::Zap,
                     t!("actions.continue").into_owned(),
                     move |popup, _, cx| {
                         let view = view.clone();
-                        menu(popup, cx, move |index, cx| {
-                            if let Some(view) = view.upgrade()
-                                && let Some(invocation) = selection(index, cx)
-                            {
-                                open(
-                                    invocation,
-                                    Input::Text(view.read(cx).text.as_str().into()),
-                                    cx,
-                                );
-                            }
+                        menu(popup, "text/plain", cx, move |cx| {
+                            Some(Content::from(view.upgrade()?.read(cx).text.as_str()))
                         })
                     },
                 ))

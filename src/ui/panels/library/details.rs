@@ -45,7 +45,7 @@ impl LibraryPanel {
         let path = self.asset_path(item.library, item.path.clone(), cx);
         // Replacing the task cancels the previous load, even during rapid navigation.
         let task = cx.spawn(async move |this, cx| {
-            let result = async { Source::File(path.await?).load(true, cx).await }.await;
+            let result = async { Source::from(path.await?).load(true, cx).await }.await;
             let _ = this.update(cx, |this, cx| {
                 this.preview = Some(match result {
                     Ok(viewer) => Preview::Ready(viewer),
@@ -255,7 +255,8 @@ impl LibraryPanel {
             IconName::Copy,
             t!("global.copy").into_owned(),
         )];
-        if let Some(label) = grid::pin_label(item) {
+        let mime = Content::path_mime(&item.path);
+        if let Some(label) = pin::label(mime) {
             buttons.push(action("pin", IconName::Pin, t!(label).into_owned()));
         }
         if grid::editable(item) {
@@ -265,7 +266,7 @@ impl LibraryPanel {
                 t!("image.edit").into_owned(),
             ));
         }
-        if grid::supports_actions(item, cx) {
+        if actions::available(mime, cx) {
             buttons.push(action(
                 "follow-up",
                 IconName::Zap,

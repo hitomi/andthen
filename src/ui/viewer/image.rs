@@ -2,6 +2,7 @@ use super::ViewerSize;
 use crate::{
     clipboard,
     ui::{
+        actions::FollowUp,
         components::toolbar_icon,
         editor,
         theme::{self, Typography},
@@ -103,7 +104,13 @@ impl ImageViewer {
     ) -> impl FnOnce(Pixels, f32) -> Div + use<> {
         let image = self.image.clone();
         let preview = resample(&image, content, folded, window, cx);
-        let body = div().size_full().on_action(cx.listener(Self::action));
+        let body = div()
+            .size_full()
+            .on_action(cx.listener(Self::action))
+            .on_action(cx.listener(|this, action: &FollowUp, _, cx| {
+                let image = this.image.clone();
+                action.run_image(async move { pixels(&image) }, cx);
+            }));
         move |radius, _| body.child(paint_cover(image, preview, radius))
     }
 
@@ -118,7 +125,7 @@ impl ImageViewer {
                     if let Some(image) = frame.await {
                         editor::open(image, cx).await;
                     } else {
-                        crate::platform::show_warning(&t!("editor.invalid"));
+                        cx.update(|cx| crate::ui::warn(&t!("editor.invalid"), cx));
                     }
                 })
                 .detach();

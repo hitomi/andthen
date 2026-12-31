@@ -37,8 +37,6 @@ library:
   local_meta: 仅在本机保存新建的元数据
   local_meta_hint: 已有旁车文件仍优先使用，只读时无法修改
   save: 保存
-  pin_video: 贴窗这个视频
-  pin_note: 贴窗这篇笔记
   focus: 专注模式
   exit_focus: 退出专注模式
   preview: 打开或关闭预览
@@ -84,15 +82,15 @@ variables:
   text: 文本
   secret: 密钥
   text_hint: 所有脚本和模板都可以读取此值
-  secret_hint: 仅供你绑定的脚本使用，重启 AndThen 后需重新输入
+  secret_hint: 保存在系统凭据库中，仅供你绑定的脚本使用
   value: 值
   example: '模板用法 · {{ global.%{name} }}'
   add: 添加
   shared: 已添加的变量
-  missing: 请重新输入本次运行使用的密钥
+  missing: 请输入密钥并保存到此设备
   save: 保存变量值
   delete: 删除变量
-  confirm_delete: '删除「%{name}」？引用它的配置将失效'
+  deleted: 已删除“%{name}”，点击撤销
 
 settings:
   load_failed: 无法读取 %{file}，暂时使用默认设置，点击查看原文件
@@ -256,6 +254,9 @@ shortcuts:
   clear: 清除
 
 pin:
+  note: 贴窗这篇笔记
+  video: 贴窗这个视频
+  text: 贴窗这段文本
   fold: 收起贴窗
   expand: 展开贴窗
   original_size: 原始尺寸（1:1）
@@ -352,13 +353,19 @@ editor:
 
 actions:
   title: 后续操作
+  note: 在剪贴板资源库中保存为 Markdown 笔记
+  note_failed: 无法将笔记保存到剪贴板资源库。
   loading: 正在加载脚本…
-  load_failed: 无法加载 scripts.yml，原文件未改动。请检查文件格式和访问权限，然后重启 AndThen。
+  load_failed: 暂时无法读取 scripts.yml，仍可试运行内置脚本，原文件未改动
+  reveal_file: 查看文件
+  retry_load: 重新加载
   save_failed: 无法保存 scripts.yml，本次更改未生效。%{error}
   add: 新建操作预设
   new_script: 新建脚本
   import: 导入 JavaScript 文件
   builtins: 内置脚本
+  discard: 放弃修改
+  unsaved_fields: 这次改动会删除尚未保存的字段或改变其类型，请先保存或放弃该字段的修改
   name: 操作名称
   preset: "%{script} 预设"
   script_name: 脚本名称
@@ -366,17 +373,24 @@ actions:
   source: 编辑源码
   settings: 脚本设置
   shared: 以下设置由此脚本的所有操作共用
-  script_hint: '用 meta 声明字段，presets 提供初始预设。脚本可联网，保存源码时会执行顶层代码，修改后需重新绑定密钥'
+  script_hint: 用 meta 声明字段，presets 提供初始预设。脚本可联网，试运行和保存时会沿用同名同类型的参数和密钥
   duplicate: 创建预设副本
+  duplicate_key_failed: 暂时无法复制已保存的密钥，保存时将重试，也可以直接替换或清除
   copy_name: "%{name} 副本"
   delete_script: 删除此脚本及其所有操作吗？
   trial: 试运行
   sample: 输入或粘贴文字，也可以选择图片
   required: 请输入名称
   delete: 删除
-  confirm_delete: 删除这个操作吗？
+  deleted: 预设已删除 · 点击撤销
+  discarded: 已放弃修改 · 点击撤销
+  saved_key: 已保存在系统凭据库
+  clear_key: 清除已保存的密钥
   bind_variable: 绑定全局变量
-  binding_changed: 密钥绑定或操作配置已更改，请从当前预设重新运行
+  binding_changed: 本次使用的密钥已删除或替换，请用当前预设重新运行
+  secret_read_failed: 暂时无法读取已保存的密钥，再次运行即可重试
+  secret_write_failed: 无法将密钥保存到系统凭据库，原设置已保留
+  secret_delete_failed: 无法从系统凭据库删除旧密钥
   literal: 直接输入
   refresh_options: 加载选项
   no_options: 没有可用选项

@@ -3,6 +3,7 @@ mod markdown;
 mod source;
 mod text;
 mod video;
+use super::actions;
 use gpui::{prelude::*, *};
 use gpui_component::native_menu::NativeMenu;
 pub use image::ImageViewer;
@@ -90,11 +91,17 @@ impl Viewer {
     }
 
     pub(crate) fn menu(&self, menu: NativeMenu, folded: bool, cx: &App) -> NativeMenu {
-        match self {
-            Self::Image(_) => image::menu(menu),
-            Self::Video(video) if !folded => video.read(cx).menu(menu),
-            Self::Text(text) if !folded => text.menu(menu),
-            _ => menu,
+        let (menu, mime) = match self {
+            Self::Image(_) => (image::menu(menu), "image/png"),
+            Self::Text(text) => (text.menu(menu), "text/plain"),
+            Self::Video(video) if !folded => return video.read(cx).menu(menu),
+            _ => return menu,
+        };
+        let next = actions::native_menu(mime, cx, |action| Box::new(action));
+        if next.is_empty() {
+            menu
+        } else {
+            menu.submenu(rust_i18n::t!("actions.title").into_owned(), next)
         }
     }
 

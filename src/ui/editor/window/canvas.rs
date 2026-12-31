@@ -1,7 +1,8 @@
 use super::sidebar::section;
+use crate::ui::components::toolbar::row;
 use crate::ui::editor::{
     Backdrop, Editor,
-    components::{label, number::NumberField, properties::palette, row, toggle_button},
+    components::{label, number::NumberField, properties::palette, toggle_button},
     tools::properties::Unit,
 };
 use crate::ui::theme::{self, Typography};

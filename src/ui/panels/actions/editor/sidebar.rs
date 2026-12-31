@@ -71,13 +71,43 @@ impl Actions {
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut list = v_flex().id("action-list").size_full().p_2().gap_1();
+        let active = self.draft.as_ref().filter(|d| d.modified(cx));
+        let dirty = self.pending.iter().chain(active);
+        for draft in dirty.clone() {
+            let Draft::Source(source) = draft else {
+                continue;
+            };
+            if source.script.is_none() {
+                let id = source.body.entity_id();
+                let name = source.name.read(cx).value();
+                let label = if name.trim().is_empty() {
+                    t!("actions.new_script").into_owned()
+                } else {
+                    name.to_string()
+                };
+                list = list.child(
+                    Button::new(("unsaved-source", id))
+                        .small()
+                        .ghost()
+                        .label(format!("• {label}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resume(|d| d.editor() == Some(id), cx);
+                        })),
+                );
+            }
+        }
         for (s, script) in cx.global::<Catalog>().scripts.iter().enumerate() {
-            let count = script.actions.len();
+            let editing = dirty
+                .clone()
+                .any(|d| d.script() == Some(s) && !matches!(d, Draft::Preset(..)));
             let header = h_flex()
                 .flex_none()
                 .gap_1()
                 .pl_2()
                 .pt_2()
+                .when(editing, |d| {
+                    d.child(div().text_color(cx.theme().blue).child("•"))
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -104,15 +134,44 @@ impl Actions {
                     ("add", s),
                     IconName::Plus,
                     t!("actions.add").into_owned(),
-                    cx.listener(move |this, _, _, cx| this.open_preset((s, count), cx)),
+                    cx.listener(move |this, _, window, cx| {
+                        this.new_preset(s, Action::default(), window, cx)
+                    }),
                 ));
             list = list.child(header);
-            for (a, action) in script.actions.iter().enumerate() {
+            let mut names = script
+                .actions
+                .iter()
+                .map(|a| (Slot::Saved(a.id), a.name.text()))
+                .collect::<Vec<_>>();
+            for draft in dirty.clone() {
+                if let Draft::Preset((script, key @ Slot::New(_)), Some(p)) = draft
+                    && *script == s
+                {
+                    let name = p.name.read(cx).value();
+                    names.push((
+                        *key,
+                        if name.trim().is_empty() {
+                            t!("actions.add").into_owned()
+                        } else {
+                            name.to_string()
+                        },
+                    ));
+                }
+            }
+            names.sort_by_key(|(key, _)| match key {
+                Slot::Saved(_) => None,
+                Slot::New(id) => Some(*id),
+            });
+            for (a, name) in names {
                 let selected = self.selected_preset((s, a));
+                let modified = dirty
+                    .clone()
+                    .any(|d| matches!(d, Draft::Preset(id, _) if *id == (s, a)));
                 let hover = theme::sidebar_hover(cx);
                 list = list.child(
                     h_flex()
-                        .id(format!("action-{s}-{a}"))
+                        .id(format!("action-{s}-{a:?}"))
                         .flex_none()
                         .rounded(cx.theme().radius_tokens().md)
                         .px_2()
@@ -130,7 +189,10 @@ impl Actions {
                                     cx.theme().muted_foreground
                                 }),
                         )
-                        .child(div().min_w_0().truncate().child(action.name.text()))
+                        .child(div().min_w_0().flex_1().truncate().child(name))
+                        .when(modified, |d| {
+                            d.child(div().text_color(cx.theme().blue).child("•"))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.open_preset((s, a), cx))),
                 );
             }

@@ -3,7 +3,7 @@ use crate::ui::{
     components::{dropdown::dropdown_menu, form, icon_button, icon_menu},
     theme::{self, Typography},
 };
-use andthen_next::actions::{Definitions, Field, FieldType, Values};
+use andthen_next::actions::{Credentials, Definitions, Field, FieldType, Values};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -25,7 +25,7 @@ pub(super) struct Submit;
 impl EventEmitter<Submit> for Fields {}
 impl EventEmitter<InputEvent> for Fields {}
 
-type Suggest = dyn Fn(String, &Values, &mut App) -> Task<anyhow::Result<Vec<String>>>;
+type Suggest = dyn Fn(String, &Values, Credentials, &mut App) -> Task<anyhow::Result<Vec<String>>>;
 
 pub(super) struct Fields {
     rows: Vec<Row>,
@@ -36,6 +36,7 @@ pub(super) struct Fields {
 
 struct Row {
     name: String,
+    stored: Option<uuid::Uuid>,
     field: Field,
     control: Control,
     binding: Option<Value>,
@@ -50,6 +51,14 @@ enum Control {
     Select(String),
 }
 
+fn field_text(literal: &Value) -> String {
+    match literal {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn suggestions(field: &Field) -> Option<&str> {
     match field.kind {
         FieldType::Text | FieldType::Secret | FieldType::Select => field
@@ -60,19 +69,68 @@ fn suggestions(field: &Field) -> Option<&str> {
     }
 }
 
+impl Row {
+    fn replace_key(&mut self, window: &mut Window, cx: &mut App) {
+        if self.stored.take().is_some()
+            && let Control::Text(AnyInputState::Input(input)) = &self.control
+        {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(self.field.placeholder.text(), window, cx)
+            });
+        }
+    }
+
+    fn value(&self, cx: &App) -> (String, Value) {
+        let value = match &self.control {
+            _ if let Some(binding) = &self.binding => binding.clone(),
+            Control::Switch(on) => Value::Bool(*on),
+            Control::Select(value) => Value::String(value.clone()),
+            Control::Text(input) if self.stored.is_some() && input.value(cx).is_empty() => {
+                Value::Null
+            }
+            Control::Text(input) => Value::String(input.value(cx).to_string()),
+        };
+        (self.name.clone(), value)
+    }
+
+    fn compatible(&self, defs: &Definitions) -> bool {
+        defs.get(&self.name)
+            .is_some_and(|f| f.kind == self.field.kind)
+    }
+
+    fn changed(&self, saved: &Values, cx: &App) -> bool {
+        let original = saved.get(&self.name).unwrap_or(&self.field.default);
+        match &self.control {
+            _ if let Some(binding) = &self.binding => binding != original,
+            _ if original.is_object() => true,
+            _ if self.field.kind == FieldType::Secret
+                && original.is_null()
+                && saved.contains_key(&self.name) =>
+            {
+                !self.value(cx).1.is_null()
+            }
+            Control::Switch(on) => *on != original.as_bool().unwrap_or_default(),
+            Control::Select(value) => *value != field_text(original),
+            Control::Text(input) => input.value(cx).as_ref() != field_text(original),
+        }
+    }
+}
+
 impl Fields {
     pub(super) fn new(
         defs: &Definitions,
-        values: Option<&Values>,
+        values: &Values,
+        credentials: Option<&Credentials>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        suggest: impl Fn(String, &Values, &mut App) -> Task<anyhow::Result<Vec<String>>> + 'static,
+        suggest: impl Fn(String, &Values, Credentials, &mut App) -> Task<anyhow::Result<Vec<String>>>
+        + 'static,
     ) -> Self {
-        let runtime = values.is_none();
+        let runtime = credentials.is_none();
         let dynamic = defs.values().any(|field| suggestions(field).is_some());
         let mut rows = Vec::with_capacity(defs.len());
         for (name, field) in defs {
-            let value = values.and_then(|v| v.get(name)).unwrap_or(&field.default);
+            let value = values.get(name).unwrap_or(&field.default);
             let binding = value
                 .get("ref")
                 .and_then(Value::as_str)
@@ -82,11 +140,11 @@ impl Fields {
             } else {
                 value
             };
-            let text = match literal {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
+            let stored = credentials
+                .and_then(|keys| keys.get(name))
+                .copied()
+                .filter(|_| field.kind == FieldType::Secret && value.is_null());
+            let text = field_text(literal);
             let language = match field.kind {
                 FieldType::Template => Some("jinja"),
                 FieldType::Textarea => field.language.as_deref().and_then(code_language),
@@ -121,14 +179,25 @@ impl Fields {
                     let input = cx.new(|cx| {
                         InputState::new(window, cx)
                             .masked(field.kind == FieldType::Secret)
-                            .placeholder(field.placeholder.text())
+                            .placeholder(if stored.is_some() {
+                                t!("actions.saved_key").into_owned()
+                            } else {
+                                field.placeholder.text()
+                            })
                             .default_value(text)
                     });
-                    cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::PressEnter { .. }) {
-                            cx.emit(Submit);
-                        }
-                    })
+                    let i = rows.len();
+                    cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                cx.emit(Submit);
+                            } else if matches!(event, InputEvent::Change) {
+                                this.rows[i].replace_key(window, cx);
+                            }
+                        },
+                    )
                     .detach();
                     Control::Text(input.into())
                 }
@@ -146,6 +215,7 @@ impl Fields {
             }
             rows.push(Row {
                 name: name.clone(),
+                stored,
                 field: field.clone(),
                 control,
                 binding,
@@ -163,18 +233,51 @@ impl Fields {
     }
 
     pub(super) fn values(&self, cx: &App) -> Values {
+        self.rows.iter().map(|row| row.value(cx)).collect()
+    }
+
+    /// Overlay only controls that still match. Newly restored fields keep their saved values.
+    pub(super) fn apply(
+        &self,
+        defs: &Definitions,
+        values: &mut Values,
+        keys: &mut Credentials,
+        cx: &App,
+    ) {
+        for row in self.rows.iter().filter(|row| row.compatible(defs)) {
+            let (name, value) = row.value(cx);
+            if let Some(id) = row.stored
+                && value.is_null()
+            {
+                keys.entry(name.clone()).or_insert(id);
+            } else {
+                keys.remove(&name);
+            }
+            values.insert(name, value);
+        }
+    }
+
+    pub(super) fn values_for(&self, defs: &Definitions, cx: &App) -> Values {
         self.rows
             .iter()
-            .map(|row| {
-                let value = match &row.control {
-                    _ if let Some(binding) = &row.binding => binding.clone(),
-                    Control::Switch(on) => Value::Bool(*on),
-                    Control::Select(value) => Value::String(value.clone()),
-                    Control::Text(input) => Value::String(input.value(cx).to_string()),
-                };
-                (row.name.clone(), value)
-            })
+            .filter(|row| row.compatible(defs))
+            .map(|row| row.value(cx))
             .collect()
+    }
+
+    pub(super) fn changed_from(&self, saved: &Values, cx: &App) -> bool {
+        self.rows.iter().any(|row| row.changed(saved, cx))
+    }
+
+    pub(super) fn would_lose_edits(&self, saved: &Values, next: &Definitions, cx: &App) -> bool {
+        self.rows
+            .iter()
+            .any(|row| !row.compatible(next) && row.changed(saved, cx))
+    }
+
+    // Rebuild a draft only when its field declarations changed.
+    pub(super) fn schema_changed(&self, defs: &Definitions) -> bool {
+        !self.rows.iter().map(|r| (&r.name, &r.field)).eq(defs)
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -225,7 +328,15 @@ impl Fields {
         };
         let values = self.values(cx);
         let revision = super::variable_revision(cx);
-        let request = (self.suggest)(export, &values, cx);
+        let keys = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let id = row.stored?;
+                values[&row.name].is_null().then(|| (row.name.clone(), id))
+            })
+            .collect();
+        let request = (self.suggest)(export, &values, keys, cx);
         let row = &mut self.rows[i];
         row.error = None;
         row.choices = None;
@@ -272,8 +383,11 @@ impl Fields {
                 for (title, binding) in std::iter::once(literal).chain(bindings) {
                     let view = view.clone();
                     let item = PopupMenuItem::new(title).checked(binding == row.binding);
-                    menu = menu.item(item.on_click(move |_, _, cx| {
+                    menu = menu.item(item.on_click(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
+                            if binding.is_some() {
+                                this.rows[i].replace_key(window, cx);
+                            }
                             this.rows[i].binding = binding.clone();
                             this.changed(None, cx);
                         });
@@ -388,6 +502,17 @@ impl Fields {
         let mut group = h_flex().flex_none().gap_1();
         if row.binding.is_some() {
             return group;
+        }
+        if row.stored.is_some() && row.value(cx).1.is_null() {
+            group = group.child(icon_button(
+                ("clear-key", i),
+                IconName::X,
+                t!("actions.clear_key").into_owned(),
+                cx.listener(move |this, _, w, cx| {
+                    this.rows[i].replace_key(w, cx);
+                    this.changed(None, cx);
+                }),
+            ));
         }
         if row.loading.is_some() {
             group = group.child(Spinner::new());

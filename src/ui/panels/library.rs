@@ -7,6 +7,7 @@ mod sidebar;
 
 use super::LibraryViews;
 use crate::ui::{
+    actions, pin,
     theme::{self, Typography},
     viewer::{Source, Viewer},
 };
@@ -15,7 +16,10 @@ use crate::{
     preferences::{Layout, Preferences},
     ui::components::{ICON_BUTTON_SIZE, icon_button, icon_menu, inactive_icon, shortcut_hint},
 };
-use andthen_next::library::{Destination, Item, Libraries, Options, Query};
+use andthen_next::{
+    Content,
+    library::{Destination, Item, Libraries, Options, Query},
+};
 use anyhow::Result;
 use details::Preview;
 use gpui::{prelude::*, *};

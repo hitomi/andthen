@@ -7,6 +7,8 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 use macos as native;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::heic_tiff;
 #[cfg(all(target_os = "macos", feature = "hot-reload"))]
 pub use macos::init_hot_reload;
 #[cfg(target_os = "macos")]

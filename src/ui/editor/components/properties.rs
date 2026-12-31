@@ -1,4 +1,5 @@
-use super::{color, label, number::NumberField, row, toggle_button};
+use super::{color, label, number::NumberField, toggle_button};
+use crate::ui::components::toolbar::row;
 use crate::ui::editor::{Editor, Fill, Style, tools::properties::Number};
 use crate::ui::theme::overlay;
 use gpui::{prelude::*, *};

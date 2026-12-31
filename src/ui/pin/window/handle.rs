@@ -43,15 +43,7 @@ impl Handle {
     }
 
     pub fn position(&self, cx: &mut App) -> anyhow::Result<Position> {
-        self.update(cx, |_, window, cx| {
-            let display = window
-                .display(cx)
-                .ok_or_else(|| anyhow::anyhow!("No display available"))?;
-            Ok(Position {
-                display: display.uuid()?,
-                origin: window.bounds().origin - display.bounds().origin,
-            })
-        })?
+        self.update(cx, |_, window, cx| Position::from_window(window, cx))?
     }
 
     /// A missing display or off-screen position falls back to the primary display.

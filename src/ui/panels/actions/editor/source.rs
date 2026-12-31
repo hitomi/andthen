@@ -25,15 +25,10 @@ pub(super) fn editor(body: &Entity<EditorState>, cx: &App) -> Div {
 }
 
 impl Source {
-    fn unchanged(&self, cx: &App) -> Option<usize> {
+    pub(super) fn unchanged(&self, cx: &App) -> Option<usize> {
         self.script.filter(|&s| {
             cx.global::<Catalog>().scripts[s].source.as_ref() == self.body.read(cx).value().as_ref()
         })
-    }
-
-    fn previous(&self, cx: &App) -> Option<Arc<str>> {
-        self.script
-            .map(|s| cx.global::<Catalog>().scripts[s].source.clone())
     }
 
     fn load(
@@ -42,7 +37,7 @@ impl Source {
         cx: &App,
     ) -> impl Future<Output = anyhow::Result<Option<(usize, Script)>>> + use<> {
         let code = self.body.read(cx).value();
-        let previous = self.previous(cx);
+        let previous = self.script.map(|s| cx.global::<Catalog>().scripts[s].id);
         let renamed = name != self.original;
         let cx = cx.to_async();
         async move {
@@ -50,10 +45,7 @@ impl Source {
             Ok(cx.read_global::<Catalog, _>(|catalog, _| {
                 // A saved script may have moved or been removed while evaluating JS.
                 let index = if let Some(old) = previous {
-                    let i = catalog
-                        .scripts
-                        .iter()
-                        .position(|s| Arc::ptr_eq(&s.source, &old))?;
+                    let i = catalog.scripts.iter().position(|s| s.id == old)?;
                     script.replace(&catalog.scripts[i]);
                     i
                 } else {
@@ -98,7 +90,7 @@ impl Actions {
 
     pub(super) fn edit_script(&mut self, s: usize, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.draft, Some(Draft::Source(d)) if d.script == Some(s))
-            || self.saving_script(s, cx)
+            || self.resume(|d| matches!(d, Draft::Source(d) if d.script == Some(s)), cx)
         {
             return;
         }
@@ -164,81 +156,93 @@ impl Actions {
             return;
         }
         if let Some(s) = draft.unchanged(cx) {
-            if name == draft.original
-                || cx
-                    .global_mut::<Catalog>()
-                    .save_field(Localized::Text(name), |c| &mut c.scripts[s].meta.name)
-            {
-                self.first_preset(s, cx);
-                cx.refresh_windows();
+            let mut catalog = cx.global::<Catalog>().clone();
+            catalog.scripts[s].meta.name = Localized::Text(name.clone());
+            if catalog.commit(cx) {
+                self.saved(draft.body.entity_id(), Some((s, name)), cx);
             }
             return;
         }
         let editor = draft.body.entity_id();
         let load = draft.load(name.clone(), cx);
-        self.saving.insert(editor, draft.previous(cx));
+        self.saving.insert(editor);
         cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |this, cx| {
                 this.saving.remove(&editor);
                 cx.notify();
-                // Deleting another script may have left only pending saves.
-                if this.draft.is_none() && this.importing.is_none() {
-                    this.first_preset(0, cx);
-                }
                 let (index, script) = match result {
                     Ok(Some(saved)) => saved,
                     Ok(None) => return,
                     Err(error) => {
-                        if matches!(&this.draft, Some(Draft::Source(d)) if d.body.entity_id() == editor) {
+                        if this.draft.as_ref().and_then(Draft::editor) == Some(editor) {
                             this.error = Some(error.to_string());
                         } else {
-                            crate::platform::show_warning(&error.to_string());
+                            crate::ui::warn(&error.to_string(), cx);
                         }
                         return;
                     }
                 };
-                let code = script.source.clone();
-                if !cx.global_mut::<Catalog>().save_item(index, Some(script), |c| &mut c.scripts) {
-                    return;
-                }
-                cx.refresh_windows();
-                if let Some(Draft::Source(d)) = &mut this.draft
-                    && d.body.entity_id() == editor
-                {
-                    d.script = Some(index);
-                    d.original = name;
-                    if d.body.read(cx).value().as_ref() != code.as_ref()
-                        || d.name.read(cx).value().trim() != d.original
-                    {
+                let mut catalog = cx.global::<Catalog>().clone();
+                if index == catalog.scripts.len() {
+                    catalog.scripts.push(script);
+                } else {
+                    let old = &catalog.scripts[index];
+                    let empty = Values::new();
+                    let conflict =
+                        this.pending
+                            .iter()
+                            .chain(&this.draft)
+                            .any(|draft| match draft {
+                                Draft::Settings { script: s, fields } if *s == index => fields
+                                    .read(cx)
+                                    .would_lose_edits(&old.settings, &script.meta.settings, cx),
+                                Draft::Preset((s, i), Some(p)) if *s == index => {
+                                    let saved = i
+                                        .index(old)
+                                        .and_then(|index| old.actions.get(index))
+                                        .map_or(&empty, |a| a.params.as_ref());
+                                    p.params.read(cx).would_lose_edits(
+                                        saved,
+                                        &script.meta.params,
+                                        cx,
+                                    )
+                                }
+                                _ => false,
+                            });
+                    if conflict {
+                        this.error = Some(t!("actions.unsaved_fields").into_owned());
                         return;
                     }
-                } else if this.draft.is_some() {
-                    return;
+                    catalog.scripts[index] = script;
                 }
-                if this.importing.is_none() {
-                    this.first_preset(index, cx);
+                if catalog.commit(cx) {
+                    this.saved(editor, Some((index, name)), cx);
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    pub(super) fn run_source(&mut self, input: Input, cx: &mut Context<Self>) {
+    pub(super) fn run_source(&mut self, input: Content, cx: &mut Context<Self>) {
         let Some(Draft::Source(draft)) = &self.draft else {
             return;
         };
-        let name = draft.name.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.error = Some(t!("actions.required").into_owned());
-            return;
-        }
+        let slot = draft
+            .script
+            .and_then(|s| self.selected.get(&cx.global::<Catalog>().scripts[s].id))
+            .copied()
+            .unwrap_or(Slot::Saved(Uuid::nil()));
         if let Some(s) = draft.unchanged(cx) {
-            return result::open(
-                cx.global::<Catalog>().scripts[s].invocation(0, None),
-                input,
-                cx,
-            );
+            let script = cx.global::<Catalog>().scripts[s].clone();
+            return self.run_trial(s, slot, script, input, cx);
         }
+        let name = draft.name.read(cx).value();
+        let name = if name.trim().is_empty() {
+            draft.original.clone()
+        } else {
+            name.trim().to_owned()
+        };
         let load = draft.load(name, cx);
         self.trial = Some(cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -247,9 +251,7 @@ impl Actions {
                 cx.notify();
                 match result {
                     Ok(None) => {}
-                    Ok(Some((_, script))) => {
-                        result::open(script.invocation(0, None), input, cx);
-                    }
+                    Ok(Some((s, script))) => this.run_trial(s, slot, script, input, cx),
                     Err(error) => this.error = Some(error.to_string()),
                 }
             });

@@ -1,52 +1,45 @@
-use super::super::actions::{save_variable, unavailable, variables};
+use super::super::actions::{delete_variable, load_warning, save_variable, unavailable, variables};
 use super::*;
 use crate::ui::components::icon_button;
 use andthen_next::actions::Variable;
 use gpui_component::{
     Disableable,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
 };
+use std::collections::HashMap;
 
-fn input(
-    id: impl Into<ElementId>,
-    secret: bool,
-    name: Option<&str>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<InputState> {
-    window.use_keyed_state(id, cx, |w, cx| {
-        let value = name
-            .map(|key| variables(cx)[key].value.clone())
-            .unwrap_or_default();
-        InputState::new(w, cx).masked(secret).default_value(value)
-    })
+// Keep only the live editing state here. Saved values still come from the catalog.
+pub(super) struct Inputs {
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    existing: HashMap<String, Entity<InputState>>,
 }
 
-fn remove(name: String, window: &mut Window, cx: &mut App) {
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        &t!("variables.confirm_delete", name = &name),
-        None,
-        &[
-            PromptButton::Ok(t!("variables.delete").into_owned().into()),
-            PromptButton::Cancel(t!("global.cancel").into_owned().into()),
-        ],
-        cx,
-    );
-    cx.spawn(async move |cx| {
-        if answer.await == Ok(0) {
-            cx.update(|cx| {
-                save_variable(&name, None, cx);
-            });
+fn input(
+    value: &str,
+    secret: bool,
+    window: &mut Window,
+    cx: &mut Context<Settings>,
+) -> Entity<InputState> {
+    let field = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(secret)
+            .default_value(value.to_owned())
+    });
+    cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
         }
     })
     .detach();
+    field
 }
 
-fn create(window: &mut Window, cx: &mut App) -> form::Section {
-    let name = input("new-variable-name", false, None, window, cx);
-    let kind = window.use_keyed_state("new-variable-type", cx, |_, _| false);
-    let secret = *kind.read(cx);
+fn create(inputs: &Inputs, cx: &Context<Settings>) -> form::Section {
+    let name = inputs.name.clone();
+    let value = inputs.value.clone();
+    let secret = value.read(cx).presentation().is_masked();
+    let masked = value.clone();
     let picker = form::segmented(
         "variable-type",
         [
@@ -54,20 +47,10 @@ fn create(window: &mut Window, cx: &mut App) -> form::Section {
             t!("variables.secret").into_owned(),
         ],
         secret as usize,
-        move |i, _, cx| {
-            kind.update(cx, |value, cx| {
-                *value = *i == 1;
-                cx.notify();
-            })
-        },
-        cx,
-    );
-    // Changing type starts a fresh input so a secret can never become visible.
-    let value = input(
-        ("new-variable-value", secret as usize),
-        secret,
-        None,
-        window,
+        cx.listener(move |_, i, window, cx| {
+            masked.update(cx, |value, cx| value.set_masked(*i == 1, window, cx));
+            cx.notify();
+        }),
         cx,
     );
     let key = name.read(cx).value().trim().to_owned();
@@ -101,11 +84,24 @@ fn create(window: &mut Window, cx: &mut App) -> form::Section {
         IconName::Plus,
         t!("variables.add").into_owned(),
         move |_, w, cx| {
-            let var = Variable::new(value.read(cx).value().to_string(), secret);
-            if save_variable(&key, Some(var), cx) {
-                name.update(cx, |input, cx| input.set_value("", w, cx));
-                value.update(cx, |input, cx| input.set_value("", w, cx));
-            }
+            let entered = value.read(cx).value();
+            let var = Variable::new(entered.to_string(), secret);
+            let save = save_variable(&key, var, cx);
+            let name = name.clone();
+            let value = value.clone();
+            let key = key.clone();
+            w.spawn(cx, async move |cx| {
+                if save.await.is_some() {
+                    let _ = cx.update(|window, cx| {
+                        if name.read(cx).value().trim() == key && value.read(cx).value() == entered
+                        {
+                            name.update(cx, |input, cx| input.set_value("", window, cx));
+                            value.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                    });
+                }
+            })
+            .detach();
         },
     )
     .disabled(duplicate || !valid || empty);
@@ -123,41 +119,76 @@ fn create(window: &mut Window, cx: &mut App) -> form::Section {
     )
 }
 
-pub(super) fn page(window: &mut Window, cx: &mut App) -> SettingsPage {
-    if let Some(message) = unavailable(cx) {
-        return SettingsPage::empty(message, cx);
+pub(super) fn page(
+    settings: &mut Settings,
+    window: &mut Window,
+    cx: &mut Context<Settings>,
+) -> SettingsPage {
+    if unavailable(cx) {
+        return SettingsPage::empty(load_warning(cx), cx);
     }
-    let mut sections = vec![create(window, cx)];
+    let inputs = settings.variables.get_or_insert_with(|| Inputs {
+        name: input("", false, window, cx),
+        value: input("", false, window, cx),
+        existing: HashMap::new(),
+    });
+    inputs
+        .existing
+        .retain(|name, _| variables(cx).contains_key(name));
+    let mut sections = vec![create(inputs, cx)];
     let mut rows = vec![];
     for name in variables(cx).keys().cloned().collect::<Vec<_>>() {
         let secret = variables(cx)[&name].secret;
-        let value = input(format!("variable-{name}"), secret, Some(&name), window, cx);
+        let value = inputs
+            .existing
+            .entry(name.clone())
+            .or_insert_with(|| {
+                let saved = variables(cx)[&name].value.clone();
+                let value = input(&saved, secret, window, cx);
+                if secret && saved.is_empty() && variables(cx)[&name].credential.is_some() {
+                    value.update(cx, |input, cx| {
+                        input.set_placeholder(t!("actions.saved_key").into_owned(), window, cx)
+                    });
+                }
+                value
+            })
+            .clone();
         let var = &variables(cx)[&name];
-        let hint = match (secret, var.value.is_empty()) {
+        let hint = match (secret, var.credential.is_none()) {
             (false, _) => t!("variables.example", name = &name),
             (true, true) => t!("variables.missing"),
             (true, false) => t!("variables.secret"),
         };
         let field = Input::new(&value);
         let changed = value.read(cx).value().as_ref() != var.value;
+        let clear = !changed && secret && var.value.is_empty() && var.credential.is_some();
         let key = name.clone();
         let save = icon_button(
             format!("save-{name}"),
-            IconName::Check,
-            t!("variables.save").into_owned(),
-            move |_, _, cx| {
+            if clear { IconName::X } else { IconName::Check },
+            if clear {
+                t!("actions.clear_key")
+            } else {
+                t!("variables.save")
+            }
+            .into_owned(),
+            move |_, window, cx| {
                 let mut var = variables(cx)[&key].clone();
                 var.value = value.read(cx).value().to_string();
-                save_variable(&key, Some(var), cx);
+                save_variable(&key, var, cx).detach();
+                // Empty values commit synchronously, without a keychain write.
+                if variables(cx)[&key].credential.is_none() {
+                    value.update(cx, |input, cx| input.set_placeholder("", window, cx));
+                }
             },
         )
-        .disabled(!changed);
+        .disabled(!changed && !clear);
         let key = name.clone();
         let delete = icon_button(
             format!("delete-{name}"),
             IconName::Trash,
             t!("variables.delete").into_owned(),
-            move |_, w, cx| remove(key.clone(), w, cx),
+            move |_, w, cx| delete_variable(key.clone(), w, cx),
         );
         rows.push(form::field(
             name,

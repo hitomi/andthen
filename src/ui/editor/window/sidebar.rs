@@ -1,8 +1,9 @@
 use super::canvas::canvas_settings;
+use crate::ui::components::toolbar::row;
 use crate::ui::editor::{
     Editor, Fill, Interaction,
     components::color::{ColorField, Swatch},
-    components::{self, label, properties, row},
+    components::{self, label, properties},
     preset,
     tools::properties::{Color, Property},
 };

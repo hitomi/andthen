@@ -2,45 +2,20 @@ pub(super) mod color;
 pub(super) mod number;
 pub(super) mod properties;
 use super::{Editor, Interaction, Preset};
-use crate::ui::{
-    components::toolbar::{self, TOOL_GAP},
-    theme,
-};
+use crate::ui::components::toolbar;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Placement, Selectable,
     button::{Button, ButtonVariants},
-    separator::Separator,
 };
 use gpui_kit_assets::IconName as Icon;
 use rust_i18n::t;
 
 const RAIL_BUTTON: Size<Pixels> = size(px(36.), px(34.));
 
-const DIVIDER_WIDTH: f32 = 1.;
-const DIVIDER_HEIGHT: Pixels = px(18.);
-const DIVIDER_MARGIN: f32 = 4.;
-pub(super) const DIVIDER_SPACE: Pixels = px(DIVIDER_WIDTH + 2. * DIVIDER_MARGIN);
-
 pub(super) fn label(id: &str) -> String {
     let key = format!("editor.{id}");
     t!(key.as_str()).into_owned()
-}
-
-pub(super) fn row() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(TOOL_GAP)
-        .h(theme::CONTROL_HEIGHT)
-        .flex_shrink_0()
-}
-
-pub(super) fn divider() -> Separator {
-    Separator::vertical()
-        .w(px(DIVIDER_WIDTH))
-        .h(DIVIDER_HEIGHT)
-        .mx(px(DIVIDER_MARGIN))
 }
 
 fn button(id: &'static str, icon: Icon) -> Button {
@@ -152,7 +127,7 @@ pub(super) fn actions(
     let state = editor.map(|e| e.read(cx));
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
-            strip = strip.child(divider());
+            strip = strip.child(toolbar::divider());
         }
         for &(id, icon, enabled, run) in *group {
             strip = strip.child(

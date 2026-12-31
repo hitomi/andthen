@@ -19,6 +19,18 @@ pub struct Position {
     pub origin: Point<Pixels>,
 }
 
+impl Position {
+    pub(super) fn from_window(window: &Window, cx: &App) -> anyhow::Result<Self> {
+        let display = window
+            .display(cx)
+            .ok_or_else(|| anyhow::anyhow!("No display available"))?;
+        Ok(Self {
+            display: display.uuid()?,
+            origin: window.bounds().origin - display.bounds().origin,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -61,13 +73,34 @@ impl Default for Options {
     }
 }
 
+pub(super) fn label(mime: &str) -> Option<&'static str> {
+    match mime {
+        "text/markdown" | "text/x-markdown" => Some("pin.note"),
+        "text/plain" => Some("pin.text"),
+        _ if mime.starts_with("image/") => Some("image.pin"),
+        _ if mime.starts_with("video/") => Some("pin.video"),
+        _ => None,
+    }
+}
+
 /// Await the task to manage the pin, or detach it to leave the window independent.
 /// A video opens from the beginning in its own player, inheriting mute and loop settings.
 pub fn open(
     source: impl Into<Source>,
-    options: Options,
+    mut options: Options,
     cx: &mut App,
 ) -> Task<anyhow::Result<Handle>> {
+    // Remember the trigger location before loading the image or video.
+    if options.position.is_none()
+        && let Some((display, mouse)) = super::components::floating_window::pointer_display(cx)
+        && let Ok(id) = display.uuid()
+    {
+        let offset = point(px(18.), px(18.));
+        options.position = Some(Position {
+            display: id,
+            origin: (mouse - display.bounds().origin - offset).max(&Point::default()),
+        });
+    }
     let source = source.into();
     cx.spawn(async move |cx| {
         let viewer = source.load(options.visible && !options.folded, cx).await?;

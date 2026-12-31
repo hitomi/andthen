@@ -60,7 +60,7 @@ fn wheel_setting(
 struct Page {
     title: &'static str,
     icon: IconName,
-    content: fn(&Settings, Pixels, &mut Window, &mut Context<Settings>) -> SettingsPage,
+    content: fn(&mut Settings, Pixels, &mut Window, &mut Context<Settings>) -> SettingsPage,
 }
 
 const PAGES: &[Page] = &[
@@ -92,7 +92,7 @@ const PAGES: &[Page] = &[
     Page {
         title: "variables.title",
         icon: IconName::Variable,
-        content: |_, _, window, cx| variables::page(window, cx),
+        content: |settings, _, window, cx| variables::page(settings, window, cx),
     },
     Page {
         title: "settings.shortcuts",
@@ -112,6 +112,7 @@ pub(super) fn register(library: Entity<LibraryPanel>, cx: &mut Context<MainWindo
             page: &PAGES[0],
             library,
             ocr: ocr::Download::Idle,
+            variables: None,
         }
     });
     cx.subscribe(&settings, |main, _, _, cx| main.back_to_library(cx))
@@ -128,6 +129,7 @@ struct Settings {
     page: &'static Page,
     library: Entity<LibraryPanel>,
     ocr: ocr::Download,
+    variables: Option<variables::Inputs>,
 }
 
 impl EventEmitter<DismissEvent> for Settings {}

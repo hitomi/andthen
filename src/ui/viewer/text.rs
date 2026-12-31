@@ -1,4 +1,5 @@
 use super::markdown::preserve_breaks;
+use crate::ui::actions::FollowUp;
 use crate::ui::theme::{self, Typography, overlay};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -15,6 +16,14 @@ use rust_i18n::t;
 actions!(viewer, [CopyText]);
 
 const HEADER: Pixels = px(26.);
+
+fn markdown(document: &Entity<TextViewState>) -> TextView {
+    TextView::new(document)
+        .selectable(true)
+        .scrollable(true)
+        .size_full()
+        .type_style(theme::READING)
+}
 
 pub(in crate::ui) enum TextDisplay {
     Plain(ScrollHandle),
@@ -55,19 +64,14 @@ impl TextDisplay {
                 .appearance(false)
                 .h(relative(1.))
                 .into_any_element(),
-            Self::Markdown(document) => TextView::new(document)
-                .selectable(true)
-                .scrollable(true)
-                .size_full()
-                .type_style(theme::READING)
-                .into_any_element(),
+            Self::Markdown(document) => markdown(document).into_any_element(),
         }
     }
 }
 
 pub struct TextViewer {
     source: SharedString,
-    display: TextDisplay,
+    document: Entity<TextViewState>,
 }
 
 impl TextViewer {
@@ -78,8 +82,27 @@ impl TextViewer {
                 .background_spawn(async move { preserve_breaks(&text).into() })
                 .await;
         }
-        let display = TextDisplay::Markdown(cx.new(|cx| TextViewState::markdown(&text, cx)));
-        Self { source, display }
+        let document = cx.new(|cx| TextViewState::markdown(&text, cx));
+        Self { source, document }
+    }
+
+    pub(in crate::ui) fn min_pin_height() -> Pixels {
+        HEADER + theme::READING.metrics().1 + theme::PIN_GRIP_SIZE
+    }
+
+    pub(in crate::ui) fn pin_height(
+        &self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Pixels> {
+        // Kit measures synchronously. Leave long documents to its scrolling renderer.
+        if self.source.len() > 4 * 1024 {
+            return None;
+        }
+        let width = width - cx.theme().spacing_tokens().lg * 2.;
+        let content = markdown(&self.document).measure(width, window, cx).ok()?;
+        Some((HEADER + content.height.ceil() + theme::PIN_GRIP_SIZE).max(Self::min_pin_height()))
     }
 
     pub fn can_drag(&self, position: Point<Pixels>) -> bool {
@@ -94,7 +117,11 @@ impl TextViewer {
         let theme = cx.theme();
         let space = theme.spacing_tokens();
         let source = self.source.clone();
+        let input = self.source.clone();
         let card = div()
+            .on_action(move |action: &FollowUp, _, cx| {
+                action.run(andthen_next::Content::Text(input.clone().into()), cx);
+            })
             .on_action(move |_: &CopyText, _, cx| {
                 crate::clipboard::write(source.as_ref(), cx);
             })
@@ -138,7 +165,7 @@ impl TextViewer {
                 .px(space.lg)
                 .when(floating, |d| d.pb(theme::PIN_GRIP_SIZE))
                 .when(!floating, |d| d.py(space.lg))
-                .child(self.display.view(&self.source)),
+                .child(markdown(&self.document)),
         )
     }
 }

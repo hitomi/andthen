@@ -1,14 +1,14 @@
 use super::{
     Editor, Fill, Preset,
     components::color::Swatch,
-    components::{self, actions, divider, label, properties, row, tool_button},
+    components::{self, actions, label, properties, tool_button},
     preset::CAPTURE_GROUPS,
     tools::properties::{Color, Number, Property},
 };
 use crate::ui::{
     components::{
         compact_icon,
-        toolbar::{FRAME, TOOL_GAP, panel},
+        toolbar::{DIVIDER_SPACE, FRAME, TOOL_GAP, divider, panel, row},
     },
     theme,
 };
@@ -35,7 +35,7 @@ pub(in crate::ui) fn size(
     let has_options = editor.is_some_and(|e| !e.read(cx).properties().is_empty());
     // Each group after the close button starts with a divider.
     let group_width = |count: usize| {
-        components::DIVIDER_SPACE + TOOL_GAP + (theme::CONTROL_COMPACT + TOOL_GAP) * count as f32
+        DIVIDER_SPACE + TOOL_GAP + (theme::CONTROL_COMPACT + TOOL_GAP) * count as f32
     };
     let mut width = FRAME + theme::CONTROL_COMPACT + group_width(output_count);
     for group in CAPTURE_GROUPS {

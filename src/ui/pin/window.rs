@@ -9,7 +9,8 @@ use super::{
     zoom::{Zoom, fit_size},
 };
 use crate::ui::theme::{self, Typography, overlay};
-use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences, ui::shows};
+use crate::ui::viewer::TextViewer;
+use crate::{keymap::Keymap, platform::pin as native, preferences::Preferences};
 use gpui::{prelude::*, *};
 use gpui_component::{ActiveTheme, GlobalState, Icon, Root, WindowExt};
 use gpui_kit_assets::IconName;
@@ -87,15 +88,7 @@ fn placement(
     if !folded {
         size = zoom.fit(area.size);
     }
-    let origin = origin.unwrap_or_else(|| {
-        let offset = if position.is_none() {
-            let count = cx.windows().iter().filter(|w| shows::<Pin>(w, cx)).count();
-            px(22. * (count % 8) as f32)
-        } else {
-            px(0.)
-        };
-        area.center() - size.center() + point(offset, offset)
-    });
+    let origin = origin.unwrap_or_else(|| area.center() - size.center());
     let origin = match scale {
         Some(scale) if !folded => origin.map(|v| (v * scale).round() / scale),
         _ => origin,
@@ -117,6 +110,11 @@ pub(super) async fn open(
             px(settings.max_initial_size.clamp(160, 4096) as f32),
         ),
     };
+    let fit_text = settings.initial_size.is_none() && matches!(viewer, Viewer::Text(_));
+    if fit_text {
+        // Place one line first so a short pin can stay by its trigger near the screen edge.
+        zoom.size.height = TextViewer::min_pin_height();
+    }
     let (display, bounds) = cx.update(|cx| {
         let original = match &viewer {
             Viewer::Image(image)
@@ -135,6 +133,7 @@ pub(super) async fn open(
             cx,
         )
     })?;
+    zoom.initial = fit_size(zoom.size, display.visible_bounds().size);
     let options = WindowOptions {
         show: settings.visible,
         focus: settings.visible,
@@ -157,6 +156,7 @@ pub(super) async fn open(
                 viewer.watch_size(window, cx, Pin::dimensions);
                 Pin {
                     zoom,
+                    fit_text,
                     tile,
                     hidden: !settings.visible,
                     anchored: settings.position.is_some(),
@@ -191,6 +191,7 @@ enum Drag {
 struct Pin {
     viewer: Viewer,
     zoom: Zoom,
+    fit_text: bool,
     tile: Pixels,
     hidden: bool,
     anchored: bool,
@@ -333,7 +334,11 @@ impl Pin {
                     let percent = self.zoom.drag_percent(corner, step);
                     self.zoom_to(percent, Point::default(), window, cx);
                 } else {
-                    self.zoom = Zoom::free(size(corner.x.max(px(190.)), corner.y.max(px(110.))));
+                    let min_height = match self.viewer {
+                        Viewer::Text(_) => TextViewer::min_pin_height(),
+                        _ => px(110.),
+                    };
+                    self.zoom = Zoom::free(size(corner.x.max(px(190.)), corner.y.max(min_height)));
                     self.layout(Some(window.bounds().origin), window, cx);
                 }
             }
@@ -405,6 +410,19 @@ impl Pin {
 
 impl Render for Pin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // TextView measurement needs a render pass. Keep later user resizes intact.
+        if std::mem::take(&mut self.fit_text)
+            && let Viewer::Text(text) = &self.viewer
+            && let Some(display) = window.display(cx)
+        {
+            let area = display.visible_bounds();
+            let width = self.zoom.size.width.min(area.size.width);
+            let height = text.pin_height(width, window, cx);
+            self.zoom.fit_height(width, height, area.size.height);
+            if !self.folded && self.zoom.size != window.bounds().size {
+                self.layout(self.anchored.then(|| window.bounds().origin), window, cx);
+            }
+        }
         let press = cx.listener(Self::press);
         let release = cx.listener(|pin, e: &MouseUpEvent, window, cx| {
             if matches!(pin.drag.take(), Some(Drag::Press(_)))
@@ -489,7 +507,9 @@ impl Render for Pin {
                 }
             }))
             .on_action(cx.listener(|pin, _: &ResetSize, window, cx| {
-                pin.zoom_to(100, window.viewport_size().center(), window, cx);
+                pin.zoom.size = pin.zoom.initial;
+                pin.layout(None, window, cx);
+                pin.show_percent(pin.zoom.percent(), cx);
             }))
             .on_action(cx.listener(|pin, _: &ToggleShadow, window, cx| {
                 pin.shadow = !pin.shadow;

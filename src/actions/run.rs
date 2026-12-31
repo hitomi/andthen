@@ -1,5 +1,5 @@
 use super::*;
-use crate::ocr;
+use crate::{Content, ocr};
 use andthen_javascript::{Call, Getter};
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -101,36 +101,26 @@ async fn suggest(source: Arc<str>, export: String, call: Result<Call>) -> Result
 
 /// One selected preset. Keep bindings here, resolve them only for a single request.
 pub struct Invocation {
+    pub script: Uuid,
+    pub trial: bool,
+    pub credentials: Credentials,
     source: Arc<str>,
     settings: Values,
-    saved_params: Option<Arc<Values>>,
     pub meta: Meta,
     pub action: Action,
 }
 
 impl Script {
-    pub fn suggestions(
-        &self,
-        export: String,
-        settings: &Values,
-        params: &Values,
-        vars: &Variables,
-    ) -> impl Future<Output = Result<Vec<String>>> + use<> {
-        suggest(
-            self.source.clone(),
-            export,
-            self.meta.call(settings, params, vars),
-        )
-    }
-
     pub fn invocation(&self, index: usize, draft: Option<Action>) -> Arc<Invocation> {
         let saved = self.actions.get(index);
+        let trial = draft.is_some();
         let action = draft.or_else(|| saved.cloned()).unwrap_or_default();
         Arc::new(Invocation {
+            script: self.id,
+            trial,
+            credentials: self.credentials.clone(),
             source: self.source.clone(),
             settings: self.settings.clone(),
-            // A trial may override parameters. Keep the original preset identity separately.
-            saved_params: saved.map(|a| a.params.clone()),
             meta: self.meta.clone(),
             action,
         })
@@ -146,26 +136,46 @@ pub struct Request {
 }
 
 impl Invocation {
-    pub fn uses_secrets(&self) -> bool {
-        self.settings
+    pub fn required_keys(&self, vars: &Variables) -> HashSet<Uuid> {
+        self.credentials
             .values()
-            .chain(self.action.params.values())
-            .any(|v| v.get("id").is_some())
+            .chain(self.action.credentials.values())
+            .copied()
+            .chain(
+                self.settings
+                    .values()
+                    .chain(self.action.params.values())
+                    .filter_map(|v| {
+                        let name = v.get("ref")?.as_str()?;
+                        vars.get(name)?.credential
+                    }),
+            )
+            .collect()
     }
 
-    pub fn matches(&self, script: &Script) -> bool {
-        Arc::ptr_eq(&script.source, &self.source)
-            && script.settings == self.settings
-            && self.saved_params.as_ref().is_none_or(|params| {
-                script
-                    .actions
-                    .iter()
-                    .any(|a| Arc::ptr_eq(&a.params, params))
-            })
+    pub fn call(
+        &self,
+        vars: &Variables,
+        keys: &std::collections::HashMap<Uuid, String>,
+    ) -> Result<Call> {
+        let fill = |mut values: Values, credentials: &Credentials| {
+            for (key, id) in credentials {
+                values.insert(key.clone(), Value::String(keys[id].clone()));
+            }
+            values
+        };
+        self.meta.call(
+            &fill(self.settings.clone(), &self.credentials),
+            &fill((*self.action.params).clone(), &self.action.credentials),
+            vars,
+        )
     }
 
-    pub fn prepare(self: &Arc<Self>, vars: &Variables) -> Result<Request> {
-        let call = self.meta.call(&self.settings, &self.action.params, vars)?;
+    pub async fn suggestions(&self, export: String, call: Call) -> Result<Vec<String>> {
+        suggest(self.source.clone(), export, Ok(call)).await
+    }
+
+    pub fn prepare(self: &Arc<Self>, call: Call) -> Result<Request> {
         let mut templates = Environment::new();
         for (key, field) in &self.meta.params {
             if field.kind == FieldType::Template {
@@ -218,19 +228,19 @@ impl Request {
 
     pub async fn run(
         mut self,
-        input: &Input,
+        input: &Content,
         inputs: &Values,
         backend: ocr::Backend,
         output: async_channel::Sender<String>,
     ) -> Result<Value> {
-        let is_image = matches!(input, Input::Image { .. });
+        let is_image = matches!(input, Content::Image { .. });
         ensure!(
             accepts(&self.invocation.meta.accepts, is_image),
             "Unsupported input type"
         );
         self.set_inputs(inputs)?;
         let mut call = self.call;
-        let original = input.provide(&mut call, backend);
+        let original = input.provide(&mut call, backend)?;
         if self.templates.templates().next().is_some() {
             let inputs = JinjaValue::from(Serde(&call.args["inputs"]));
             let base = merge_maps([
@@ -282,17 +292,18 @@ impl Object for ImageFlag {
     }
 }
 
-impl Input {
+impl Content {
     // Both the template and JavaScript can ask for text. Recognize once, only
     // when one of them reads it. Enumerating the image must not trigger OCR.
-    fn provide(&self, call: &mut Call, backend: ocr::Backend) -> JinjaValue {
+    fn provide(&self, call: &mut Call, backend: ocr::Backend) -> Result<JinjaValue> {
         let (bytes, mime) = match self {
             Self::Text(text) => {
                 call.args["input"] = json!({"type":"text","text":text.as_ref()});
                 let text = JinjaValue::from(text);
-                return context! { text => text.clone(), ocr => text };
+                return Ok(context! { text => text.clone(), ocr => text });
             }
             Self::Image { bytes, mime } => (bytes, *mime),
+            Self::Path(_) => bail!("Load file contents before invoking a script"),
         };
         call.args["input"] = json!({"type":"image"});
         let original = bytes.clone();
@@ -330,6 +341,6 @@ impl Input {
                 })
             },
         );
-        context! { text => "", ..lazy }
+        Ok(context! { text => "", ..lazy })
     }
 }

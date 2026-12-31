@@ -58,7 +58,7 @@ impl SettingsPage {
         }
     }
 
-    pub(in crate::ui) fn empty(message: String, cx: &App) -> Self {
+    pub(in crate::ui) fn empty(message: impl IntoElement, cx: &App) -> Self {
         Self {
             body: v_flex()
                 .py_6()

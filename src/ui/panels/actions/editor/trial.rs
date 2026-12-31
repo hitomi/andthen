@@ -40,7 +40,7 @@ impl Actions {
             let preview = image
                 .to_image_data(renderer)
                 .map_err(|_| anyhow::anyhow!("{}", t!("editor.invalid")))?;
-            let input = Input::Image {
+            let input = Content::Image {
                 bytes: Arc::new(image.bytes),
                 mime: image.format.mime_type(),
             };
@@ -72,20 +72,67 @@ impl Actions {
         }
     }
 
-    fn run(&mut self, input: Input, cx: &mut Context<Self>) {
+    fn run(&mut self, input: Content, cx: &mut Context<Self>) {
         if self.loading_image.is_some() {
             return;
         }
         match self.begin(cx) {
-            Some(Draft::Preset(id, Some(preset))) => {
-                let action = preset.action(*id, cx);
-                let invocation =
-                    cx.global::<Catalog>().scripts[id.0].invocation(id.1, Some(action));
-                result::open(invocation, input, cx);
+            Some(Draft::Preset(id, _)) => {
+                let (s, slot) = *id;
+                let script = cx.global::<Catalog>().scripts[s].clone();
+                self.run_trial(s, slot, script, input, cx);
             }
             Some(Draft::Source(_)) => self.run_source(input, cx),
             _ => {}
         }
+    }
+
+    pub(super) fn apply_settings(&self, s: usize, script: &mut Script, cx: &App) {
+        for draft in self.pending.iter().chain(&self.draft) {
+            if let Draft::Settings {
+                script: index,
+                fields,
+            } = draft
+                && *index == s
+            {
+                fields.read(cx).apply(
+                    &script.meta.settings,
+                    &mut script.settings,
+                    &mut script.credentials,
+                    cx,
+                );
+            }
+        }
+    }
+
+    // Trial runs share the current form values, without committing them to the catalog.
+    pub(super) fn run_trial(
+        &self,
+        s: usize,
+        slot: Slot,
+        mut script: Script,
+        input: Content,
+        cx: &mut App,
+    ) {
+        self.apply_settings(s, &mut script, cx);
+        let index = slot.index(&script).unwrap_or(script.actions.len());
+        let action = self
+            .pending
+            .iter()
+            .chain(&self.draft)
+            .find_map(|draft| match draft {
+                Draft::Preset(id, Some(p)) if *id == (s, slot) => Some(p.action(&script, slot, cx)),
+                _ => None,
+            })
+            .or_else(|| {
+                script
+                    .actions
+                    .get(index)
+                    .or_else(|| script.actions.first())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        result::open(script.invocation(index, Some(action)), input, cx);
     }
 
     pub(super) fn with_trial(
@@ -200,7 +247,7 @@ impl Actions {
                         let input = if let Some((input, _)) = &this.image {
                             input.clone()
                         } else {
-                            Input::Text(sample.read(cx).value().as_ref().into())
+                            Content::Text(sample.read(cx).value().as_ref().into())
                         };
                         this.run(input, cx);
                     })),

@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    clipboard,
-    ui::{editor, pin},
-};
+use crate::{clipboard, ui::editor};
 use gpui_component::{native_menu::NativeMenu, scroll::ScrollableElement};
 use std::ops::Range;
 
@@ -29,11 +26,10 @@ pub(super) struct EditImage {
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = library, no_json)]
-pub(super) struct FollowUp {
-    pub index: (usize, usize),
-    pub library: i64,
-    pub path: PathBuf,
-    pub image: bool,
+pub(super) struct AssetAction {
+    action: actions::FollowUp,
+    library: i64,
+    path: PathBuf,
 }
 
 const CARD_PADDING: Pixels = px(1.);
@@ -59,43 +55,14 @@ pub(super) fn decode(bytes: Vec<u8>, renderer: &SvgRenderer) -> Option<Arc<Rende
         .ok()
 }
 
-pub(super) fn pin_label(item: &Item) -> Option<&'static str> {
-    match item.kind.as_str() {
-        "image" => Some("image.pin"),
-        "video" => Some("library.pin_video"),
-        "note" => Some("library.pin_note"),
-        _ => None,
-    }
-}
-
-pub(super) fn supports_actions(item: &Item, cx: &App) -> bool {
-    matches!(item.kind.as_str(), "image" | "note" | "text")
-        && super::super::actions::groups(item.kind == "image", cx)
-            .next()
-            .is_some()
-}
-
 fn follow_ups(item: &Item, cx: &App) -> NativeMenu {
-    let image = item.kind == "image";
-    let mut menu = NativeMenu::new();
-    for (script, presets) in super::super::actions::groups(image, cx) {
-        if !menu.is_empty() {
-            menu = menu.separator();
-        }
-        menu = menu.menu_with_disabled(script.name.text(), true, Box::new(gpui::NoAction));
-        for (index, name) in presets {
-            menu = menu.menu(
-                name,
-                Box::new(FollowUp {
-                    index,
-                    library: item.library,
-                    path: item.path.clone(),
-                    image,
-                }),
-            );
-        }
-    }
-    menu
+    actions::native_menu(Content::path_mime(&item.path), cx, |action| {
+        Box::new(AssetAction {
+            action,
+            library: item.library,
+            path: item.path.clone(),
+        })
+    })
 }
 
 pub(super) fn editable(item: &Item) -> bool {
@@ -124,7 +91,7 @@ impl LibraryPanel {
                 follow_ups(item, cx).show(window.mouse_position(), window, cx);
             }
             "copy" => self.copy_asset(&CopyAsset { library, path }, window, cx),
-            "pin" if pin_label(item).is_some() => {
+            "pin" if pin::label(Content::path_mime(&item.path)).is_some() => {
                 self.pin_asset(&PinAsset { library, path }, window, cx)
             }
             "edit-image" if editable(item) => {
@@ -134,9 +101,16 @@ impl LibraryPanel {
         }
     }
 
-    pub(super) fn follow_up(&mut self, action: &FollowUp, _: &mut Window, cx: &mut Context<Self>) {
-        let path = self.asset_path(action.library, action.path.clone(), cx);
-        super::super::actions::run_file(action.index, path, action.image, cx);
+    pub(super) fn follow_up(
+        &mut self,
+        asset: &AssetAction,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.asset_path(asset.library, asset.path.clone(), cx);
+        asset
+            .action
+            .run_with(async move { path.await.map(Content::Path) }, cx);
     }
 
     pub(super) fn copy_asset(&mut self, asset: &CopyAsset, _: &mut Window, cx: &mut Context<Self>) {
@@ -144,14 +118,8 @@ impl LibraryPanel {
         clipboard::copy_asset(path, cx);
     }
 
-    pub(super) fn edit_image(
-        &mut self,
-        asset: &EditImage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn edit_image(&mut self, asset: &EditImage, _: &mut Window, cx: &mut Context<Self>) {
         let path = self.asset_path(asset.library, asset.path.clone(), cx);
-        let owner = window.window_handle();
         cx.spawn(async move |this, cx| {
             let Ok(path) = path.await else {
                 let _ = this.update(cx, |this, cx| {
@@ -160,7 +128,7 @@ impl LibraryPanel {
                 });
                 return;
             };
-            if let Some(image) = editor::load_image(path, Some(owner), cx).await {
+            if let Some(image) = editor::load_image(path, cx).await {
                 editor::open(image, cx).await;
             }
         })
@@ -303,7 +271,7 @@ impl LibraryPanel {
                             path: path.clone(),
                         }),
                     );
-                    if let Some(label) = pin_label(item) {
+                    if let Some(label) = pin::label(Content::path_mime(&item.path)) {
                         menu = menu.menu(
                             t!(label).into_owned(),
                             Box::new(PinAsset {
@@ -321,8 +289,9 @@ impl LibraryPanel {
                             }),
                         );
                     }
-                    if supports_actions(item, cx) {
-                        menu = menu.submenu(t!("actions.title").into_owned(), follow_ups(item, cx));
+                    let next = follow_ups(item, cx);
+                    if !next.is_empty() {
+                        menu = menu.submenu(t!("actions.title").into_owned(), next);
                     }
                     menu.show(e.position, window, cx);
                     cx.stop_propagation();
