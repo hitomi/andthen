@@ -179,9 +179,42 @@ impl CaptureSession {
                 State::Selected(selected) => return selected.handle(event, context, cx),
                 State::Live(live) => return live.handle(event, context, cx),
                 State::Preparing {
-                    selection, pending, ..
-                } => (Some(selection), pending),
-                State::Refreshing(refresh) => (refresh.selection.as_mut(), &mut refresh.pending),
+                    selection,
+                    rect,
+                    pending,
+                    ..
+                } => {
+                    if matches!(event, Event::Action(Shortcut::Refresh)) {
+                        let mut refresh =
+                            Refreshing::new(context, Some(selection.clone()), false, cx);
+                        refresh.moved = selection.editor.as_ref().map(|_| *rect);
+                        refresh.pending = *pending;
+                        return Some(State::Refreshing(refresh));
+                    }
+                    if let Some(moved) = event.nudge(*rect, context) {
+                        *rect = moved;
+                        // Until there is an editor, the toolbar still follows this selection.
+                        if selection.editor.is_none() {
+                            selection.rect = moved;
+                        }
+                        return None;
+                    }
+                    (Some(selection), pending)
+                }
+                State::Refreshing(refresh) => {
+                    if let Some(selection) = &mut refresh.selection
+                        && let Some(rect) =
+                            event.nudge(refresh.moved.unwrap_or(selection.rect), context)
+                    {
+                        if selection.editor.is_some() {
+                            refresh.moved = Some(rect);
+                        } else {
+                            selection.rect = rect;
+                        }
+                        return None;
+                    }
+                    (refresh.selection.as_mut(), &mut refresh.pending)
+                }
             };
             match event {
                 Event::Action(Shortcut::Submit(_)) | Event::OpenEditor => {
@@ -235,8 +268,8 @@ impl CaptureSession {
         }
     }
 
-    fn resume(selection: Option<Selected>, pending: Option<Event>, cx: &mut App) {
-        Self::transition(selection.map_or(State::Hover, State::Selected), cx);
+    fn resume(state: State, pending: Option<Event>, cx: &mut App) {
+        Self::transition(state, cx);
         if let Some(event) = pending {
             Self::dispatch(event, cx);
         }
@@ -301,6 +334,14 @@ impl CaptureSession {
     pub(super) fn busy(&self) -> bool {
         matches!(self.state, State::Refreshing(_) | State::Preparing { .. })
     }
+    pub(super) fn history_editor(&self) -> Option<Entity<Editor>> {
+        let selection = match &self.state {
+            State::Preparing { selection, .. } if !self.confirming() => selection,
+            _ => self.selected()?,
+        };
+        selection.editor.clone()
+    }
+
     pub(super) fn selected(&self) -> Option<&Selected> {
         // While confirmation is pending, show only the read-only preview.
         if self.confirming() {

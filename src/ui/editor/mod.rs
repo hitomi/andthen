@@ -118,8 +118,9 @@ impl Editor {
         })
     }
 
-    pub fn editing_text(&self) -> bool {
-        matches!(self.interaction, Interaction::Text { .. })
+    pub fn typing(&self, event: &gpui::KeyDownEvent, cx: &App) -> bool {
+        matches!(&self.interaction, Interaction::Text { input, .. }
+            if input.read(cx).composing() || crate::ui::typing(event, cx))
     }
 
     pub fn can_move_selection(&self) -> bool {

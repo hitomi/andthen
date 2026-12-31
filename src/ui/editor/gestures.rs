@@ -349,13 +349,17 @@ impl Editor {
     }
 
     // Return false only for keys the host should handle, including confirm and cancel.
-    pub(super) fn key(
+    pub(in crate::ui) fn key(
         &mut self,
         action: Option<&str>,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Leave character input to GPUI's text handler, including during IME composition.
+        if self.typing(event, cx) {
+            return true;
+        }
         match (action, &self.interaction) {
             (Some("cancel"), _) => {
                 if !event.is_held && !self.cancel(cx) {

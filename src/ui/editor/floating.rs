@@ -54,12 +54,14 @@ pub(in crate::ui) fn size(
 
 pub(in crate::ui) fn bar(
     editor: Option<&Entity<Editor>>,
+    paused: bool,
     extent: Size<Pixels>,
     close: Button,
     outputs: impl IntoIterator<Item = Button>,
     choose: fn(&'static Preset, &mut App),
     cx: &App,
 ) -> Div {
+    let active = editor.filter(|_| !paused);
     let mut strip = row();
     for (index, group) in CAPTURE_GROUPS.iter().enumerate() {
         if index > 0 {
@@ -68,7 +70,7 @@ pub(in crate::ui) fn bar(
         strip = strip.children(group.iter().map(|tool| {
             tool_button(
                 tool,
-                editor,
+                active,
                 Placement::Top,
                 move |_, cx| choose(tool, cx),
                 cx,
@@ -100,7 +102,7 @@ pub(in crate::ui) fn bar(
                 .child(divider())
                 .child(row().children(outputs)),
         );
-    if let Some(entity) = editor {
+    if let Some(entity) = active {
         let e = entity.read(cx);
         if !e.properties().is_empty() {
             panel = panel.child(

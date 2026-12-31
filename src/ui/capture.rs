@@ -240,7 +240,7 @@ impl Render for Viewport {
             let canvas = canvas
                 // Function keys still refresh while typing, printable keys belong to the draft.
                 .capture_key_down(move |event, _, cx| {
-                    if event.keystroke.key_char.is_some() && editor.read(cx).editing_text() {
+                    if editor.read(cx).typing(event, cx) {
                         return;
                     }
                     if let Some(key @ shortcuts::Shortcut::Refresh) =
@@ -285,7 +285,17 @@ impl Render for Viewport {
                 }
             })
             .on_key_down(|event, window, cx| {
-                Self::key_down(editor::shortcut(&event.keystroke, cx), event, window, cx)
+                let action = editor::shortcut(&event.keystroke, cx);
+                let session = cx.global::<CaptureSession>();
+                // History remains available after returning to the selection.
+                if matches!(action, Some("undo" | "redo"))
+                    && !session.picking()
+                    && let Some(editor) = session.history_editor()
+                    && editor.update(cx, |e, cx| e.key(action, event, window, cx))
+                {
+                    return;
+                }
+                Self::key_down(action, event, window, cx)
             })
             .on_mouse_down(MouseButton::Right, down)
             .on_mouse_down(MouseButton::Left, down);
@@ -296,7 +306,7 @@ impl Render for Viewport {
         if picking {
             if let Some(selection) = selected
                 && selection.rect.intersects(&screen.bounds)
-                && let Some(editor) = selection.active_editor()
+                && let Some(editor) = &selection.editor
             {
                 canvas = canvas.child(editor::preview(editor, local(selection.rect), cx));
             }
@@ -352,8 +362,8 @@ impl Render for Viewport {
             });
         // Clip the last edited frame while dragging. Recompose only on release.
         if let Some(r) = preview
-            && let Some(old) = session.resizing()
-            && let Some(editor) = old.active_editor()
+            && let Some(old) = session.resizing().or(selected)
+            && let Some(editor) = &old.editor
         {
             canvas = canvas.child(
                 div()

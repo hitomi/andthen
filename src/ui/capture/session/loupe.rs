@@ -147,7 +147,7 @@ impl CaptureSession {
                 if !selection.rect.intersects(&screen.bounds) {
                     return None;
                 }
-                let editor = selection.active_editor()?.read(cx);
+                let editor = selection.editor.as_ref()?.read(cx);
                 if editor.unchanged() {
                     return None;
                 }

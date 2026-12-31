@@ -254,10 +254,11 @@ impl TextInput {
         }
     }
 
+    pub fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() || event.prefer_character_input {
-            return;
-        }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let primary = mods.secondary(cx);

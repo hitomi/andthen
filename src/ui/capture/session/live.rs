@@ -28,7 +28,7 @@ impl Live {
             }
             Event::Up(_) => self.pressed?,
             Event::ReleaseLive => {
-                return Some(Refreshing::begin(context, None, true, cx));
+                return Some(State::Refreshing(Refreshing::new(context, None, true, cx)));
             }
             _ => return None,
         };
@@ -54,7 +54,7 @@ impl Live {
             } else {
                 cx.update(|cx| {
                     let next = cx.update_global::<CaptureSession, _>(|s, cx| {
-                        Refreshing::begin(&s.context, None, true, cx)
+                        State::Refreshing(Refreshing::new(&s.context, None, true, cx))
                     });
                     CaptureSession::transition(next, cx);
                     overlay::warn(rust_i18n::t!("capture.window_failed").into_owned(), cx);

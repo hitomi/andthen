@@ -16,7 +16,10 @@ use crate::{
     },
 };
 use gpui::{prelude::*, *};
-use gpui_component::{Disableable, Selectable, button::ButtonVariants};
+use gpui_component::{
+    Disableable, Selectable,
+    button::{Button, ButtonVariants},
+};
 use gpui_kit_assets::IconName;
 use rust_i18n::t;
 use scroll::{Progress, Scroll};
@@ -333,26 +336,18 @@ impl Panel {
             return self.scroll_controls(bar, progress, cx);
         }
         let camera = self.finder.clone();
-        let bar = bar.child(
-            toolbar::button("close", t!("window.close").into_owned())
-                .ghost()
-                .icon(IconName::X)
-                .on_click(|_, window, _| window.remove_window()),
-        );
-        let bar = match self.content {
-            Content::Toolbar { fullscreen, locked } => self.controls(bar, fullscreen, locked, cx),
-            _ => self.recording_controls(bar),
+        let close = toolbar::button("close", t!("window.close").into_owned())
+            .ghost()
+            .icon(IconName::X)
+            .on_click(|_, window, _| window.remove_window());
+        let photo = toolbar::button("photo", t!("capture.photo").into_owned())
+            .primary()
+            .rounded_full()
+            .icon(IconName::Camera)
+            .on_click(move |_, _, cx| camera.update(cx, |finder, cx| finder.photo(cx)));
+        let Content::Toolbar { fullscreen, locked } = self.content else {
+            return self.recording_controls(bar.child(close)).child(photo);
         };
-        bar.child(
-            toolbar::button("photo", t!("capture.photo").into_owned())
-                .primary()
-                .rounded_full()
-                .icon(IconName::Camera)
-                .on_click(move |_, _, cx| camera.update(cx, |finder, cx| finder.photo(cx))),
-        )
-    }
-
-    fn controls(&self, bar: Div, fullscreen: bool, locked: bool, cx: &App) -> Div {
         let (icon, title) = if fullscreen {
             (IconName::Minimize, t!("capture.restore_region"))
         } else {
@@ -368,7 +363,8 @@ impl Panel {
         let finder = self.finder.clone();
         let scroll = self.finder.clone();
         let video = self.finder.clone();
-        bar.child(
+        let controls: [Button; TOOL_COUNT] = [
+            close,
             toolbar::button("edit-original", t!("capture.edit_original").into_owned())
                 .ghost()
                 .icon(IconName::Pencil)
@@ -387,8 +383,6 @@ impl Panel {
                     })
                     .detach();
                 }),
-        )
-        .child(
             toolbar::button("lock-position", lock_title.into_owned())
                 .ghost()
                 .icon(lock_icon)
@@ -399,25 +393,21 @@ impl Panel {
                         cx.notify();
                     })
                 }),
-        )
-        .child(
             toolbar::button("fullscreen", title.into_owned())
                 .ghost()
                 .icon(icon)
                 .on_click(move |_, _, cx| finder.update(cx, Viewfinder::toggle_display)),
-        )
-        .child(
             toolbar::button("scroll", t!("capture.scroll").into_owned())
                 .ghost()
                 .icon(IconName::UnfoldVertical)
                 .on_click(move |_, _, cx| scroll.update(cx, Viewfinder::start_scroll)),
-        )
-        .child(
             toolbar::button("record", t!("capture.record").into_owned())
                 .ghost()
                 .icon(IconName::Video)
                 .on_click(move |_, _, cx| video.update(cx, Viewfinder::record)),
-        )
+            photo,
+        ];
+        bar.children(controls)
     }
 
     fn drag_area(area: Div, edge: Option<ResizeEdge>, cx: &Context<Self>) -> Div {

@@ -436,9 +436,11 @@ impl Render for Pin {
                 if window.default_prevented() {
                     return;
                 }
+                let input = window.focused_input(cx).is_some();
                 let action: Box<dyn Action> = match Keymap::action("pin", &e.keystroke, cx) {
+                    _ if input && crate::ui::typing(e, cx) => return,
                     Some("close") => Box::new(ClosePin),
-                    _ if window.focused_input(cx).is_some() => return,
+                    _ if input => return,
                     Some("toggle-fold") => Box::new(ToggleFold),
                     Some("shadow") => Box::new(ToggleShadow),
                     Some("rounded") => Box::new(ToggleRounded),

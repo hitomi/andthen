@@ -2,18 +2,19 @@ use super::*;
 
 pub(super) struct Refreshing {
     pub selection: Option<Selected>,
+    pub moved: Option<Rect>,
     pub pending: Option<Event>,
     pub transparent: bool,
     _task: Task<()>,
 }
 
 impl Refreshing {
-    pub fn begin(
+    pub fn new(
         context: &CaptureContext,
         selection: Option<Selected>,
         transparent: bool,
         cx: &mut App,
-    ) -> State {
+    ) -> Self {
         let ids = context.screens.iter().map(|s| s.id).collect::<Vec<_>>();
         let windows = context.windows.clone();
         let target = selection
@@ -37,11 +38,12 @@ impl Refreshing {
                     return;
                 };
                 let pending = refresh.pending.take();
+                let moved = refresh.moved;
                 let selection = refresh.selection.take();
                 let Some((screens, replacement)) = refreshed else {
                     // Editing can continue on the previous frame. Never export it implicitly.
                     CaptureSession::resume(
-                        selection,
+                        selection.map_or(State::Hover, State::Selected),
                         pending.filter(|e| matches!(e, Event::OpenEditor)),
                         cx,
                     );
@@ -60,14 +62,22 @@ impl Refreshing {
                 for old in std::mem::replace(&mut context.screens, screens) {
                     cx.drop_image(old.frame, None);
                 }
-                CaptureSession::resume(selection, pending, cx);
+                let next = match (selection, moved) {
+                    (Some(s), Some(rect)) => {
+                        s.resize(rect, &cx.global::<CaptureSession>().context, cx)
+                    }
+                    (Some(s), None) => State::Selected(s),
+                    (None, _) => State::Hover,
+                };
+                CaptureSession::resume(next, pending, cx);
             });
         });
-        State::Refreshing(Self {
+        Self {
             selection,
+            moved: None,
             pending: None,
             transparent,
             _task: task,
-        })
+        }
     }
 }

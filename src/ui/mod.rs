@@ -114,6 +114,18 @@ fn screenshot((output, image): capture::Submission, cx: &mut App) {
     result.submit(image, "Screenshot", None, cx);
 }
 
+// AltGr and IME input can produce text even with modifiers held.
+fn typing(event: &KeyDownEvent, cx: &App) -> bool {
+    let key = &event.keystroke;
+    event.prefer_character_input
+        || (!key.modifiers.secondary(cx)
+            && (key
+                .key_char
+                .as_ref()
+                .is_some_and(|s| s.chars().any(|c| !c.is_control()))
+                || (key.is_ime_in_progress() && !matches!(key.key.as_str(), "enter" | "tab"))))
+}
+
 // Kit writes input selections directly, so claim the copy before the input consumes it.
 fn track_input_copies(view: Div) -> Div {
     fn can_copy(

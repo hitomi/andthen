@@ -30,7 +30,7 @@ pub(super) fn handle(event: Event, context: &mut CaptureContext, cx: &mut App) -
             context.submit(context.target?, output, cx)
         }
         Event::Action(Shortcut::Refresh) => {
-            return Some(Refreshing::begin(context, None, false, cx));
+            return Some(State::Refreshing(Refreshing::new(context, None, false, cx)));
         }
         _ => {}
     }

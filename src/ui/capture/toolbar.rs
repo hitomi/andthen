@@ -167,7 +167,9 @@ impl Render for Toolbar {
         let Some(layout) = layout(session, cx) else {
             return div();
         };
-        let editor = session.selected().and_then(|s| s.active_editor()).cloned();
+        let selected = session.selected();
+        let editor = selected.and_then(|s| s.editor.clone());
+        let paused = selected.is_some_and(|s| s.paused);
         // Editor properties can add or remove a row without changing the capture state.
         self.place(Some(layout.desktop), window, cx);
         let close = button("close", t!("global.cancel").into_owned())
@@ -188,6 +190,7 @@ impl Render for Toolbar {
         });
         floating::bar(
             editor.as_ref(),
+            paused,
             layout.extent,
             close,
             follow_up.into_iter().chain(outputs(cx)),
